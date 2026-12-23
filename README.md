@@ -295,7 +295,9 @@ Each entry has:
 
 `PATH` defaults to your home folder, as in the app. The CLI calculates `frees_bytes`
 after the scan finishes so that it can account for links created during the scan.
-The live app can use a verified early estimate and refresh it as files change.
+The live app can show an early estimate and refresh it when it detects changes
+within the scanned folder. If you create or remove a hard link outside that
+folder, rescan to update the estimate.
 
 | Field | Type | Meaning |
 |---|---|---|

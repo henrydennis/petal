@@ -38,7 +38,9 @@ The final change limits the number of extra workers for these very wide listings
 
 ### CLI output and interface work
 
-The early findings speedup in the table used ownership information gathered during the scan. A hard link created later could change what deletion would free. The final CLI measures savings after the scan, so the earlier findings timing does not describe the final command. The live app retains the optimization and watches for changes.
+The early findings speedup in the table used ownership information gathered during the scan. A hard link created later could change what deletion would free. The final CLI measures savings after the scan, so the earlier findings timing does not describe the final command.
+
+The live app can reuse the early estimate. It watches only the scanned folder and its descendants. Creating or removing a hard link outside that tree may leave the estimate stale until the next scan.
 
 Eight JSON reports matched the previous Blood build byte for byte. In 12 alternating runs per case, the complete 100,000-file export went from 184.5 to 177.3 ms and from 81.9 to 53.5 MiB. The same tree with `--depth 2 --top 20` went from 149.6 to 149.7 ms and from 27.2 to 13.9 MiB. The full demo-home export took longer (283.4 to 293.8 ms) and used less memory (98.0 to 68.1 MiB). Each timed command wrote its output to the null device.
 
