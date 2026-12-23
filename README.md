@@ -109,7 +109,7 @@ size.
 
 ### Download
 
-**[Download Petal 0.5.1 (DMG)](https://github.com/henrydennis/petal/releases/latest/download/Petal-0.5.1.dmg)** for Apple silicon Macs.
+**[Download Petal 0.6.0 (DMG)](https://github.com/henrydennis/petal/releases/latest/download/Petal-0.6.0.dmg)** for Apple silicon Macs.
 
 Petal 0.6 and later require macOS 15 or later. On macOS 13 or 14, use
 [Petal 0.5.1](https://github.com/henrydennis/petal/releases/tag/v0.5.1).
