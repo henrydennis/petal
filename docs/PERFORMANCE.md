@@ -6,7 +6,7 @@ A useful scan reports the same files and allocated bytes each time on a stable t
 
 On the demo home, computing findings and cleanup estimates took 46% less time than Petal 0.5.1 and 38% less than the first Blood tuning pass. Avoiding a second listing helped most in shallow trees. The smallest differences on deep, file-heavy trees were within the variation between runs.
 
-These are medians from an Apple M5 Pro with 18 logical CPUs, 48 GiB of RAM, macOS 26.5.1 and internal APFS storage. We compared the released Rust 0.5.1 executable with ad hoc release bundles built using Blood 0.0.19. The previous Blood build was commit `73bde37` (#32). Both local Blood builds report 0.6.0 and include work after the public 0.6.0 release.
+These are medians from an Apple M5 Pro with 18 logical CPUs, 48 GiB of RAM, macOS 26.5.1 and internal APFS storage. We compared the released Rust 0.5.1 executable with ad hoc release bundles built using Blood 0.0.19. The previous Blood build was commit `73bde37` (#32). The 48-round comparison used `b1722a5` for the new build, before the final change to scheduling for very wide folders described below. Both local Blood builds report 0.6.0 and include work after the public 0.6.0 release.
 
 | Workload | Rust ms | Previous Blood ms | New Blood ms | Peak RSS in MiB, in the same order |
 | --- | ---: | ---: | ---: | ---: |
@@ -29,6 +29,12 @@ Each workload ran in two sessions, in reverse workload order the second time. Ea
 The runs checked file, byte, node, error and cloud-only counts. All live runs agreed with the final tree. No completed folder changed size, and all 11 early findings matched. Text and JSON output on the demo home matched after normalizing the version. Separate full exports compared 476,920 paths across 12 trees, including each directory's own allocation and the sum for every device and inode. The name credited for a multiply linked file can differ across parallel walks.
 
 The 25,000-file folder varied between sessions. The previous and new Blood medians were 59 and 59 ms in the first session, then 94 and 92.5 ms in the second. The pooled median for the new build was 7.5 ms higher despite those close within-session results. The `/usr/share` lead over Rust also varied. The new build took 41 ms versus 44.5 ms in the first session and 55.5 ms versus 52.5 ms in the second.
+
+### Very wide folders
+
+A separate stress test generated ten groups of 100 folders, each holding 1,000 files. One file in every hundred contained a small payload. With the full task pool the new Blood scanner built the one-million-file tree in 1,724.5 ms versus 1,700 ms for Rust across 18 balanced rounds. A pool-width experiment showed that more simultaneous bulk reads increased kernel work.
+
+The final change limits the number of extra workers for these very wide listings. In six new rounds covering every process order, median scan time was 1,547.0 ms for the final package, 1,753.0 ms for #32 and 1,731.5 ms for Rust. Median peak memory was 107.3, 111.6 and 223.5 MiB respectively. Every run reported 1,000,000 files, 1,001,011 nodes, 40,960,000 allocated bytes and zero errors.
 
 ### CLI output and interface work
 
@@ -87,7 +93,7 @@ The complete release executable was also checked against the reference on the 7.
 ## How the scan works
 
 - **Directory reads.** `src/dirlist.blood` requests 32 KiB batches from Darwin’s `getattrlistbulk` and decodes them with the official Blood `walk` package. The scanner includes hidden and ignored files. It checks mount devices, detects dataless entries and disables cloud materialization for the process.
-- **Parallel work.** The scanner assigns sibling IDs in listing order before workers append descendants to a shared tree. A scan starts with up to five workers to reduce directory-open contention. Every 32 directories it reassesses the average file count. At 48 or more files per directory the scanner can use the whole task pool for bulk reads. The estimate pass shares the smaller worker budget across nested folders. No worker waits for a slot while holding a parent directory open.
+- **Parallel work.** The scanner assigns sibling IDs in listing order before workers append descendants to a shared tree. A scan starts with up to five workers to reduce directory-open contention. Every 32 directories it reassesses the average file count. Between 48 and 511 files per directory the scanner can use the whole task pool. At 512 or more, concurrent bulk reads can saturate the filesystem. The scanner then lends up to three additional worker slots above the original five, subject to the pool width. The estimate pass shares the smaller worker budget across nested folders. No worker waits for a slot while holding a parent directory open.
 - **Early results.** `src/scan_passes.blood` keeps the root listing and scans existing, non-overlapping hotspots first. A separate preview of the next level is useful only where those jobs delay the main walk. Top-level hotspots publish their own children. `src/live.blood` keeps stable IDs for directories in the top four levels and adds deeper totals at the nearest visible ancestor. Once a child becomes visible it keeps its place. Only the remaining children need sorting on later snapshots.
 - **Reports.** The desktop keeps a complete tree. The CLI folds files below the requested depth into their folder totals and counts each hard-linked inode once. The findings command keeps the file names used by the catalog, project detectors and Git accounting. The JSON writer reuses one path buffer and an explicit stack. When a result exceeds the pretty printer's depth or size limit, it emits compact JSON.
 - **Volume accounting.** A startup scan walks the Data volume. Other APFS volumes and the unreadable remainder appear as separate slices. The progress bar uses the volume’s item count when available. The ETA smooths throughput over three seconds and waits for at least 1.5 seconds and 1% of the items.

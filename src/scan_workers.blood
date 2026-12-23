@@ -39,3 +39,16 @@ priv fn finish_job(group: ScanGroup, spare: std.sync.Atomic<u64>) {
     let before = group.left.fetch_sub(1, .Relaxed)
     if before <= group.workers && before > 1 { let _ = spare.fetch_add(1, .Relaxed) }
 }
+
+// Moderately dense folders benefit from the full pool. Very wide folders
+// spend most of their time in bulk reads, where more concurrency can make
+// the kernel do substantially more work. Lend at most three extra slots to
+// those branches and remember which counter must receive them back.
+priv fn walk_group(rules: Rules, count: u64) -> (ScanGroup, bool) needs { std.tasks.Tasks } {
+    let density = rules.files_per_dir.load(.Relaxed)
+    if count > 1 && density >= 48 && density < 512 { return (pool_group(count), false) }
+    if count > 1 && density >= 512 && rules.spare.load(.Relaxed) == 0 {
+        return (scan_group(rules.bulk_spare, count), true)
+    }
+    (scan_group(rules.spare, count), false)
+}

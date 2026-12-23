@@ -11,7 +11,8 @@ priv const NO_LIVE: u64 = std.u64.MAX
 priv struct Rules {
     device: u64, data_device: u64, spare: std.sync.Atomic<u64>,
     mode: ScanMode = .Full, file_depth: u64 = std.u64.MAX, finding_names: Set<str> = Set.new(),
-    dense: std.sync.Atomic<bool> = std.sync.Atomic.new(false),
+    files_per_dir: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64),
+    bulk_spare: std.sync.Atomic<u64>,
 }
 
 priv fn scan_rules(root: str) -> Rules needs { std.os.Libc, std.sys.Fs, std.tasks.Tasks } {
@@ -23,7 +24,8 @@ priv fn scan_rules(root: str) -> Rules needs { std.os.Libc, std.sys.Fs, std.task
     if root == "/" {
         if metadata("/System/Volumes/Data") is .Some(st) { data_device = st.id.dev }
     }
-    Rules { device, data_device, spare: scan_slots() }
+    let bulk = std.num.min(3, std.tasks.Tasks.width().saturating_sub(SCAN_WORKERS))
+    Rules { device, data_device, spare: scan_slots(), bulk_spare: std.sync.Atomic.new(bulk) }
 }
 
 priv fn admits(rules: Rules, path: str, dev: u64) -> bool {
@@ -250,7 +252,7 @@ priv fn walk_open(tree: std.sync.Mutex<ScanTree>, mut buffer: std.bytes.Bytes, d
         p.dirs += 1
         // Reassess at intervals to avoid a single wide root permanently
         // changing the scheduling of an otherwise sparse directory tree.
-        if p.dirs % 32 == 0 { rules.dense.store(p.files / p.dirs >= 48, .Relaxed) }
+        if p.dirs % 32 == 0 { rules.files_per_dir.store(p.files / p.dirs, .Relaxed) }
         if job.live != NO_LIVE { p.current = job.path.clone() }
         if job.live < p.live.len() {
             p.live[job.live].size += bytes + job.own
@@ -262,17 +264,17 @@ priv fn walk_open(tree: std.sync.Mutex<ScanTree>, mut buffer: std.bytes.Bytes, d
     let next: u64 = 0
     while next < subdirs.len() && !cancelled.load(.Relaxed) {
         let remaining = subdirs.len() - next
-        // A wide listing spends more time in bulk reads than opening folders.
-        // Share the remaining children across the whole pool in this case.
-        let dense = remaining > 1 && rules.dense.load(.Relaxed)
-        let group = if dense { pool_group(remaining) } else { scan_group(rules.spare, remaining) }
+        let (group, bulk) = walk_group(rules, remaining)
         if group.workers == 1 {
             walk_child(tree, mut buffer, dir, subdirs[next], rules, exclusive, state, progress, cancelled)
             next += 1
             continue
         }
         std.tasks.for_n_unordered(remaining, group.workers) { i =>
-            defer finish_job(group, rules.spare)
+            defer {
+                if bulk { finish_job(group, rules.bulk_spare) }
+                else { finish_job(group, rules.spare) }
+            }
             let data = std.bytes.Bytes.new()
             walk_child(tree, mut data, dir, subdirs[next + i], rules, exclusive, state, progress, cancelled)
         }

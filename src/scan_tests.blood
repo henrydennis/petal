@@ -240,3 +240,23 @@ test "a file-heavy branch uses the pool without returning unclaimed directory sl
         assert spare.load(.Relaxed) == 2
     }
 }
+
+test "very wide walks lend a bounded set of slots and return them across density changes" {
+    provide { std.tasks.PoolTasks } {
+        let rules = Rules { device: 0, data_device: 0, spare: std.sync.Atomic.new(0u64),
+                            bulk_spare: std.sync.Atomic.new(3u64) }
+        rules.files_per_dir.store(512, .Relaxed)
+        let (first, borrowed) = walk_group(rules, 10)
+        assert borrowed && first.workers == 4
+        let (second, _) = walk_group(rules, 5)
+        assert second.workers == 1
+        rules.files_per_dir.store(48, .Relaxed)
+        let (medium, extra) = walk_group(rules, 10)
+        assert !extra && !medium.uses_slots
+        for _ in 0..10 { finish_job(first, rules.bulk_spare) }
+        assert rules.bulk_spare.load(.Relaxed) == 3 && rules.spare.load(.Relaxed) == 0
+        rules.files_per_dir.store(0, .Relaxed)
+        let (sparse, other) = walk_group(rules, 10)
+        assert !other && sparse.workers == 1
+    }
+}
