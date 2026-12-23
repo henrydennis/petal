@@ -24,6 +24,7 @@ app="$mount/Petal.app"
 cli="$app/Contents/MacOS/petal"
 plist="$app/Contents/Info.plist"
 codesign --verify --strict "$app"
+codesign --display --verbose=2 "$app"
 lipo "$cli" -verify_arch arm64
 # Standalone assignments preserve the commands' exit status under set -e.
 applications=$(readlink "$mount/Applications")
@@ -49,4 +50,4 @@ assert scan["files"] == scan["folders"] == 1 and scan["errors"] == 0
 assert scan["tree"]["children"][0]["children"][0]["name"] == "hello.txt"
 assert found["findings"] == []
 PY
-echo "Verified Petal $version for Apple silicon in $image"
+echo "Packaged app and CLI smoke tests passed for Petal $version in $image"

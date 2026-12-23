@@ -404,14 +404,16 @@ Coordinates are in points within the window. For PNGs, use `shot NAME` or
 
 ### Packaging for other Macs
 
-`scripts/bundle.sh` signs ad hoc by default, which is fine on the Mac that built it. To distribute,
-sign with a Developer ID and notarize:
+`scripts/bundle.sh` signs ad hoc by default. For a notarized release, use a
+Developer ID and a saved keychain profile.
 
 ```bash
 PETAL_SIGN_ID="Developer ID Application: Your Name (TEAMID)" PETAL_NOTARY_PROFILE=petal-notary scripts/bundle.sh --dmg
 ```
 
-(Save the notary profile once with `xcrun notarytool store-credentials petal-notary`.) macOS ties
+Save the notary profile once with `xcrun notarytool store-credentials petal-notary`.
+Follow the [release checklist](.changeset/README.md#preparing-the-release) to check
+the signer and the stapled ticket on the exact image you plan to upload. macOS ties
 Full Disk Access to the code signature, so a stable Developer ID signature also keeps access granted
 across updates.
 
