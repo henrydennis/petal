@@ -1,5 +1,16 @@
 # petal
 
+## 0.7.0
+
+### Minor Changes
+
+- 5a81a85: Explore a scan in Orbit, Split or Outline. Switch between the chart, a side-by-side folder list and a detailed inspector without losing your selection. Search files and findings, review cleanup suggestions for just one folder, and check the paths in Collector before moving anything to the Trash. Petal remembers your layout, sidebar and light or dark appearance.
+
+### Patch Changes
+
+- acda18f: Petal scans large folders faster, uses less memory for CLI reports, and avoids rescanning files when it can already verify the space a cleanup would free. Live charts, window resizing, grouped selections and refreshes after many file changes are more responsive.
+- 73bde37: Petal uses less memory during scans and shares work across folders more efficiently. The Collector can now estimate individual files without reading every other file in the same folder.
+
 ## 0.6.0
 
 ### Minor Changes
