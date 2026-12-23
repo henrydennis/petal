@@ -50,7 +50,7 @@ test "app-managed and command-only data stay out of the collector" {
 
 test "late worker replies cannot replace a newer tree or estimate" {
     provide { RealTime, Darwin, UserHome("/fixture"), std.sys.Host, std.os.Libc,
-              Dialog, objc.Runtime, objc.ArcRuntime, objc.TryRuntime, objc.DarwinArc, objc.DarwinAutoreleasePool } {
+              AppKit, objc.Runtime, objc.ArcRuntime, objc.TryRuntime, objc.DarwinArc, objc.DarwinAutoreleasePool } {
         let w = Worker.new()
         defer Worker.release(move w)
         defer w.shutdown()
@@ -77,7 +77,7 @@ test "late worker replies cannot replace a newer tree or estimate" {
 
 test "a stale survey cannot overwrite a resized finding" {
     provide { RealTime, Darwin, UserHome("/fixture"), std.sys.Host, std.os.Libc,
-              Dialog, objc.Runtime, objc.ArcRuntime, objc.TryRuntime, objc.DarwinArc, objc.DarwinAutoreleasePool } {
+              AppKit, objc.Runtime, objc.ArcRuntime, objc.TryRuntime, objc.DarwinArc, objc.DarwinAutoreleasePool } {
         let w = Worker.new()
         defer Worker.release(move w)
         defer w.shutdown()
@@ -151,7 +151,7 @@ test "trash completion detaches selections and moves focus to the surviving pare
     // Supply the successful reply directly. The test never invokes Finder,
     // NSFileManager or a confirmation dialog.
     provide { RealTime, Darwin, UserHome("/fixture"), std.sys.Host, std.os.Libc,
-              Dialog, objc.Runtime, objc.ArcRuntime, objc.TryRuntime, objc.DarwinArc, objc.DarwinAutoreleasePool } {
+              AppKit, objc.Runtime, objc.ArcRuntime, objc.TryRuntime, objc.DarwinArc, objc.DarwinAutoreleasePool } {
         let s = chart_example()
         s.focus = 4
         s.collect(1)

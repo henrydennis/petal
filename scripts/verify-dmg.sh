@@ -1,0 +1,47 @@
+#!/bin/bash
+# Check the actual download, including the app and CLI inside the disk image.
+set -euo pipefail
+image=${1:-dist/Petal.dmg}
+manifest="$(dirname "$0")/../package.blood"
+version=$(awk -F'"' '/^[[:space:]]*version:/ {print $2; exit}' "$manifest")
+[[ -n "$version" ]]
+hdiutil verify "$image"
+work=$(mktemp -d)
+mount="$work/mount"
+mounted=false
+cleanup() {
+    if $mounted; then
+        hdiutil detach -quiet "$mount" || return 1
+    fi
+    rm -rf "$work"
+}
+trap cleanup EXIT
+mkdir -p "$mount" "$work/fixture/documents"
+hdiutil attach -quiet -readonly -nobrowse -mountpoint "$mount" "$image"
+mounted=true
+
+app="$mount/Petal.app"
+cli="$app/Contents/MacOS/petal"
+plist="$app/Contents/Info.plist"
+codesign --verify --strict "$app"
+lipo "$cli" -verify_arch arm64
+[[ "$(readlink "$mount/Applications")" == /Applications ]]
+[[ "$(plutil -extract CFBundleShortVersionString raw "$plist")" == "$version" ]]
+[[ "$(plutil -extract LSMinimumSystemVersion raw "$plist")" == "15.0" ]]
+[[ "$("$cli" --version)" == "petal $version" ]]
+
+echo fixture > "$work/fixture/documents/hello.txt"
+"$cli" scan "$work/fixture" --json > "$work/scan.json"
+"$cli" findings "$work/fixture" --json > "$work/findings.json"
+python3 - "$work" "$version" <<'PY'
+import json, pathlib, sys
+temp = pathlib.Path(sys.argv[1])
+scan = json.loads((temp / "scan.json").read_text())
+found = json.loads((temp / "findings.json").read_text())
+assert scan["schema_version"] == found["schema_version"] == 1
+assert scan["petal_version"] == found["petal_version"] == sys.argv[2]
+assert scan["files"] == scan["folders"] == 1 and scan["errors"] == 0
+assert scan["tree"]["children"][0]["children"][0]["name"] == "hello.txt"
+assert found["findings"] == []
+PY
+echo "Verified Petal $version for Apple silicon in $image"

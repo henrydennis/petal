@@ -1,6 +1,6 @@
 namespace petal
 
-pub bundle UiServices = { Platform, std.sys.Env, Dialog, objc.AutoreleasePool, objc.ObjcArc, objc.Runtime, std.sys.Process, std.sys.Stdio, ui.WindowHost, ui.desktop.Host, PetalMenu }
+pub bundle UiServices = { Platform, std.sys.Env, AppKit, objc.AutoreleasePool, objc.ObjcArc, objc.Runtime, std.sys.Process, std.sys.Stdio, ui.WindowHost, ui.desktop.Host }
 
 // Input callbacks only queue values. Petal.tick commits them before it
 // accepts worker updates, so every click refers to the tree that was drawn.

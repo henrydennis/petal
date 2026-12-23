@@ -12,7 +12,7 @@ jobs:
   test:
     runs-on: macos-15
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
       - name: Install the pinned Blood compiler and standard library
         run: |
           test "$(uname -m)" = arm64
@@ -42,22 +42,4 @@ jobs:
           PETAL_BUILD_NUMBER: ${{ github.run_number }}
         run: |
           scripts/bundle.sh --dmg
-          hdiutil verify dist/Petal.dmg
-          codesign --verify --strict dist/Petal.app
-          cli=dist/Petal.app/Contents/MacOS/petal
-          lipo "$cli" -verify_arch arm64
-          fixture=$(mktemp -d)
-          mkdir "$fixture/documents"
-          echo fixture > "$fixture/documents/hello.txt"
-          "$cli" scan "$fixture" --json > "$RUNNER_TEMP/scan.json"
-          "$cli" findings "$fixture" --json > "$RUNNER_TEMP/findings.json"
-          python3 - "$RUNNER_TEMP" <<'PY'
-          import json, pathlib, sys
-          temp = pathlib.Path(sys.argv[1])
-          scan = json.loads((temp / "scan.json").read_text())
-          found = json.loads((temp / "findings.json").read_text())
-          assert scan["schema_version"] == found["schema_version"] == 1
-          assert scan["files"] == scan["folders"] == 1 and scan["errors"] == 0
-          assert scan["tree"]["children"][0]["children"][0]["name"] == "hello.txt"
-          assert found["findings"] == []
-          PY
+          scripts/verify-dmg.sh dist/Petal.dmg

@@ -1,0 +1,44 @@
+namespace petal
+
+// With Blood 0.0.19 on macOS 15 a static @objc("count") reference can
+// resolve to mouseDown: when linked with the desktop UI. Register the
+// selector by name at runtime and keep a typed send for each ABI shape.
+// Views and +1 objects still use the objc package's ownership rules.
+pub fn selector(name: std.ffi.CStr) -> objc.ObjcSel needs { objc.Runtime } {
+    objc.Runtime.sel_register(name)
+}
+
+pub extern service AppKit {
+    @objc_class("NSApplication")
+    fn app_class() -> objc.ObjcClass
+    @objc_class("NSMenu")
+    fn menu_class() -> objc.ObjcClass
+    @objc_class("NSMenuItem")
+    fn item_class() -> objc.ObjcClass
+    @objc_class("NSMutableArray")
+    fn array_class() -> objc.ObjcClass
+    @objc_class("NSString")
+    fn string_class() -> objc.ObjcClass
+    @objc_class("NSAlert")
+    fn alert_class() -> objc.ObjcClass
+    @objc_class("NSFileManager")
+    fn file_class() -> objc.ObjcClass
+    @objc_class("NSURL")
+    fn url_class() -> objc.ObjcClass
+
+    fn create(cls: objc.ObjcClass, sel: objc.ObjcSel) -> objc.Retained<objc.AnyObj> = "objc_msgSend"
+    fn singleton(cls: objc.ObjcClass, sel: objc.ObjcSel) -> objc.Id<objc.AnyObj> = "objc_msgSend"
+    fn string(cls: objc.ObjcClass, sel: objc.ObjcSel, text: std.ffi.CStr) -> objc.Id<objc.AnyObj> = "objc_msgSend"
+    fn file_url(cls: objc.ObjcClass, sel: objc.ObjcSel, path: objc.Id<objc.AnyObj>) -> objc.Id<objc.AnyObj> = "objc_msgSend"
+
+    fn object(obj: objc.Id<objc.AnyObj>, sel: objc.ObjcSel) -> objc.Id<objc.AnyObj> = "objc_msgSend"
+    fn number(obj: objc.Id<objc.AnyObj>, sel: objc.ObjcSel) -> u64 = "objc_msgSend"
+    fn send_object(obj: objc.Id<objc.AnyObj>, sel: objc.ObjcSel, arg: objc.Id<objc.AnyObj>) = "objc_msgSend"
+    fn send_number(obj: objc.Id<objc.AnyObj>, sel: objc.ObjcSel, arg: u64) = "objc_msgSend"
+    fn item(menu: objc.Id<objc.AnyObj>, sel: objc.ObjcSel, index: u64) -> objc.Id<objc.AnyObj> = "objc_msgSend"
+    fn insert(menu: objc.Id<objc.AnyObj>, sel: objc.ObjcSel, title: objc.Id<objc.AnyObj>,
+              action: objc.ObjcSel, key: objc.Id<objc.AnyObj>, index: u64) -> objc.Id<objc.AnyObj> = "objc_msgSend"
+    fn button(alert: objc.Id<objc.AnyObj>, sel: objc.ObjcSel, text: objc.Id<objc.AnyObj>) -> objc.Id<objc.AnyObj> = "objc_msgSend"
+    fn run(alert: objc.Id<objc.AnyObj>, sel: objc.ObjcSel) -> i64 = "objc_msgSend"
+    fn trash(manager: objc.Id<objc.AnyObj>, sel: objc.ObjcSel, url: objc.Id<objc.AnyObj>, output: u64, error: u64) -> bool = "objc_msgSend"
+}

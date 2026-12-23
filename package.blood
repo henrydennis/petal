@@ -17,12 +17,8 @@ Package {
             "CFURLCreateFromFileSystemRepresentation", "CFURLCopyResourcePropertyForKey", "CFNumberGetValue",
             "calloc", "free", "memcpy", "CFRelease", "CFStringCreateWithCString", "mkstemp", "unlink", "write", "fread", "fclose", "waitpid",
             "AuthorizationCreate", "AuthorizationCopyRights", "AuthorizationExecuteWithPrivileges", "AuthorizationFree",
-            "NSApplication", "NSMenu", "NSMutableArray", "NSString", "sharedApplication", "mainMenu",
-            "new", "stringWithUTF8String:", "insertItemWithTitle:action:keyEquivalent:atIndex:",
-            "setTitle:", "setSubmenu:", "setTarget:", "setTag:", "setState:", "itemAtIndex:", "submenu",
-            "count", "firstObject", "tag", "removeObjectAtIndex:",
-            "NSAlert", "setMessageText:", "setInformativeText:", "addButtonWithTitle:", "runModal",
-            "NSFileManager", "defaultManager", "NSURL", "fileURLWithPath:", "trashItemAtURL:resultingItemURL:error:",
+            "NSApplication", "NSMenu", "NSMenuItem", "NSMutableArray", "NSString",
+            "NSAlert", "NSFileManager", "NSURL", "objc_msgSend",
         ]
         macos: Link { frameworks: ["AppKit", "CoreFoundation", "Foundation", "Security"] }
     }

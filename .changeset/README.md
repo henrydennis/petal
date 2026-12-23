@@ -13,5 +13,7 @@ date. It runs `npm run version` to update `CHANGELOG.md` and `package.json`.
 Then `scripts/sync-version.mjs` updates `package-lock.json`, `package.blood`,
 `src/version.blood` and the README download link.
 
-Once that pull request is merged, build and notarise the DMG with
-`scripts/bundle.sh --dmg` and upload the release manually.
+Once that pull request is merged, build the DMG with `scripts/bundle.sh --dmg`
+and check it with `scripts/verify-dmg.sh dist/Petal.dmg`. Upload the verified
+image to the GitHub release as `Petal-<version>.dmg`. State the signing and
+notarisation status in the release notes.
