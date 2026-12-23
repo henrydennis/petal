@@ -247,3 +247,48 @@ test "startup Data volume is treated as the root for project protection" {
         assert off_limits(Bases.for_root("/Applications"), "/Applications")
     }
 }
+
+test "the compact findings scan preserves every detector and all allocation totals" {
+    provide { RealTime, Darwin, std.sys.Host, std.os.Libc, ScanSys, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("petal-detectors")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = project_fixture(tmp.path())?
+        defer close_fixture(root)
+        for lock in ["yarn.lock", "package-lock.json", "pnpm-lock.yaml", "npm-shrinkwrap.json", "bun.lock", "bun.lockb"] {
+            fixture_file(root, "$lock/package.json")?
+            fixture_file(root, "$lock/$lock")?
+            fixture_file(root, "$lock/node_modules/library/index.js")?
+        }
+        for path in ["work/Cargo.toml", "work/target/bin", "work/.git/objects/aa/data",
+                     "work/.git/objects/01", "work/.git/objects/zz", "work/random.txt", "Downloads/one",
+                     "Library/Containers/com.docker.docker/Data/vms/0/data/Docker.raw"] {
+            fixture_file(root, path)?
+        }
+        std.os.link_bytes("$root/Downloads/one", "$root/Downloads/two")?
+        provide { UserHome(root.clone()) } {
+            let full = scan(root)
+            let small = scan_tree(root, .Findings)
+            assert small.nodes.len() < full.nodes.len()
+            assert small.find("$root/work/random.txt").is_none()
+            assert small.find("$root/work/.git/objects/01").is_some()
+            assert small.find("$root/Library/Containers/com.docker.docker/Data/vms/0/data/Docker.raw").is_some()
+            for i in 0..full.nodes.len() {
+                if full.nodes[i].kind != .Dir { continue }
+                let .Some(ix) = small.find(full.path_of(i)) else { assert false; return }
+                assert full.nodes[i].size == small.nodes[ix].size
+                assert full.nodes[i].items == small.nodes[ix].items
+            }
+            let bases = Bases.for_root(root)
+            let expected = from_tree_min(full, bases, 1)
+            let found = from_tree_min(small, bases, 1)
+            assert found.len() == 5 && found.len() == expected.len()
+            for i in 0..found.len() {
+                let a = found[i]
+                let b = expected[i]
+                assert a.title == b.title && a.allocated == b.allocated && a.nodes.len() == b.nodes.len()
+                if a.title == "node_modules" { assert a.nodes.len() == 6 }
+                for j in 0..a.nodes.len() { assert small.path_of(a.nodes[j]) == full.path_of(b.nodes[j]) }
+            }
+        }
+    }
+}

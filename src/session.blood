@@ -163,14 +163,17 @@ pub fn Session.rebuild_findings(mut s: Session) needs { Platform } {
 pub fn Session.refresh(mut s: Session, w: Worker, now: u64) {
     let folders: Set<u64> = Set.new()
     let stale: Vec<Stale> = []
+    let lookup = FolderLookup { batch: s.changes.len() >= 8 }
     for path in s.changes.items_view() {
-        let .Some(ix) = s.tree.changed_folder(path) else { continue }
+        let .Some(ix) = lookup.changed_folder(s.tree, path) else { continue }
         if !folders.insert(ix) { continue }
-        let dir = s.tree.path_of(ix)
-        let protected = for admin in s.admin_paths {
-            if within_scan(admin, dir) { break true }
-        } else { false }
-        if protected { s.out_of_date = true; continue }
+        if !s.admin_paths.is_empty() {
+            let dir = s.tree.path_of(ix)
+            let protected = for admin in s.admin_paths {
+                if within_scan(admin, dir) { break true }
+            } else { false }
+            if protected { s.out_of_date = true; continue }
+        }
         stale.push(s.tree.stale(ix, false))
     }
     s.changes.clear()

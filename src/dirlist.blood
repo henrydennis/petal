@@ -1,7 +1,7 @@
 namespace petal
 
 // Use walk's Darwin record decoder directly. Every entry counts here, including
-// hidden and ignored files. Extended clone flags are needed only for a frees pass.
+// hidden and ignored files. Only reclaim estimates need extended clone flags.
 @repr(C) @derive(Copy)
 priv struct ScanAttrs {
     count: u16 = 5, reserved: u16 = 0,
@@ -43,7 +43,10 @@ priv struct ScanEntry {
     dataless: bool, shared: bool = false, clone_id: u64 = 0, refs: u64 = 1,
 }
 
-priv struct Listing { entries: Vec<ScanEntry> = [], errors: u64 = 0 }
+priv struct Listing {
+    entries: Vec<ScanEntry> = [], errors: u64 = 0,
+    uncertain: bool = false, direct: u64 = 0, omitted: u64 = 0,
+}
 
 priv fn metadata(path: str) -> Option<ScanEntry> needs { std.os.Libc } {
     let st = std.os.lstat(path) catch { std.os.Errno { .. } => return .None }
@@ -113,8 +116,8 @@ priv fn selected_file(path: str, mut entry: ScanEntry) -> bool needs { ScanSys }
 
 // Extended flags follow the returned common and file fields, packed on
 // 4-byte boundaries. No other extended attributes are requested in bulk.
-priv fn sharing_flags(raw: [u8], start: u64, end: u64, common: u32, file: u32) -> u64 {
-    if (std.bytes.load_u32_le(raw, start + 20) & 0x200) == 0 { return 0 }
+priv fn sharing_flags(raw: [u8], start: u64, end: u64, common: u32, file: u32) -> Option<u64> {
+    if (std.bytes.load_u32_le(raw, start + 20) & 0x200) == 0 { return .None }
     let at = start + 24 + 8
     if (common & 0x20000000) != 0 { at += 4 }
     if (common & 2) != 0 { at += 4 }
@@ -123,13 +126,14 @@ priv fn sharing_flags(raw: [u8], start: u64, end: u64, common: u32, file: u32) -
     if (common & 0x2000000) != 0 { at += 8 }
     if (file & 1) != 0 { at += 4 }
     if (file & 4) != 0 { at += 8 }
-    if at + 8 > end { return 0 }
-    std.bytes.load_u64_le(raw, at)
+    if at + 8 > end { return .None }
+    .Some(std.bytes.load_u64_le(raw, at))
 }
 
-priv fn decode_chunk(fd: std.os.DirFd, raw: [u8], count: u64, mode: ListingMode, mut out: Listing)
+priv fn decode_chunk(fd: std.os.DirFd, raw: [u8], count: u64, mode: ListingMode, mut out: Listing,
+                     finding_names: Set<str>)
     needs { std.os.Libc, ScanSys } fails { std.os.Errno } {
-    if mode != .Outline && out.entries.is_empty() { out.entries.reserve(count) }
+    if (mode == .Scan || mode == .Verify || mode == .Sharing) && out.entries.is_empty() { out.entries.reserve(count) }
     let pos: u64 = 0
     for _ in 0..count {
         match walk.bulk_decode_rec(raw, pos, 0) {
@@ -141,9 +145,42 @@ priv fn decode_chunk(fd: std.os.DirFd, raw: [u8], count: u64, mode: ListingMode,
                 let start = pos
                 pos = rec_end
                 if entry_err != 0 { out.errors += 1; continue }
-                if mode == .Outline && objtype != 2 { continue }
-                let name = std.text.from_utf8_lossy(raw[noff..noff + raw_len])
                 let dir = objtype == 2
+                if mode == .Outline && !dir { continue }
+                // Files beyond the report depth contribute their bytes and
+                // count, without allocating names or nodes. Hard links still
+                // pass through the scan-wide inode set.
+                if mode == .Totals && !dir && nlink == 1 {
+                    out.direct += dsize
+                    out.omitted += 1
+                    continue
+                }
+                let dataless = (st_fl & 0x40000000) != 0
+                if (mode == .Reclaim && !dir) || (mode == .Verify && !out.uncertain) {
+                    // The walk decoder defaults an absent link count to one.
+                    // Require the actual attributes before trusting that value.
+                    let known = (ret_cmn & 0x204000b) == 0x204000b && !dataless
+                    if dir {
+                        out.uncertain = !known || (mnt_status & 1) != 0 || std.bytes.load_u32_le(raw, start + 12) != 12
+                    } else {
+                        let exclusive = known && ret_file == 5 && nlink == 1 &&
+                            sharing_flags(raw, start, noff, ret_cmn, ret_file) is .Some(bits) && (bits & 1) == 0
+                        if mode == .Verify { out.uncertain = !exclusive }
+                        else if exclusive {
+                            // No name, inode or clone lookup is needed for this file.
+                            out.direct += dsize
+                            continue
+                        }
+                    }
+                }
+                let name = if mode == .Totals && !dir { "" } else { std.text.from_utf8_lossy(raw[noff..noff + raw_len]) }
+                // Check sharing above for every file, including ones the
+                // findings command can fold directly into the folder total.
+                if !dir && nlink == 1 && !finding_names.is_empty() && !keep_finding_file(finding_names, name) {
+                    out.direct += dsize
+                    out.omitted += 1
+                    continue
+                }
                 let device = dev
                 if dir && (mnt_status & 1) != 0 {
                     let st = fd.fstatat(name, std.os.AT_SYMLINK_NOFOLLOW) catch {
@@ -152,9 +189,9 @@ priv fn decode_chunk(fd: std.os.DirFd, raw: [u8], count: u64, mode: ListingMode,
                     device = std.sys.stat_dev(st)
                 }
                 let entry = ScanEntry { name: "", is_dir: dir, id: Inode { dev: device, ino },
-                    nlink: nlink.to_u64(), size: dsize, dataless: (st_fl & 0x40000000) != 0 }
-                if mode == .Sharing && !dir {
-                    let flags = sharing_flags(raw, start, pos, ret_cmn, ret_file)
+                    nlink: nlink.to_u64(), size: dsize, dataless }
+                if (mode == .Sharing || mode == .Reclaim) && !dir {
+                    let flags = sharing_flags(raw, start, pos, ret_cmn, ret_file) ?? 0
                     set_sharing(fd.raw_fd(), name, flags, mut entry)
                 }
                 entry.name = move name
@@ -165,26 +202,28 @@ priv fn decode_chunk(fd: std.os.DirFd, raw: [u8], count: u64, mode: ListingMode,
 }
 
 @derive(Copy, Eq)
-priv enum ListingMode { Outline, Scan, Sharing }
+priv enum ListingMode { Outline, Scan, Totals, Sharing, Verify, Reclaim }
 
-priv fn list_directory(fd: std.os.DirFd, mode: ListingMode, mut data: std.bytes.Bytes) -> Listing
+priv fn list_directory(fd: std.os.DirFd, mode: ListingMode, mut data: std.bytes.Bytes,
+                       finding_names: Set<str> = Set.new()) -> Listing
     needs { std.os.Libc, ScanSys } fails { std.os.Errno } {
     let listing = Listing {}
     // The outline only needs directory names, devices, mount status and
     // dataless flags. Do not fetch allocation or inode data for this pass.
     let attrs = match mode {
         .Outline => ScanAttrs { common: 0xa004000b, directory: 4 },
-        .Scan => ScanAttrs { common: 0xa204000b, directory: 12, file: 5 },
-        .Sharing => ScanAttrs { common: 0xa204000b, directory: 12, file: 5, extended: 0x200 },
+        .Scan | .Totals => ScanAttrs { common: 0xa204000b, directory: 12, file: 5 },
+        .Sharing | .Verify | .Reclaim => ScanAttrs { common: 0xa204000b, directory: 12, file: 5, extended: 0x200 },
     }
+    let flags: u64 = if attrs.extended != 0 { 0x20 } else { 0 }
     if data.len() < 32768 { data = std.bytes.Bytes.zeroed(32768) }
     loop {
         let buf = data.slice_mut(0, 32768)
-        let n = ScanSys.bulk(fd.raw_fd(), mut attrs, mut buf, if mode == .Sharing { 0x20 } else { 0 }) catch {
+        let n = ScanSys.bulk(fd.raw_fd(), mut attrs, mut buf, flags) catch {
             std.os.Errno { code } => if code == std.os.EINTR { continue } else { fail std.os.Errno { code } },
         }
         if n == 0 { break }
-        decode_chunk(fd, buf, n.to_u64(), mode, mut listing)?
+        decode_chunk(fd, buf, n.to_u64(), mode, mut listing, finding_names)?
     }
     listing
 }

@@ -137,3 +137,48 @@ test "same-size clone replacements invalidate savings without duplicating survey
         assert !s.surveys_due && !w.surveys.try_recv().is_ok()
     }
 }
+
+test "a parent refresh cannot reattach a child already removed in the same batch" {
+    let tree = chart_example().tree
+    // The chart fixture supplies sizes only. Restore scan counts for its
+    // four files and their enclosing folders before applying the changes.
+    for node in mut tree.nodes { node.items = 1 }
+    tree.nodes[0].items = 4
+    tree.nodes[1].items = 2
+    let changes: Vec<Fresh> = [
+        Fresh { ix: 4, gone: true },
+        Fresh { ix: 7, gone: true },
+        Fresh { ix: 1, known_dirs: ["Albums"], nodes: [
+            Node { name: "Music", size: 0, kind: .Dir },
+            Node { name: "track.wav", size: 50, items: 1, kind: .File, parent: .Some(0) },
+        ] },
+        Fresh { ix: 2, own: 0, nodes: [
+            Node { name: "Downloads", size: 0, kind: .Dir },
+            Node { name: "new", size: 80, items: 1, kind: .File, parent: .Some(0) },
+        ] },
+    ]
+    assert apply_changes(mut tree, move changes) == 3
+    assert !tree.is_attached(4) && tree.nodes[1].children == [5]
+    assert tree.nodes[0].children == [3, 2, 1]
+    assert tree.nodes[0].size == 330 && tree.nodes[0].items == 3
+}
+
+test "verified savings skip the initial survey and expire on a same-size refresh" {
+    provide { RealTime, Darwin, UserHome(REFRESH_HOME.clone()), std.sys.Host, std.os.Libc } {
+        let session = refresh_session(MIN_SIZE)
+        let w = Worker.new()
+        defer Worker.release(move w)
+        defer w.shutdown()
+        let proof = Early { category: 0, path: "$REFRESH_HOME/Downloads", size: MIN_SIZE, at_ms: 20, exclusive: true }
+        session.findings = findings_after_scan(session.tree, [proof.clone()])
+        assert session.findings.len() == 1 && !session.findings[0].pending
+        session.queue_surveys(w)
+        assert !w.surveys.try_recv().is_ok()
+        proof.size += 1
+        assert findings_after_scan(session.tree, [proof.clone()])[0].pending
+        session.splice(download_listing(MIN_SIZE), .None)
+        assert session.findings[0].pending
+        session.queue_surveys(w)
+        assert w.surveys.try_recv().is_ok()
+    }
+}

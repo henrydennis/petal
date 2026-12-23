@@ -78,6 +78,17 @@ test "hotspots splice without double counting, live totals agree" {
             let ix = tree.find(early.path) ?? 0
             assert early.size == tree.nodes[ix].size
         }
+        // When scanning the home itself, the top-level Downloads job
+        // supplies its own second level instead of a redundant listing.
+        let direct = std.sync.Mutex.new(Progress {})
+        let result = scan_with_bases(home, Bases { home: .Some(home.clone()) }, direct, cancelled)
+        let published = std.sync.Mutex.into_inner(move direct)
+        let final = live_snapshot(mut published, home)
+        let nested = final.tree.find("$home/Downloads/nested") ?? 0
+        assert nested != 0 && final.done[nested]
+        assert final.tree.nodes[nested].items == 1
+        assert final.tree.nodes[0].size == result.nodes[0].size
+        assert final.tree.nodes[0].items == 6
         let stop = std.sync.Mutex.new(Progress {})
         cancelled.store(true, .Relaxed)
         let partial = scan_with_bases(root, Bases {}, stop, cancelled)
@@ -227,5 +238,25 @@ test "a file-heavy branch uses the pool without returning unclaimed directory sl
         assert group.workers >= 1 && group.workers <= 8
         std.tasks.for_n_unordered(8, group.workers) { _ => finish_job(group, spare) }
         assert spare.load(.Relaxed) == 2
+    }
+}
+
+test "very wide walks lend a bounded set of slots and return them across density changes" {
+    provide { std.tasks.PoolTasks } {
+        let rules = Rules { device: 0, data_device: 0, spare: std.sync.Atomic.new(0u64),
+                            bulk_spare: std.sync.Atomic.new(3u64) }
+        rules.files_per_dir.store(512, .Relaxed)
+        let (first, borrowed) = walk_group(rules, 10)
+        assert borrowed && first.workers == 4
+        let (second, _) = walk_group(rules, 5)
+        assert second.workers == 1
+        rules.files_per_dir.store(48, .Relaxed)
+        let (medium, extra) = walk_group(rules, 10)
+        assert !extra && !medium.uses_slots
+        for _ in 0..10 { finish_job(first, rules.bulk_spare) }
+        assert rules.bulk_spare.load(.Relaxed) == 3 && rules.spare.load(.Relaxed) == 0
+        rules.files_per_dir.store(0, .Relaxed)
+        let (sparse, other) = walk_group(rules, 10)
+        assert !other && sparse.workers == 1
     }
 }

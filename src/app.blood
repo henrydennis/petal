@@ -149,22 +149,13 @@ pub fn Petal.fix(mut a: Petal, sh: ui.Window, i: u64) needs { ui.WindowHost } {
         }
         .Trash => {
             if f.collectable() && !a.session.trashing {
-                if finding_collected(a.session, i) {
-                    let nodes = f.nodes.clone()
-                    for ix in nodes { a.request_remove(ix) }
-                } else { a.session.collect_finding(i) }
+                let members: Set<u64> = Set.new()
+                if finding_selected(a.session, i, mut members) { a.session.uncollect_finding(i) }
+                else { a.session.collect_finding(i) }
             }
         }
         .InApp => {}
     }
-}
-
-priv fn finding_collected(s: Session, i: u64) -> bool {
-    if !s.findings[i].collectable() || s.findings[i].nodes.is_empty() { return false }
-    for ix in s.findings[i].nodes {
-        if !s.is_collected(ix) { return false }
-    }
-    true
 }
 
 priv fn desktop_error(error: ui.desktop.Error) -> str {

@@ -51,9 +51,9 @@ priv fn reclaim_child(parent: std.os.DirFd, name: str, device: u64, shares: std.
 priv fn reclaim_dir(dir: std.os.DirFd, device: u64, shares: std.sync.Mutex<Shares>,
                     token: std.sync.Atomic<u64>, expected: u64, spare: std.sync.Atomic<u64>, mut data: std.bytes.Bytes) -> u64
     needs { ScanSys, std.os.Libc, std.tasks.Tasks } {
-    let listing = list_directory(dir, .Sharing, mut data) ?? return 0
+    let listing = list_directory(dir, .Reclaim, mut data) ?? return 0
     let folders: Vec<str> = []
-    let freed: u64 = 0
+    let freed = listing.direct
     for entry in move listing.entries {
         if !entry.is_dir {
             freed += reclaim_file(entry, dir.raw_fd(), entry.name, shares)
@@ -119,27 +119,41 @@ priv fn frees_while_current(paths: Vec<str>, token: std.sync.Atomic<u64>, expect
     estimate_paths(paths, token, expected, spare)
 }
 
+// Test only component boundaries, including selected roots with a trailing
+// slash. A lexical neighbour such as "proj-old" cannot cover "proj/file".
+priv fn selected_ancestor(selected: Set<str>, path: str) -> bool {
+    for i in 0..path.len() {
+        if path.byte(i) != '/' { continue }
+        if selected.contains_str(path[0..i]) { return true }
+        if i + 1 < path.len() && selected.contains_str(path[0..i + 1]) { return true }
+    }
+    false
+}
+
+priv fn selection_roots(paths: Vec<str>) -> Vec<u64> {
+    let selected = Set.with_capacity<str>(paths.len())
+    let roots = Vec.with_capacity<u64>(paths.len())
+    for i in 0..paths.len() {
+        if selected.insert_str_view(paths[i]) { roots.push(i) }
+    }
+    roots.retain { i => !selected_ancestor(selected, paths[i]) }
+    roots
+}
+
 // Findings share an I/O budget, but each estimate has its own link and clone
 // accounting: two different findings are never a single deletion.
 priv fn estimate_paths(paths: Vec<str>, token: std.sync.Atomic<u64>, expected: u64, spare: std.sync.Atomic<u64>) -> u64
     needs { ScanSys, std.os.Libc, std.tasks.Tasks } {
-    let roots: Vec<str> = []
-    for path in paths {
-        let covered = for existing in roots {
-            if within_scan(existing, path) { break true }
-        } else { false }
-        if !covered {
-            roots.retain { existing => !within_scan(path, existing) }
-            roots.push(path.clone())
-        }
-    }
+    if paths.is_empty() { return 0 }
     let shares = std.sync.Mutex.new(Shares {})
+    defer { let _ = std.sync.Mutex.into_inner(move shares) }
+    if paths.len() == 1 { return reclaim_path(paths[0], shares, spare, token, expected) }
+    let roots = selection_roots(paths)
     let group = scan_group(spare, roots.len())
     let totals = std.tasks.for_n_bounded<u64>(roots.len(), group.workers) { i =>
         defer finish_job(group, spare)
-        reclaim_path(roots[i], shares, spare, token, expected)
+        reclaim_path(paths[roots[i]], shares, spare, token, expected)
     }
-    let _ = std.sync.Mutex.into_inner(move shares)
     let freed: u64 = 0
     for size in totals { freed += size }
     freed

@@ -160,8 +160,10 @@ priv struct Resolved {
     frees: Option<u64>
 }
 
-priv fn resolve_findings(tree: Tree) -> Vec<Resolved> needs { Platform, ScanSys, std.tasks.Tasks } {
-    let found = from_tree(tree, Bases.for_root(tree.root_path))
+priv fn resolve_findings(tree: Tree, move found: Vec<Finding>) -> Vec<Resolved> needs { Platform, ScanSys, std.tasks.Tasks } {
+    // Unlike the desktop session, this process has no event stream to
+    // invalidate estimates when another link appears during the scan.
+    // Survey the completed selection even if it was exclusive earlier.
     disable_cloud_downloads()
     let spare = scan_slots()
     let group = scan_group(spare, found.len())
@@ -170,7 +172,8 @@ priv fn resolve_findings(tree: Tree) -> Vec<Resolved> needs { Platform, ScanSys,
         defer finish_job(group, spare)
         let paths: Vec<str> = []
         for ix in found[i].nodes { paths.push(tree.path_of(ix)) }
-        let frees: Option<u64> = if found[i].fix is .GitGc { .None } else { .Some(estimate_paths(paths, token, 0, spare)) }
+        let frees: Option<u64> = if found[i].fix is .GitGc { .None }
+            else { .Some(estimate_paths(paths, token, 0, spare)) }
         (move paths, frees)
     }
     let resolved: Vec<Resolved> = []
@@ -199,12 +202,15 @@ priv fn cli_output(opts: CliOptions) -> Result<str, str> needs { Platform, ScanS
     if path.is_empty() && opts.path.is_none() { return .Err("HOME isn't set; name a folder: `petal findings PATH`") }
     disable_cloud_downloads()
     let root = match absolute_folder(path) { .Ok(p) => p, .Err(e) => return .Err(e) }
-    let tree = scan(root)
+    let tree = if opts.scan {
+        let depth = if opts.json { opts.depth } else { 1 }
+        scan_tree(root, .Report(depth))
+    } else { scan_tree(root, .Findings) }
     if tree.nodes.is_empty() { return .Err("couldn't read $root") }
     if opts.scan {
         return .Ok(if opts.json { scan_json(tree, opts.depth, opts.top) } else { scan_summary(tree, opts.top) })
     }
-    let found = resolve_findings(tree)
+    let found = resolve_findings(tree, from_tree(tree, Bases.for_root(tree.root_path)))
     .Ok(if opts.json { findings_json(tree.root_path, found) } else { findings_summary(tree.root_path, found) })
 }
 

@@ -199,3 +199,40 @@ test "a linked scan root cannot expose bundle contents or redirect a Trash reque
         assert s.trash_path(protected).is_none()
     }
 }
+
+test "collecting and removing a group preserves inherited and protected selections" {
+    let s = chart_example()
+    s.findings.push(Finding {
+        title: "Group", blurb: "", safety: .Safe, fix: .Trash, size: 500,
+        allocated: 500, nodes: [7, 4, 4, 8, 5, 3, 0, 999]
+    })
+    s.collect(7)
+    s.collect_finding(0)
+    assert s.collector == [4, 5, 3]
+    let version = s.collector_version
+    s.collect_finding(0)
+    assert s.collector_version == version
+    s.collect(1)
+    assert s.collector == [3, 1]
+    s.trashing = true
+    s.uncollect_finding(0)
+    assert s.collector == [3, 1]
+    s.trashing = false
+    s.uncollect_finding(0)
+    assert s.collector == [1] && s.is_collected(7) && !s.is_collected(3)
+    assert s.notice.contains("inside a collected folder")
+    assert s.estimate_due && s.collector_frees.is_none()
+    s.findings[0].nodes = [1]
+    s.uncollect_finding(0)
+    assert s.collector.is_empty() && !s.estimate_due
+}
+
+test "batch detach updates ancestor sizes once and ignores detached descendants" {
+    let tree = chart_example().tree
+    tree.remove_all([7, 4, 6, 7, 8])
+    assert tree.nodes[0].size == 300
+    assert tree.nodes[0].children == [3, 1, 2]
+    assert tree.nodes[1].children == [5] && tree.nodes[1].size == 100
+    assert tree.nodes[2].children.is_empty() && tree.nodes[2].size == 0
+    assert !tree.is_attached(4) && !tree.is_attached(8) && tree.is_attached(5)
+}

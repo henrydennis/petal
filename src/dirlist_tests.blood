@@ -53,3 +53,34 @@ test "outline emits only folders and individual file metadata matches a sharing 
         }
     }
 }
+
+test "absent and truncated sharing flags are distinct from a returned zero" {
+    let record: [u8; 40] = [0; 40]
+    assert sharing_flags(record, 0, 40, 1, 0).is_none()
+    record[21] = 2
+    assert sharing_flags(record, 0, 39, 1, 0).is_none()
+    assert sharing_flags(record, 0, 40, 1, 0) == .Some(0)
+    record[32] = 1
+    assert sharing_flags(record, 0, 40, 1, 0) == .Some(1)
+}
+
+test "plain retry after an optional sharing query starts from the beginning and cannot certify savings" {
+    provide { ScanSys, std.os.Libc, std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("petal-retry")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = temp.path()
+        scan_file("$root/file", 8192)?
+        scan_file("$root/folder/child", 128)?
+        let dir = std.os.DirFd.open_dir(root)?
+        defer std.os.DirFd.close_quiet(move dir)
+        let data = std.bytes.Bytes.new()
+        let before = list_directory(dir, .Scan, mut data)?
+        assert before.entries.len() == 2
+        let retry = retry_listing(dir, mut data, Set.new())?
+        assert retry.uncertain && retry.errors == 0 && retry.entries.len() == 2
+        let compact = retry_listing(dir, mut data, finding_filenames())?
+        assert compact.uncertain && compact.entries.len() == 1 && compact.omitted == 1
+        let .Some(file) = metadata("$root/file") else { assert false; return }
+        assert compact.entries[0].is_dir && compact.direct == file.size
+    }
+}

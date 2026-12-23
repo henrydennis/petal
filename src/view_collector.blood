@@ -9,16 +9,17 @@ pub fn Petal.shared_bytes(a: Petal) -> u64 {
 }
 
 priv fn collector_groups(s: Session) -> Vec<(u64, u64)> {
-    let counts: Map<str, u64> = Map.new()
-    let indices: Vec<u64> = []
+    let positions: Map<str, u64> = Map.new()
+    let groups: Vec<(u64, u64)> = []
     for ix in s.collector {
         let name = s.tree.nodes[ix].name
-        let n = counts.lookup(name) ?? 0
-        if n == 0 { indices.push(ix) }
-        counts.insert(name.clone(), n + 1)
+        if positions.lookup(name) is .Some(i) {
+            groups[i].1 += 1
+        } else {
+            positions.insert(name.clone(), groups.len())
+            groups.push((ix, 1))
+        }
     }
-    let groups: Vec<(u64, u64)> = []
-    for ix in indices { groups.push((ix, counts.lookup(s.tree.nodes[ix].name) ?? 1)) }
     groups
 }
 

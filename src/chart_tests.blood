@@ -195,3 +195,69 @@ test "colour by kind and safety refreshes swatches and the visible legend" {
     assert c.swatch(1) == safety_color(.None)
     assert !c.has_kind(.Media)
 }
+
+test "kind colours follow renamed paths and reused IDs after a refresh" {
+    let s = chart_example()
+    let c = Chart {}
+    assert c.update(s, .Sunburst, .Kind, 800.0, 720.0, 100)
+    assert c.kind_of(7) == .Media
+    s.tree.root_path = "/Users/sam"
+    s.tree.nodes[1].name = "Library"
+    s.tree.nodes[4].name = "Caches"
+    s.tree.nodes[7].name = "com.example.app"
+    s.tree.nodes[7].kind = .Dir
+    s.tree.nodes[0].children = [2, 3, 1]
+    s.revision += 1
+    assert c.update(s, .Sunburst, .Kind, 820.0, 700.0, 1200)
+    assert c.kind_of(7) == .Caches
+    for p in c.parts {
+        if p.sector.hit is .Node(ix) {
+            assert c.kind_of(ix) == classify(s.tree.path_of(ix), s.tree.nodes[ix].kind == .File)
+        }
+    }
+    s.tree.nodes[7].kind = .Other
+    s.revision += 1
+    assert c.update(s, .Sunburst, .Kind, 820.0, 700.0, 1300)
+    assert c.kind_of(7) == .System
+    s.tree.nodes[7].kind = .Dir
+    s.revision += 1
+    assert c.update(s, .Sunburst, .Kind, 820.0, 700.0, 1400)
+    assert c.kind_of(7) == .Caches
+    assert c.update(s, .Treemap, .Kind, 820.0, 700.0, 1500)
+    assert c.kind_of(7) == .Mixed
+}
+
+test "resizing during reveal matches fresh chart geometry in each projection" {
+    let modes: Vec<ChartType> = [.Sunburst, .Icicle, .Treemap]
+    let s = chart_example()
+    for mode in modes {
+        let c = Chart {}
+        let reference = Chart {}
+        assert c.update(s, mode, .Kind, 800.0, 720.0, 100)
+        assert reference.update(s, mode, .Kind, 620.0, 540.0, 100)
+        assert c.update(s, mode, .Kind, 620.0, 540.0, 500)
+        assert reference.update(s, mode, .Kind, 620.0, 540.0, 500)
+        assert c.phase == .Reveal && c.since == 100
+        assert c.edges == reference.edges && c.marks.len() == reference.marks.len()
+        for i in 0..c.marks.len() {
+            assert c.marks[i].at == reference.marks[i].at
+            assert c.marks[i].hit == reference.marks[i].hit
+            assert c.marks[i].tint.rgb() == reference.marks[i].tint.rgb()
+            assert c.marks[i].tint.alpha == reference.marks[i].tint.alpha
+        }
+        assert c.update(s, mode, .Kind, 620.0, 540.0, 1200)
+        assert !c.moving && c.phase == .Still
+    }
+}
+
+test "live resize uses the latest byte count between tree revisions" {
+    let s = chart_example()
+    s.scanning = true
+    s.expected = .Some(2000)
+    s.bytes = 1000
+    let c = steady_chart(s, .Sunburst)
+    assert approximate(c.parts[0].target.x1, 0.25)
+    s.bytes = 1500
+    assert c.update(s, .Sunburst, .Folder, 820.0, 740.0, 1300)
+    assert approximate(c.parts[0].target.x1, 0.375)
+}
