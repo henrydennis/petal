@@ -45,19 +45,48 @@ priv fn within_scan(root: str, path: str) -> bool {
     path == root || (path.starts_with(root) && (root.ends_with("/") || path.byte(root.len()) == '/'))
 }
 
-pub fn Tree.find(tree: Tree, path: str) -> Option<u64> {
+// FSEvents can report thousands of siblings in one batch. Only index
+// folders that are both wide and visited repeatedly. File events resolve
+// to the parent, so the index never needs a copy of every file name.
+pub struct FolderLookup {
+    batch: bool = false
+    visited: Set<u64> = Set.new()
+    folders: Map<u64, Map<str, u64>> = Map.new()
+}
+
+priv fn FolderLookup.child(mut lookup: FolderLookup, tree: Tree, parent: u64, name: str) -> Option<u64> {
+    let children = tree.nodes[parent].children
+    if lookup.batch && children.len() >= 64 {
+        if lookup.folders.get_view(parent) is .Some(index) { return index.lookup_str(name) }
+        if !lookup.visited.insert(parent) {
+            let index: Map<str, u64> = Map.new()
+            for ix in children {
+                if tree.nodes[ix].kind == .Dir { let _ = index.ensure_str(tree.nodes[ix].name, ix) }
+            }
+            let result = index.lookup_str(name)
+            lookup.folders.insert(parent, move index)
+            return result
+        }
+    }
+    for child in children {
+        if tree.nodes[child].name == name { return .Some(child) }
+    }
+    .None
+}
+
+priv fn FolderLookup.find(mut lookup: FolderLookup, tree: Tree, path: str) -> Option<u64> {
     if tree.nodes.is_empty() || !within_scan(tree.root_path, path) { return .None }
     let at: u64 = 0
     for name in path[tree.root_path.len()..path.len()].clone().split("/") {
         if name.is_empty() || name == "." { continue }
-        let next: Option<u64> = .None
-        for child in tree.nodes[at].children {
-            if tree.nodes[child].name == name { next = .Some(child); break }
-        }
-        let .Some(ix) = next else { return .None }
-        at = ix
+        at = lookup.child(tree, at, name) ?? return .None
     }
     .Some(at)
+}
+
+pub fn Tree.find(tree: Tree, path: str) -> Option<u64> {
+    let lookup = FolderLookup {}
+    lookup.find(tree, path)
 }
 
 pub fn Tree.is_ancestor_or_self(tree: Tree, ancestor: u64, ix: u64) -> bool {
@@ -73,16 +102,16 @@ pub fn Tree.is_ancestor_or_self(tree: Tree, ancestor: u64, ix: u64) -> bool {
 pub fn Tree.is_attached(tree: Tree, ix: u64) -> bool { tree.is_ancestor_or_self(0, ix) }
 
 /// FSEvents reports /Users even when the tree lives on the Data volume.
-pub fn Tree.changed_folder(tree: Tree, path: str) -> Option<u64> {
+pub fn FolderLookup.changed_folder(mut lookup: FolderLookup, tree: Tree, path: str) -> Option<u64> {
     let mapped = if within_scan(tree.root_path, path) { path.clone() }
         else if tree.root_path == "/System/Volumes/Data" && path.starts_with("/") {
             "${tree.root_path}$path"
         } else { return .None }
-    if tree.find(mapped) is .Some(ix) {
+    if lookup.find(tree, mapped) is .Some(ix) {
         if tree.nodes[ix].kind == Kind.Dir { return .Some(ix) }
     }
     let parent = std.path.parent(mapped) catch { NotFound { .. } => return .None }
-    if tree.find(parent) is .Some(ix) {
+    if lookup.find(tree, parent) is .Some(ix) {
         if tree.nodes[ix].kind == Kind.Dir { return .Some(ix) }
     }
     .None
@@ -102,14 +131,40 @@ pub fn sort_children(mut nodes: Vec<Node>, ix: u64) {
     nodes[ix].children = move children
 }
 
-priv fn adjust_parents(mut nodes: Vec<Node>, parent: Option<u64>, old_size: u64, old_items: u64, size: u64, items: u64) {
+// Apply size changes immediately, but restore sibling order only once per
+// parent at the end of a refresh or a multi-item Trash operation.
+priv struct TreeEdits {
+    reorder: Set<u64> = Set.new(), detached: Set<u64> = Set.new(),
+}
+
+priv fn adjust_parents(mut edits: TreeEdits, mut nodes: Vec<Node>, parent: Option<u64>,
+                         old_size: u64, old_items: u64, size: u64, items: u64) {
+    if old_size == size && old_items == items { return }
     let at = parent
     while at is .Some(p) {
         nodes[p].size = nodes[p].size.saturating_sub(old_size) + size
         nodes[p].items = nodes[p].items.saturating_sub(old_items) + items
-        sort_children(mut nodes, p)
+        if size != old_size && nodes[p].children.len() > 1 { let _ = edits.reorder.insert(p) }
         at = nodes[p].parent
     }
+}
+
+priv fn detach_node(mut edits: TreeEdits, mut nodes: Vec<Node>, ix: u64) {
+    let .Some(parent) = nodes[ix].parent else { return }
+    nodes[ix].parent = .None
+    let _ = edits.detached.insert(parent)
+    let size = nodes[ix].size
+    let items = nodes[ix].items
+    adjust_parents(mut edits, mut nodes, .Some(parent), size, items, 0, 0)
+}
+
+priv fn finish_edits(edits: TreeEdits, mut nodes: Vec<Node>) {
+    for ix in edits.detached.items_view() {
+        let kept = std.mem.take(mut nodes[ix].children)
+        kept.retain { c => nodes[c].parent == .Some(ix) }
+        nodes[ix].children = move kept
+    }
+    for ix in edits.reorder.items_view() { sort_children(mut nodes, ix) }
 }
 
 pub fn Tree.remove(mut tree: Tree, ix: u64) {
@@ -120,7 +175,21 @@ pub fn Tree.remove(mut tree: Tree, ix: u64) {
     tree.nodes[ix].parent = .None
     let size = tree.nodes[ix].size
     let items = tree.nodes[ix].items
-    adjust_parents(mut tree.nodes, .Some(parent), size, items, 0, 0)
+    let edits = TreeEdits {}
+    adjust_parents(mut edits, mut tree.nodes, .Some(parent), size, items, 0, 0)
+    finish_edits(edits, mut tree.nodes)
+}
+
+pub fn Tree.remove_all(mut tree: Tree, indices: Vec<u64>) {
+    if indices.len() == 1 {
+        if tree.is_attached(indices[0]) { tree.remove(indices[0]) }
+        return
+    }
+    let edits = TreeEdits {}
+    for ix in indices {
+        if ix != 0 && tree.is_attached(ix) { detach_node(mut edits, mut tree.nodes, ix) }
+    }
+    finish_edits(edits, mut tree.nodes)
 }
 
 pub struct StartupVolumes { layout: DiskLayout, purgeable: Option<u64> }

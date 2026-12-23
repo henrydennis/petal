@@ -40,12 +40,15 @@ pub struct Chart {
     folding: Vec<FoldGroup> = []
     marks: Vec<ChartMark> = []
     swatches: Map<u64, u32> = Map.new()
-    categories: Map<u64, FileKind> = Map.new()
+    category_parts: Map<u64, u64> = Map.new()
     visible: Set<FileKind> = Set.new()
 }
 
 pub fn Chart.swatch(c: Chart, ix: u64) -> u32 { c.swatches.lookup(ix) ?? 0x616161 }
-pub fn Chart.kind_of(c: Chart, ix: u64) -> FileKind { c.categories.lookup(ix) ?? .Mixed }
+pub fn Chart.kind_of(c: Chart, ix: u64) -> FileKind {
+    let .Some(i) = c.category_parts.lookup(ix) else { return .Mixed }
+    c.parts[i].category ?? .Mixed
+}
 pub fn Chart.has_kind(c: Chart, kind: FileKind) -> bool { c.visible.contains(kind) }
 pub fn Chart.center_radius(c: Chart) -> f32 { if c.edges.is_empty() { 0.0 } else { c.edges[0] } }
 
@@ -87,9 +90,20 @@ priv fn scanned_share(s: Session) -> f32 {
     unit_interval((s.bytes.to_f64() / total.to_f64()).to_f32())
 }
 
+// Classification depends on the path and whether this is a file. Reuse
+// only the previous layout, checking both inputs even if a scan reused IDs.
+priv fn Chart.classification(c: Chart, ix: u64, path: str, kind: Kind) -> FileKind {
+    if kind == .Other { return .System }
+    if c.category_parts.lookup(ix) is .Some(i) {
+        let old = c.parts[i]
+        if old.sector.kind == kind && old.key == path && old.category is .Some(k) { return k }
+    }
+    classify(path, kind == .File)
+}
+
 priv fn Chart.layout(mut c: Chart, s: Session) -> Vec<Piece> {
     c.swatches.clear()
-    c.categories.clear()
+    let category_parts: Map<u64, u64> = Map.new()
     c.visible.clear()
     let tiled = c.mode == .Treemap
     let share = scanned_share(s)
@@ -97,7 +111,7 @@ priv fn Chart.layout(mut c: Chart, s: Session) -> Vec<Piece> {
     let area = tile_area(c.w, c.h)
     area.x1 = area.x0 + (area.x1 - area.x0) * share
     let tiles = if tiled { squarify(sectors, area) } else { [] }
-    let parts: Vec<Piece> = []
+    let parts: Vec<Piece> = Vec.with_capacity(sectors.len())
     let group: u64 = 0
     for i in 0..sectors.len() {
         let seg = sectors[i]
@@ -105,8 +119,8 @@ priv fn Chart.layout(mut c: Chart, s: Session) -> Vec<Piece> {
         let path = s.tree.path_of(seg.first)
         let category: Option<FileKind> = .None
         if !s.scanning && c.by == .Kind && seg.hit is .Node(ix) {
-            let kind = if seg.kind == .Other { FileKind.System } else { classify(path, seg.kind == .File) }
-            c.categories.insert(ix, kind)
+            let kind = c.classification(ix, path, seg.kind)
+            category_parts.insert(ix, i)
             let _ = c.visible.insert(kind)
             category = .Some(kind)
         }
@@ -119,6 +133,7 @@ priv fn Chart.layout(mut c: Chart, s: Session) -> Vec<Piece> {
         let key = if seg.hit is .Small { "small:$path" } else { move path }
         parts.push(Piece { key, sector: seg, tint, category, pending, group, pose: stationary(target), target })
     }
+    c.category_parts = move category_parts
     parts
 }
 
@@ -174,11 +189,30 @@ priv fn Chart.retarget(mut c: Chart, s: Session, mode: ChartType, by: ColorBy, w
     c.tick = now
 }
 
+// Result sectors are independent of window size. Reproject their normalized
+// bounds, recomputing pixel tiles only for a treemap. As in a full retarget,
+// reset the springs while preserving the current reveal, fold or zoom phase.
+priv fn Chart.resize(mut c: Chart, w: f32, h: f32, now: u64) {
+    c.edges = ring_edges(c.mode, w, h)
+    c.w = w
+    c.h = h
+    c.tick = now
+    if c.mode == .Treemap {
+        c.retiring.clear()
+        let sectors = c.parts.map { p => p.sector }
+        let tiles = squarify(sectors, tile_area(w, h))
+        for i in 0..tiles.len() { c.parts[i].target = tiles[i] }
+    }
+    for p in mut c.parts { p.pose = stationary(p.target) }
+}
+
 pub fn Chart.update(mut c: Chart, s: Session, mode: ChartType, by: ColorBy, w: f32, h: f32, now: u64) -> bool {
     let dirty = c.edges.is_empty() || c.generation != s.generation || c.revision != s.revision
-        || c.focus != s.focus || c.mode != mode || c.by != by || c.w != w || c.h != h || c.scanning != s.scanning
-    if !dirty && !c.moving { return false }
-    if dirty { c.retarget(s, mode, by, w, h, now) }
+        || c.focus != s.focus || c.mode != mode || c.by != by || c.scanning != s.scanning
+    let resized = c.w != w || c.h != h
+    if dirty || (resized && s.scanning) { c.retarget(s, mode, by, w, h, now) }
+    else if resized { c.resize(w, h, now) }
+    else if !c.moving { return false }
     let dt = now.saturating_sub(c.tick).to_f32() / 1000.0
     c.tick = now
     let seconds = now.saturating_sub(c.since).to_f32() / 1000.0

@@ -22,25 +22,6 @@ priv struct ScanHeader {
     top: u64
 }
 
-@derive(std.Json)
-priv struct CliEntry {
-    name: str
-    path: Option<str>
-    kind: str
-    size_bytes: u64
-    files: u64
-}
-
-@derive(std.Json)
-priv struct SmallerItems {
-    name: str
-    path: Option<str> = .None
-    kind: str = "other"
-    size_bytes: u64
-    files: u64
-    count: u64
-}
-
 priv fn folder_count(tree: Tree) -> u64 {
     let dirs: Vec<u64> = [0]
     let count: u64 = 0
@@ -55,64 +36,132 @@ priv fn folder_count(tree: Tree) -> u64 {
     count
 }
 
-// Extend an object encoded by std.json with one more field. This keeps
-// children out of the call stack even when --depth is extremely large.
-priv fn open_json_object(mut out: str, encoded: str) {
-    out.push(encoded[0..encoded.len() - 1])
-    out.push(",")
+// Write the tree once, extending the parent path in place. Emit whitespace
+// while the nesting level is known so large scans need no second full copy.
+@derive(Copy)
+priv struct CliFrame {
+    ix: u64, depth: u64, path_len: u64, next: u64 = 0,
 }
 
-@derive(Copy)
-priv struct CliFrame { ix: u64, depth: u64, next: u64 = 0 }
+priv struct ScanJson {
+    out: std.bytes.Bytes = std.bytes.Bytes.new(), pretty: bool,
+}
 
-priv fn append_tree(mut out: str, tree: Tree, depth: u64, top: u64) {
-    let stack: Vec<CliFrame> = [CliFrame { ix: 0, depth }]
+priv fn ScanJson.line(mut w: ScanJson, level: u64) {
+    if w.pretty {
+        w.out.push_byte('\n')
+        w.out.resize(w.out.len() + 2 * level, ' ')
+    }
+}
+
+priv fn ScanJson.field(mut w: ScanJson, level: u64, key: str) {
+    w.out.push_byte(',')
+    w.line(level)
+    w.out.push_str(key)
+    if w.pretty { w.out.push_byte(' ') }
+}
+
+priv fn ScanJson.entry(mut w: ScanJson, level: u64, name: str, path: std.bytes.Bytes, kind: str, size: u64, files: u64) {
+    w.out.push_byte('{')
+    w.line(level)
+    w.out.push_str("\"name\":")
+    if w.pretty { w.out.push_byte(' ') }
+    std.json.push_str(mut w.out, name)
+    w.field(level, "\"path\":")
+    if kind == "slice" || kind == "other" { w.out.push_str("null") }
+    else { std.json.push_str_bytes(mut w.out, path.view_of()) }
+    w.field(level, "\"kind\":")
+    std.json.push_str(mut w.out, kind)
+    w.field(level, "\"size_bytes\":")
+    w.out.push_u64(size)
+    w.field(level, "\"files\":")
+    w.out.push_u64(files)
+}
+
+priv fn ScanJson.close_entry(mut w: ScanJson, level: u64) {
+    w.line(level - 1)
+    w.out.push_byte('}')
+}
+
+// Stop at the same nesting and output limits as std.json.format_pretty.
+// Extremely deep or large scans are re-emitted compactly, without recursion.
+priv fn ScanJson.tree(mut w: ScanJson, tree: Tree, depth: u64, top: u64) -> bool {
+    let path = std.bytes.Bytes.new()
+    path.push_str(tree.root_path)
+    let stack: Vec<CliFrame> = [CliFrame { ix: 0, depth, path_len: path.len() }]
     while (try stack.pop()).ok() is .Some(frame) {
+        let level = 2 + stack.len() * 2
+        if w.pretty && (level > std.json.MAX_DEPTH || w.out.len() > std.json.DEFAULT_MAX_PRETTY_OUTPUT) { return false }
+        path.truncate(frame.path_len)
         let node = tree.nodes[frame.ix]
         let n = node.children.len()
         let shown = std.num.min(n, top)
         if frame.next == 0 {
-            let kind = match node.kind { .Dir => "folder", .File => "file", .Other => "slice" }
-            let entry = CliEntry {
-                name: node.name.clone(), kind, size_bytes: node.size, files: node.items,
-                path: if node.kind == .Other { .None } else { .Some(tree.path_of(frame.ix)) }
+            if frame.ix != 0 && node.kind != .Other {
+                if path.len() > 0 && path.view_of()[path.len() - 1] != '/' { path.push_byte('/') }
+                path.push_str(node.name)
             }
-            let head = std.json.encode(entry)
+            let kind = match node.kind { .Dir => "folder", .File => "file", .Other => "slice" }
+            w.entry(level, node.name, path, kind, node.size, node.items)
             if node.kind != .Dir || frame.depth == 0 {
-                out.push(head)
+                w.close_entry(level)
                 continue
             }
-            open_json_object(mut out, head)
+            if w.pretty && level == std.json.MAX_DEPTH { return false }
             let children: u64 = 0
             for child in node.children { children += tree.nodes[child].size }
-            out.push("\"own_bytes\":${node.size.saturating_sub(children)},\"children\":[")
+            w.field(level, "\"own_bytes\":")
+            w.out.push_u64(node.size.saturating_sub(children))
+            w.field(level, "\"children\":")
+            w.out.push_byte('[')
         }
         if frame.next < shown {
-            if frame.next > 0 { out.push(",") }
-            stack.push(CliFrame { ix: frame.ix, depth: frame.depth, next: frame.next + 1 })
-            stack.push(CliFrame { ix: node.children[frame.next], depth: frame.depth - 1 })
+            if frame.next > 0 { w.out.push_byte(',') }
+            w.line(level + 1)
+            stack.push(CliFrame { ix: frame.ix, depth: frame.depth, path_len: path.len(), next: frame.next + 1 })
+            stack.push(CliFrame { ix: node.children[frame.next], depth: frame.depth - 1, path_len: path.len() })
             continue
         }
         if shown < n {
-            if shown > 0 { out.push(",") }
+            if shown > 0 { w.out.push_byte(',') }
             let size: u64 = 0
             let files: u64 = 0
             for i in shown..n {
                 size += tree.nodes[node.children[i]].size
                 files += tree.nodes[node.children[i]].items
             }
-            out.push(std.json.encode(SmallerItems { name: smaller_items(n - shown), size_bytes: size, files, count: n - shown }))
+            w.line(level + 1)
+            w.entry(level + 2, smaller_items(n - shown), path, "other", size, files)
+            w.field(level + 2, "\"count\":")
+            w.out.push_u64(n - shown)
+            w.close_entry(level + 2)
         }
-        out.push("]}")
+        if n > 0 { w.line(level) }
+        w.out.push_byte(']')
+        w.close_entry(level)
     }
+    true
+}
+
+priv fn ScanJson.document(mut w: ScanJson, header: str, tree: Tree, depth: u64, top: u64) -> bool {
+    if w.pretty {
+        let head = std.json.format_pretty(header) ?? return false
+        w.out.push_str(head[0..head.len() - 2])
+    } else { w.out.push_str(header[0..header.len() - 1]) }
+    w.field(1, "\"tree\":")
+    if !w.tree(tree, depth, top) { return false }
+    w.line(0)
+    w.out.push_byte('}')
+    !w.pretty || w.out.len() <= std.json.DEFAULT_MAX_PRETTY_OUTPUT
+}
+
+priv fn finish_cli_json(move text: str) -> str {
+    text.push("\n")
+    if text.contains("\u{7f}") { text.replace("\u{7f}", r"\u007f") } else { move text }
 }
 
 priv fn render_cli_json(move raw: str) -> str {
-    // Fall back to compact JSON beyond std.json's pretty-print nesting or size limit.
-    let formatted = std.json.format_pretty(raw) ?? raw
-    let result = if formatted.contains("\u{7f}") { formatted.replace("\u{7f}", r"\u007f") } else { formatted }
-    result.push("\n")
-    result
+    finish_cli_json(std.json.format_pretty(raw) ?? raw)
 }
 
 pub fn scan_json(tree: Tree, depth: u64, top: u64) -> str {
@@ -127,12 +176,15 @@ pub fn scan_json(tree: Tree, depth: u64, top: u64) -> str {
         folders: folder_count(tree), errors: tree.errors, unreadable, cloud_only_folders: tree.cloud_only,
         purgeable_bytes: tree.purgeable, snapshots, depth, top
     }
-    let out = ""
-    open_json_object(mut out, std.json.encode(header))
-    out.push("\"tree\":")
-    append_tree(mut out, tree, depth, top)
-    out.push("}")
-    render_cli_json(move out)
+    let encoded = std.json.encode(header)
+    let writer = ScanJson { pretty: true }
+    if !writer.document(encoded, tree, depth, top) {
+        // Only pretty output has limits. Reuse its buffer for the compact pass.
+        writer.out.clear()
+        writer.pretty = false
+        let _ = writer.document(encoded, tree, depth, top)
+    }
+    finish_cli_json(std.bytes.Bytes.into_str_lossy(move writer.out))
 }
 
 pub fn finding_id(title: str) -> str {

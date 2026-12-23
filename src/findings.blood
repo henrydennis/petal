@@ -103,6 +103,7 @@ pub struct Early {
     pub path: str
     pub size: u64
     pub at_ms: u64
+    pub exclusive: bool = false
 }
 
 priv fn at_or_under(path: str, base: str) -> bool {
@@ -244,16 +245,46 @@ priv fn project_root_allowed(tree: Tree, bases: Bases) -> bool needs { Platform 
     true
 }
 
+// Keep the CLI findings scan in step with the names used for detection.
+// Directory sizes still include every file, even when there is no file node.
+@derive(Copy, Eq)
+priv enum ProjectMarker { Cargo, Package, Lock, Other }
+
+priv fn project_marker(name: str) -> ProjectMarker {
+    match name {
+        "Cargo.toml" => .Cargo,
+        "package.json" => .Package,
+        "package-lock.json" | "npm-shrinkwrap.json" | "yarn.lock" |
+        "pnpm-lock.yaml" | "bun.lock" | "bun.lockb" => .Lock,
+        _ => .Other,
+    }
+}
+
+priv fn finding_filenames() -> Set<str> {
+    let names: Set<str> = Set.new()
+    for category in catalog() {
+        if (try std.path.file_name(category.path)).ok() is .Some(name) { let _ = names.insert(move name) }
+    }
+    names
+}
+
+priv fn git_bucket(name: str) -> bool {
+    name.len() == 2 && std.text.is_ascii_hexdigit(name.byte(0)) && std.text.is_ascii_hexdigit(name.byte(1))
+}
+
+priv fn keep_finding_file(names: Set<str>, name: str) -> bool {
+    project_marker(name) != .Other || names.contains_str(name) || git_bucket(name)
+}
+
 priv fn project_owner(tree: Tree, ix: u64, cargo: bool) -> bool needs { Platform } {
     let manifest = false
     let locked = false
     for child in tree.nodes[ix].children {
         if tree.nodes[child].kind != .File { continue }
-        match tree.nodes[child].name {
-            "Cargo.toml" if cargo => { manifest = true },
-            "package.json" if !cargo => { manifest = true },
-            "package-lock.json" | "npm-shrinkwrap.json" | "yarn.lock" |
-            "pnpm-lock.yaml" | "bun.lock" | "bun.lockb" => { locked = true },
+        match project_marker(tree.nodes[child].name) {
+            .Cargo if cargo => { manifest = true },
+            .Package if !cargo => { manifest = true },
+            .Lock => { locked = true },
             _ => (),
         }
     }
@@ -273,7 +304,7 @@ pub fn loose_objects_size(tree: Tree, git: u64) -> u64 {
         if tree.nodes[child].name != "objects" { continue }
         for obj in tree.nodes[child].children {
             let name = tree.nodes[obj].name
-            if name.len() == 2 && std.text.is_ascii_hexdigit(name.byte(0)) && std.text.is_ascii_hexdigit(name.byte(1)) {
+            if git_bucket(name) {
                 size += tree.nodes[obj].size
             }
         }
@@ -311,6 +342,25 @@ priv fn project_finding(tree: Tree, move nodes: Vec<u64>, cargo: bool, min_size:
         title: if cargo { "Cargo build files" } else { "node_modules" }, blurb, safety: .Safe,
         size, allocated: size, nodes, pending: true, fix: .Trash
     })
+}
+
+// A proof belongs only to the single catalog folder scanned in this
+// generation. Grouped projects and changed folders still need a survey.
+priv fn verified_finding(f: Finding, early: Vec<Early>) -> bool {
+    if f.nodes.len() != 1 { return false }
+    let .Some(path) = f.path else { return false }
+    for e in early {
+        if e.exclusive && e.path == path && e.size == f.allocated { return true }
+    }
+    false
+}
+
+priv fn findings_after_scan(tree: Tree, early: Vec<Early>) -> Vec<Finding> needs { Platform } {
+    let found = from_tree(tree, Bases.for_root(tree.root_path))
+    for f in mut found {
+        if f.pending && verified_finding(f, early) { f.pending = false }
+    }
+    found
 }
 
 pub fn from_tree(tree: Tree, bases: Bases) -> Vec<Finding> needs { Platform } {

@@ -198,10 +198,11 @@ priv fn Petal.findings_card(a: Petal, mut v: ui.View<UiMsg>) {
             caption(mut v, "left", 6.0, 0.0, 100.0, 24.0, "Findings", 14.0, true, TEXT, .Left)
             caption(mut v, "right", 102.0, 0.0, 208.0, 24.0, status, 12.0, false, DIM, .Right)
         }
+        let members: Set<u64> = Set.new()
         for i in 0..s.findings.len() {
             let f = s.findings[i]
             let color = safety_color(.Some(f.safety))
-            let selected = a.results() && finding_collected(s, i)
+            let selected = a.results() && finding_selected(s, i, mut members)
             let command = f.fix is .Command(_) || f.fix is .GitGc
             let action = a.results() && (command || selected || f.collectable())
             let edge: f32 = if action { 282.0 } else { 310.0 }

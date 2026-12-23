@@ -10,7 +10,7 @@ pub struct Progress {
     layout: Option<DiskLayout> = .None, expected_items: Option<u64> = .None,
     early_findings: Vec<Early> = [], unreadable: Vec<Unreadable> = [],
     live: Vec<Node> = [], done: Vec<bool> = [], settled: Vec<Option<u64>> = [],
-    index: Map<str, u64> = Map.new(), seen: Vec<u64> = [], sequence: u64 = 0,
+    index: Map<str, u64> = Map.new(), visible_children: Vec<u64> = [],
 }
 
 pub struct LiveSnapshot {
@@ -24,7 +24,7 @@ priv fn live_node(mut p: Progress, path: str, parent: Option<u64>) -> u64 {
     p.live.push(Node { name: display_name(path), kind: .Dir, size: 0, parent })
     p.done.push(false)
     p.settled.push(.None)
-    p.seen.push(std.u64.MAX)
+    p.visible_children.push(0)
     if parent is .Some(at) { p.live[at].children.push(ix) }
     ix
 }
@@ -55,16 +55,28 @@ pub fn live_snapshot(mut p: Progress, root: str) -> LiveSnapshot needs { TimeCon
             nodes[at].size += bytes
             nodes[at].items += files
         }
-        if nodes[ix].children.is_empty() { continue }
-        sort_children(mut nodes, ix)
+        let first = p.visible_children[ix]
+        let end = nodes[ix].children.len()
+        if first == end { continue }
+        // New children append to p.live. Keep the visible prefix in arrival
+        // order and sort only the pending suffix by its accumulated size.
+        // Stable ties preserve discovery order, including the remaining zeros.
         let kids = std.mem.take(mut nodes[ix].children)
-        for c in kids {
-            if nodes[c].size > 0 && p.seen[c] == std.u64.MAX {
-                p.seen[c] = p.sequence
-                p.sequence += 1
-            }
+        let next = first
+        let previous = std.u64.MAX
+        let ordered = true
+        for i in first..end {
+            let size = nodes[kids[i]].size
+            if size > 0 { next += 1 }
+            if size > previous { ordered = false }
+            previous = size
         }
-        kids.sort_by { a, b => p.seen[a].cmp(p.seen[b]) }
+        if !ordered {
+            let pending = kids.items.slice_mut(first, end)
+            pending.sort_by { a, b => nodes[b].size.cmp(nodes[a].size) }
+            for i in first..end { p.live[ix].children[i] = kids[i] }
+        }
+        p.visible_children[ix] = next
         nodes[ix].children = move kids
     }
     let snap = LiveSnapshot {
@@ -96,5 +108,39 @@ test "live snapshots settle once and preserve arrival order" {
         assert second.tree.nodes[0].size == 30
         assert second.tree.nodes[0].children[0] == b
         assert second.settled[b] == first.settled[b]
+    }
+}
+
+test "live ordering keeps visible siblings ahead of later batches and preserves ties" {
+    provide { RealTime, std.sys.Clock.Fixed } {
+        let p = Progress {}
+        let root = live_node(mut p, "/", .None)
+        let a = live_node(mut p, "/a", .Some(root))
+        let b = live_node(mut p, "/b", .Some(root))
+        let c = live_node(mut p, "/c", .Some(root))
+        let d = live_node(mut p, "/d", .Some(root))
+        let leaf = live_node(mut p, "/d/leaf", .Some(d))
+        p.live[b].size = 5
+        p.live[leaf].size = 10
+        p.live[leaf].items = 3
+        let first = live_snapshot(mut p, "/")
+        assert first.tree.nodes[root].children == [d, b, a, c]
+        assert first.tree.nodes[root].items == 3
+        let e = live_node(mut p, "/e", .Some(root))
+        let f = live_node(mut p, "/f", .Some(root))
+        p.live[b].size = 100
+        p.live[a].size = 20
+        p.live[c].size = 20
+        p.live[e].size = 30
+        let second = live_snapshot(mut p, "/")
+        assert second.tree.nodes[root].children == [d, b, e, a, c, f]
+        assert second.tree.nodes[root].size == 180
+        assert second.tree.nodes[root].items == 3
+        assert first.tree.nodes[root].children == [d, b, a, c]
+        p.live[f].size = 200
+        let third = live_snapshot(mut p, "/")
+        assert third.tree.nodes[root].children == second.tree.nodes[root].children
+        assert third.tree.nodes[root].size == 380
+        assert p.live[d].size == 0 && p.live[root].size == 0
     }
 }

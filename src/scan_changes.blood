@@ -103,6 +103,8 @@ priv fn patch(mut nodes: Vec<Node>, move change: Fresh) {
     for name in move change.known_dirs { let _ = known.insert(move name) }
     for name in move change.linked { let _ = linked.insert(move name) }
     for c in old {
+        // A previous change in this batch may already have detached c.
+        if nodes[c].parent != .Some(ix) { continue }
         if nodes[c].kind == Kind.Other || (!change.recursive && nodes[c].kind == Kind.Dir && known.contains(nodes[c].name)) {
             nodes[ix].children.push(c)
         } else {
@@ -142,11 +144,12 @@ priv fn patch(mut nodes: Vec<Node>, move change: Fresh) {
 
 pub fn apply_changes(mut tree: Tree, move fresh: Vec<Fresh>) -> u64 {
     let changed: u64 = 0
+    let edits = TreeEdits {}
     for change in move fresh {
         let ix = change.ix
         if !tree.is_attached(ix) { continue }
         if change.gone {
-            if ix != 0 { tree.remove(ix); changed += 1 }
+            if ix != 0 { detach_node(mut edits, mut tree.nodes, ix); changed += 1 }
             continue
         }
         let previous = tree.nodes[ix].size
@@ -155,8 +158,9 @@ pub fn apply_changes(mut tree: Tree, move fresh: Vec<Fresh>) -> u64 {
         patch(mut tree.nodes, move change)
         let size = tree.nodes[ix].size
         let items = tree.nodes[ix].items
-        adjust_parents(mut tree.nodes, parent, previous, old_items, size, items)
+        adjust_parents(mut edits, mut tree.nodes, parent, previous, old_items, size, items)
         changed += 1
     }
+    finish_edits(edits, mut tree.nodes)
     changed
 }

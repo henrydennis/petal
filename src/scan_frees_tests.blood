@@ -40,19 +40,21 @@ test "partly edited APFS clone frees just its private extents" {
         defer std.r#test.TempDir.close_quiet(move temp)
         let root = temp.path()
         scan_file("$root/original", 4 << 20)?
+        std.sys.Fs.make_dir_all("$root/partial")?
         let copy = std.sys.command("/bin/cp")
-        copy.args = ["-c", "$root/original", "$root/edited"]
+        copy.args = ["-c", "$root/original", "$root/partial/edited"]
         let _ = std.sys.Process.run(copy)?
-        let fd = std.sys.Fs.open("$root/edited", .ReadWriteNoFollow)?
+        let fd = std.sys.Fs.open("$root/partial/edited", .ReadWriteNoFollow)?
         let count = fd.pwrite(Vec.zeroed_u8(1 << 20), 1 << 20) catch {
             std.os.Errno { .. } => { std.sys.Fs.close_quiet(move fd); assert false; return },
         }
         std.sys.Fs.close(move fd)?
         assert count == (1 << 20)
-        let freed = frees_of(["$root/edited"])
+        let freed = frees_of(["$root/partial/edited"])
         assert freed >= (1 << 20)
         assert freed < (4 << 20)
-        assert freed == (allocation("$root/edited", true) ?? 0)
+        assert freed == (allocation("$root/partial/edited", true) ?? 0)
+        assert frees_of(["$root/partial"]) == freed + (allocation("$root/partial", false) ?? 0)
     }
 }
 
@@ -75,5 +77,40 @@ test "relative reclaim walks keep hard links and clone families local to a selec
         assert frees_of(["$root/b/second", "$root/a", "$root/a/copy"]) == a + 65536
         let stale = std.sync.Atomic.new(3u64)
         assert frees_while_current([root.clone()], stale, 2) == 0
+    }
+}
+
+test "selection roots exclude duplicates and descendants regardless of order" {
+    let paths: Vec<str> = [
+        "/data/app/child", "/data/app-old", "/data/app", "/data/app/",
+        "/data/app", "/data/application", "/tmp/é/file", "/tmp/é/", "/tmp/é/",
+        "a/b", "a/", "ab", "/data/app-old/deep/file"
+    ]
+    let roots = selection_roots(paths)
+    assert roots == [1, 2, 5, 7, 10, 11]
+    assert selection_roots(["/data/app", "/", "/tmp/é", "/"]) == [1]
+    assert selection_roots(["dir/", "dir/file", "dir", "dir/"]) == [2]
+    assert selection_roots([]).is_empty()
+}
+
+test "reclaim listings sum ordinary files and retain hard links, clones and folders" {
+    provide { std.sys.Host, std.os.Libc, ScanSys, std.tasks.PoolTasks } {
+        let temp = std.r#test.TempDir.with_prefix("petal-direct")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = temp.path()
+        scan_file("$root/plain", 65536)?
+        scan_file("$root/dir/linked", 4096)?
+        std.os.link_bytes("$root/dir/linked", "$root/link")?
+        scan_file("$root/dir/original", 1 << 20)?
+        let copy = std.sys.command("/bin/cp")
+        copy.args = ["-c", "$root/dir/original", "$root/clone"]
+        let _ = std.sys.Process.run(copy)?
+        let .Some(listing) = read_listing(root, .Reclaim) else { assert false; return }
+        assert listing.direct == 65536 && listing.entries.len() == 3
+        for e in listing.entries {
+            assert e.is_dir || e.nlink == 2 || (e.shared && e.refs == 2)
+        }
+        let dirs = (allocation(root, false) ?? 0) + (allocation("$root/dir", false) ?? 0)
+        assert frees_of([root.clone()]) == dirs + 65536 + 4096 + (1 << 20)
     }
 }

@@ -293,8 +293,9 @@ Each entry has:
 
 ### `petal findings [PATH] --json`
 
-`PATH` defaults to your home folder, as in the app. Working out `frees_bytes` reads the findings'
-folders again, so this takes a little longer than a scan.
+`PATH` defaults to your home folder, as in the app. When a scan verifies that every file in a
+catalog folder has its own allocation, Petal can report `frees_bytes` right away. It checks
+the relevant paths again for shared files, incomplete metadata and groups of projects.
 
 | Field | Type | Meaning |
 |---|---|---|
@@ -328,9 +329,10 @@ The sunburst and icicle share a partition of the current folder. The treemap lay
 same top-level entries as rectangles. The `motion` package animates changes to their boundaries.
 
 1. **Outline.** Petal starts watching the selected folder with `watch` before reading it.
-   It lists the first two levels and builds the first live view.
+   The first listing fills in the top level. Petal previews the next level while priority
+   work is pending, or fills it in as the main walk reaches each folder.
 2. **Hotspots.** Recognised folders from the findings catalog are scanned in parallel.
-   The rest of the walk reuses those results.
+   The rest of the walk reuses those results. A top-level hotspot supplies its own preview.
 3. **Main walk.** The scanner uses the Darwin record decoder from `walk` and Blood's
    task pool. It keeps a live summary of the top four levels and marks finished folders
    as their totals become final.

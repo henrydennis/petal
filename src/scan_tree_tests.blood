@@ -8,11 +8,12 @@ test "event paths follow firmlinks and detach updates ancestors" {
         Node { name: "notes", kind: .File, size: 10, parent: .Some(2), items: 1 },
         Node { name: "empty", kind: .Dir, size: 0, parent: .Some(2) }
     ] }
-    assert (tree.changed_folder("/Users/sam") ?? 0) == 2
-    assert (tree.changed_folder("/System/Volumes/Data/Users/sam") ?? 0) == 2
-    assert (tree.changed_folder("/Users/sam/new") ?? 0) == 2
-    assert (tree.changed_folder("/Users/sam/notes") ?? 0) == 2
-    assert tree.changed_folder("/Volumes/USB/stuff").is_none()
+    let lookup = FolderLookup {}
+    assert (lookup.changed_folder(tree, "/Users/sam") ?? 0) == 2
+    assert (lookup.changed_folder(tree, "/System/Volumes/Data/Users/sam") ?? 0) == 2
+    assert (lookup.changed_folder(tree, "/Users/sam/new") ?? 0) == 2
+    assert (lookup.changed_folder(tree, "/Users/sam/notes") ?? 0) == 2
+    assert lookup.changed_folder(tree, "/Volumes/USB/stuff").is_none()
     assert tree.path_of(3) == "/System/Volumes/Data/Users/sam/notes"
     assert tree.is_attached(3)
     assert tree.is_ancestor_or_self(2, 4)
@@ -47,4 +48,34 @@ test "volume slices preserve IDs, replace remainder labels and drop disappeared 
     assert !tree.is_attached(system)
     assert tree.nodes[remainder].name == SNAPSHOTS_AND_UNREADABLE
     assert (tree.purgeable ?? 0) == 17
+}
+
+test "event batches index repeated wide parents and keep exact file and firmlink semantics" {
+    let root = "/System/Volumes/Data"
+    let tree = Tree { root_path: root.clone(), nodes: [Node { name: "Mac", kind: .Dir, size: 0 }] }
+    for i in 0..128 {
+        tree.nodes[0].children.push(i + 1)
+        tree.nodes.push(Node { name: "café-$i", kind: if i % 2 == 0 { Kind.Dir } else { Kind.File },
+                               parent: .Some(0), size: 0 })
+    }
+    let batch = FolderLookup { batch: true }
+    let scalar = FolderLookup {}
+    for i in 0..128 {
+        let name = "/café-$i"
+        for path in [name.clone(), "$root$name", "$name/renamed", "$name/unknown/leaf", "$name/"] {
+            assert batch.changed_folder(tree, path) == scalar.changed_folder(tree, path)
+        }
+        assert tree.find("$root$name") == .Some(i + 1)
+        if i % 2 == 0 { assert batch.changed_folder(tree, name) == .Some(i + 1) }
+        else { assert batch.changed_folder(tree, name) == .Some(0) }
+    }
+    assert batch.folders.len() == 1
+    assert batch.changed_folder(tree, "/new") == .Some(0)
+    assert batch.changed_folder(tree, "/missing/child").is_none()
+    tree.remove(1)
+    let fresh = FolderLookup { batch: true }
+    assert fresh.changed_folder(tree, "/café-0") == .Some(0)
+    assert fresh.changed_folder(tree, "/café-0/leaf").is_none()
+    tree.remove_all([5000])
+    assert tree.nodes[0].children.len() == 127
 }

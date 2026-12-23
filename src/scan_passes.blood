@@ -20,7 +20,7 @@ priv fn hotspot(root: str, path: str, category: u64, rules: Rules,
     let components = path[root.len()..path.len()].clone().split("/")
     let at = root.clone()
     let depth: u64 = 0
-    let live: u64 = 0
+    let live: u64 = if rules.mode == .Live { 0 } else { NO_LIVE }
     for part in components {
         if part.is_empty() { continue }
         if part == "." || part == ".." { return .None }
@@ -28,12 +28,16 @@ priv fn hotspot(root: str, path: str, category: u64, rules: Rules,
         let .Some(st) = metadata(at) else { return .None }
         if !st.is_dir || st.dataless || !admits(rules, at, st.id.dev) { return .None }
         depth += 1
-        if depth <= LIVE_DEPTH {
+        if depth <= LIVE_DEPTH && live != NO_LIVE {
             live = progress.with { mut p => live_node(mut p, at, .Some(live)) }
         }
     }
-    let own = allocation(path, false) ?? 0
-    .Some(ScanJob { path: path.clone(), name: display_name(path), own, depth, live, category: .Some(category) })
+    let bytes = allocation(path, false)
+    .Some(ScanJob {
+        path: path.clone(), name: display_name(path), own: bytes ?? 0, depth, live,
+        category: .Some(category), verify: (rules.mode == .Live || rules.mode == .Findings) &&
+            rules.device == rules.data_device && bytes.is_some()
+    })
 }
 
 priv fn hotspots(root: str, bases: Bases, rules: Rules, progress: std.sync.Mutex<Progress>) -> Vec<ScanJob>
@@ -54,11 +58,17 @@ priv fn hotspots(root: str, bases: Bases, rules: Rules, progress: std.sync.Mutex
 priv fn prescan(job: ScanJob, started: u64, rules: Rules, state: std.sync.Mutex<WalkState>,
                 progress: std.sync.Mutex<Progress>, cancelled: std.sync.Atomic<bool>) -> Vec<Node>
     needs { ScanSys, Platform, std.tasks.Tasks } {
-    let nodes = walk_batch(job, rules, state, progress, cancelled)
+    // The UI and CLI can reuse a verified estimate. Workers in a hotspot can
+    // invalidate it, after which ordinary scan attributes suffice again.
+    let exclusive = std.sync.Atomic.new(job.verify)
+    let nodes = walk_batch(job, rules, state, progress, cancelled, Bases {}, 0, exclusive)
     if !cancelled.load(.Relaxed) {
         let at_ms = now_ms().saturating_sub(started)
         progress.with { mut p =>
-            p.early_findings.push(Early { category: job.category ?? 0, path: job.path.clone(), size: nodes[0].size, at_ms })
+            p.early_findings.push(Early {
+                category: job.category ?? 0, path: job.path.clone(), size: nodes[0].size, at_ms,
+                exclusive: exclusive.load(.Relaxed)
+            })
         }
     }
     nodes
@@ -67,7 +77,23 @@ priv fn prescan(job: ScanJob, started: u64, rules: Rules, state: std.sync.Mutex<
 priv fn early_passes(root: str, listing: Listing, bases: Bases, started: u64, rules: Rules,
                      state: std.sync.Mutex<WalkState>, progress: std.sync.Mutex<Progress>, cancelled: std.sync.Atomic<bool>)
     -> Map<str, Vec<Node>> needs { ScanSys, Platform, std.tasks.Tasks } {
-    let top = outline(root, listing, 0, rules, progress)
+    let top = if rules.mode == .Live { outline(root, listing, 0, rules, progress) } else { [] }
+    let jobs = hotspots(root, bases, rules, progress)
+    // When there is no priority work, the main walk starts immediately and
+    // publishes level two itself. A separate pass would read every entry in
+    // a shallow tree twice before displaying the same folders.
+    if jobs.is_empty() {
+        let elapsed = std.num.max(now_ms().saturating_sub(started), 1)
+        progress.with { mut p => p.outline_done_ms = elapsed; p.hotspots_done_ms = elapsed }
+        return Map.new()
+    }
+    // A top-level hotspot publishes its own children as soon as its
+    // priority walk opens it. Do not enumerate a large Downloads twice.
+    let priority: Set<str> = Set.new()
+    for job in jobs {
+        if job.depth == 1 { let _ = priority.insert(job.path.clone()) }
+    }
+    if !priority.is_empty() { top.retain { branch => !priority.contains(branch.0) } }
     std.tasks.for_n_unordered(top.len(), rules.spare.load(.Relaxed) + 1) { i =>
         if !cancelled.load(.Relaxed) {
             gate()
@@ -78,7 +104,6 @@ priv fn early_passes(root: str, listing: Listing, bases: Bases, started: u64, ru
     }
     let outline_ms = std.num.max(now_ms().saturating_sub(started), 1)
     progress.with { mut p => p.outline_done_ms = outline_ms }
-    let jobs = hotspots(root, bases, rules, progress)
     let group = scan_group(rules.spare, jobs.len())
     let results = std.tasks.for_n_bounded<Vec<Node>>(jobs.len(), group.workers) { i =>
         defer finish_job(group, rules.spare)
@@ -96,16 +121,20 @@ priv fn early_passes(root: str, listing: Listing, bases: Bases, started: u64, ru
 }
 
 pub fn scan_with_bases(root: str, bases: Bases, progress: std.sync.Mutex<Progress>,
-                       cancelled: std.sync.Atomic<bool>) -> Tree
+                       cancelled: std.sync.Atomic<bool>, mode: ScanMode = .Live) -> Tree
     needs { ScanSys, Platform, std.tasks.Tasks } {
     disable_cloud_downloads()
     let started = now_ms()
     let rules = scan_rules(root)
+    rules.mode = mode
+    if mode is .Report(depth) { rules.file_depth = depth }
+    if mode == .Findings { rules.finding_names = finding_filenames() }
     let state = std.sync.Mutex.new(WalkState {})
     progress.with { mut p =>
-        if p.live.is_empty() { let _ = live_node(mut p, root, .None) }
+        if mode == .Live && p.live.is_empty() { let _ = live_node(mut p, root, .None) }
     }
-    let job = ScanJob { path: root.clone(), name: display_name(root), own: 0, live: 0, depth: 0 }
+    let live: u64 = if mode == .Live { 0 } else { NO_LIVE }
+    let job = ScanJob { path: root.clone(), name: display_name(root), own: 0, live, depth: 0 }
     if metadata(root) is .Some(st) { job.own = st.size; job.dataless = st.dataless }
     let nodes = walk_batch(job, rules, state, progress, cancelled, bases, started)
     let (errors, cloud_only, unreadable) = progress.with { mut p =>
@@ -119,7 +148,8 @@ pub fn scan_with_bases(root: str, bases: Bases, progress: std.sync.Mutex<Progres
     Tree { root_path: root.clone(), nodes, errors, cloud_only, unreadable, hardlinks }
 }
 
-pub fn scan_progress(root: str, progress: std.sync.Mutex<Progress>, cancelled: std.sync.Atomic<bool>) -> Tree
+pub fn scan_progress(root: str, progress: std.sync.Mutex<Progress>, cancelled: std.sync.Atomic<bool>,
+                     mode: ScanMode = .Live) -> Tree
     needs { ScanSys, Platform, std.tasks.Tasks } {
     disable_cloud_downloads()
     if root == "/" {
@@ -129,7 +159,7 @@ pub fn scan_progress(root: str, progress: std.sync.Mutex<Progress>, cancelled: s
                 p.layout = .Some(layout.clone())
                 p.expected_items = expected
             }
-            let tree = scan_with_bases(layout.data_root, Bases.for_root(layout.data_root), progress, cancelled)
+            let tree = scan_with_bases(layout.data_root, Bases.for_root(layout.data_root), progress, cancelled, mode)
             add_volume_slices(mut tree, layout)
             tree.purgeable = purgeable(root)
             return tree
@@ -140,15 +170,19 @@ pub fn scan_progress(root: str, progress: std.sync.Mutex<Progress>, cancelled: s
         let expected = volume_items(root)
         progress.with { mut p => p.expected_items = expected }
     }
-    let tree = scan_with_bases(root, Bases.for_root(root), progress, cancelled)
+    let tree = scan_with_bases(root, Bases.for_root(root), progress, cancelled, mode)
     if whole { tree.purgeable = purgeable(root) }
     tree
 }
 
-pub fn scan(root: str) -> Tree needs { ScanSys, Platform, std.tasks.Tasks } {
+priv fn scan_tree(root: str, mode: ScanMode) -> Tree needs { ScanSys, Platform, std.tasks.Tasks } {
     let p = std.sync.Mutex.new(Progress {})
     let cancelled = std.sync.Atomic.new(false)
-    let tree = scan_progress(root, p, cancelled)
+    let tree = scan_progress(root, p, cancelled, mode)
     let _ = std.sync.Mutex.into_inner(move p)
     tree
+}
+
+pub fn scan(root: str) -> Tree needs { ScanSys, Platform, std.tasks.Tasks } {
+    scan_tree(root, .Full)
 }

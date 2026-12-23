@@ -78,6 +78,17 @@ test "hotspots splice without double counting, live totals agree" {
             let ix = tree.find(early.path) ?? 0
             assert early.size == tree.nodes[ix].size
         }
+        // When scanning the home itself, the top-level Downloads job
+        // supplies its own second level instead of a redundant listing.
+        let direct = std.sync.Mutex.new(Progress {})
+        let result = scan_with_bases(home, Bases { home: .Some(home.clone()) }, direct, cancelled)
+        let published = std.sync.Mutex.into_inner(move direct)
+        let final = live_snapshot(mut published, home)
+        let nested = final.tree.find("$home/Downloads/nested") ?? 0
+        assert nested != 0 && final.done[nested]
+        assert final.tree.nodes[nested].items == 1
+        assert final.tree.nodes[0].size == result.nodes[0].size
+        assert final.tree.nodes[0].items == 6
         let stop = std.sync.Mutex.new(Progress {})
         cancelled.store(true, .Relaxed)
         let partial = scan_with_bases(root, Bases {}, stop, cancelled)

@@ -1,0 +1,35 @@
+namespace petal
+
+test "bulk finding highlights agree with Collector actions including inherited selections" {
+    let s = Session { root: "/projects" }
+    s.tree.nodes.push(Node { name: "projects", kind: .Dir, size: 40 })
+    let modules: Vec<u64> = []
+    for i in 0..40 {
+        let parent = s.tree.nodes.len()
+        s.tree.nodes[0].children.push(parent)
+        s.tree.nodes.push(Node { name: "project-$i", kind: .Dir, size: 1, parent: .Some(0), children: [parent + 1] })
+        s.tree.nodes.push(Node { name: "node_modules", kind: .Dir, size: 1, parent: .Some(parent) })
+        modules.push(parent + 1)
+    }
+    s.findings.push(Finding { title: "node_modules", blurb: "", size: 40, allocated: 40,
+        nodes: modules.clone(), safety: .Safe, fix: .Trash })
+    s.collector = move modules
+    let members: Set<u64> = Set.new()
+    assert finding_selected(s, 0, mut members) && finding_collected(s, 0)
+    s.collector.reverse()
+    assert finding_selected(s, 0, mut members) && finding_collected(s, 0)
+    assert collector_groups(s) == [(80, 40)]
+    s.collector[0] = 79
+    members.clear()
+    assert finding_selected(s, 0, mut members) && finding_collected(s, 0)
+    assert collector_groups(s) == [(79, 1), (78, 39)]
+    for i in 1..s.collector.len() { s.collector[i] -= 1 }
+    members.clear()
+    assert finding_selected(s, 0, mut members) && finding_collected(s, 0)
+    s.findings[0].fix = .InApp
+    assert !finding_selected(s, 0, mut members) && !finding_collected(s, 0)
+    s.findings[0].fix = .Trash
+    let _ = s.collector.pop() ?? 0
+    members.clear()
+    assert !finding_selected(s, 0, mut members) && !finding_collected(s, 0)
+}

@@ -97,9 +97,13 @@ pub fn Worker.perform(w: Worker, id: u64, move action: Operation) -> Update need
             w.active.store(id, .Release)
             let tree = scan_progress(path, w.progress, w.cancelled)
             w.active.store(0, .Release)
-            w.progress.with { mut p => p = Progress {} }
+            let early = w.progress.with { mut p =>
+                let entries = std.mem.take(mut p.early_findings)
+                p = Progress {}
+                move entries
+            }
             let findings = if w.cancelled.load(.Acquire) || tree.nodes.is_empty() { [] }
-                else { from_tree(tree, Bases.for_root(tree.root_path)) }
+                else { findings_after_scan(tree, early) }
             .Complete { tree, findings }
         }
         .Estimate { version, paths } => .Estimate { version, bytes: frees_while_current(paths, w.selection, version) }

@@ -43,10 +43,87 @@ pub fn Session.collect(mut s: Session, ix: u64) {
     s.selection_changed()
 }
 
+// A grouped finding can contain thousands of disjoint projects. Look up
+// their ancestors in one index instead of rescanning the Collector per item.
+priv fn covered_by_member(tree: Tree, members: Set<u64>, ix: u64) -> bool {
+    let at = ix
+    while at < tree.nodes.len() {
+        if members.contains(at) { return true }
+        at = tree.nodes[at].parent ?? return false
+    }
+    false
+}
+
+priv fn finding_collected(s: Session, i: u64) -> bool {
+    if !s.findings[i].collectable() || s.findings[i].nodes.is_empty() { return false }
+    for ix in s.findings[i].nodes {
+        if !s.is_collected(ix) { return false }
+    }
+    true
+}
+
+// A project finding can add thousands of folders at once. Avoid searching
+// the whole Collector for each one on every redraw. For large selections,
+// index the Collector once per frame and check each folder and its ancestors.
+priv fn finding_selected(s: Session, i: u64, mut members: Set<u64>) -> bool {
+    let f = s.findings[i]
+    if f.nodes.len() < 32 || s.collector.len() < 32 { return finding_collected(s, i) }
+    if !f.collectable() { return false }
+    if members.is_empty() {
+        for ix in s.collector { let _ = members.insert(ix) }
+    }
+    for ix in f.nodes {
+        if !covered_by_member(s.tree, members, ix) { return false }
+    }
+    true
+}
+
 pub fn Session.collect_finding(mut s: Session, ix: u64) {
-    if ix >= s.findings.len() || !s.findings[ix].collectable() { return }
-    let nodes = s.findings[ix].nodes.clone()
-    for node in nodes { s.collect(node) }
+    if ix >= s.findings.len() || !s.findings[ix].collectable() || s.trashing || s.scanning { return }
+    let nodes = s.findings[ix].nodes
+    if nodes.len() == 1 {
+        let node = nodes[0]
+        s.collect(node)
+        return
+    }
+    let members = Set.with_capacity<u64>(s.collector.len() + nodes.len())
+    for member in s.collector { let _ = members.insert(member) }
+    let additions: Vec<u64> = []
+    for node in nodes {
+        if !s.can_collect(node) || covered_by_member(s.tree, members, node) { continue }
+        let _ = members.insert(node)
+        additions.push(node)
+    }
+    if additions.is_empty() { return }
+    s.collector.append_move(move additions)
+    // A parent added later supersedes earlier descendants, just as it
+    // would when collecting the same items individually.
+    s.collector.retain { member =>
+        let .Some(parent) = s.tree.nodes[member].parent else { return true }
+        !covered_by_member(s.tree, members, parent)
+    }
+    s.selection_changed()
+}
+
+pub fn Session.uncollect_finding(mut s: Session, ix: u64) {
+    if s.trashing || ix >= s.findings.len() || !s.findings[ix].collectable() { return }
+    let targets = Set.with_capacity<u64>(s.findings[ix].nodes.len())
+    for node in s.findings[ix].nodes { let _ = targets.insert(node) }
+    let before = s.collector.len()
+    s.collector.retain { member => !targets.contains(member) }
+    if before != s.collector.len() { s.selection_changed() }
+    // A folder selected via its parent remains selected. Keep the parent
+    // and make that constraint visible to the user.
+    if before - s.collector.len() < targets.len() {
+        let kept: Set<u64> = Set.new()
+        for member in s.collector { let _ = kept.insert(member) }
+        for node in s.findings[ix].nodes {
+            if covered_by_member(s.tree, kept, node) {
+                s.notice = "This item is inside a collected folder. Remove the folder from the Collector first."
+                break
+            }
+        }
+    }
 }
 
 pub fn Session.uncollect(mut s: Session, ix: u64) {
@@ -124,6 +201,7 @@ priv fn trash_remaining(path: str, finder_error: str) -> str needs { std.sys.Fs,
 
 pub fn Session.trash_result(mut s: Session, finder_error: str) needs { Platform, DialogServices } {
     let failed: Vec<u64> = []
+    let removed: Vec<u64> = []
     let reason = ""
     for ix in s.collector {
         if !finder_error.is_empty() {
@@ -136,9 +214,10 @@ pub fn Session.trash_result(mut s: Session, finder_error: str) needs { Platform,
             }
         }
         if s.tree.is_ancestor_or_self(ix, s.focus) { s.focus = s.tree.nodes[ix].parent ?? 0 }
-        s.tree.remove(ix)
+        removed.push(ix)
     }
-    let moved = s.collector.len() - failed.len()
+    s.tree.remove_all(removed)
+    let moved = removed.len()
     s.collector = move failed
     s.trashing = false
     s.selection_changed()
