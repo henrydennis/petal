@@ -42,7 +42,7 @@ priv fn read_one(root: str, stale: Stale, rules: Rules, state: std.sync.Mutex<Wa
         let nodes = walk_batch(job, rules, state, progress, cancelled)
         return Fresh { ix: stale.ix, recursive: true, own, nodes }
     }
-    let .Some(listing) = read_listing(listing_path, false) else { return gone }
+    let .Some(listing) = read_listing(listing_path, .Scan) else { return gone }
     if listing.errors > 0 { record_failure(progress, stale.path, false, listing.errors) }
     let known: Set<str> = Set.new()
     for name in stale.known_dirs { let _ = known.insert(name.clone()) }
@@ -60,7 +60,7 @@ priv fn read_one(root: str, stale: Stale, rules: Rules, state: std.sync.Mutex<Wa
         if known.contains(entry.name) && !entry.dataless {
             result.known_dirs.push(move entry.name)
         } else {
-            let sub = child_job(job, entry, move path, progress)
+            let sub = child_job(job, mut entry, move path, progress)
             let nodes = walk_batch(sub, rules, state, progress, cancelled)
             graft(mut result.nodes, 0, move nodes)
         }
@@ -77,8 +77,10 @@ pub fn read_folders(root: str, stale: Vec<Stale>, hardlinks: Vec<Inode>) -> Fold
     let state = std.sync.Mutex.new(move walk)
     let progress = std.sync.Mutex.new(Progress {})
     let cancelled = std.sync.Atomic.new(false)
-    let fresh = std.tasks.par_map_dynamic<Stale, Fresh>(stale, 1) { st =>
-        read_one(root, st, rules, state, progress, cancelled)
+    let group = scan_group(rules.spare, stale.len())
+    let fresh = std.tasks.for_n_bounded<Fresh>(stale.len(), group.workers) { i =>
+        defer finish_job(group, rules.spare)
+        read_one(root, stale[i], rules, state, progress, cancelled)
     }
     let _ = std.sync.Mutex.into_inner(move state)
     let p = std.sync.Mutex.into_inner(move progress)

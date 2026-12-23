@@ -172,3 +172,60 @@ test "root symlink watches retain the selected spelling after refresh" {
         assert fingerprint(tree) == fingerprint(scan(root))
     }
 }
+
+test "nested scans return spare workers as sibling jobs finish" {
+    let spare = std.sync.Atomic.new(4u64)
+    let group = scan_group(spare, 7)
+    assert group.workers == 5 && spare.load(.Relaxed) == 0
+    assert claim_workers(spare, 3) == 1
+    for _ in 0..3 { finish_job(group, spare) }
+    assert spare.load(.Relaxed) == 1
+    let inner = scan_group(spare, 10)
+    assert inner.workers == 2 && spare.load(.Relaxed) == 0
+    for _ in 0..10 { finish_job(inner, spare) }
+    for _ in 0..4 { finish_job(group, spare) }
+    assert spare.load(.Relaxed) == 4
+    assert claim_workers(spare, 0) == 1 && claim_workers(spare, 1) == 1
+    assert spare.load(.Relaxed) == 4
+}
+
+test "parallel folders keep listing order, parent links and totals across bulk reads" {
+    provide { RealTime, Darwin, UserHome("/tmp"), std.sys.Host, std.os.Libc, ScanSys } {
+        let temp = std.r#test.TempDir.with_prefix("petal-parallel")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = temp.path()
+        for i in 0..420 { scan_file("$root/long-name-that-crosses-a-bulk-read-$i", 1)? }
+        for i in 0..12 {
+            for j in 0..8 { scan_file("$root/g$i/child$j/deep/file", 2055)? }
+            std.sys.Fs.make_dir_all("$root/g$i/empty")?
+        }
+        let serial = provide { std.tasks.Tasks = std.tasks.Tasks.Deterministic } { scan(root) }
+        let parallel = provide { std.tasks.PoolTasks } { scan(root) }
+        assert parallel.nodes[0].items == 516
+        assert parallel.errors == 0 && parallel.cloud_only == 0
+        assert parallel.nodes.len() == 1 + 420 + 12 * (2 + 8 * 3)
+        assert fingerprint(parallel) == fingerprint(serial)
+        for i in 0..parallel.nodes.len() {
+            let node = parallel.nodes[i]
+            if node.kind != .Dir { continue }
+            let .Some(other) = serial.find(parallel.path_of(i)) else { assert false; return }
+            assert node.children.len() == serial.nodes[other].children.len()
+            for k in 0..node.children.len() {
+                let c = node.children[k]
+                let d = serial.nodes[other].children[k]
+                assert parallel.nodes[c].parent == .Some(i)
+                assert parallel.nodes[c].name == serial.nodes[d].name
+            }
+        }
+    }
+}
+
+test "a file-heavy branch uses the pool without returning unclaimed directory slots" {
+    provide { std.tasks.PoolTasks } {
+        let spare = std.sync.Atomic.new(2u64)
+        let group = pool_group(8)
+        assert group.workers >= 1 && group.workers <= 8
+        std.tasks.for_n_unordered(8, group.workers) { _ => finish_job(group, spare) }
+        assert spare.load(.Relaxed) == 2
+    }
+}

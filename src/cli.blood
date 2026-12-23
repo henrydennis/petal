@@ -162,12 +162,21 @@ priv struct Resolved {
 
 priv fn resolve_findings(tree: Tree) -> Vec<Resolved> needs { Platform, ScanSys, std.tasks.Tasks } {
     let found = from_tree(tree, Bases.for_root(tree.root_path))
+    disable_cloud_downloads()
+    let spare = scan_slots()
+    let group = scan_group(spare, found.len())
+    let token = std.sync.Atomic.new(0u64)
+    let estimates = std.tasks.for_n_bounded<(Vec<str>, Option<u64>)>(found.len(), group.workers) { i =>
+        defer finish_job(group, spare)
+        let paths: Vec<str> = []
+        for ix in found[i].nodes { paths.push(tree.path_of(ix)) }
+        let frees: Option<u64> = if found[i].fix is .GitGc { .None } else { .Some(estimate_paths(paths, token, 0, spare)) }
+        (move paths, frees)
+    }
     let resolved: Vec<Resolved> = []
     for f in move found {
-        let paths: Vec<str> = []
-        for ix in f.nodes { paths.push(tree.path_of(ix)) }
-        let frees: Option<u64> = if f.fix is .GitGc { .None } else { .Some(frees_of(paths)) }
-        resolved.push(Resolved { finding: f, paths, frees })
+        let i = resolved.len()
+        resolved.push(Resolved { finding: f, paths: std.mem.take(mut estimates[i].0), frees: estimates[i].1 })
     }
     resolved.sort_by { a, b => (b.frees ?? b.finding.size).cmp(a.frees ?? a.finding.size) }
     resolved

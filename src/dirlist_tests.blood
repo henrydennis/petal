@@ -5,7 +5,7 @@ test "bulk directory reader agrees with lstat" {
         disable_cloud_downloads()
         let paths: Vec<str> = ["/usr/bin", "/private/etc", "/"]
         for path in paths {
-            let .Some(listing) = read_listing(path, true) else { assert false; return }
+            let .Some(listing) = read_listing(path, .Sharing) else { assert false; return }
             let names: Set<str> = Set.new()
             for e in std.sys.Fs.list(path)? { let _ = names.insert(e.name.clone()) }
             let .Some(parent) = metadata(path) else { assert false; return }
@@ -26,6 +26,30 @@ test "bulk directory reader agrees with lstat" {
                 }
             }
             assert names.is_empty()
+        }
+    }
+}
+
+test "outline emits only folders and individual file metadata matches a sharing pass" {
+    provide { ScanSys, std.os.Libc, std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("petal-attrs")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = temp.path()
+        scan_file("$root/.hidden/inside", 16)?
+        scan_file("$root/long-unicode-filename-π-data", 12288)?
+        std.os.link_bytes("$root/long-unicode-filename-π-data", "$root/link")?
+        std.os.symlink("$root/.hidden", "$root/symlink")?
+        let .Some(outline) = read_listing(root, .Outline) else { assert false; return }
+        assert outline.entries.len() == 1 && outline.entries[0].name == ".hidden"
+        let .Some(full) = read_listing(root, .Sharing) else { assert false; return }
+        assert full.entries.len() == 4
+        for entry in full.entries {
+            if entry.is_dir { continue }
+            let path = std.path.join(root, entry.name)
+            let .Some(single) = metadata(path) else { assert false; return }
+            assert selected_file(path, mut single)
+            assert single.id == entry.id && single.size == entry.size && single.nlink == entry.nlink
+            assert single.shared == entry.shared && single.clone_id == entry.clone_id && single.refs == entry.refs
         }
     }
 }

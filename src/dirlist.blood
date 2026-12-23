@@ -59,29 +59,55 @@ priv fn metadata(path: str) -> Option<ScanEntry> needs { std.os.Libc } {
 
 // getattrlist's off_t result starts at offset 4, even on arm64.
 priv fn allocation(path: str, private_bytes: bool) -> Option<u64> needs { ScanSys } {
+    allocation_at(std.os.AT_FDCWD, path, private_bytes)
+}
+
+priv fn allocation_at(fd: i32, path: str, private_bytes: bool) -> Option<u64> needs { ScanSys } {
     provide { std.mem.Arena } {
         let name = std.ffi.CStr.from_str(path) catch { std.Malformed { .. } => return .None }
         let attrs = if private_bytes { ScanAttrs { extended: 8 } } else { ScanAttrs { directory: 8 } }
-        let data = std.bytes.Bytes.zeroed(12)
-        let buf = data.slice_mut(0, 12)
-        if ScanSys.attrs(name, mut attrs, mut buf, if private_bytes { 0x21 } else { 1 }) != 0 { return .None }
+        let buf: [u8; 12] = [0; 12]
+        if ScanSys.at(fd, name, mut attrs, mut buf, if private_bytes { 0x21 } else { 1 }) != 0 { return .None }
         .Some(std.bytes.load_u64_le(buf, 4))
     }
 }
 
 // ATTR_CMNEXT_CLONEID | ATTR_CMNEXT_CLONE_REFCNT. Partial clones only
 // need PRIVATESIZE, which can be expensive on fragmented files.
-priv fn clone_info(fd: i32, mut entry: ScanEntry) needs { ScanSys } {
+priv fn clone_info(fd: i32, path: str, mut entry: ScanEntry) needs { ScanSys } {
     provide { std.mem.Arena } {
-        let name = std.ffi.CStr.from_str(entry.name) catch { std.Malformed { .. } => return }
+        let name = std.ffi.CStr.from_str(path) catch { std.Malformed { .. } => return }
         let attrs = ScanAttrs { common: 0x80000000, extended: 0x1100 }
-        let data = std.bytes.Bytes.zeroed(36)
-        let buf = data.slice_mut(0, 36)
+        let buf: [u8; 36] = [0; 36]
         if ScanSys.at(fd, name, mut attrs, mut buf, 0x21) == 0 &&
             (std.bytes.load_u32_le(buf, 20) & 0x1100) == 0x1100 {
             entry.clone_id = std.bytes.load_u64_le(buf, 24)
             entry.refs = std.bytes.load_u32_le(buf, 32).to_u64()
         }
+    }
+}
+
+priv fn set_sharing(fd: i32, path: str, flags: u64, mut entry: ScanEntry) needs { ScanSys } {
+    entry.shared = (flags & 1) != 0
+    if entry.shared && (flags & 0x40) != 0 { clone_info(fd, path, mut entry) }
+}
+
+// A single file in the Collector should not require enumerating all its
+// siblings. Only use fixed offsets when every requested field was returned.
+// The existing listing fallback handles volumes with partial attribute sets.
+priv fn selected_file(path: str, mut entry: ScanEntry) -> bool needs { ScanSys } {
+    provide { std.mem.Arena } {
+        let name = std.ffi.CStr.from_str(path) ?? return false
+        let attrs = ScanAttrs { common: 0x82000002, file: 5, extended: 0x200 }
+        let buf: [u8; 56] = [0; 56]
+        if ScanSys.attrs(name, mut attrs, mut buf, 0x21) != 0 ||
+            std.bytes.load_u32_le(buf, 0) != 56 || std.bytes.load_u32_le(buf, 4) != 0x82000002 ||
+            std.bytes.load_u32_le(buf, 16) != 5 || std.bytes.load_u32_le(buf, 20) != 0x200 { return false }
+        entry.id = Inode { dev: std.bytes.load_u32_le(buf, 24).to_u64(), ino: std.bytes.load_u64_le(buf, 28) }
+        entry.nlink = std.bytes.load_u32_le(buf, 36).to_u64()
+        entry.size = std.bytes.load_u64_le(buf, 40)
+        set_sharing(std.os.AT_FDCWD, path, std.bytes.load_u64_le(buf, 48), mut entry)
+        true
     }
 }
 
@@ -101,8 +127,9 @@ priv fn sharing_flags(raw: [u8], start: u64, end: u64, common: u32, file: u32) -
     std.bytes.load_u64_le(raw, at)
 }
 
-priv fn decode_chunk(fd: std.os.DirFd, raw: [u8], count: u64, sharing: bool, mut out: Listing)
+priv fn decode_chunk(fd: std.os.DirFd, raw: [u8], count: u64, mode: ListingMode, mut out: Listing)
     needs { std.os.Libc, ScanSys } fails { std.os.Errno } {
+    if mode != .Outline && out.entries.is_empty() { out.entries.reserve(count) }
     let pos: u64 = 0
     for _ in 0..count {
         match walk.bulk_decode_rec(raw, pos, 0) {
@@ -114,6 +141,7 @@ priv fn decode_chunk(fd: std.os.DirFd, raw: [u8], count: u64, sharing: bool, mut
                 let start = pos
                 pos = rec_end
                 if entry_err != 0 { out.errors += 1; continue }
+                if mode == .Outline && objtype != 2 { continue }
                 let name = std.text.from_utf8_lossy(raw[noff..noff + raw_len])
                 let dir = objtype == 2
                 let device = dev
@@ -123,40 +151,48 @@ priv fn decode_chunk(fd: std.os.DirFd, raw: [u8], count: u64, sharing: bool, mut
                     }
                     device = std.sys.stat_dev(st)
                 }
-                let entry = ScanEntry { name, is_dir: dir, id: Inode { dev: device, ino },
+                let entry = ScanEntry { name: "", is_dir: dir, id: Inode { dev: device, ino },
                     nlink: nlink.to_u64(), size: dsize, dataless: (st_fl & 0x40000000) != 0 }
-                if sharing && !dir {
+                if mode == .Sharing && !dir {
                     let flags = sharing_flags(raw, start, pos, ret_cmn, ret_file)
-                    entry.shared = (flags & 1) != 0
-                    if entry.shared && (flags & 0x40) != 0 { clone_info(fd.raw_fd(), mut entry) }
+                    set_sharing(fd.raw_fd(), name, flags, mut entry)
                 }
+                entry.name = move name
                 out.entries.push(move entry)
             },
         }
     }
 }
 
-priv fn list_directory(fd: std.os.DirFd, sharing: bool, mut data: std.bytes.Bytes) -> Listing
+@derive(Copy, Eq)
+priv enum ListingMode { Outline, Scan, Sharing }
+
+priv fn list_directory(fd: std.os.DirFd, mode: ListingMode, mut data: std.bytes.Bytes) -> Listing
     needs { std.os.Libc, ScanSys } fails { std.os.Errno } {
     let listing = Listing {}
-    let attrs = ScanAttrs { common: 0xa204000b, directory: 12, file: 5,
-        extended: if sharing { 0x200 } else { 0 } }
+    // The outline only needs directory names, devices, mount status and
+    // dataless flags. Do not fetch allocation or inode data for this pass.
+    let attrs = match mode {
+        .Outline => ScanAttrs { common: 0xa004000b, directory: 4 },
+        .Scan => ScanAttrs { common: 0xa204000b, directory: 12, file: 5 },
+        .Sharing => ScanAttrs { common: 0xa204000b, directory: 12, file: 5, extended: 0x200 },
+    }
     if data.len() < 32768 { data = std.bytes.Bytes.zeroed(32768) }
     loop {
         let buf = data.slice_mut(0, 32768)
-        let n = ScanSys.bulk(fd.raw_fd(), mut attrs, mut buf, if sharing { 0x20 } else { 0 }) catch {
+        let n = ScanSys.bulk(fd.raw_fd(), mut attrs, mut buf, if mode == .Sharing { 0x20 } else { 0 }) catch {
             std.os.Errno { code } => if code == std.os.EINTR { continue } else { fail std.os.Errno { code } },
         }
         if n == 0 { break }
-        decode_chunk(fd, buf, n.to_u64(), sharing, mut listing)?
+        decode_chunk(fd, buf, n.to_u64(), mode, mut listing)?
     }
     listing
 }
 
-priv fn read_listing(path: str, sharing: bool) -> Option<Listing> needs { std.os.Libc, ScanSys } {
+priv fn read_listing(path: str, mode: ListingMode) -> Option<Listing> needs { std.os.Libc, ScanSys } {
     let dir = std.os.DirFd.open_dir_nofollow(path) catch { std.os.Errno { .. } => return .None }
     defer std.os.DirFd.close_quiet(move dir)
     let data = std.bytes.Bytes.new()
-    let listing = list_directory(dir, sharing, mut data) catch { std.os.Errno { .. } => return .None }
+    let listing = list_directory(dir, mode, mut data) catch { std.os.Errno { .. } => return .None }
     .Some(move listing)
 }
