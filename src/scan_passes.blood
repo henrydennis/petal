@@ -1,17 +1,13 @@
 namespace petal
 
-priv fn outline(path: str, parent: u64, rules: Rules, progress: std.sync.Mutex<Progress>,
-                cancelled: std.sync.Atomic<bool>) -> Vec<(str, u64)> needs { ScanSys, Platform } {
-    if cancelled.load(.Relaxed) { return [] }
-    gate()
-    let .Some(listing) = read_listing(path, false) else { return [] }
+priv fn outline(path: str, listing: Listing, parent: u64, rules: Rules, progress: std.sync.Mutex<Progress>) -> Vec<(str, u64)> {
     let jobs: Vec<(str, u64)> = []
     for entry in listing.entries {
         if !entry.is_dir || entry.dataless { continue }
         let child = std.path.join(path, entry.name)
         if !admits(rules, child, entry.id.dev) { continue }
         let live = progress.with { mut p => live_node(mut p, child, .Some(parent)) }
-        jobs.push((move child, live))
+        if parent == 0 { jobs.push((move child, live)) }
     }
     jobs
 }
@@ -68,6 +64,37 @@ priv fn prescan(job: ScanJob, started: u64, rules: Rules, state: std.sync.Mutex<
     nodes
 }
 
+priv fn early_passes(root: str, listing: Listing, bases: Bases, started: u64, rules: Rules,
+                     state: std.sync.Mutex<WalkState>, progress: std.sync.Mutex<Progress>, cancelled: std.sync.Atomic<bool>)
+    -> Map<str, Vec<Node>> needs { ScanSys, Platform, std.tasks.Tasks } {
+    let top = outline(root, listing, 0, rules, progress)
+    std.tasks.for_n_unordered(top.len(), rules.spare.load(.Relaxed) + 1) { i =>
+        if !cancelled.load(.Relaxed) {
+            gate()
+            if read_listing(top[i].0, .Outline) is .Some(child) {
+                let _ = outline(top[i].0, child, top[i].1, rules, progress)
+            }
+        }
+    }
+    let outline_ms = std.num.max(now_ms().saturating_sub(started), 1)
+    progress.with { mut p => p.outline_done_ms = outline_ms }
+    let jobs = hotspots(root, bases, rules, progress)
+    let group = scan_group(rules.spare, jobs.len())
+    let results = std.tasks.for_n_bounded<Vec<Node>>(jobs.len(), group.workers) { i =>
+        defer finish_job(group, rules.spare)
+        prescan(jobs[i], started, rules, state, progress, cancelled)
+    }
+    let saved: Map<str, Vec<Node>> = Map.new()
+    let i: u64 = 0
+    for nodes in move results {
+        saved.insert(jobs[i].path.clone(), move nodes)
+        i += 1
+    }
+    let hot_ms = std.num.max(now_ms().saturating_sub(started), 1)
+    progress.with { mut p => p.hotspots_done_ms = hot_ms }
+    saved
+}
+
 pub fn scan_with_bases(root: str, bases: Bases, progress: std.sync.Mutex<Progress>,
                        cancelled: std.sync.Atomic<bool>) -> Tree
     needs { ScanSys, Platform, std.tasks.Tasks } {
@@ -80,29 +107,7 @@ pub fn scan_with_bases(root: str, bases: Bases, progress: std.sync.Mutex<Progres
     }
     let job = ScanJob { path: root.clone(), name: display_name(root), own: 0, live: 0, depth: 0 }
     if metadata(root) is .Some(st) { job.own = st.size; job.dataless = st.dataless }
-    if !job.dataless && !cancelled.load(.Relaxed) {
-        let top = outline(root, 0, rules, progress, cancelled)
-        std.tasks.par_for<(str, u64)>(top) { sub =>
-            let _ = outline(sub.0, sub.1, rules, progress, cancelled)
-        }
-        let outline_ms = std.num.max(now_ms().saturating_sub(started), 1)
-        progress.with { mut p => p.outline_done_ms = outline_ms }
-        let jobs = hotspots(root, bases, rules, progress)
-        let results = std.tasks.par_map_dynamic<ScanJob, Vec<Node>>(jobs, 1) { sub =>
-            prescan(sub, started, rules, state, progress, cancelled)
-        }
-        let saved: Map<str, Vec<Node>> = Map.new()
-        let i: u64 = 0
-        for nodes in move results {
-            let _ = rules.hotspots.insert(jobs[i].path.clone())
-            saved.insert(jobs[i].path.clone(), move nodes)
-            i += 1
-        }
-        state.with { mut s => s.prescanned = std.mem.take(mut saved) }
-        let hot_ms = std.num.max(now_ms().saturating_sub(started), 1)
-        progress.with { mut p => p.hotspots_done_ms = hot_ms }
-    }
-    let nodes = walk_batch(job, rules, state, progress, cancelled)
+    let nodes = walk_batch(job, rules, state, progress, cancelled, bases, started)
     let (errors, cloud_only, unreadable) = progress.with { mut p =>
         (p.errors, p.cloud_only, std.mem.take(mut p.unreadable))
     }

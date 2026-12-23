@@ -1,0 +1,41 @@
+namespace petal
+
+// On APFS, more simultaneous directory opens eventually increase kernel
+// contention. Bound the walk, leaving the process pool free for UI and events.
+priv const SCAN_WORKERS: u64 = 5
+
+priv fn scan_slots() -> std.sync.Atomic<u64> needs { std.tasks.Tasks } {
+    std.sync.Atomic.new(std.num.min(SCAN_WORKERS, std.tasks.Tasks.width()).saturating_sub(1))
+}
+
+// The caller already owns one worker. Never wait for a slot while descending
+// a tree: another branch may need this one to finish before it can return one.
+priv fn claim_workers(spare: std.sync.Atomic<u64>, count: u64) -> u64 {
+    if count < 2 { return 1 }
+    let free = spare.load(.Relaxed)
+    while free > 0 {
+        let extra = std.num.min(count - 1, free)
+        let (found, ok) = spare.compare_exchange(free, free - extra, .Relaxed, .Relaxed)
+        if ok { return extra + 1 }
+        free = found
+    }
+    1
+}
+
+// Release slots as the last few jobs finish, so a large remaining subtree can
+// branch again. for_n_bounded returns every result in its original order.
+priv struct ScanGroup { workers: u64, left: std.sync.Atomic<u64>, uses_slots: bool = true }
+
+priv fn pool_group(count: u64) -> ScanGroup needs { std.tasks.Tasks } {
+    ScanGroup { workers: std.num.min(count, std.tasks.Tasks.width()), left: std.sync.Atomic.new(count), uses_slots: false }
+}
+
+priv fn scan_group(spare: std.sync.Atomic<u64>, count: u64) -> ScanGroup {
+    ScanGroup { workers: claim_workers(spare, count), left: std.sync.Atomic.new(count) }
+}
+
+priv fn finish_job(group: ScanGroup, spare: std.sync.Atomic<u64>) {
+    if !group.uses_slots || group.workers == 1 { return }
+    let before = group.left.fetch_sub(1, .Relaxed)
+    if before <= group.workers && before > 1 { let _ = spare.fetch_add(1, .Relaxed) }
+}

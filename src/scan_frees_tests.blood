@@ -23,7 +23,7 @@ test "APFS clones release one allocation only after the last member" {
         let copy = std.sys.command("/bin/cp")
         copy.args = ["-c", "$root/original", "$root/clone"]
         let _ = std.sys.Process.run(copy)?
-        let .Some(listing) = read_listing(root, true) else { assert false; return }
+        let .Some(listing) = read_listing(root, .Sharing) else { assert false; return }
         assert listing.entries.len() == 2
         assert listing.entries[0].shared
         assert listing.entries[0].clone_id == listing.entries[1].clone_id
@@ -53,5 +53,27 @@ test "partly edited APFS clone frees just its private extents" {
         assert freed >= (1 << 20)
         assert freed < (4 << 20)
         assert freed == (allocation("$root/edited", true) ?? 0)
+    }
+}
+
+test "relative reclaim walks keep hard links and clone families local to a selection" {
+    provide { std.sys.Host, std.os.Libc, ScanSys, std.tasks.PoolTasks } {
+        let temp = std.r#test.TempDir.with_prefix("petal-share")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = temp.path()
+        scan_file("$root/a/linked", 65536)?
+        scan_file("$root/b/source", 1 << 20)?
+        std.os.link_bytes("$root/a/linked", "$root/b/second")?
+        let copy = std.sys.command("/bin/cp")
+        copy.args = ["-c", "$root/b/source", "$root/a/copy"]
+        let _ = std.sys.Process.run(copy)?
+        let a = allocation("$root/a", false) ?? 0
+        let b = allocation("$root/b", false) ?? 0
+        assert frees_of(["$root/a"]) == a
+        assert frees_of(["$root/b"]) == b
+        assert frees_of(["$root/a", "$root/b"]) == a + b + 65536 + (1 << 20)
+        assert frees_of(["$root/b/second", "$root/a", "$root/a/copy"]) == a + 65536
+        let stale = std.sync.Atomic.new(3u64)
+        assert frees_while_current([root.clone()], stale, 2) == 0
     }
 }
