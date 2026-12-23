@@ -1,0 +1,139 @@
+namespace petal
+
+// The radial and icicle projections share one partition. Angles are clockwise
+// turns from twelve o'clock. Depth zero denotes the first ring outside the hub.
+priv const RING_COUNT: u64 = 6
+priv const MIN_TURNS: f64 = 0.004
+
+@derive(Copy, Eq)
+pub enum ChartHit { Center, Node(u64), Small { parent: u64, count: u64, size: u64 } }
+
+@derive(Copy, Eq)
+pub enum ChartType { Sunburst, Icicle, Treemap }
+
+@derive(Copy, Eq)
+pub enum ColorBy { Folder, Kind, Safety }
+
+@derive(Copy)
+pub struct Sector {
+    hit: ChartHit
+    kind: Kind
+    first: u64
+    depth: u64
+    start: f32
+    end: f32
+}
+
+pub fn Sector.owner(sector: Sector) -> u64 {
+    match sector.hit {
+        .Node(ix) => ix
+        .Small { parent, .. } => parent
+        .Center => 0
+    }
+}
+
+priv fn partition(t: Tree, focus: u64, limit: u64) -> Vec<Sector> {
+    let out: Vec<Sector> = []
+    if limit > 0 && focus < t.nodes.len() {
+        divide_sector(t, focus, 0, limit, 0.0, 1.0, mut out)
+    }
+    out
+}
+
+priv fn divide_sector(t: Tree, parent: u64, depth: u64, limit: u64, start: f32, end: f32, mut out: Vec<Sector>) {
+    let node = t.nodes[parent]
+    if node.size == 0 { return }
+    let unit = (end - start).to_f64() / node.size.to_f64()
+    let bytes: u64 = 0
+    let i: u64 = 0
+    while i < node.children.len() {
+        let first = node.children[i]
+        let child = t.nodes[first]
+        let lo = start + (bytes.to_f64() * unit).to_f32()
+        let before = bytes
+        let from = i
+        if child.size.to_f64() * unit < MIN_TURNS {
+            // Only merge consecutive small entries. Live scans are in arrival
+            // order, and the pending APFS slice is always pinned to the end.
+            while i < node.children.len() {
+                let size = t.nodes[node.children[i]].size
+                if size.to_f64() * unit >= MIN_TURNS { break }
+                bytes += size
+                i += 1
+            }
+            let size = bytes - before
+            if size.to_f64() * unit >= MIN_TURNS * 0.5 {
+                let hi = start + (bytes.to_f64() * unit).to_f32()
+                out.push(Sector { hit: .Small { parent, count: i - from, size }, first,
+                    kind: .File, depth, start: lo, end: hi })
+            }
+            continue
+        }
+        bytes += child.size
+        i += 1
+        let hi = start + (bytes.to_f64() * unit).to_f32()
+        out.push(Sector { hit: .Node(first), first, kind: child.kind, depth, start: lo, end: hi })
+        if child.kind == .Dir && depth + 1 < limit {
+            divide_sector(t, first, depth + 1, limit, lo, hi, mut out)
+        }
+    }
+}
+
+// Locate a descendant even when it was below the depth or width cut-off.
+// Zooming via breadcrumbs and the sidebar uses exactly the chart's proportions.
+priv fn frame_of(t: Tree, ancestor: u64, ix: u64) -> Option<Frame> {
+    if ix >= t.nodes.len() { return .None }
+    let chain = t.ancestry(ix)
+    let i: u64 = 0
+    while i < chain.len() && chain[i] != ancestor { i += 1 }
+    if i == chain.len() { return .None }
+    let x: f64 = 0.0
+    let span: f64 = 1.0
+    let depth = (chain.len() - i - 1).to_f32()
+    while i + 1 < chain.len() {
+        let parent = t.nodes[chain[i]]
+        if parent.size == 0 { return .None }
+        let child = chain[i + 1]
+        let before: u64 = 0
+        for sibling in parent.children {
+            if sibling == child { break }
+            before += t.nodes[sibling].size
+        }
+        x += span * before.to_f64() / parent.size.to_f64()
+        span *= t.nodes[child].size.to_f64() / parent.size.to_f64()
+        i += 1
+    }
+    .Some(Frame { x0: x.to_f32(), x1: (x + span).to_f32(), y0: depth, y1: depth + 1.0 })
+}
+
+priv fn ring_edges(mode: ChartType, w: f32, h: f32) -> Vec<f32> {
+    let edges: Vec<f32> = []
+    if mode == .Sunburst {
+        let radius = std.num.max(40.0, std.num.min(w, h) * 0.5 - 24.0)
+        let sum: f32 = 0.0
+        let weight: f32 = 1.0
+        for _ in 0..RING_COUNT {
+            sum += weight
+            weight *= 0.84
+        }
+        let edge = radius * 0.24
+        let width = (radius - edge) / sum
+        for _ in 0..RING_COUNT {
+            edges.push(edge)
+            edge += width
+            width *= 0.84
+        }
+        edges.push(radius)
+    } else {
+        let unit = std.num.max(1.0, h - 68.0) / (RING_COUNT.to_f32() + 0.5)
+        for i in 0..(RING_COUNT + 1) { edges.push(52.0 + (i.to_f32() + 0.5) * unit) }
+    }
+    edges
+}
+
+priv fn edge_at(edges: Vec<f32>, depth: f32) -> f32 {
+    if depth <= 0.0 { return edges[0] }
+    if depth >= RING_COUNT.to_f32() { return edges[RING_COUNT] }
+    let i = depth.to_u64()
+    edges[i] + (edges[i + 1] - edges[i]) * (depth - i.to_f32())
+}

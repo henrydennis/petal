@@ -1,31 +1,35 @@
 #!/usr/bin/env node
-// After `changeset version` bumps package.json, carry the new version to everything else
-// that names it: Cargo.toml (which scripts/bundle.sh reads for the app's Info.plist),
-// Cargo.lock, and the README's download link.
-//
-//   npm run version     # changeset version && node scripts/sync-version.mjs
-
+// Changesets owns package.json. Keep the Blood manifest, CLI, app bundle,
+// npm lockfile and download links on that same release.
 import { readFileSync, writeFileSync } from "node:fs";
-import { fileURLToPath } from "node:url";
 
-const root = fileURLToPath(new URL("..", import.meta.url));
-const version = JSON.parse(readFileSync(`${root}package.json`, "utf8")).version;
+const root = new URL("../", import.meta.url);
+const read = file => readFileSync(new URL(file, root), "utf8");
+const { version } = JSON.parse(read("package.json"));
+if (!/^\d+\.\d+\.\d+$/.test(version)) throw new Error(`Invalid release version ${version}`);
+const check = process.argv.includes("--check");
 
-/** Replace every match of `pattern` in `file`, failing loudly if there's none. */
-function update(file, pattern, replace) {
-  const path = `${root}${file}`;
-  const text = readFileSync(path, "utf8");
-  if (!pattern.test(text)) {
-    console.error(`sync-version: nothing to update in ${file} (${pattern}); has its format changed?`);
-    process.exit(1);
-  }
-  writeFileSync(path, text.replace(pattern, replace));
+function update(file, pattern, replacement) {
+  const text = updates.get(file) ?? read(file);
+  if (!pattern.test(text)) throw new Error(`Cannot find ${pattern} in ${file}`);
+  updates.set(file, text.replace(pattern, replacement));
 }
 
-// The [package] version: the first `version = "…"` line, before any dependency tables.
-update("Cargo.toml", /^version = "[^"]*"/m, `version = "${version}"`);
-update("Cargo.lock", /(\[\[package\]\]\nname = "petal"\nversion = )"[^"]*"/, `$1"${version}"`);
+// Validate all inputs before rewriting any file.
+const updates = new Map();
+update("package.blood", /^(\s*version: )"[^"]+"/m, `$1"${version}"`);
+update("src/version.blood", /^(pub const PETAL_VERSION: str = )"[^"]+"/m, `$1"${version}"`);
 update("README.md", /Petal \d+\.\d+\.\d+( \(DMG)/g, `Petal ${version}$1`);
 update("README.md", /Petal-\d+\.\d+\.\d+\.dmg/g, `Petal-${version}.dmg`);
 
-console.log(`sync-version: Cargo.toml, Cargo.lock and README.md now say ${version}`);
+const lock = JSON.parse(read("package-lock.json"));
+lock.version = version;
+lock.packages[""].version = version;
+updates.set("package-lock.json", JSON.stringify(lock, null, 2) + "\n");
+
+for (const [file, text] of updates) {
+  if (text === read(file)) continue;
+  if (check) throw new Error(`${file} is out of sync. Run node scripts/sync-version.mjs`);
+  writeFileSync(new URL(file, root), text);
+}
+console.log(`${check ? "Verified" : "Synced"} Petal ${version} in ${[...updates.keys()].join(", ")}`);

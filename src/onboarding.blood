@@ -1,0 +1,48 @@
+namespace petal
+
+// Opening the database is enough. Never read any TCC records.
+pub fn has_full_disk_access() -> bool needs { Platform } {
+    let file = std.sys.Fs.open("/Library/Application Support/com.apple.TCC/TCC.db", .Read) catch {
+        std.sys.IoError { kind: .NotFound, .. } => {
+            let home = home_path()
+            if home.is_empty() { return false }
+            let _ = std.sys.Fs.list(std.path.join(home, "Library/Safari")) ?? return false
+            return true
+        }
+        std.sys.IoError { .. } => return false
+    }
+    std.sys.Fs.close_quiet(move file)
+    true
+}
+
+pub fn open_access_settings() needs { std.sys.Process } {
+    let cmd = std.sys.command("/usr/bin/open")
+    cmd.args.push("x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles")
+    let _ = std.sys.Process.run_status(cmd) ?? return
+}
+
+priv fn state_dir() -> Option<str> needs { Platform, std.sys.Env } {
+    if std.sys.Env.var("PETAL_STATE_DIR") is .Some(dir) { return .Some(dir) }
+    let home = home_path()
+    if home.is_empty() { return .None }
+    .Some(std.path.join(home, "Library/Application Support/Petal"))
+}
+
+pub fn is_first_run() -> bool needs { Platform, std.sys.Env } {
+    let dir = state_dir() ?? return false
+    !(std.sys.Fs.exists(std.path.join(dir, "first-run-done")) ?? true)
+}
+
+pub fn mark_first_run_done() needs { Platform, std.sys.Env } {
+    let dir = state_dir() ?? return
+    std.sys.Fs.make_dir_all(dir) ?? return
+    std.sys.write_text(std.path.join(dir, "first-run-done"), "") ?? return
+}
+
+test "first launch is remembered in the application state folder" {
+    provide { Darwin, RealTime, UserHome("/home/test"), std.sys.MemFs, std.sys.Clock.Fixed, std.os.Libc, std.sys.Env.Fixed(std.sys.EnvMap.empty()) } {
+        assert is_first_run()
+        mark_first_run_done()
+        assert !is_first_run()
+    }
+}

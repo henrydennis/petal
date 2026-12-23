@@ -1,0 +1,116 @@
+Lock {
+  deps: [
+    LockedDep {
+      name: "abi"
+      url: "https://github.com/anomalyco/blood.git"
+      version: "0.1.0"
+      commit: "2d107f137191b2c89b36998034017627a48fbf34"
+      hash: "blake3:822d120dcbceec703ec52f949cf866719ab88d403ab1f4047490e943cce72209"
+      path: "pkg/abi"
+    }
+    LockedDep {
+      name: "motion"
+      url: "https://github.com/anomalyco/blood.git"
+      version: "0.1.0"
+      ref: "refs/tags/v0.0.19"
+      commit: "2d107f137191b2c89b36998034017627a48fbf34"
+      hash: "blake3:0435df59d33a945a7e586fa65a66a83f8fcc3805f6235f5ecec4c9ac69bc726e"
+      path: "pkg/motion"
+    }
+    LockedDep {
+      name: "objc"
+      url: "https://github.com/anomalyco/blood.git"
+      version: "0.1.0"
+      ref: "refs/tags/v0.0.19"
+      commit: "2d107f137191b2c89b36998034017627a48fbf34"
+      hash: "blake3:9f69c42d0de2234b9981945cb870dbd5f289fcef0cbec489b67921cd96a4728e"
+      path: "pkg/objc"
+      allow_ffi: true
+    }
+    LockedDep {
+      name: "ui"
+      url: "https://github.com/anomalyco/blood.git"
+      version: "0.1.0"
+      ref: "refs/tags/v0.0.19"
+      commit: "2d107f137191b2c89b36998034017627a48fbf34"
+      hash: "blake3:84fe0229f1c499e7d82c6bcb2eace217255bcaef76dc6e74a8d611dbf3e2dd1f"
+      path: "pkg/ui"
+      deps: ["abi", "ui.authority", "ui.doc", "ui.handoff", "ui.render_plan", "ui.tokens"]
+      allow_ffi: true
+      allow_callbacks: ["blood_ui_live_relayout_cb"]
+    }
+    LockedDep {
+      name: "ui.authority"
+      url: "https://github.com/anomalyco/blood.git"
+      version: "0.1.0"
+      commit: "2d107f137191b2c89b36998034017627a48fbf34"
+      hash: "blake3:1a0e489c9c76f159493e8be3a3b6ae64473d6d726adfe9a51a862c1f5b7ffb60"
+      path: "pkg/ui/authority"
+    }
+    LockedDep {
+      name: "ui.desktop"
+      url: "https://github.com/anomalyco/blood.git"
+      version: "0.1.0"
+      ref: "refs/tags/v0.0.19"
+      commit: "2d107f137191b2c89b36998034017627a48fbf34"
+      hash: "blake3:532c3509606af0fbee865d18bc0daab867eea4fe8f0d8da88e79e1d8a9518e45"
+      path: "pkg/ui/desktop"
+      allow_ffi: true
+    }
+    LockedDep {
+      name: "ui.doc"
+      url: "https://github.com/anomalyco/blood.git"
+      version: "0.1.0"
+      commit: "2d107f137191b2c89b36998034017627a48fbf34"
+      hash: "blake3:fab43faff6aaff0b179bf067e577221aa7106fbc11c813096468216738021ee1"
+      path: "pkg/ui/doc"
+    }
+    LockedDep {
+      name: "ui.handoff"
+      url: "https://github.com/anomalyco/blood.git"
+      version: "0.1.0"
+      commit: "2d107f137191b2c89b36998034017627a48fbf34"
+      hash: "blake3:0273c0c0795cc48e6eaf71da30a9bee37d21a2835ca9a01e35f1a883de5f0167"
+      path: "pkg/ui/handoff"
+    }
+    LockedDep {
+      name: "ui.render_plan"
+      url: "https://github.com/anomalyco/blood.git"
+      version: "0.1.0"
+      commit: "2d107f137191b2c89b36998034017627a48fbf34"
+      hash: "blake3:21916f81819272dc1c5e6d8104d188da6145db6fe1bf7ae41e3cde6afbac4f9b"
+      path: "pkg/ui/render_plan"
+    }
+    LockedDep {
+      name: "ui.tokens"
+      url: "https://github.com/anomalyco/blood.git"
+      version: "0.1.0"
+      commit: "2d107f137191b2c89b36998034017627a48fbf34"
+      hash: "blake3:db5ea6549ef6ee23afd65321f0324c072e05348af920ddf2c9ce1329601d0f77"
+      path: "pkg/ui/tokens"
+    }
+    LockedDep {
+      name: "walk"
+      url: "https://github.com/anomalyco/blood.git"
+      version: "0.1.0"
+      ref: "refs/tags/v0.0.19"
+      commit: "2d107f137191b2c89b36998034017627a48fbf34"
+      hash: "blake3:93dabafa80fafaf00dbc83bd6d2d36e446a9a8f9e37697cdaa3f169ce7d051b0"
+      path: "pkg/walk"
+      caps: [.Env, .Fs]
+      allow_ffi: true
+    }
+    LockedDep {
+      name: "watch"
+      url: "https://github.com/anomalyco/blood.git"
+      version: "0.1.0"
+      ref: "refs/tags/v0.0.19"
+      commit: "2d107f137191b2c89b36998034017627a48fbf34"
+      hash: "blake3:28303b79562db3938cea66fb335f7163ca5bd88ae22f1e5b4ac532f182101d0e"
+      path: "pkg/watch"
+      deps: ["walk"]
+      caps: [.Clock, .Env, .Fs]
+      allow_ffi: true
+    }
+  ]
+}

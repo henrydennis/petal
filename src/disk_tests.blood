@@ -1,0 +1,55 @@
+namespace petal
+
+test "parse APFS device names and slice labels" {
+    assert container_of("/dev/disk3s1s1") == .Some("disk3")
+    assert container_of("/dev/disk12s5") == .Some("disk12")
+    assert container_of("map auto_home").is_none()
+    assert container_of("/dev/disks2").is_none()
+    assert is_remainder(NOT_SCANNED) && is_remainder(NOT_READABLE)
+    assert is_remainder(SNAPSHOTS_AND_UNREADABLE) && !is_remainder("macOS")
+    assert remainder_label([]) == NOT_READABLE
+    assert remainder_label([Snapshot { name: "x", created: 0 }]) == SNAPSHOTS_AND_UNREADABLE
+}
+
+test "packed APFS snapshot records reject truncated names" {
+    let name = "com.apple.TimeMachine.2026-10-04-101010.local"
+    let bytes = Vec.filled<u8>(48, 0)
+    bytes.put_u32_le(0, (49 + name.len()).to_u32())
+    bytes.put_u32_le(24, 24)
+    bytes.put_u32_le(28, (name.len() + 1).to_u32())
+    bytes.put_u64_le(32, 1791113131)
+    for b in std.bytes.of_str(name) { bytes.push(b) }
+    assert parse_snapshot(bytes).is_none()
+    bytes.push(0)
+    let s = parse_snapshot(bytes) ?? fail std.NotFound {}
+    assert s.is_time_machine() && s.kind() == "Time Machine"
+    assert s.name == name && s.created == 1791113131
+    bytes.put_u32_le(24, 0xffffffff)
+    assert parse_snapshot(bytes).is_none()
+}
+
+test "mounted startup volumes report real capacity and APFS totals" {
+    provide { Darwin, RealTime, UserHome("/tmp"), std.sys.Host, std.os.Libc } {
+        let disks = volumes()
+        assert !disks.is_empty()
+        assert disks[0].path == "/" && disks[0].total > disks[0].free
+        assert volume_used("/").is_some()
+        assert volume_used("/tmp").is_none()
+        assert volume_items("/").is_some()
+        assert purgeable("/").is_some()
+        assert snapshot_date(946684800) == "1 Jan 2000"
+        if startup_layout("Startup") is .Some(layout) {
+            let total = layout.data_used
+            let mac = false
+            for extra in layout.extras {
+                total += extra.size
+                if extra.name == "macOS" { mac = true }
+            }
+            assert mac && total >= layout.container_used
+            assert layout.data_device.starts_with("disk")
+            for s in layout.snapshots { assert !s.name.is_empty() && s.created > 0 }
+        } else {
+            assert container_at("/System/Volumes/Data").is_none() || apfs_used("/System/Volumes/Data").is_none()
+        }
+    }
+}

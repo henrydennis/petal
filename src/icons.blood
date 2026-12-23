@@ -1,0 +1,48 @@
+namespace petal
+
+priv fn icon_arc(mut c: ui.canvas.Ctx, radius: f32, width: f32, start: f32, end: f32, ink: ui.Color) {
+    let trim = 0.5 / radius
+    c.arc(ui.canvas.Pt.new(7.0, 7.0), radius, start * 6.2831853 - 1.5707963 + trim,
+        end * 6.2831853 - 1.5707963 - trim, ui.canvas.StrokeStyle { width, ink })
+}
+
+priv fn chart_icon(mut v: ui.View<UiMsg>, mode: ChartType, color: u32) {
+    v.stack("icon", ui.Box.fixed(14.0, 14.0)) { mut v =>
+        match mode {
+            .Sunburst => {
+                mark(mut v, 4.7, 4.7, 4.6, 4.6, color, 2.3)
+                let ink = ui_rgb(color)
+                v.canvas_static("rings", ui.Size { w: 14.0, h: 14.0 }) { mut c =>
+                    icon_arc(mut c, 4.35, 1.5, 0.0, 0.5, ink)
+                    icon_arc(mut c, 4.35, 1.5, 0.5, 0.82, ink)
+                    icon_arc(mut c, 4.35, 1.5, 0.82, 1.0, ink)
+                    icon_arc(mut c, 6.4, 1.2, 0.0, 0.34, ink)
+                    icon_arc(mut c, 6.4, 1.2, 0.5, 0.7, ink)
+                    icon_arc(mut c, 6.4, 1.2, 0.82, 0.94, ink)
+                }
+            }
+            .Icicle => {
+                mark(mut v, 1.5, 1.5, 11.0, 2.6, color, 1.0)
+                mark(mut v, 1.5, 5.1, 6.0, 3.2, color, 1.0)
+                mark(mut v, 8.5, 5.1, 4.0, 3.2, color, 1.0)
+                mark(mut v, 1.5, 9.3, 3.0, 3.2, color, 1.0)
+                mark(mut v, 5.5, 9.3, 2.0, 3.2, color, 1.0)
+                mark(mut v, 8.5, 9.3, 2.0, 3.2, color, 1.0)
+            }
+            .Treemap => {
+                mark(mut v, 1.5, 1.5, 6.0, 11.0, color, 1.0)
+                mark(mut v, 8.5, 1.5, 4.0, 5.5, color, 1.0)
+                mark(mut v, 8.5, 8.0, 2.0, 4.5, color, 1.0)
+                mark(mut v, 11.5, 8.0, 1.0, 4.5, color, 1.0)
+            }
+        }
+    }
+}
+
+priv fn gauge(mut v: ui.View<UiMsg>, fraction: f32) {
+    v.canvas_static("gauge", ui.Size { w: 46.0, h: 46.0 }) { mut c =>
+        let mid = ui.canvas.Pt.new(23.0, 23.0)
+        c.arc(mid, 18.0, -1.5707963, 4.712389, ui.canvas.StrokeStyle { width: 10.0, ink: ui_rgb(BACK) })
+        c.ring(mid, 18.0, -1.5707963, 4.712389, fraction, ui.canvas.StrokeStyle { width: 10.0, ink: ui_rgb(if fraction > 0.9 { RED } else { BLUE }) })
+    }
+}

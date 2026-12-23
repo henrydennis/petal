@@ -1,0 +1,99 @@
+namespace petal
+
+priv fn admin_header(text: str) -> Option<(u64, u64, u64)> {
+    if !text.starts_with("PTLR\n") { return .None }
+    let a = text.find_from("\n", 5) ?? return .None
+    let b = text.find_from("\n", a + 1) ?? return .None
+    let helper = std.num.parse_u64(text[5..a]) ?? return .None
+    let parent = std.num.parse_u64(text[a + 1..b]) ?? return .None
+    if helper == 0 || parent == 0 || helper > 2147483647 || parent > 2147483647 { return .None }
+    .Some((helper, parent, b + 1))
+}
+
+priv fn parse_admin_reply(text: str) -> AdminReply {
+    let .Some(header) = admin_header(text) else { return AdminReply { error: "the administrator helper didn’t start" } }
+    if text.len() < header.2 + 5 || !text.ends_with("\nEND!") {
+        return AdminReply { error: "the administrator helper stopped early" }
+    }
+    std.json.decode<AdminReply>(text[header.2..text.len() - 5]) ?? AdminReply { error: "unexpected administrator reply" }
+}
+
+priv fn receive_admin_reply(pipe: u64) -> AdminReply needs { AdminSys, std.sys.Process } {
+    let all = std.bytes.Bytes.new()
+    let chunk = std.bytes.Bytes.zeroed(65536)
+    loop {
+        let buf = chunk.slice_mut(0, 65536)
+        let got = AdminSys.read(mut buf, 1, 65536, pipe)
+        if got == 0 { break }
+        all.push_bytes(buf[0..got])
+    }
+    let _ = AdminSys.close(pipe)
+    let text = all.to_str() ?? return AdminReply { error: "invalid administrator reply" }
+    if admin_header(text) is .Some(header) {
+        // Authorization Services may launch a trampoline as our direct child.
+        let child = if header.1 == std.sys.Process.pid().to_u64() { header.0 } else { header.1 }
+        let status: i32 = 0
+        let _ = AdminSys.wait(child.to_i32(), mut status, 0)
+    }
+    parse_admin_reply(text)
+}
+
+priv fn authorization_error(status: i32, failure: str) -> AdminReply {
+    if status == -60006 { return AdminReply { cancelled: true } }
+    AdminReply { error: "$failure (error $status)" }
+}
+
+priv fn release_authorization(handle: u64) needs { AdminSys } {
+    let _ = AdminSys.destroy(handle, 8)
+}
+
+/// AuthorizationItem consists of name, size_t length, value, and UInt32
+/// flags padded to 32 bytes. Its two pointers must remain valid throughout
+/// AuthorizationCreate, including the system's password prompt.
+priv fn authorize_admin(prompt: str, mut handle: u64) -> i32 needs { AdminSys } {
+    provide { std.mem.Arena } {
+        let message = std.ffi.CStr.from_str(prompt) ?? return -50
+        let privilege = c"system.privilege.admin"
+        let key = c"prompt"
+        let items: [u64; 8] = [privilege.as_ptr(), 0, 0, 0, key.as_ptr(), prompt.len(), message.as_ptr(), 0]
+        let storage = AdminSys.alloc(2, 32)
+        if storage == 0 { return -108 }
+        defer AdminSys.release(storage)
+        let _ = AdminSys.copy(storage, items, 64)
+        let rights = AuthorizationSet { items: storage }
+        let environment = AuthorizationSet { items: storage + 32 }
+        // InteractionAllowed | ExtendRights | PreAuthorize
+        AdminSys.create(mut rights, mut environment, 19, mut handle)
+    }
+}
+
+priv fn launch_admin(handle: u64, exe: str, path: str, mut pipe: u64) -> i32 needs { AdminSys } {
+    provide { std.mem.Arena } {
+        let tool = std.ffi.CStr.from_str(exe) ?? return -50
+        let flag = c"--admin"
+        let argument = std.ffi.CStr.from_str(path) ?? return -50
+        let args: [u64; 3] = [flag.as_ptr(), argument.as_ptr(), 0]
+        AdminSys.execute(handle, tool, 0, args, mut pipe)
+    }
+}
+
+pub fn run_admin(job: AdminJob) -> AdminReply needs { AdminServices } {
+    let error = validate_job(job)
+    if !error.is_empty() { return AdminReply { error } }
+    let exe = std.sys.Process.self_path() ?? return AdminReply { error: "couldn’t locate Petal" }
+    let .Some(path) = save_job(job) else { return AdminReply { error: "couldn’t save the administrator request" } }
+    defer remove_job(path)
+    let prompt = if job.names.is_empty() {
+        "Petal wants to read the folders that belong to macOS and other users, to include their sizes. It only reads names and sizes. Nothing is changed."
+    } else {
+        "Petal wants to delete Time Machine’s local snapshots to free the space they hold."
+    }
+    let handle: u64 = 0
+    let status = authorize_admin(prompt, mut handle)
+    if status != 0 || handle == 0 { return authorization_error(status, "macOS didn’t grant administrator rights") }
+    defer release_authorization(handle)
+    let pipe: u64 = 0
+    let result = launch_admin(handle, exe, path, mut pipe)
+    if result != 0 || pipe == 0 { return authorization_error(result, "couldn’t start the administrator helper") }
+    receive_admin_reply(pipe)
+}

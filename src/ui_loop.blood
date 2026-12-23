@@ -1,0 +1,75 @@
+namespace petal
+
+priv fn menu_index(mode: ChartType) -> u64 {
+    match mode { .Sunburst => 0, .Icicle => 1, .Treemap => 2 }
+}
+
+priv fn interactive(mut a: Petal, worker: Worker, mut sh: ui.Window, mut scene: ui.Scene<UiMsg>) needs { UiServices } {
+    let menu = PetalMenu.create(PetalMenu.array_class())
+    defer objc.release(move menu)
+    objc.with_autorelease_pool() {
+        objc.with_id(menu) { q => install_menus(q) }
+        check_menu(menu_index(a.mode))
+    }
+    let events = Vec.filled(32, ui.engine.HostEvent { kind: 0, mods: 0, a: 0, b: 0, t_ns: 0 })
+    let wait: u64 = 0
+    loop {
+        let alive = sh.poll_inputs(wait, mut events.items.slice_mut(0, 32), mut scene, mut a, ui.OutlineText {})
+        if !alive { break }
+        let old_mode = a.mode
+        let size = scene.slab.v.vp()
+        let resized = a.width != size.w || a.height != size.h
+        if resized && size.w > SIDEBAR && size.h > TOOLBAR {
+            a.width = size.w
+            a.height = size.h
+        }
+        let changed = objc.with_autorelease_pool() {
+            loop {
+                let tag = objc.with_id(menu) { q => next_menu(q) }
+                if tag == 0 { break }
+                a.messages.push(menu_message(tag))
+            }
+            let changed = a.tick(worker, sh)
+            if old_mode != a.mode { check_menu(menu_index(a.mode)) }
+            changed
+        }
+        if changed || resized { scene.invalidate() }
+        let frame = scene.step_host(a, mut sh)
+        let clickable = if a.pointer.is_none() { !scene.hovered().is_none() }
+            else if a.hover is .Some(.Node(ix)) { a.session.tree.nodes[ix].kind == .Dir }
+            else { a.hover == .Some(.Center) && a.up().is_some() }
+        let _ = sh.set_cursor(if clickable { .Pointer } else { .Default })
+        let active = scene.wants_frame()
+        if !(frame is .Idle) || sh.has_pending_submit() || sh.needs_active_disarm(active) {
+            let _ = sh.present(mut scene, frame, active)
+        }
+        wait = if changed || active { 12 } else if a.session.scanning { 30 } else { 120 }
+    }
+}
+
+pub fn run_app_loop(initial: Option<str>, worker: Worker) -> u8 needs { UiServices } {
+    let launched = now_ms()
+    let video = std.sys.Env.var("PETAL_VIDEO") ?? ""
+    let prefix = std.sys.Env.var("PETAL_SNAPSHOT") ?? ""
+    let capture = !video.is_empty() || !prefix.is_empty()
+    let mode: ui.SurfaceMode = if capture { .Headless {} } else { .Standard { min_w_pt: 860.0, min_h_pt: 560.0 } }
+    let sh = ui.Window.open(1240.0, 800.0, "Petal", .Dark, mode)
+    if !sh.is_open() {
+        std.sys.Stdio.eprintln("Petal couldn’t open a Metal window.")
+        return 2
+    }
+    defer sh.close()
+    let access: Access = if capture && std.sys.Env.var("PETAL_HIDE_ACCESS").is_some() { .Dismissed }
+        else if has_full_disk_access() { .Granted } else { .Missing }
+    let launch_timing: Option<u64> = if std.sys.Env.var("PETAL_TIMING").is_some() { .Some(launched) } else { .None }
+    let a = Petal { home: home_path(), access, capture, launch_timing, checked_at: launched }
+    a.begin(initial ?? "")
+    let scene = ui.Scene.open<UiMsg>(1024, a.width, a.height)
+    if capture {
+        let default_script = if video.is_empty() { "wait 3; shot main; quit" } else { "until-done 30; wait 2; quit" }
+        let script = std.sys.Env.var("PETAL_SCRIPT") ?? default_script
+        return replay(mut a, worker, mut sh, mut scene, prefix, video, script)
+    }
+    interactive(mut a, worker, mut sh, mut scene)
+    0
+}

@@ -1,0 +1,57 @@
+namespace petal
+
+test "deletion estimates count all hard links once and avoid overlapping roots" {
+    provide { std.sys.Host, std.os.Libc, ScanSys, std.tasks.PoolTasks } {
+        let temp = std.r#test.TempDir.with_prefix("petal-frees")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = temp.path()
+        scan_file("$root/one/file", 65536)?
+        std.os.link_bytes("$root/one/file", "$root/link")?
+        assert frees_of(["$root/one/file"]) == 0
+        assert frees_of(["$root/link"]) == 0
+        assert frees_of(["$root/one/file", "$root/link"]) == 65536
+        assert frees_of(["$root/one", "$root/one/file", "$root/link"]) == frees_of(["$root/one", "$root/link"])
+    }
+}
+
+test "APFS clones release one allocation only after the last member" {
+    provide { std.sys.Host, std.os.Libc, ScanSys, std.tasks.PoolTasks } {
+        let temp = std.r#test.TempDir.with_prefix("petal-clones")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = temp.path()
+        scan_file("$root/original", 1 << 20)?
+        let copy = std.sys.command("/bin/cp")
+        copy.args = ["-c", "$root/original", "$root/clone"]
+        let _ = std.sys.Process.run(copy)?
+        let .Some(listing) = read_listing(root, true) else { assert false; return }
+        assert listing.entries.len() == 2
+        assert listing.entries[0].shared
+        assert listing.entries[0].clone_id == listing.entries[1].clone_id
+        assert listing.entries[0].refs == 2
+        assert frees_of(["$root/original"]) == 0
+        assert frees_of(["$root/clone"]) == 0
+        assert frees_of(["$root/original", "$root/clone"]) == (1 << 20)
+    }
+}
+
+test "partly edited APFS clone frees just its private extents" {
+    provide { std.sys.Host, std.os.Libc, ScanSys, std.tasks.PoolTasks } {
+        let temp = std.r#test.TempDir.with_prefix("petal-partial")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = temp.path()
+        scan_file("$root/original", 4 << 20)?
+        let copy = std.sys.command("/bin/cp")
+        copy.args = ["-c", "$root/original", "$root/edited"]
+        let _ = std.sys.Process.run(copy)?
+        let fd = std.sys.Fs.open("$root/edited", .ReadWriteNoFollow)?
+        let count = fd.pwrite(Vec.zeroed_u8(1 << 20), 1 << 20) catch {
+            std.os.Errno { .. } => { std.sys.Fs.close_quiet(move fd); assert false; return },
+        }
+        std.sys.Fs.close(move fd)?
+        assert count == (1 << 20)
+        let freed = frees_of(["$root/edited"])
+        assert freed >= (1 << 20)
+        assert freed < (4 << 20)
+        assert freed == (allocation("$root/edited", true) ?? 0)
+    }
+}

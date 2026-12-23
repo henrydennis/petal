@@ -1,0 +1,341 @@
+namespace petal
+
+priv fn file_count(n: u64) -> str {
+    if n == 1 { "1 file" } else { "${format_count(n)} files" }
+}
+
+priv const ROW_H: f32 = 30.0
+priv const FINDING_H: f32 = 52.0
+priv const FINDINGS_HEADER: f32 = 37.0
+
+priv fn Petal.access_card(a: Petal) -> bool {
+    a.session.focus == 0 && (a.access == .Missing || a.access == .Changed)
+}
+
+priv fn Petal.admin_card(a: Petal) -> bool {
+    a.results() && a.session.focus == 0 && !a.access_card() && !a.hide_admin
+        && !a.session.admin_done && !a.session.tree.unreadable.is_empty()
+}
+
+priv fn Petal.has_snapshots(a: Petal) -> bool {
+    a.results() && a.session.focus == 0 && !a.session.tree.snapshots.is_empty()
+}
+
+priv fn Petal.header_height(a: Petal) -> f32 {
+    if !a.results() { return if a.session.expected_items.is_some() { 140.0 } else { 122.0 } }
+    let t = a.session.tree
+    if a.session.focus == 0 && (t.errors > 0 || t.cloud_only > 0 || (t.purgeable ?? 0) >= 1000000) { 102.0 } else { 82.0 }
+}
+
+pub fn Petal.collector_height(a: Petal) -> f32 {
+    if !a.results() { return 56.0 }
+    if a.session.collector.is_empty() { return 118.0 }
+    let n = std.num.min(6, a.session.collector.len())
+    let lines = (n + 1) / 2
+    let shared = if a.shared_bytes() > 0 { 36.0 } else { 0.0 }
+    108.0 + lines.to_f32() * 27.0 + shared
+}
+
+priv fn Petal.card_heights(a: Petal) -> f32 {
+    if a.session.focus != 0 { return 0.0 }
+    let h: f32 = 0.0
+    if a.access_card() { h += if a.access == .Changed { 104.0 } else { 154.0 } }
+    if a.admin_card() { h += 126.0 }
+    if a.has_snapshots() { h += if a.time_machine { 104.0 } else { 68.0 } }
+    h
+}
+
+priv fn Petal.info_content(a: Petal) -> f32 {
+    if a.session.focus != 0 { return 0.0 }
+    let n = a.session.findings.len()
+    a.card_heights() + if n > 0 { FINDINGS_HEADER + FINDING_H * n.to_f32() + 17.0 } else { 0.0 }
+}
+
+pub fn Petal.info_height(a: Petal) -> f32 {
+    let content = a.info_content()
+    let available = a.height - TOOLBAR - a.header_height() - a.collector_height()
+    let limit = std.num.max(90.0, available * 0.56)
+    if content <= limit { return content }
+    // Keep the first page of findings on whole rows. For short windows the
+    // cards above them still scroll, independently from the file list.
+    let head = a.card_heights() + FINDINGS_HEADER + 12.0
+    if head + FINDING_H <= limit {
+        return head + ((limit - head) / FINDING_H).floor() * FINDING_H
+    }
+    limit
+}
+
+pub fn Petal.row_space(a: Petal) -> f32 {
+    std.num.max(ROW_H, a.height - TOOLBAR - a.header_height() - a.collector_height() - a.info_height())
+}
+
+pub fn Petal.over_collector(a: Petal, x: f32, y: f32) -> bool {
+    a.results() && x >= 0.0 && x < SIDEBAR && y >= a.height - a.collector_height() && y <= a.height
+}
+
+pub fn Petal.scroll_max(a: Petal) -> f32 {
+    if a.session.focus >= a.session.tree.nodes.len() { return 0.0 }
+    let count = a.session.tree.nodes[a.session.focus].children.len()
+    std.num.max(count.to_f32() * ROW_H - a.row_space(), 0.0)
+}
+
+priv fn Petal.header(a: Petal, mut v: ui.View<UiMsg>) {
+    let s = a.session
+    let t = s.tree
+    v.stack("summary", ui.Box { h: .Fixed(a.header_height()) }) { mut v =>
+        if !a.results() {
+            let name = if t.nodes.is_empty() { display_name(s.root) } else { t.nodes[0].name.clone() }
+            if s.expected_items.is_some() {
+                mark(mut v, 16.0, 72.0, 328.0, 6.0, BACK, 3.0)
+                mark(mut v, 16.0, 72.0, 328.0 * std.num.clamp(s.fraction, 0.0, 1.0), 6.0, BLUE, 3.0)
+            }
+            caption(mut v, "title", 16.0, 18.0, 328.0, 25.0, "Scanning “$name”…", 18.0, true, TEXT, .Left)
+            caption(mut v, "stats", 16.0, 46.0, 328.0, 20.0, "${format_size(s.bytes)} · ${file_count(s.files)}", 14.0, false, DIM, .Left)
+            let progress = if s.expected_items.is_some() { "${(s.fraction * 100.0).round().to_u64()}%" } else { "Scanning…" }
+            if !s.eta_text.is_empty() { progress.push(" · ${s.eta_text}") }
+            let y = a.header_height() - 50.0
+            caption(mut v, "eta", 16.0, y, 328.0, 20.0, progress, 12.0, false, DIM, .Left)
+            let current = fit_path(mut v, a.shorten(s.current), 328.0)
+            draw_text(mut v, "current", 16.0, y + 20.0, 328.0, 18.0, current, 12.0, false, ui_rgb(DIM), .Left)
+        } else {
+            let n = t.nodes[s.focus]
+            caption(mut v, "name", 16.0, 18.0, 328.0, 24.0, n.name, 18.0, true, TEXT, .Left)
+            caption(mut v, "stats", 16.0, 46.0, 328.0, 20.0, "${format_size(n.size)} · ${file_count(n.items)}", 14.0, false, DIM, .Left)
+            if s.focus == 0 {
+                let x: f32 = 16.0
+                if t.cloud_only > 0 {
+                    let text = "${format_count(t.cloud_only)} cloud-only"
+                    let width = std.num.min(110.0, v.measure_text(text, font(11.0, false)) + 2.0)
+                    caption(mut v, "cloud", x, 68.0, width, 18.0, text, 11.0, false, DIM, .Left)
+                    tip(mut v, .Cloud)
+                    x += width + 8.0
+                }
+                if t.errors > 0 {
+                    let text = "${format_count(t.errors)} unreadable"
+                    let width = std.num.min(104.0, v.measure_text(text, font(11.0, false)) + 2.0)
+                    caption(mut v, "unreadable", x, 68.0, width, 18.0, text, 11.0, false, DIM, .Left)
+                    tip(mut v, .Unreadable)
+                    x += width + 8.0
+                }
+                if t.purgeable is .Some(p) && p >= 1000000 {
+                    caption(mut v, "purge", x, 68.0, 344.0 - x, 18.0, "${format_size(p)} purgeable", 11.0, false, DIM, .Left)
+                    tip(mut v, .Purgeable)
+                }
+            }
+        }
+    }
+}
+
+priv fn card_style(mut v: ui.View<UiMsg>) -> ui.StyleId {
+    v.style(ui.Style { radius: 10.0, bg: .Some(ui_rgb(CARD)), border: .Some(ui_rgb(LINE)), border_w: 1.0 })
+}
+
+priv fn body_text(mut v: ui.View<UiMsg>, key: str, line: f32, text: str) {
+    caption(mut v, key, 12.0, 32.0 + 16.0 * line, 306.0, 16.0, text, 12.0, false, DIM, .Left)
+}
+
+priv fn Petal.cards(a: Petal, mut v: ui.View<UiMsg>) {
+    let s = a.session
+    if a.access_card() {
+        let granted = a.access == .Changed
+        v.stack("access", ui.Box { h: .Fixed(if granted { 96.0 } else { 146.0 }), style: card_style(mut v) }) { mut v =>
+            if granted {
+                caption(mut v, "title", 12.0, 8.0, 300.0, 20.0, "Full Disk Access is on", 14.0, true, TEXT, .Left)
+                body_text(mut v, "hint", 0.0, "Rescan to include previously private folders.")
+                button_at(mut v, "rescan", 236.0, 56.0, 80.0, "Rescan", BLUE, .Rescan)
+            } else {
+                caption(mut v, "title", 12.0, 8.0, 300.0, 20.0, "See everything on your disk", 14.0, true, TEXT, .Left)
+                let intro = if a.unreadable_size > 0 { "${format_size(a.unreadable_size)} couldn’t be read." }
+                    else { "macOS keeps some folders private." }
+                body_text(mut v, "intro", 0.0, intro)
+                body_text(mut v, "access", 1.0, "Grant Full Disk Access to include Mail, Messages, ")
+                body_text(mut v, "setting", 2.0, "Safari and other apps’ data. In Settings, turn on")
+                body_text(mut v, "add", 3.0, "Petal. Use + to add it if it isn’t listed.")
+                button_at(mut v, "later", 75.0, 106.0, 80.0, "Not now", PANEL, .HideAccess)
+                button_at(mut v, "settings", 164.0, 106.0, 152.0, "Open Settings…", BLUE, .Settings)
+            }
+        }
+    }
+    if a.admin_card() {
+        v.stack("admin", ui.Box { h: .Fixed(118.0), style: card_style(mut v) }) { mut v =>
+            caption(mut v, "title", 12.0, 8.0, 300.0, 20.0, "Read protected folders", 14.0, true, TEXT, .Left)
+            if s.admin_reading { body_text(mut v, "reading", 0.0, "Reading protected folders as administrator…") }
+            else {
+                let n = s.tree.unreadable.len()
+                let count = if n == 1 { "1 folder belongs" } else {"${format_count(n)} folders belong"}
+                body_text(mut v, "count", 0.0, "$count to macOS or other users.")
+                body_text(mut v, "what", 1.0, "Petal only reads names and sizes.")
+                button_at(mut v, "later", 42.0, 78.0, 80.0, "Not now", PANEL, .HideAdmin)
+                button_at(mut v, "read", 130.0, 78.0, 186.0, "Read as Administrator…", BLUE, .Admin)
+                tip(mut v, .Admin)
+            }
+        }
+    }
+    if a.has_snapshots() {
+        v.stack("snapshots", ui.Box { h: .Fixed(if a.time_machine { 96.0 } else { 60.0 }), style: card_style(mut v) }) { mut v =>
+            let n = s.tree.snapshots.len()
+            let title = if n == 1 { "1 APFS snapshot" } else { "$n APFS snapshots" }
+            caption(mut v, "title", 12.0, 8.0, 300.0, 20.0, title, 14.0, true, TEXT, .Left)
+            tip(mut v, .Snapshots)
+            body_text(mut v, "summary", 0.0, a.snapshot_summary)
+            if a.time_machine {
+                button_at(mut v, "delete", 68.0, 56.0, 248.0, if s.deleting_snapshots { "Deleting…" } else { "Delete Time Machine Snapshots…" },
+                    PANEL, if s.deleting_snapshots { .Idle } else { .DeleteSnapshots })
+            }
+        }
+    }
+    if !s.findings.is_empty() { a.findings_card(mut v) }
+}
+
+priv fn Petal.findings_card(a: Petal, mut v: ui.View<UiMsg>) {
+    let s = a.session
+    let pending = false
+    for f in s.findings { if f.pending { pending = true } }
+    let status = if pending { "Calculating…" } else { "${format_size(safe_total(s.findings))} safe to delete" }
+    let surface = v.style(ui.Style { radius: 8.0, bg: .Some(ui_rgb(BACK)), border_w: 1.0, border: .Some(ui_rgb(LINE)) })
+    v.col("findings", ui.Box { style: surface, pad: ui.Insets.all(9.0) }) { mut v =>
+        v.stack("title", ui.Box { h: .Fixed(28.0) }) { mut v =>
+            caption(mut v, "left", 6.0, 0.0, 100.0, 24.0, "Findings", 14.0, true, TEXT, .Left)
+            caption(mut v, "right", 102.0, 0.0, 208.0, 24.0, status, 12.0, false, DIM, .Right)
+        }
+        for i in 0..s.findings.len() {
+            let f = s.findings[i]
+            let color = safety_color(.Some(f.safety))
+            let selected = a.results() && finding_collected(s, i)
+            let command = f.fix is .Command(_) || f.fix is .GitGc
+            let action = a.results() && (command || selected || f.collectable())
+            let edge: f32 = if action { 282.0 } else { 310.0 }
+            v.stack("finding-$i", ui.Box { h: .Fixed(FINDING_H) }) { mut v =>
+                let show_action = selected || v.hover_within(v.last_id())
+                if a.results() && (action || f.path.is_some()) {
+                    let style = v.style(ui.Style { bg: .Some(ui_rgb(BACK)), hover_bg: .Some(ui_rgb(OVER)), radius: 5.0 })
+                    v.spacer_styled("open", .Fill, .Fill, style)
+                    v.on_click(.Finding(i))
+                }
+                box_at(mut v, "dot", 6.0, 11.0, 8.0, 8.0, fill(mut v, color, 4.0))
+                caption(mut v, "title", 22.0, 4.0, edge - 100.0, 20.0, f.title, 14.0, true, TEXT, .Left)
+                let size = if f.pending { "…" } else { format_size(f.size) }
+                caption(mut v, "size", edge - 76.0, 4.0, 76.0, 20.0, size, 14.0, true, TEXT, .Right)
+                let label = safety_label(f.safety)
+                let width = v.measure_text(label, font(12.0, false)) + 4.0
+                caption(mut v, "safety", 22.0, 25.0, width, 17.0, label, 12.0, false, color, .Left)
+                let blurb = if selected { "In Collector" } else { f.blurb.clone() }
+                caption(mut v, "info", 24.0 + width, 25.0, 286.0 - width, 17.0, "· $blurb", 12.0, false, if selected { BLUE } else { DIM }, .Left)
+                if action && show_action {
+                    let icon = if command { "⧉" } else if selected { "✓" } else { "+" }
+                    button_at(mut v, "fix", 286.0, 1.0, 26.0, icon, PANEL, .Fix(i))
+                    tip(mut v, if command { .Command } else if selected { .Remove } else { .Add })
+                }
+            }
+        }
+    }
+}
+
+priv fn row_event(move e: ui.InputEvent, ix: u64) -> ui.Reply<UiMsg> {
+    let x = e.rect.x + e.x
+    let y = e.rect.y + e.y
+    match e.kind {
+        .Move => .Send(.Drag(ix, x, y))
+        .Wheel { dy, .. } => .Send(.Scroll(dy))
+        .Down { .. } => .Send(.Grab(ix, x, y))
+        .Up { .. } => .Send(.Drop(x, y))
+        .Cancel => .Send(.CancelDrag)
+        .Leave => .Send(.LeaveRow(ix))
+        .Key { key, .. } if key == .Enter || key == .Space => .Send(.Navigate(ix))
+        _ => .Pass
+    }
+}
+
+priv fn Petal.file_row(a: Petal, mut v: ui.View<UiMsg>, ix: u64) {
+    let s = a.session
+    let n = s.tree.nodes[ix]
+    let selected = a.results() && s.is_collected(ix)
+    let hot = a.hover == .Some(.Node(ix))
+    let enabled = a.results() && n.kind != .Other
+    let done = !s.scanning || n.kind == .Other || (ix < s.done.len() && s.done[ix])
+    let swatch = a.chart.swatch(ix)
+    let size = if done { format_size(n.size) } else if n.size == 0 { "counting…" } else { "≥ ${format_size(n.size)}" }
+    let style = if hot { fill(mut v, OVER, 6.0) } else { ui.StyleId.none() }
+    v.stack("item-$ix", ui.Box { h: .Fixed(ROW_H), style }) { mut v =>
+        mark(mut v, 8.0, 10.0, 10.0, 10.0, if done { swatch } else { DIM }, 5.0)
+        if !s.scanning {
+            let share = n.size.to_f32() / std.num.max(1, s.tree.nodes[s.focus].size).to_f32()
+            mark(mut v, 26.0, 25.0, 138.0 * share, 2.0, swatch, 1.0)
+        }
+        let actions = enabled && (v.hover_within(v.last_id()) || hot || selected)
+        let room: f32 = if actions { 134.0 } else { 212.0 }
+        caption(mut v, "name", 26.0, 2.0, room, 24.0, n.name, 14.0, false, TEXT, .Left)
+        caption(mut v, "size", 244.0, 2.0, 76.0, 26.0, size, 12.0, false, if done && s.scanning { TEXT } else { DIM }, .Right)
+        if n.kind == .Dir && !s.scanning { draw_text(mut v, "arrow", 324.0, 0.0, 12.0, 28.0, "›", 15.0, false, ui_rgb(DIM), .Right) }
+        if enabled {
+            v.spacer("hit", .Fill, .Fill)
+            v.on_input() { move e => row_event(move e, ix) }
+        }
+        if actions {
+            v.stack("actions", point_box(166.0, 3.0, 74.0, 24.0)) { mut v =>
+                v.row("buttons", ui.Box { h: .Fill, gap: 1.0 }) { mut v =>
+                    control(mut v, "reveal", "⌕", 24.0, 24.0, PANEL, DIM, .Reveal(ix))
+                    attach_tip(mut v, .Reveal, true)
+                    control(mut v, "copy-path", "⧉", 24.0, 24.0, PANEL, DIM, .CopyPath(ix))
+                    attach_tip(mut v, .Path, true)
+                    if selected || s.can_collect(ix) {
+                        control(mut v, "collect", if selected { "✓" } else { "+" }, 24.0, 24.0, PANEL, if selected { BLUE } else { DIM },
+                            if selected { .Remove(ix) } else { .Collect(ix) })
+                        attach_tip(mut v, if selected { .Remove } else { .Add }, true)
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn Petal.rows(a: Petal, mut v: ui.View<UiMsg>) {
+    let s = a.session
+    let h = a.row_space()
+    let count = if s.focus < s.tree.nodes.len() { s.tree.nodes[s.focus].children.len() } else { 0 }
+    // Blood reports both wheel and trackpad deltas in points. Preserve the
+    // fractional first row so slow trackpad movement and momentum stay smooth.
+    let offset = std.num.min(a.scroll, a.scroll_max())
+    let first = (offset / ROW_H).to_u64()
+    let end = std.num.min(count, first + (h / ROW_H).to_u64() + 2)
+    let at = ui.ListAt { first, end, count, anchor: first, top: first.to_f32() * ROW_H - offset, sticky: .None }
+    v.list("rows", ui.Box { h: .Fixed(h), pad: ui.Insets.xy(8.0, 0.0) }, at) { mut v =>
+        for i in first..end { a.file_row(mut v, s.tree.nodes[s.focus].children[i]) }
+    }
+    v.on_input() { move e =>
+        match e.kind {
+            .Wheel { dy, .. } => .Send(.Scroll(dy))
+            _ => .Pass
+        }
+    }
+}
+
+pub fn Petal.sidebar(a: Petal, mut v: ui.View<UiMsg>) {
+    v.col("sidebar", ui.Box { w: .Fixed(SIDEBAR), h: .Fill, style: fill(mut v, PANEL, 0.0) }) { mut v =>
+        a.header(mut v)
+        let cards = a.info_height()
+        if cards > 0.0 {
+            let gap: f32 = if cards < a.info_content() { 12.0 } else { 0.0 }
+            v.scroll("details", ui.Box { h: .Fixed(cards - gap) }) { mut v =>
+                v.col("cards", ui.Box { pad: ui.Insets { left: 12.0, right: 12.0, bottom: 8.0 }, gap: 8.0 }) { mut v =>
+                    a.cards(mut v)
+                }
+            }
+            if gap > 0.0 {
+                v.stack("divider", ui.Box { h: .Fixed(gap) }) { mut v =>
+                    mark(mut v, 12.0, 0.0, SIDEBAR - 24.0, 1.0, LINE, 0.0)
+                }
+            }
+        }
+        a.rows(mut v)
+        if a.results() {
+            v.stack("collector-frame", ui.Box { h: .Fixed(a.collector_height()), pad: ui.Insets.all(12.0) }) { mut v =>
+                a.collector(mut v)
+            }
+        } else {
+            v.row("cancel", ui.Box { h: .Fixed(56.0), justify: .End, align: .Center, pad: ui.Insets.xy(12.0, 0.0) }) { mut v =>
+                control(mut v, "button", "Cancel", 72.0, 32.0, CARD, TEXT, .Disks)
+            }
+        }
+    }
+}

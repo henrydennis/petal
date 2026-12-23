@@ -1,0 +1,107 @@
+namespace petal
+
+priv fn tile_area(w: f32, h: f32) -> Frame {
+    Frame { x0: 16.0, x1: std.num.max(16.0, w - 16.0), y0: 77.0, y1: std.num.max(77.0, h - 16.0) }
+}
+
+priv fn worst_shape(sum: f64, small: f64, large: f64, side: f64) -> f64 {
+    let ratio = sum * sum / (side * side)
+    std.num.max(large / ratio, ratio / small)
+}
+
+// Squarified treemaps (Bruls, Huizing and van Wijk). Grow a row along
+// the short side while that improves the aspect of its worst rectangle.
+// Input order matters, especially while the scanner is still adding files.
+priv fn squarify(sectors: Vec<Sector>, area: Frame) -> Vec<Frame> {
+    let weights: Vec<f64> = []
+    let sum: f64 = 0.0
+    for sector in sectors {
+        let share = (sector.end - sector.start).to_f64()
+        weights.push(share)
+        sum += share
+    }
+    // Allow a real blank remainder for content below the display threshold.
+    if sum * 1.001 < 1.0 {
+        weights.push(1.0 - sum)
+        sum = 1.0
+    }
+    let tiles: Vec<Frame> = Vec.filled(sectors.len(), Frame {})
+    if sectors.is_empty() || area.x1 <= area.x0 || area.y1 <= area.y0 { return tiles }
+    let left = area.x0.to_f64()
+    let top = area.y0.to_f64()
+    let right = area.x1.to_f64()
+    let bottom = area.y1.to_f64()
+    let scale = (right - left) * (bottom - top) / sum
+    let i: u64 = 0
+    while i < sectors.len() {
+        let width = right - left
+        let height = bottom - top
+        let side = std.num.min(width, height)
+        if side <= 0.0 { break }
+        let total = weights[i] * scale
+        if total <= 0.0 { i += 1; continue }
+        let small = total
+        let large = total
+        let ratio = worst_shape(total, small, large, side)
+        let j = i + 1
+        while j < weights.len() {
+            let a = weights[j] * scale
+            let next = worst_shape(total + a, std.num.min(small, a), std.num.max(large, a), side)
+            if next > ratio { break }
+            total += a
+            small = std.num.min(small, a)
+            large = std.num.max(large, a)
+            ratio = next
+            j += 1
+        }
+        let column = width >= height
+        let available = std.num.max(width, height)
+        let thick = if j == weights.len() { available } else { std.num.min(available, total / side) }
+        let offset: f64 = 0.0
+        for k in i..std.num.min(j, sectors.len()) {
+            let next = if k + 1 == j { side } else { offset + side * weights[k] * scale / total }
+            if column {
+                tiles[k] = Frame { x0: left.to_f32(), x1: (left + thick).to_f32(),
+                    y0: (top + offset).to_f32(), y1: (top + next).to_f32() }
+            } else {
+                tiles[k] = Frame { x0: (left + offset).to_f32(), x1: (left + next).to_f32(),
+                    y0: top.to_f32(), y1: (top + thick).to_f32() }
+            }
+            offset = next
+        }
+        if column { left += thick } else { top += thick }
+        i = j
+    }
+    tiles
+}
+
+// A nearly empty wrapper (e.g. an app containing only Contents) produces
+// the very same tile. Open the whole chain in one click in either direction.
+priv fn fills_parent(t: Tree, ix: u64) -> Option<u64> {
+    let node = t.nodes[ix]
+    if node.size == 0 { return .None }
+    for child in node.children {
+        let n = t.nodes[child]
+        if n.kind == .Dir && node.size.saturating_sub(n.size).to_f64() < node.size.to_f64() * MIN_TURNS * 0.5 {
+            return .Some(child)
+        }
+    }
+    .None
+}
+
+pub fn treemap_opened(t: Tree, ix: u64) -> u64 {
+    let at = ix
+    while fills_parent(t, at) is .Some(inner) { at = inner }
+    at
+}
+
+pub fn treemap_enclosing(t: Tree, ix: u64) -> Option<u64> {
+    let below = ix
+    let .Some(up) = t.nodes[below].parent else { return .None }
+    while fills_parent(t, up) == .Some(below) {
+        let .Some(parent) = t.nodes[up].parent else { break }
+        below = up
+        up = parent
+    }
+    .Some(up)
+}

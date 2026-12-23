@@ -13,19 +13,32 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 
 DMG=false
-[[ "${1:-}" == "--dmg" ]] && DMG=true
-VERSION=$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)
-BUILD=$(git rev-list --count HEAD 2>/dev/null || echo 1)
-APP=dist/Petal.app
-
-# Rust embeds source paths (for panic messages); keep this machine's paths out of the
-# shipped binary. Its own target directory, so the different flags don't force normal
-# builds to recompile.
-# (The encoded form, separated by 0x1f, copes with spaces in the paths.)
-export CARGO_ENCODED_RUSTFLAGS="--remap-path-prefix=$HOME=/build"$'\x1f'"--remap-path-prefix=$PWD=/petal"
-cargo build --release --target-dir target/bundle
-rm -rf "$APP" && mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
-cp target/bundle/release/petal "$APP/Contents/MacOS/petal"
+case "${1:-}" in
+    "") ;;
+    --dmg) DMG=true ;;
+    *) echo "usage: scripts/bundle.sh [--dmg]" >&2; exit 2 ;;
+esac
+if [[ $(uname -sm) != "Darwin arm64" ]]; then
+    echo "Building Petal requires an Apple silicon Mac running macOS 15 or later." >&2
+    exit 1
+fi
+VERSION=$(awk -F'"' '/^[[:space:]]*version:/ {print $2; exit}' package.blood)
+TOOLCHAIN=$(awk -F'"' '/^[[:space:]]*toolchain:/ {print $2; exit}' package.blood)
+if [[ -z "$VERSION" || -z "$TOOLCHAIN" || $(blood --version) != "blood $TOOLCHAIN "* ]]; then
+    echo "Check package.blood and install the pinned Blood toolchain ($TOOLCHAIN)." >&2
+    exit 1
+fi
+BUILD=${PETAL_BUILD_NUMBER:-$(git rev-list --count HEAD 2>/dev/null || echo 1)}
+mkdir -p dist
+STAGE=$(mktemp -d dist/.petal.XXXXXX)
+trap 'rm -rf "$STAGE"' EXIT
+APP="$STAGE/Petal.app"
+mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
+blood build --release petal.main -o "$APP/Contents/MacOS/petal"
+if [[ $("$APP/Contents/MacOS/petal" --version) != "petal $VERSION" ]]; then
+    echo "Version mismatch. Run node scripts/sync-version.mjs before bundling." >&2
+    exit 1
+fi
 [[ -f packaging/AppIcon.icns ]] || python3 scripts/make-icon.py packaging
 cp packaging/AppIcon.icns "$APP/Contents/Resources/AppIcon.icns"
 sed -e "s/__VERSION__/$VERSION/" -e "s/__BUILD__/$BUILD/" packaging/Info.plist > "$APP/Contents/Info.plist"
@@ -39,15 +52,14 @@ else
     codesign --force --sign - "$APP"
 fi
 codesign --verify --strict "$APP"
-echo "built $APP ($VERSION, build $BUILD)"
+rm -rf dist/Petal.app
+mv "$APP" dist/Petal.app
+echo "built dist/Petal.app ($VERSION, build $BUILD)"
 
 if $DMG; then
-    STAGE=$(mktemp -d)
-    cp -R "$APP" "$STAGE/"
+    cp -R dist/Petal.app "$STAGE/"
     ln -s /Applications "$STAGE/Applications"
-    rm -f dist/Petal.dmg
     hdiutil create -quiet -volname Petal -srcfolder "$STAGE" -ov -format UDZO dist/Petal.dmg
-    rm -rf "$STAGE"
     [[ -n "${PETAL_SIGN_ID:-}" ]] && codesign --force --sign "$PETAL_SIGN_ID" dist/Petal.dmg
     echo "built dist/Petal.dmg"
     if [[ -n "${PETAL_NOTARY_PROFILE:-}" ]]; then

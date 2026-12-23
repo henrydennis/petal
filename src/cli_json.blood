@@ -1,0 +1,204 @@
+namespace petal
+
+@derive(std.Json)
+priv struct CliUnreadable { path: str, whole: bool }
+@derive(std.Json)
+priv struct CliSnapshot { name: str, created: u64 }
+@derive(std.Json)
+priv struct ScanHeader {
+    schema_version: u64 = SCHEMA_VERSION
+    petal_version: str = PETAL_VERSION
+    command: str = "scan"
+    root: str
+    size_bytes: u64
+    files: u64
+    folders: u64
+    errors: u64
+    unreadable: Vec<CliUnreadable>
+    cloud_only_folders: u64
+    purgeable_bytes: Option<u64>
+    snapshots: Vec<CliSnapshot>
+    depth: u64
+    top: u64
+}
+
+@derive(std.Json)
+priv struct CliEntry {
+    name: str
+    path: Option<str>
+    kind: str
+    size_bytes: u64
+    files: u64
+}
+
+@derive(std.Json)
+priv struct SmallerItems {
+    name: str
+    path: Option<str> = .None
+    kind: str = "other"
+    size_bytes: u64
+    files: u64
+    count: u64
+}
+
+priv fn folder_count(tree: Tree) -> u64 {
+    let dirs: Vec<u64> = [0]
+    let count: u64 = 0
+    while (try dirs.pop()).ok() is .Some(i) {
+        for child in tree.nodes[i].children {
+            if tree.nodes[child].kind == .Dir {
+                count += 1
+                dirs.push(child)
+            }
+        }
+    }
+    count
+}
+
+// Extend an object encoded by std.json with one more field. This keeps
+// children out of the call stack even when --depth is extremely large.
+priv fn open_json_object(mut out: str, encoded: str) {
+    out.push(encoded[0..encoded.len() - 1])
+    out.push(",")
+}
+
+@derive(Copy)
+priv struct CliFrame { ix: u64, depth: u64, next: u64 = 0 }
+
+priv fn append_tree(mut out: str, tree: Tree, depth: u64, top: u64) {
+    let stack: Vec<CliFrame> = [CliFrame { ix: 0, depth }]
+    while (try stack.pop()).ok() is .Some(frame) {
+        let node = tree.nodes[frame.ix]
+        let n = node.children.len()
+        let shown = std.num.min(n, top)
+        if frame.next == 0 {
+            let kind = match node.kind { .Dir => "folder", .File => "file", .Other => "slice" }
+            let entry = CliEntry {
+                name: node.name.clone(), kind, size_bytes: node.size, files: node.items,
+                path: if node.kind == .Other { .None } else { .Some(tree.path_of(frame.ix)) }
+            }
+            let head = std.json.encode(entry)
+            if node.kind != .Dir || frame.depth == 0 {
+                out.push(head)
+                continue
+            }
+            open_json_object(mut out, head)
+            let children: u64 = 0
+            for child in node.children { children += tree.nodes[child].size }
+            out.push("\"own_bytes\":${node.size.saturating_sub(children)},\"children\":[")
+        }
+        if frame.next < shown {
+            if frame.next > 0 { out.push(",") }
+            stack.push(CliFrame { ix: frame.ix, depth: frame.depth, next: frame.next + 1 })
+            stack.push(CliFrame { ix: node.children[frame.next], depth: frame.depth - 1 })
+            continue
+        }
+        if shown < n {
+            if shown > 0 { out.push(",") }
+            let size: u64 = 0
+            let files: u64 = 0
+            for i in shown..n {
+                size += tree.nodes[node.children[i]].size
+                files += tree.nodes[node.children[i]].items
+            }
+            out.push(std.json.encode(SmallerItems { name: smaller_items(n - shown), size_bytes: size, files, count: n - shown }))
+        }
+        out.push("]}")
+    }
+}
+
+priv fn render_cli_json(move raw: str) -> str {
+    // Fall back to compact JSON beyond std.json's pretty-print nesting or size limit.
+    let formatted = std.json.format_pretty(raw) ?? raw
+    let result = if formatted.contains("\u{7f}") { formatted.replace("\u{7f}", r"\u007f") } else { formatted }
+    result.push("\n")
+    result
+}
+
+pub fn scan_json(tree: Tree, depth: u64, top: u64) -> str {
+    let unreadable: Vec<CliUnreadable> = []
+    for u in tree.unreadable { unreadable.push(CliUnreadable { path: u.path.clone(), whole: u.whole }) }
+    let snapshots: Vec<CliSnapshot> = []
+    for snap in tree.snapshots {
+        snapshots.push(CliSnapshot { name: snap.name.clone(), created: std.num.max(snap.created, 0).to_u64() })
+    }
+    let header = ScanHeader {
+        root: tree.root_path.clone(), size_bytes: tree.nodes[0].size, files: tree.nodes[0].items,
+        folders: folder_count(tree), errors: tree.errors, unreadable, cloud_only_folders: tree.cloud_only,
+        purgeable_bytes: tree.purgeable, snapshots, depth, top
+    }
+    let out = ""
+    open_json_object(mut out, std.json.encode(header))
+    out.push("\"tree\":")
+    append_tree(mut out, tree, depth, top)
+    out.push("}")
+    render_cli_json(move out)
+}
+
+pub fn finding_id(title: str) -> str {
+    let id = ""
+    let gap = false
+    for i in 0..title.len() {
+        let b = title.byte(i)
+        if std.text.is_ascii_alnum(b) {
+            if gap { id.push("_") }
+            std.text.push_ascii(mut id, std.text.Ascii(std.text.ascii_lower(b)))
+            gap = false
+        } else if !id.is_empty() {
+            gap = true
+        }
+    }
+    id
+}
+
+@derive(std.Json)
+priv struct CliFinding {
+    id: str
+    title: str
+    explanation: str
+    safety: str
+    action: str
+    collectable: bool
+    paths: Vec<str>
+    allocated_bytes: u64
+    frees_bytes: Option<u64>
+    commands: Vec<str>
+}
+
+@derive(std.Json)
+priv struct CliFindings {
+    schema_version: u64 = SCHEMA_VERSION
+    petal_version: str = PETAL_VERSION
+    command: str = "findings"
+    root: str
+    min_size_bytes: u64 = MIN_SIZE
+    findings: Vec<CliFinding>
+}
+
+priv fn findings_json(root: str, found: Vec<Resolved>) -> str {
+    let findings: Vec<CliFinding> = []
+    for r in found {
+        let f = r.finding
+        let safety = match f.safety { .Safe => "safe", .Review => "review", .ManageInApp => "manage_in_app" }
+        let commands: Vec<str> = []
+        let action = match f.fix {
+            .Trash => "trash",
+            .InApp => "in_app",
+            .Command(command) => {
+                commands.push(command.clone())
+                "command"
+            },
+            .GitGc => {
+                // One command per repo, including when its name contains a newline.
+                for path in r.paths { commands.push(git_gc_commands([path.clone()])) }
+                "git_gc"
+            },
+        }
+        findings.push(CliFinding {
+            id: finding_id(f.title), title: f.title.clone(), explanation: f.blurb.clone(), safety,
+            action, collectable: f.collectable(), paths: r.paths.clone(), allocated_bytes: f.allocated,
+            frees_bytes: if f.collectable() { r.frees } else { .None }, commands
+        })
+    }
+    render_cli_json(std.json.encode(CliFindings { root: root.clone(), findings }))
+}

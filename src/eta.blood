@@ -1,0 +1,49 @@
+namespace petal
+
+@derive(Copy)
+pub struct Eta {
+    last: Option<(f64, u64)> = .None,
+    rate: Option<f64> = .None,
+}
+
+/// Exponentially average three seconds of throughput. Ignore repeated samples.
+pub fn Eta.update(mut eta: Eta, t: f64, items: u64) {
+    if eta.last is .Some(last) {
+        let dt = t - last.0
+        if dt <= 0.0 { return }
+        let instant = items.saturating_sub(last.1).to_f64() / dt
+        let alpha = 1.0 - (-dt / 3.0).exp()
+        let rate = eta.rate ?? instant
+        eta.rate = .Some(rate + alpha * (instant - rate))
+    }
+    eta.last = .Some((t, items))
+}
+
+pub fn Eta.remaining(eta: Eta, t: f64, items: u64, total: u64) -> Option<f64> {
+    let .Some(rate) = eta.rate else { return .None }
+    if rate <= 0.0 || t < 1.5 || items.to_f64() * 100.0 < total.to_f64() { return .None }
+    .Some(total.saturating_sub(items).to_f64() / rate)
+}
+
+pub fn fraction(items: u64, total: u64) -> f64 {
+    let value = items.to_f64() / std.num.max(total, 1).to_f64()
+    if value > 0.99 { 0.99 } else { value }
+}
+
+pub fn describe(remaining: f64) -> str {
+    if remaining < 2.0 { return "finishing up…" }
+    if remaining < 60.0 { return "about ${(remaining / 5.0).ceil().to_u64() * 5} s left" }
+    "about ${(remaining / 60.0).ceil().to_u64()} min left"
+}
+
+test "eta delays predictions and rounds up at the UI cadence" {
+    let eta = Eta {}
+    eta.update(0.0, 0)
+    eta.update(1.0, 100)
+    eta.update(1.0, 200)
+    assert eta.remaining(1.0, 100, 1000).is_none()
+    assert (eta.remaining(2.0, 200, 1000) ?? 0.0) == 8.0
+    assert describe(8.0) == "about 10 s left"
+    assert describe(61.0) == "about 2 min left"
+    assert fraction(120, 100) == 0.99
+}

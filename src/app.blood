@@ -1,0 +1,420 @@
+namespace petal
+
+pub bundle UiServices = { Platform, std.sys.Env, Dialog, objc.AutoreleasePool, objc.ObjcArc, objc.Runtime, std.sys.Process, std.sys.Stdio, ui.WindowHost, ui.desktop.Host, PetalMenu }
+
+// Input callbacks only queue values. Petal.tick commits them before it
+// accepts worker updates, so every click refers to the tree that was drawn.
+@derive(Copy, Eq)
+pub enum UiMsg {
+    Idle, Open, Home, Disk(u64), Disks, Rescan, Admin, Settings, HideAccess, HideAdmin,
+    DeleteSnapshots, Chart(ChartType), Colour(ColorBy), Up, Crumb(u64), Navigate(u64),
+    Clear, Trash, RemoveGroup(u64), Collect(u64), Remove(u64), Reveal(u64), CopyPath(u64),
+    Finding(u64), Fix(u64), DismissBanner, DismissNotice, Legend(Option<FileKind>),
+    Hover(f32, f32), LeaveChart, Pick(f32, f32), LeaveRow(u64),
+    Grab(u64, f32, f32), Drag(u64, f32, f32), Drop(f32, f32), CancelDrag, Scroll(f32),
+    Tip(Tooltip, f32, f32), LeaveTip
+}
+
+@derive(Copy, Eq)
+priv enum Access { Missing, Dismissed, Granted, Changed }
+
+@derive(Copy)
+priv struct Grab {
+    ix: u64
+    start_x: f32
+    start_y: f32
+    x: f32
+    y: f32
+    dragging: bool = false
+}
+
+pub struct Petal {
+    launch_timing: Option<u64> = .None
+    capture: bool = false
+    cursor: CursorOverlay = CursorOverlay {}
+    session: Session = Session {}
+    chart: Chart = Chart {}
+    mode: ChartType = .Sunburst
+    by: ColorBy = .Folder
+    access: Access = .Granted
+    checked_at: u64 = 0
+    hide_admin: bool = false
+    unreadable_size: u64 = 0
+    snapshot_summary: str = ""
+    time_machine: bool = false
+    disks: Vec<Volume> = []
+    home: str = ""
+    scroll: f32 = 0.0
+    hover: Option<ChartHit> = .None
+    legend: Option<FileKind> = .None
+    pointer: Option<(f32, f32)> = .None
+    grab: Option<Grab> = .None
+    tip: Option<(Tooltip, f32, f32)> = .None
+    tip_at: u64 = 0
+    now: u64 = 0
+    banner_until: u64 = 0
+    notice: str = ""
+    notice_until: u64 = 0
+    width: f32 = 1240.0
+    height: f32 = 800.0
+    messages: Vec<UiMsg> = []
+}
+
+pub fn Petal.results(a: Petal) -> bool {
+    !a.session.scanning && !a.session.root.is_empty() && a.session.focus < a.session.tree.nodes.len()
+}
+
+pub fn Petal.reset_hover(mut a: Petal) {
+    a.hover = .None
+    a.pointer = .None
+    a.legend = .None
+    a.grab = .None
+    a.tip = .None
+}
+
+pub fn Petal.begin(mut a: Petal, path: str) needs { Platform } {
+    if a.session.trashing || a.session.deleting_snapshots { return }
+    a.reset_hover()
+    a.scroll = 0.0
+    a.banner_until = 0
+    a.unreadable_size = 0
+    a.hide_admin = false
+    a.notice = ""
+    if a.access == .Changed { a.access = .Granted }
+    if path.is_empty() {
+        a.session.stop()
+        a.disks = volumes()
+    } else {
+        a.session.start(path)
+        if a.session.root.is_empty() && a.disks.is_empty() { a.disks = volumes() }
+    }
+}
+
+pub fn Petal.up(a: Petal) -> Option<u64> {
+    if !a.results() { return .None }
+    if a.mode == .Treemap { return treemap_enclosing(a.session.tree, a.session.focus) }
+    a.session.tree.nodes[a.session.focus].parent
+}
+
+pub fn Petal.navigate(mut a: Petal, ix: u64, skip: bool) {
+    if !a.results() || ix >= a.session.tree.nodes.len() || !a.session.tree.is_attached(ix) || a.session.tree.nodes[ix].kind != .Dir { return }
+    if ix == a.session.focus { return }
+    a.session.focus = if skip && a.mode == .Treemap { treemap_opened(a.session.tree, ix) } else { ix }
+    a.reset_hover()
+    a.scroll = 0.0
+}
+
+priv fn seconds(ms: u64) -> str {
+    let tenths = (ms + 50) / 100
+    "${tenths / 10}.${tenths % 10}"
+}
+
+pub fn Petal.shorten(a: Petal, path: str) -> str {
+    if !a.home.is_empty() && path.starts_with("${a.home}/") { return "~${path[a.home.len()..path.len()]}" }
+    path.clone()
+}
+
+pub fn Petal.copy_text(mut a: Petal, sh: ui.Window, value: str, message: str) needs { ui.WindowHost } {
+    a.session.notice = if sh.clipboard_write(value) { message.clone() } else { "Couldn’t copy to the clipboard." }
+}
+
+pub fn Petal.request_collect(mut a: Petal, ix: u64) {
+    if !a.results() || a.session.trashing || !a.session.tree.is_attached(ix) { return }
+    if a.session.can_collect(ix) {
+        a.session.collect(ix)
+    } else if is_inside_bundle(a.session.tree, ix) {
+        a.session.notice = "Couldn’t collect part of an app. Removing it would break the app. Collect the whole app instead."
+    } else {
+        a.session.notice = "Couldn’t collect this item. Review its cleanup options in Findings."
+    }
+}
+
+pub fn Petal.request_remove(mut a: Petal, ix: u64) {
+    if a.session.trashing { return }
+    a.session.uncollect(ix)
+    if a.session.is_collected(ix) {
+        a.session.notice = "This item is inside a collected folder. Remove the folder from the Collector first."
+    }
+}
+
+pub fn Petal.fix(mut a: Petal, sh: ui.Window, i: u64) needs { ui.WindowHost } {
+    if i >= a.session.findings.len() || !a.results() { return }
+    let f = a.session.findings[i]
+    match f.fix {
+        .Command(cmd) => a.copy_text(sh, cmd, "Copied `$cmd` to paste in Terminal")
+        .GitGc => {
+            let paths: Vec<str> = []
+            for ix in f.nodes { paths.push(a.session.shown_path(ix)) }
+            a.copy_text(sh, git_gc_commands(paths), "Copied git gc commands to paste in Terminal")
+        }
+        .Trash => {
+            if f.collectable() && !a.session.trashing {
+                if finding_collected(a.session, i) {
+                    let nodes = f.nodes.clone()
+                    for ix in nodes { a.request_remove(ix) }
+                } else { a.session.collect_finding(i) }
+            }
+        }
+        .InApp => {}
+    }
+}
+
+priv fn finding_collected(s: Session, i: u64) -> bool {
+    if !s.findings[i].collectable() || s.findings[i].nodes.is_empty() { return false }
+    for ix in s.findings[i].nodes {
+        if !s.is_collected(ix) { return false }
+    }
+    true
+}
+
+priv fn desktop_error(error: ui.desktop.Error) -> str {
+    match error {
+        .InvalidUrl(message) | .Failed(message) | .InvalidInput(message) => message.clone()
+        .Unsupported => "Unavailable on this computer."
+    }
+}
+
+pub fn Petal.action(mut a: Petal, sh: ui.Window, msg: UiMsg) needs { UiServices } {
+    if !(msg is .Tip(_, _, _)) { a.tip = .None }
+    if a.capture {
+        match msg {
+            .Open | .Admin | .DeleteSnapshots | .Trash | .Settings | .Reveal(_) | .CopyPath(_) => return
+            .Fix(i) if i < a.session.findings.len() && !(a.session.findings[i].fix is .Trash) => return
+            _ => {}
+        }
+    }
+    match msg {
+        .Idle => {}
+        .Open => {
+            let chosen = ui.desktop.open_files(ui.desktop.OpenFileOptions {
+                title: .Some("Choose a folder to scan"), prompt: .Some("Scan"), can_choose_files: false, can_choose_directories: true
+            }) catch { error => {
+                a.session.notice = "Couldn’t open the folder picker. ${desktop_error(error)}"
+                .None
+            } }
+            if chosen is .Some(paths) && !paths.is_empty() { a.begin(paths[0]) }
+        }
+        .Home => {
+            let path = a.home.clone()
+            a.begin(path)
+        }
+        .Disk(i) => {
+            if i < a.disks.len() {
+                let path = a.disks[i].path.clone()
+                a.begin(path)
+            }
+        }
+        .Disks => a.begin("")
+        .Rescan => {
+            let root = a.session.root.clone()
+            if !root.is_empty() { a.begin(root) }
+        }
+        .Admin => {
+            if a.results() {
+                a.hide_admin = false
+                a.session.read_as_admin()
+            }
+        }
+        .Settings => open_access_settings()
+        .HideAccess => a.access = .Dismissed
+        .HideAdmin => a.hide_admin = true
+        .DeleteSnapshots => { if a.results() && a.time_machine { a.session.delete_snapshots() } }
+        .Chart(mode) => {
+            a.mode = mode
+            a.reset_hover()
+        }
+        .Colour(by) => {
+            a.by = by
+            a.reset_hover()
+        }
+        .Up => { if a.up() is .Some(ix) { a.navigate(ix, false) } }
+        .Crumb(ix) => a.navigate(ix, false)
+        .Navigate(ix) => a.navigate(ix, true)
+        .Clear => { if !a.session.trashing { a.session.empty_collector() } }
+        .Trash => { if a.results() && !a.session.collector.is_empty() { a.session.trash_collector() } }
+        .RemoveGroup(ix) => {
+            if ix < a.session.tree.nodes.len() && !a.session.trashing {
+                let members = a.session.collector.clone()
+                for member in members {
+                    if a.session.tree.nodes[ix].name == a.session.tree.nodes[member].name { a.session.uncollect(member) }
+                }
+            }
+        }
+        .Collect(ix) => a.request_collect(ix)
+        .Remove(ix) => a.request_remove(ix)
+        .Reveal(ix) => {
+            if a.results() && ix < a.session.tree.nodes.len() {
+                ui.desktop.reveal_file(a.session.tree.path_of(ix)) catch {
+                    error => a.session.notice = "Couldn’t reveal this item in Finder. ${desktop_error(error)}"
+                }
+            }
+        }
+        .CopyPath(ix) => {
+            if a.results() && ix < a.session.tree.nodes.len() {
+                let path = a.session.shown_path(ix)
+                let short = a.shorten(path)
+                a.copy_text(sh, path, "Copied $short")
+            }
+        }
+        .Finding(i) => {
+            if a.results() && i < a.session.findings.len() {
+                let f = a.session.findings[i]
+                if f.path.is_some() && !f.nodes.is_empty() {
+                    let ix = f.nodes[0]
+                    let node = a.session.tree.nodes[ix]
+                    let target = if node.kind == .Dir { ix } else { node.parent ?? ix }
+                    a.navigate(target, false)
+                }
+            }
+        }
+        .Fix(i) => a.fix(sh, i)
+        .DismissBanner => a.banner_until = 0
+        .DismissNotice => a.notice = ""
+        .Legend(kind) => a.legend = kind
+        .Hover(x, y) => { a.pointer = .Some((x, y)) }
+        .LeaveChart => {
+            a.pointer = .None
+            a.hover = .None
+        }
+        .Pick(x, y) => {
+            if a.chart.hit(x, y) is .Some(hit) {
+                match hit {
+                    .Node(ix) => a.navigate(ix, true)
+                    .Center => { if a.up() is .Some(ix) { a.navigate(ix, false) } }
+                    .Small { .. } => {}
+                }
+            }
+        }
+        .LeaveRow(ix) => { if a.hover == .Some(.Node(ix)) { a.hover = .None } }
+        .Grab(ix, x, y) => a.grab = .Some(Grab { ix, x, y, start_x: x, start_y: y })
+        .Drag(ix, x, y) => {
+            if a.grab is .Some(g) {
+                let moved = g.dragging || (x - g.start_x).abs() + (y - g.start_y).abs() > 4.0
+                a.grab = .Some(Grab { x, y, dragging: moved, ..g })
+            } else {
+                a.pointer = .None
+                a.hover = .Some(.Node(ix))
+            }
+        }
+        .Drop(x, y) => {
+            if a.grab is .Some(g) && g.ix < a.session.tree.nodes.len() {
+                if !g.dragging { a.navigate(g.ix, true) }
+                else if a.over_collector(x, y) { a.request_collect(g.ix) }
+            }
+            a.grab = .None
+        }
+        .CancelDrag => a.grab = .None
+        .Scroll(dy) => {
+            a.scroll = std.num.clamp(a.scroll + dy, 0.0, a.scroll_max())
+            a.hover = .None
+        }
+        .Tip(id, x, y) => {
+            if a.tip.is_none() { a.tip_at = a.now + 500 }
+            a.tip = .Some((id, x, y))
+        }
+        .LeaveTip => a.tip = .None
+    }
+}
+
+priv fn menu_message(tag: u64) -> UiMsg {
+    match tag {
+        1 => .Open
+        2 => .Rescan
+        3 => .Admin
+        4 => .Disks
+        5 => .Chart(.Sunburst)
+        6 => .Chart(.Icicle)
+        7 => .Chart(.Treemap)
+        8 => .Up
+        _ => .Idle
+    }
+}
+
+pub fn Petal.snapshots(mut a: Petal) needs { Platform } {
+    a.time_machine = false
+    a.snapshot_summary = ""
+    a.unreadable_size = 0
+    if !a.session.tree.nodes.is_empty() {
+        for ix in a.session.tree.nodes[0].children {
+            let child = a.session.tree.nodes[ix]
+            if child.kind == .Other && child.name == NOT_READABLE {
+                a.unreadable_size = child.size
+                break
+            }
+        }
+    }
+    if a.session.tree.snapshots.is_empty() { return }
+    let counts: Map<str, u64> = Map.new()
+    for snap in a.session.tree.snapshots {
+        let kind = snap.kind()
+        let count = counts.lookup(kind) ?? 0
+        counts.insert(move kind, count + 1)
+        if snap.is_time_machine() { a.time_machine = true }
+    }
+    let labels: Vec<str> = []
+    for kind in counts.keys_view() { labels.push("${counts.lookup(kind) ?? 0} $kind") }
+    let date = snapshot_date(a.session.tree.snapshots[0].created)
+    a.snapshot_summary = "${std.text.join(labels, ", ")} · oldest $date"
+}
+
+pub fn Petal.tick(mut a: Petal, worker: Worker, sh: ui.Window) -> bool needs { UiServices } {
+    let before = a.now
+    a.now = now_ms()
+    let changed = !a.messages.is_empty()
+    let messages = std.mem.replace(mut a.messages, [])
+    for msg in messages { a.action(sh, msg) }
+    let revision = a.session.revision
+    let scanning = a.session.scanning
+    if a.session.poll(worker) { changed = true }
+    if a.launch_timing is .Some(start) && !a.session.tree.nodes.is_empty() {
+        std.sys.Stdio.eprintln("timing: first live chart ${a.now.saturating_sub(start)} ms after launch")
+        a.launch_timing = .None
+    }
+    if a.session.revision != revision {
+        if !a.session.scanning {
+            // Keep a stationary pointer live while the watcher updates the tree.
+            // A detached row must never remain a drag or navigation target.
+            if a.hover is .Some(.Node(ix)) && !a.session.tree.is_attached(ix) { a.hover = .None }
+            if a.grab is .Some(g) && !a.session.tree.is_attached(g.ix) { a.grab = .None }
+            a.snapshots()
+            a.scroll = std.num.clamp(a.scroll, 0.0, a.scroll_max())
+        }
+        changed = true
+    }
+    if scanning && a.results() { a.banner_until = a.now + 8000 }
+    if scanning && a.session.root.is_empty() { a.disks = volumes() }
+    if before < a.banner_until && a.now >= a.banner_until { changed = true }
+    if before < a.tip_at && a.now >= a.tip_at { changed = true }
+    if !a.session.notice.is_empty() {
+        a.notice = std.mem.replace(mut a.session.notice, "")
+        a.notice_until = if a.notice.starts_with("Couldn’t") { std.u64.MAX } else { a.now + 3500 }
+        changed = true
+    } else if !a.notice.is_empty() && a.now >= a.notice_until {
+        a.notice = ""
+        changed = true
+    }
+    if a.now >= a.checked_at + 1500 && (a.access == .Missing || (a.access == .Dismissed && !a.capture)) {
+        a.checked_at = a.now
+        if has_full_disk_access() {
+            a.access = .Changed
+            changed = true
+        }
+    }
+    if !a.session.root.is_empty() {
+        if a.chart.update(a.session, a.mode, a.by, a.width - SIDEBAR, a.chart_height(), a.now) { changed = true }
+        if a.pointer is .Some(p) && a.results() {
+            let (x, y) = p
+            let hit = a.chart.hit(x, y)
+            if a.hover != hit {
+                a.hover = hit
+                changed = true
+            }
+        }
+    }
+    changed
+}
+
+impl ui.App<UiMsg> for Petal {
+    fn draw(a: Petal, mut v: ui.View<UiMsg>) { a.draw_window(mut v) }
+    fn on(mut a: Petal, msg: UiMsg, mut cmds: ui.Cmds<UiMsg>) { a.messages.push(msg) }
+}

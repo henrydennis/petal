@@ -1,0 +1,202 @@
+namespace petal
+
+// Authorization Services launches a one-job copy of Petal. The UI stays
+// unprivileged and never sees a password. Reads return metadata only.
+pub bundle AdminServices = { Platform, ScanSys, std.tasks.Tasks, std.sys.Process, AdminSys }
+
+@derive(std.Json)
+pub struct AdminJob {
+    root: str = "", stale: Vec<Stale> = [], hardlinks: Vec<Inode> = [],
+    device: str = "", names: Vec<str> = [],
+}
+
+@derive(std.Json)
+pub struct AdminReply {
+    read: FoldersRead = FoldersRead {}, cancelled: bool = false, error: str = "",
+}
+
+@repr(C) @derive(Copy)
+priv struct AuthorizationSet { count: u32 = 1, items: u64 }
+
+pub shareable extern service AdminSys {
+    fn effective_uid() -> u32 = "geteuid"
+    fn set_uid(uid: u32) -> i32 = "setuid"
+    fn parent_pid() -> i32 = "getppid"
+    fn temp_file(@ptr mut path: [u8]) -> i32 = "mkstemp"
+    fn write(fd: i32, data: [u8]) -> i64 = "write"
+    fn read(@ptr mut buf: [u8], size: u64, count: u64, stream: u64) -> u64 = "fread"
+    fn close(stream: u64) -> i32 = "fclose"
+    fn wait(pid: i32, mut status: i32, flags: i32) -> i32 = "waitpid"
+    fn alloc(count: u64, size: u64) -> u64 = "calloc"
+    fn copy(target: u64, @ptr data: [u64], size: u64) -> u64 = "memcpy"
+    fn release(address: u64) = "free"
+    fn create(mut rights: AuthorizationSet, mut environment: AuthorizationSet,
+              flags: u32, mut handle: u64) -> i32 = "AuthorizationCreate"
+    fn execute(handle: u64, tool: std.ffi.CStr, options: u32, @ptr args: [u64],
+               mut pipe: u64) -> i32 = "AuthorizationExecuteWithPrivileges"
+    fn destroy(handle: u64, flags: u32) -> i32 = "AuthorizationFree"
+}
+
+priv const MAX_JOB_BYTES: u64 = 64 * 1024 * 1024
+
+priv fn write_job_bytes(fd: i32, data: [u8]) -> bool needs { AdminSys } {
+    let written: u64 = 0
+    while written < data.len() {
+        let n = AdminSys.write(fd, data[written..data.len()])
+        if n <= 0 { return false }
+        written += n.to_u64()
+    }
+    true
+}
+
+priv fn remove_job(path: str) needs { std.os.Libc } {
+    std.os.unlink_bytes_quiet(path)
+}
+
+/// mkstemp creates the request atomically, with mode 0600, under the
+/// per-user private temp directory. Never put a job in a shared fallback.
+priv fn save_job(job: AdminJob) -> Option<str> needs { Darwin, AdminSys, std.os.Libc } {
+    let folder: [u8; 1024] = [0; 1024]
+    let n = Darwin.user_dir(65537, mut folder)
+    if n == 0 || n > folder.len() { return .None }
+    let template = std.path.join(nul_text(folder), "petal-admin-XXXXXX")
+    let bytes = std.bytes.of_str(template)
+    bytes.push(0)
+    let length = bytes.len()
+    let fd = AdminSys.temp_file(mut bytes.items.slice_mut(0, length))
+    if fd < 0 { return .None }
+    let path = nul_text(bytes)
+    let text = std.json.encode(job)
+    let ok = text.len() + 4 <= MAX_JOB_BYTES && write_job_bytes(fd, "PTLJ") && write_job_bytes(fd, text)
+    let status = Darwin.close(fd)
+    if !ok || status != 0 { remove_job(path); return .None }
+    .Some(path)
+}
+
+priv fn load_job(path: str) -> Option<AdminJob> needs { Darwin, std.sys.Fs, std.os.Libc } {
+    let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow) ?? return .None
+    defer std.sys.Fs.close_quiet(move fd)
+    let st = fd.fstat() ?? return .None
+    let mode = std.sys.stat_mode(st)
+    let size = std.sys.stat_size(st)
+    if (mode & 0xf000) != 0x8000 || (mode & 0x3f) != 0 || std.sys.stat_nlink(st) != 1 ||
+        size <= 4 || size > MAX_JOB_BYTES.to_i64() { return .None }
+    if Darwin.uid() != 0 && std.sys.stat_uid(st) != Darwin.uid() { return .None }
+    let data = std.sys.Fs.read_exact_at(fd, 0, size.to_u64()) ?? return .None
+    let text = std.text.from_utf8(data) ?? return .None
+    if !text.starts_with("PTLJ") { return .None }
+    let job = std.json.decode<AdminJob>(text[4..text.len()]) ?? return .None
+    .Some(job)
+}
+
+priv fn valid_volume_id(device: str) -> bool {
+    if !device.starts_with("disk") { return false }
+    let digits: u64 = 0
+    let slices: u64 = 0
+    for i in 4..device.len() {
+        let ch = device.byte(i)
+        if ch == 's' && digits > 0 { slices += 1; digits = 0 }
+        else if ch >= '0' && ch <= '9' { digits += 1 }
+        else { return false }
+    }
+    slices > 0 && digits > 0
+}
+
+priv fn valid_snapshot_name(name: str) -> bool {
+    let snapshot = Snapshot { name: name.clone(), created: 0 }
+    if !snapshot.is_time_machine() || name.contains("/") { return false }
+    for i in 0..name.len() { if name.byte(i) < 32 { return false } }
+    true
+}
+
+priv fn validate_job(job: AdminJob) -> str {
+    if !job.names.is_empty() {
+        if !job.stale.is_empty() || !job.root.is_empty() || !job.hardlinks.is_empty() { return "mixed administrator request" }
+        if !valid_volume_id(job.device) { return "“${job.device}” isn’t a volume" }
+        for name in job.names {
+            if !valid_snapshot_name(name) { return "only Time Machine snapshots can be deleted" }
+        }
+        return ""
+    }
+    if !job.device.is_empty() || !job.root.starts_with("/") || job.stale.is_empty() { return "invalid folder request" }
+    for st in job.stale {
+        if !within_scan(job.root, st.path) || st.path.contains("\0") { return "folder outside the scan" }
+        for part in st.path.split("/") {
+            if part == ".." { return "folder outside the scan" }
+        }
+    }
+    ""
+}
+
+priv fn read_admin(job: AdminJob) -> AdminReply needs { Platform, ScanSys, std.tasks.Tasks } {
+    let read = read_folders(job.root, job.stale, job.hardlinks)
+    let fresh = std.mem.take(mut read.fresh)
+    for patch in move fresh {
+        let blocked = false
+        if patch.gone {
+            for st in job.stale {
+                if st.ix == patch.ix && (std.sys.Fs.exists(st.path) ?? false) {
+                    read.errors += 1
+                    read.unreadable.push(Unreadable { path: st.path.clone(), whole: st.recursive, errors: 1 })
+                    blocked = true
+                    break
+                }
+            }
+        }
+        if !blocked { read.fresh.push(move patch) }
+    }
+    AdminReply { read }
+}
+
+priv fn delete_named_snapshot(device: str, name: str) -> str needs { std.sys.Process } {
+    let command = std.sys.command("/usr/sbin/diskutil")
+    command.args = ["apfs", "deleteSnapshot", device.clone(), "-name", name.clone()]
+    command.env = .Some(["PATH=/usr/bin:/bin:/usr/sbin:/sbin"])
+    let output = std.sys.Process.run_status(command) ?? return "couldn’t start diskutil"
+    if output.status is .Code(0) { return "" }
+    let detail = if output.stderr.trim().is_empty() { output.stdout.trim() } else { output.stderr.trim() }
+    let lines = detail.lines()
+    if lines.is_empty() { "diskutil failed" } else { lines[lines.len() - 1].clone() }
+}
+
+/// Trust neither the device ID nor the snapshot names from the job file.
+/// Re-read the Data volume and require an exact, currently listed match.
+priv fn remove_admin_snapshots(job: AdminJob) -> AdminReply needs { Darwin, std.sys.Process } {
+    let .Some(layout) = startup_layout("Startup Disk") else { return AdminReply { error: "the startup disk isn’t APFS" } }
+    if layout.data_device != job.device { return AdminReply { error: "the requested volume isn’t the startup Data volume" } }
+    let names: Set<str> = Set.new()
+    for snapshot in layout.snapshots {
+        if snapshot.is_time_machine() { let _ = names.insert(snapshot.name.clone()) }
+    }
+    let failures: Vec<str> = []
+    for name in job.names {
+        if !names.remove(name) { failures.push("$name: snapshot no longer present"); continue }
+        let error = delete_named_snapshot(job.device, name)
+        if !error.is_empty() { failures.push("$name: $error") }
+    }
+    AdminReply { error: std.text.join(failures, "\n") }
+}
+
+priv fn perform_job(path: str) -> AdminReply needs { AdminServices } {
+    let .Some(job) = load_job(path) else { return AdminReply { error: "couldn’t read the administrator request" } }
+    let error = validate_job(job)
+    if !error.is_empty() { return AdminReply { error } }
+    if AdminSys.effective_uid() == 0 && Darwin.uid() != 0 && AdminSys.set_uid(0) != 0 {
+        return AdminReply { error: "couldn’t assume the authorized identity" }
+    }
+    if job.names.is_empty() { return read_admin(job) }
+    if AdminSys.effective_uid() != 0 { return AdminReply { error: "administrator rights required" } }
+    remove_admin_snapshots(job)
+}
+
+pub fn helper_main(path: str) -> u8 needs { AdminServices, std.sys.Stdio } {
+    // Emit the process IDs before scanning so the caller can reap a child
+    // even after a short response. The trailing marker detects truncation.
+    std.sys.Stdio.write_out("PTLR\n${std.sys.Process.pid()}\n${AdminSys.parent_pid()}\n") catch {
+        std.sys.IoError { .. } => return 1,
+    }
+    let reply = perform_job(path)
+    std.sys.Stdio.write_out(std.json.encode(reply)) catch { std.sys.IoError { .. } => return 1 }
+    std.sys.Stdio.write_out("\nEND!") catch { std.sys.IoError { .. } => return 1 }
+    0
+}

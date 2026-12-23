@@ -5,19 +5,59 @@ on:
     branches: [main]
   pull_request:
 
+permissions:
+  contents: read
+
 jobs:
   test:
     runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
-      - name: Install the pinned Rust toolchain
-        run: rustup show
-      - uses: Swatinem/rust-cache@v2
-      - name: Build
-        run: cargo build --release
-      - name: Test
-        run: cargo test --release
-      - name: Build with the recorder (snapshot feature)
-        run: cargo build --release --features snapshot
-      - name: Test with the GPUI test platform (snapshot feature)
-        run: cargo test --release --features snapshot
+      - name: Install the pinned Blood compiler and standard library
+        run: |
+          test "$(uname -m)" = arm64
+          version=$(awk -F'"' '/^[[:space:]]*toolchain:/ {print $2; exit}' package.blood)
+          archive="blood-$version-macos-arm64.tar.gz"
+          # Checksum from the immutable v0.0.19 release. Update with the toolchain pin.
+          checksum=7cbb55dae59d7224e2d1fb1c6a204a4d360105c258f7a8a0e463637ced922128
+          cd "$RUNNER_TEMP"
+          curl -fsSL --retry 3 "https://github.com/anomalyco/blood/releases/download/v$version/$archive" -o "$archive"
+          echo "$checksum  $archive" | shasum -a 256 -c -
+          mkdir blood
+          tar -xzf "$archive" -C blood
+          echo "$RUNNER_TEMP/blood" >> "$GITHUB_PATH"
+      - name: Fetch locked packages and check Petal
+        run: |
+          node scripts/sync-version.mjs --check
+          blood --version
+          blood pkg fetch
+          blood check src tools
+          blood lint src tools
+      - name: Test the app, scanner and trainer
+        run: |
+          blood test --release
+          blood run --release petal.trainer.main -- eval
+      - name: Build and verify an ad hoc release bundle
+        env:
+          PETAL_BUILD_NUMBER: ${{ github.run_number }}
+        run: |
+          scripts/bundle.sh --dmg
+          hdiutil verify dist/Petal.dmg
+          codesign --verify --strict dist/Petal.app
+          cli=dist/Petal.app/Contents/MacOS/petal
+          lipo "$cli" -verify_arch arm64
+          fixture=$(mktemp -d)
+          mkdir "$fixture/documents"
+          echo fixture > "$fixture/documents/hello.txt"
+          "$cli" scan "$fixture" --json > "$RUNNER_TEMP/scan.json"
+          "$cli" findings "$fixture" --json > "$RUNNER_TEMP/findings.json"
+          python3 - "$RUNNER_TEMP" <<'PY'
+          import json, pathlib, sys
+          temp = pathlib.Path(sys.argv[1])
+          scan = json.loads((temp / "scan.json").read_text())
+          found = json.loads((temp / "findings.json").read_text())
+          assert scan["schema_version"] == found["schema_version"] == 1
+          assert scan["files"] == scan["folders"] == 1 and scan["errors"] == 0
+          assert scan["tree"]["children"][0]["children"][0]["name"] == "hello.txt"
+          assert found["findings"] == []
+          PY

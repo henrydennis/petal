@@ -1,14 +1,17 @@
 # Changesets
 
-Each change worth a line in the release notes gets a changeset: a small Markdown file here
-saying how big the change is (patch, minor or major) and what changed, for users.
+For each change worth a release note, add a small Markdown file here explaining
+what changed for users and choosing a patch, minor or major bump.
 
 ```sh
-npx changeset                                   # answer the prompts
-npx changeset -m "What changed" --minor petal   # or in one go
+npm run changeset
+npm run changeset -- -m "What changed" --minor petal
 ```
 
-On `main`, the "Changesets" workflow keeps a "Version Packages" pull request up to date. Merging
-it bumps the version (in `package.json`, `Cargo.toml`, `Cargo.lock` and the README's download
-link, via `scripts/sync-version.mjs`) and writes `CHANGELOG.md`. Then build, notarise and upload
-the DMG for that version as before (`scripts/bundle.sh --dmg`).
+On `main`, the Changesets workflow keeps a “Version Packages” pull request up to
+date. It runs `npm run version` to update `CHANGELOG.md` and `package.json`.
+Then `scripts/sync-version.mjs` updates `package-lock.json`, `package.blood`,
+`src/version.blood` and the README download link.
+
+Once that pull request is merged, build and notarise the DMG with
+`scripts/bundle.sh --dmg` and upload the release manually.

@@ -1,0 +1,378 @@
+namespace petal
+
+@derive(Copy, Eq)
+pub enum Safety { Safe, Review, ManageInApp }
+
+@derive(Copy, Eq)
+pub enum Base { Home, UserTemp }
+
+@derive(Eq)
+pub enum Fix { Trash, GitGc, Command { command: str }, InApp }
+
+pub struct Category {
+    pub base: Base = .Home
+    pub path: str
+    pub title: str
+    pub blurb: str
+    pub safety: Safety
+    pub fix: Fix = .Trash
+    // Shared files must be measured again after the hotspot pass.
+    pub shared: bool = false
+}
+
+pub const MIN_SIZE: u64 = 50_000_000
+priv const PNPM_BLURB: str = "Counts only files no project links to; `pnpm store prune` removes unused packages"
+
+/// Ordered by hotspot priority. Keep app-managed data and credentials out of the Trash.
+pub fn catalog() -> Vec<Category> {
+    [
+        Category { path: ".Trash", title: "Trash", blurb: "Emptying the Trash frees this space", safety: .Safe },
+        Category { path: "Downloads", title: "Downloads", blurb: "Old installers and archives tend to pile up here", safety: .Review },
+        Category { path: "Library/Developer/Xcode/DerivedData", title: "Xcode build files", blurb: "Xcode rebuilds these when you next build", safety: .Safe },
+        Category { path: "Library/Developer/Xcode/Archives", title: "Xcode archives", blurb: "Keep the ones you need to symbolicate crash logs", safety: .Review },
+        Category { path: "Library/Developer/Xcode/iOS DeviceSupport", title: "iOS device support", blurb: "Re-downloaded when a device next connects", safety: .Safe },
+        Category { path: "Library/Developer/CoreSimulator/Devices", title: "iOS simulators", blurb: "Remove old ones with `xcrun simctl delete unavailable`", safety: .Review },
+        Category { path: "Library/Application Support/MobileSync/Backup", title: "iPhone & iPad backups", blurb: "Old device backups; manage them in Finder", safety: .Review },
+        // Docker keeps everything in one sparse disk image, so it's counted at the space it
+        // takes on disk, not its (much larger) apparent size. Deleting it wipes every image,
+        // container and volume, so Docker is the place to shrink it.
+        Category {
+            path: "Library/Containers/com.docker.docker/Data/vms/0/data/Docker.raw",
+            title: "Docker disk image",
+            blurb: "Images, containers and volumes; `docker system prune` or Docker's settings shrink it",
+            safety: .ManageInApp,
+            fix: .Command("docker system prune"),
+        },
+        // Local AI models: gigabytes each, and slow to download again.
+        Category { path: ".ollama/models", title: "Ollama models", blurb: "Downloaded models you'd download again; remove one with `ollama rm <model>`", safety: .Review },
+        Category { path: ".lmstudio/models", title: "LM Studio models", blurb: "Downloaded models you'd download again; remove them in LM Studio", safety: .Review },
+        Category { path: ".cache/lm-studio/models", title: "LM Studio models", blurb: "Downloaded models you'd download again; remove them in LM Studio", safety: .Review },
+        // Only the hub: the folder above it also holds the Hugging Face login token.
+        Category { path: ".cache/huggingface/hub", title: "Hugging Face models", blurb: "Downloaded models you'd download again; `hf cache` commands remove chosen ones", safety: .Review },
+        Category { path: "Library/Caches", title: "App caches", blurb: "Apps rebuild their caches as needed", safety: .Safe },
+        // Inside App caches (so never a hotspot of its own), but Homebrew has its own way to clear it.
+        Category {
+            path: "Library/Caches/Homebrew",
+            title: "Homebrew downloads",
+            blurb: "Fetched again when needed; `brew cleanup --prune=all` clears them",
+            safety: .Safe,
+            fix: .Command("brew cleanup --prune=all"),
+        },
+        Category { path: ".npm", title: "npm cache", blurb: "Re-downloaded on the next install", safety: .Safe },
+        // pnpm installs packages into projects as hard links (or clones) of the files in its
+        // store, so deleting the store frees only what no project uses.
+        Category { path: "Library/pnpm/store", title: "pnpm store", blurb: PNPM_BLURB, safety: .Review, fix: .Command("pnpm store prune"), shared: true },
+        Category { path: ".local/share/pnpm/store", title: "pnpm store", blurb: PNPM_BLURB, safety: .Review, fix: .Command("pnpm store prune"), shared: true },
+        Category { path: ".pnpm-store", title: "pnpm store", blurb: PNPM_BLURB, safety: .Review, fix: .Command("pnpm store prune"), shared: true },
+        Category { path: ".cargo/registry", title: "Cargo registry", blurb: "Re-downloaded on the next build", safety: .Safe },
+        Category { path: ".gradle/caches", title: "Gradle caches", blurb: "Re-downloaded on the next build", safety: .Safe },
+        Category { path: "Movies", title: "Movies", blurb: "Videos and editing projects", safety: .Review },
+        Category {
+            base: .UserTemp,
+            path: "X/com.google.Chrome.code_sign_clone",
+            title: "Chrome update leftovers",
+            blurb: "Old copies Chrome keeps while updating; quit Chrome first",
+            safety: .Safe,
+            fix: .Trash,
+        },
+        Category { path: "Library/Mail", title: "Mail", blurb: "Messages and downloaded attachments", safety: .Review },
+        // Coding agents' conversation histories. Small, mostly, but they're the user's own.
+        Category { path: ".claude/projects", title: "Claude Code history", blurb: "Your conversations, kept so you can resume them; Claude Code clears old ones itself", safety: .ManageInApp, fix: .InApp },
+        Category { path: ".codex/sessions", title: "Codex history", blurb: "Your Codex conversations, kept so you can resume them", safety: .ManageInApp, fix: .InApp },
+    ]
+}
+
+pub struct Finding {
+    pub title: str
+    pub blurb: str
+    pub safety: Safety
+    pub size: u64
+    pub allocated: u64
+    pub path: Option<str> = .None
+    pub nodes: Vec<u64> = []
+    pub pending: bool = false
+    pub fix: Fix
+}
+
+pub fn Finding.collectable(f: Finding) -> bool {
+    f.fix is .Trash && f.safety != .ManageInApp
+}
+
+pub struct Early {
+    pub category: u64
+    pub path: str
+    pub size: u64
+    pub at_ms: u64
+}
+
+priv fn at_or_under(path: str, base: str) -> bool {
+    path == base || (path.starts_with(base) && (base.ends_with("/") || path.byte(base.len()) == '/'))
+}
+
+/// Count nested locations (e.g. Homebrew in App caches) only once.
+pub fn safe_total(found: Vec<Finding>) -> u64 {
+    let total: u64 = 0
+    for f in found {
+        if f.safety != .Safe { continue }
+        let nested = false
+        if f.path is .Some(path) {
+            for other in found {
+                if other.safety == .Safe && other.path is .Some(base) && path != base && at_or_under(path, base) {
+                    nested = true
+                    break
+                }
+            }
+        }
+        if !nested { total += f.size }
+    }
+    total
+}
+
+priv fn location_finding(c: Category, path: str, size: u64, move nodes: Vec<u64>) -> Finding {
+    Finding {
+        title: c.title.clone(), blurb: c.blurb.clone(), safety: c.safety, fix: c.fix.clone(),
+        size, allocated: size, path: .Some(path.clone()), pending: c.shared || !nodes.is_empty(), nodes
+    }
+}
+
+pub fn early_findings(early: Vec<Early>) -> Vec<Finding> {
+    let categories = catalog()
+    let found: Vec<Finding> = []
+    for e in early {
+        if e.size >= MIN_SIZE && e.category < categories.len() {
+            found.push(location_finding(categories[e.category], e.path, e.size, []))
+        }
+    }
+    found.sort_by { a, b => b.size.cmp(a.size) }
+    found
+}
+
+pub struct Bases {
+    pub home: Option<str> = .None
+    pub user_temp: Option<str> = .None
+    pub protected: Vec<str> = []
+}
+
+priv fn in_scan(root: str, path: str) -> Option<str> needs { Platform } {
+    if !path.starts_with("/") { return .None }
+    if at_or_under(path, root) { return .Some(path.clone()) }
+    let mapped = std.path.join(root, path[1..path.len()].clone())
+    if canonical_path(mapped).is_some() { return .Some(mapped) }
+    .None
+}
+
+priv fn visible_root(root: str) -> str needs { Platform } {
+    let data = "/System/Volumes/Data"
+    let real = canonical_path(root) ?? root.clone()
+    if real == data { return "/" }
+    if at_or_under(real, data) { return real[data.len()..real.len()].clone() }
+    real
+}
+
+pub fn Bases.for_root(root: str) -> Bases needs { Platform } {
+    bases_with_home(root, home_path())
+}
+
+priv fn bases_with_home(root: str, home: str) -> Bases needs { Platform } {
+    let paths: Vec<str> = ["/Applications", "/System", "/Library"]
+    if !home.is_empty() {
+        paths.push(std.path.join(home, "Applications"))
+        paths.push(std.path.join(home, "Library"))
+    }
+    let visible = visible_root(root)
+    if path_in_bundle(visible) { return Bases {} }
+    let bases = Bases { home: in_scan(root, home) }
+    if user_temp_dir() is .Some(path) { bases.user_temp = in_scan(root, path) }
+    for path in paths {
+        // A symlink leading into an app or Library still protects the whole scan.
+        if at_or_under(visible, canonical_path(path) ?? path.clone()) {
+            bases.protected.push(root.clone())
+        } else if in_scan(root, path) is .Some(p) {
+            bases.protected.push(p)
+        }
+    }
+    bases
+}
+
+pub fn Bases.locate(b: Bases, category: Category) -> Option<str> {
+    let base = match category.base { .Home => b.home.clone(), .UserTemp => b.user_temp.clone() }
+    let .Some(path) = base else { return .None }
+    .Some(std.path.join(path, category.path))
+}
+
+priv fn off_limits(bases: Bases, path: str) -> bool {
+    for p in bases.protected { if at_or_under(path, p) { return true } }
+    false
+}
+
+pub fn is_bundle(name: str) -> bool {
+    let dot = std.text.rfind(name, ".") ?? 0
+    if dot == 0 { return false }
+    let ext = std.text.ascii_lower_str(name[dot + 1..name.len()].clone())
+    match ext {
+        "app" | "appex" | "framework" | "bundle" | "plugin" | "xpc" | "kext" | "systemextension" |
+        "dext" | "qlgenerator" | "mdimporter" | "prefpane" | "saver" | "component" | "vst" |
+        "vst3" | "aaxplugin" | "driver" | "xcarchive" | "photoslibrary" | "musiclibrary" |
+        "fcpbundle" | "pkg" | "mpkg" => true,
+        _ => false,
+    }
+}
+
+priv fn path_in_bundle(path: str) -> bool {
+    for name in path.split("/") { if is_bundle(name) { return true } }
+    false
+}
+
+/// A whole bundle may be collected, never its internals.
+pub fn is_inside_bundle(tree: Tree, ix: u64) -> bool {
+    let at = tree.nodes[ix].parent
+    while at is .Some(parent) {
+        if is_bundle(tree.nodes[parent].name) { return true }
+        at = tree.nodes[parent].parent
+    }
+    path_in_bundle(std.path.parent(tree.root_path) ?? "")
+}
+
+priv fn excluded_area(name: str) -> bool {
+    name.starts_with(".") || name == "Library" || name == "Applications" || is_bundle(name)
+}
+
+priv fn project_root_allowed(tree: Tree, bases: Bases) -> bool needs { Platform } {
+    if tree.nodes.is_empty() || off_limits(bases, tree.root_path) { return false }
+    let root = canonical_path(tree.root_path) ?? tree.root_path.clone()
+    for part in root.split("/") { if excluded_area(part) { return false } }
+    true
+}
+
+priv fn project_owner(tree: Tree, ix: u64, cargo: bool) -> bool needs { Platform } {
+    let manifest = false
+    let locked = false
+    for child in tree.nodes[ix].children {
+        if tree.nodes[child].kind != .File { continue }
+        match tree.nodes[child].name {
+            "Cargo.toml" if cargo => { manifest = true },
+            "package.json" if !cargo => { manifest = true },
+            "package-lock.json" | "npm-shrinkwrap.json" | "yarn.lock" |
+            "pnpm-lock.yaml" | "bun.lock" | "bun.lockb" => { locked = true },
+            _ => (),
+        }
+    }
+    if !manifest || !(cargo || locked) { return false }
+    // Only the selected root can be a symlink. Check the project's owner,
+    // since whoever created that link need not own its destination.
+    if ix == 0 {
+        let .Some(real) = canonical_path(tree.root_path) else { return false }
+        return owned_by_user(real)
+    }
+    owned_by_user(tree.path_of(ix))
+}
+
+pub fn loose_objects_size(tree: Tree, git: u64) -> u64 {
+    let size: u64 = 0
+    for child in tree.nodes[git].children {
+        if tree.nodes[child].name != "objects" { continue }
+        for obj in tree.nodes[child].children {
+            let name = tree.nodes[obj].name
+            if name.len() == 2 && std.text.is_ascii_hexdigit(name.byte(0)) && std.text.is_ascii_hexdigit(name.byte(1)) {
+                size += tree.nodes[obj].size
+            }
+        }
+        break
+    }
+    size
+}
+
+pub fn git_gc_commands(paths: Vec<str>) -> str {
+    let lines: Vec<str> = []
+    for path in paths {
+        if (try std.path.parent(path)).ok() is .Some(repo) {
+            let quoted = repo.replace("'", r"'\''")
+            lines.push("git -C '$quoted' gc")
+        }
+    }
+    std.text.join(lines, "\n")
+}
+
+@derive(Copy)
+priv struct GitRepo { ix: u64, loose: u64 }
+
+priv fn project_finding(tree: Tree, move nodes: Vec<u64>, cargo: bool, min_size: u64, mut found: Vec<Finding>) {
+    let size: u64 = 0
+    for ix in nodes { size += tree.nodes[ix].size }
+    if nodes.is_empty() || size < min_size { return }
+    let count = nodes.len()
+    let noun = if count == 1 { "project" } else { "projects" }
+    let blurb = if cargo {
+        "In $count Rust $noun; `cargo build` rebuilds them, or run `cargo clean`"
+    } else {
+        "In $count projects; reinstall with your package manager"
+    }
+    found.push(Finding {
+        title: if cargo { "Cargo build files" } else { "node_modules" }, blurb, safety: .Safe,
+        size, allocated: size, nodes, pending: true, fix: .Trash
+    })
+}
+
+pub fn from_tree(tree: Tree, bases: Bases) -> Vec<Finding> needs { Platform } {
+    from_tree_min(tree, bases, MIN_SIZE)
+}
+
+priv fn from_tree_min(tree: Tree, bases: Bases, min_size: u64) -> Vec<Finding> needs { Platform } {
+    let found: Vec<Finding> = []
+    if tree.nodes.is_empty() || path_in_bundle(visible_root(tree.root_path)) { return found }
+    for c in catalog() {
+        let .Some(path) = bases.locate(c) else { continue }
+        let .Some(ix) = tree.find(path) else { continue }
+        let size = tree.nodes[ix].size
+        if size >= min_size && !is_bundle(tree.nodes[ix].name) && !is_inside_bundle(tree, ix) {
+            found.push(location_finding(c, path, size, [ix]))
+        }
+    }
+    let modules: Vec<u64> = []
+    let targets: Vec<u64> = []
+    let repos: Vec<GitRepo> = []
+    let stack: Vec<u64> = []
+    if project_root_allowed(tree, bases) { stack.push(0) }
+    // Descending into a dependency or build tree would count nested projects twice.
+    while (try stack.pop()).ok() is .Some(ix) {
+        for child in tree.nodes[ix].children {
+            if tree.nodes[child].kind != .Dir { continue }
+            match tree.nodes[child].name {
+                "node_modules" => {
+                    if project_owner(tree, ix, false) { modules.push(child) }
+                },
+                "target" => {
+                    if project_owner(tree, ix, true) { targets.push(child) } else { stack.push(child) }
+                },
+                ".git" => {
+                    let loose = loose_objects_size(tree, child)
+                    if loose > 0 && loose >= min_size / 10 { repos.push(GitRepo { ix: child, loose }) }
+                },
+                name => {
+                    if !excluded_area(name) && !(name == "System" && off_limits(bases, tree.path_of(child))) {
+                        stack.push(child)
+                    }
+                },
+            }
+        }
+    }
+    project_finding(tree, move modules, false, min_size, mut found)
+    project_finding(tree, move targets, true, min_size, mut found)
+    repos.sort_by { a, b => b.loose.cmp(a.loose) }
+    let size: u64 = 0
+    let nodes: Vec<u64> = []
+    for repo in repos {
+        size += repo.loose
+        nodes.push(repo.ix)
+    }
+    if !nodes.is_empty() && size >= min_size {
+        let count = nodes.len()
+        let noun = if count == 1 { "repo" } else { "repos" }
+        found.push(Finding {
+            title: "Unpacked Git data", blurb: "In $count $noun; `git gc` packs it",
+            safety: .Review, size, allocated: size, path: .Some(tree.path_of(nodes[0])), nodes, fix: .GitGc
+        })
+    }
+    found.sort_by { a, b => b.size.cmp(a.size) }
+    found
+}

@@ -1,0 +1,254 @@
+namespace petal
+
+pub const NOT_SCANNED: str = "Not scanned yet"
+pub const NOT_READABLE: str = "Not readable"
+pub const SNAPSHOTS_AND_UNREADABLE: str = "Snapshots and unreadable"
+
+pub struct Snapshot {
+    pub name: str
+    pub created: i64
+}
+
+pub struct Volume {
+    pub name: str
+    pub path: str
+    pub total: u64
+    pub free: u64
+    pub purgeable: Option<u64>
+}
+
+pub struct Extra { pub name: str, pub size: u64 }
+
+pub struct DiskLayout {
+    pub name: str
+    pub container_used: u64
+    pub data_root: str
+    pub data_used: u64
+    pub extras: Vec<Extra>
+    pub snapshots: Vec<Snapshot>
+    pub data_device: str
+}
+
+pub fn is_remainder(name: str) -> bool {
+    name == NOT_SCANNED || name == NOT_READABLE || name == SNAPSHOTS_AND_UNREADABLE
+}
+
+pub fn remainder_label(snapshots: Vec<Snapshot>) -> str {
+    if snapshots.is_empty() { NOT_READABLE } else { SNAPSHOTS_AND_UNREADABLE }
+}
+
+pub fn Snapshot.is_time_machine(s: Snapshot) -> bool {
+    s.name.starts_with("com.apple.TimeMachine.")
+}
+
+pub fn Snapshot.kind(s: Snapshot) -> str {
+    if s.is_time_machine() { "Time Machine" }
+    else if s.name.starts_with("com.apple.os.update") { "macOS update" }
+    else if s.name.starts_with("com.bombich.ccc") { "Carbon Copy Cloner" }
+    else { "Other app" }
+}
+
+// fs_snapshot_list packs its attrreference relative to the offset field itself.
+// A record includes a 4-byte length, 20 bytes of returned attributes, an
+// 8-byte reference, a timespec and the NUL-terminated snapshot name.
+priv fn parse_snapshot(record: [u8]) -> Option<Snapshot> {
+    if record.len() < 48 { return .None }
+    let offset = std.bytes.load_u32_le(record, 24).to_u64()
+    let n = std.bytes.load_u32_le(record, 28).to_u64()
+    let start = 24 + offset
+    if start < 48 || n < 2 || start + n > record.len() || record[start + n - 1] != 0 {
+        return .None
+    }
+    let name = std.text.from_utf8_slice(record[start..start + n - 1]) ?? return .None
+    let created = std.bytes.load_u64_le(record, 32).to_i64()
+    .Some(Snapshot { name, created })
+}
+
+pub fn snapshots(mount: str) -> Vec<Snapshot> needs { Darwin } {
+    let found: Vec<Snapshot> = []
+    let fd = provide { std.mem.Arena } {
+        let path = std.ffi.CStr.from_str(mount) ?? return []
+        Darwin.directory(path, 0x100000, 0)
+    }
+    if fd < 0 { return [] }
+    defer Darwin.close(fd)
+    // ATTR_CMN_RETURNED_ATTRS | ATTR_CMN_CRTIME | ATTR_CMN_NAME.
+    let attrs = VolumeAttrs { common: 0x80000201 }
+    let buf = Vec.filled<u8>(65536, 0)
+    loop {
+        let count = Darwin.snapshots(fd, mut attrs, mut buf.items.slice_mut(0, 65536), 0)
+        if count <= 0 { break }
+        let at: u64 = 0
+        for _ in 0..count.to_u64() {
+            if at + 4 > buf.len() { break }
+            let n = std.bytes.load_u32_le(buf, at).to_u64()
+            if n < 4 || at + n > buf.len() { break }
+            if parse_snapshot(buf.slice(at, at + n)) is .Some(snapshot) {
+                found.push(snapshot)
+            }
+            at += n
+        }
+    }
+    found.sort_by { a, b => a.created.cmp(b.created) }
+    found
+}
+
+priv fn capacity(url: u64, property: std.ffi.CStr) -> Option<u64> needs { Darwin } {
+    let key = Darwin.key(0, property, 0x08000100)
+    if key == 0 { return .None }
+    defer Darwin.release(key)
+    let value: u64 = 0
+    if Darwin.property(url, key, mut value, 0) == 0 || value == 0 { return .None }
+    defer Darwin.release(value)
+    let bytes: i64 = 0
+    if Darwin.number(value, 4, mut bytes) == 0 || bytes < 0 { return .None }
+    .Some(bytes.to_u64())
+}
+
+// Both figures include the same free blocks. Only the difference is purgeable.
+pub fn purgeable(path: str) -> Option<u64> needs { Darwin } {
+    let url = Darwin.url(0, path, 1)
+    if url == 0 { return .None }
+    defer Darwin.release(url)
+    let free = capacity(url, c"NSURLVolumeAvailableCapacityKey")?
+    let important = capacity(url, c"NSURLVolumeAvailableCapacityForImportantUsageKey")?
+    .Some(important.saturating_sub(free))
+}
+
+priv fn mount_info(path: str) -> Option<MountInfo> needs { Darwin } {
+    let info = MountInfo {}
+    provide { std.mem.Arena } {
+        let p = std.ffi.CStr.from_str(path) ?? return .None
+        if Darwin.statfs(p, mut info) != 0 { return .None }
+    }
+    .Some(info)
+}
+
+pub fn volume_items(mount: str) -> Option<u64> needs { Darwin } {
+    let info = mount_info(mount)?
+    .Some(info.files.saturating_sub(info.files_free))
+}
+
+pub fn volume_used(root: str) -> Option<u64> needs { Darwin } {
+    let info = mount_info(root)?
+    if nul_text(info.mount) != root { return .None }
+    .Some(info.blocks.saturating_sub(info.available) * info.block_size.to_u64())
+}
+
+// statfs reports space shared by an APFS container. ATTR_VOL_SPACEUSED is
+// specific to one volume, even if it is a sealed system snapshot.
+priv fn apfs_used(path: str) -> Option<u64> needs { Darwin } {
+    let attrs = VolumeAttrs { volume: 0x80800000 }
+    let reply: [u8; 12] = [0; 12]
+    provide { std.mem.Arena } {
+        let p = std.ffi.CStr.from_str(path) ?? return .None
+        if Darwin.attributes(p, mut attrs, mut reply, 0) != 0 { return .None }
+    }
+    if std.bytes.load_u32_le(reply, 0) < 12 { return .None }
+    .Some(std.bytes.load_u64_le(reply, 4))
+}
+
+pub fn container_of(device: str) -> Option<str> {
+    if !device.starts_with("/dev/disk") { return .None }
+    let i: u64 = 9
+    while i < device.len() && device.byte(i) >= '0' && device.byte(i) <= '9' { i += 1 }
+    if i == 9 { return .None }
+    .Some(device[5..i].clone())
+}
+
+pub fn container_at(path: str) -> Option<str> needs { Darwin } {
+    let info = mount_info(path)?
+    container_of(nul_text(info.device))
+}
+
+priv fn mount_label(path: str) -> str {
+    match path {
+        "/" => "macOS"
+        "/System/Volumes/VM" => "Swap (VM)"
+        "/System/Volumes/Preboot" => "Preboot"
+        "/System/Volumes/Update" => "Software updates"
+        _ => std.path.file_name(path) ?? path.clone()
+    }
+}
+
+// Use getfsstat with caller-owned storage. getmntinfo uses a single static
+// buffer, unsafe to iterate while another worker refreshes the volumes.
+priv fn mount_list() -> Vec<MountInfo> needs { Darwin } {
+    let cap: u64 = 32
+    while cap <= 32768 {
+        let entries = Vec.filled(cap, MountInfo {})
+        let n = Darwin.mounts(mut entries.items.slice_mut(0, cap), (2168 * cap).to_i32(), 2)
+        if n <= 0 { return [] }
+        if n.to_u64() < cap {
+            entries.truncate(n.to_u64())
+            return entries
+        }
+        cap *= 2
+    }
+    []
+}
+
+pub fn startup_layout(name: str) -> Option<DiskLayout> needs { Darwin } {
+    let root = mount_info("/")?
+    let container = container_of(nul_text(root.device))?
+    let used = root.blocks.saturating_sub(root.free) * root.block_size.to_u64()
+    let data_root = "/System/Volumes/Data"
+    let device = ""
+    let data: u64 = 0
+    let accounted: u64 = 0
+    let extras: Vec<Extra> = []
+    for mount in mount_list() {
+        if nul_text(mount.fs_type) != "apfs" { continue }
+        let source = nul_text(mount.device)
+        if container_of(source) != .Some(container.clone()) { continue }
+        let path = nul_text(mount.mount)
+        let .Some(size) = apfs_used(path) else { continue }
+        accounted += size
+        if path == data_root {
+            data = size
+            device = source[5..source.len()].clone()
+        } else {
+            extras.push(Extra { name: mount_label(path), size })
+        }
+    }
+    if device.is_empty() { return .None }
+    if used > accounted { extras.push(Extra { name: "Other volumes", size: used - accounted }) }
+    .Some(DiskLayout {
+        name: name.clone(), container_used: used, data_root, data_used: data, extras,
+        snapshots: snapshots(data_root), data_device: device
+    })
+}
+
+pub fn startup_disk_name() -> str needs { Platform } {
+    for entry in std.sys.Fs.list("/Volumes") ?? [] {
+        if canonical_path(std.path.join("/Volumes", entry.name)) == .Some("/") {
+            return entry.name.clone()
+        }
+    }
+    "Startup Disk"
+}
+
+priv fn volume(name: str, path: str) -> Option<Volume> needs { Darwin } {
+    let info = mount_info(path)?
+    if info.blocks == 0 { return .None }
+    .Some(Volume {
+        name: name.clone(), path: path.clone(), total: info.blocks * info.block_size.to_u64(),
+        free: info.available * info.block_size.to_u64(), purgeable: purgeable(path)
+    })
+}
+
+pub fn volumes() -> Vec<Volume> needs { Platform } {
+    let startup = container_at("/")
+    let others: Vec<Volume> = []
+    for mount in mount_list() {
+        let path = nul_text(mount.mount)
+        if (std.path.parent(path) ?? "") != "/Volumes" { continue }
+        if startup.is_some() && container_of(nul_text(mount.device)) == startup { continue }
+        if volume(mount_label(path), path) is .Some(v) { others.push(v) }
+    }
+    others.sort_by { a, b => a.name.cmp(b.name) }
+    let all_volumes: Vec<Volume> = []
+    if volume(startup_disk_name(), "/") is .Some(v) { all_volumes.push(v) }
+    for v in move others { all_volumes.push(v) }
+    all_volumes
+}

@@ -1,0 +1,100 @@
+namespace petal
+
+pub const LIVE_DEPTH: u64 = 4
+
+/// Every live ID is stable across snapshots. Own bytes are recorded once,
+/// at the nearest visible ancestor for folders deeper than LIVE_DEPTH.
+pub struct Progress {
+    files: u64 = 0, dirs: u64 = 0, bytes: u64 = 0, errors: u64 = 0, cloud_only: u64 = 0,
+    current: str = "", outline_done_ms: u64 = 0, hotspots_done_ms: u64 = 0,
+    layout: Option<DiskLayout> = .None, expected_items: Option<u64> = .None,
+    early_findings: Vec<Early> = [], unreadable: Vec<Unreadable> = [],
+    live: Vec<Node> = [], done: Vec<bool> = [], settled: Vec<Option<u64>> = [],
+    index: Map<str, u64> = Map.new(), seen: Vec<u64> = [], sequence: u64 = 0,
+}
+
+pub struct LiveSnapshot {
+    tree: Tree, done: Vec<bool>, settled: Vec<Option<u64>>,
+}
+
+priv fn live_node(mut p: Progress, path: str, parent: Option<u64>) -> u64 {
+    if p.index.lookup(path) is .Some(ix) { return ix }
+    let ix = p.live.len()
+    p.index.insert(path.clone(), ix)
+    p.live.push(Node { name: display_name(path), kind: .Dir, size: 0, parent })
+    p.done.push(false)
+    p.settled.push(.None)
+    p.seen.push(std.u64.MAX)
+    if parent is .Some(at) { p.live[at].children.push(ix) }
+    ix
+}
+
+priv fn live_volume(mut snap: LiveSnapshot, name: str, size: u64, exact: bool) {
+    let ix = snap.tree.nodes.len()
+    snap.tree.nodes.push(Node { name: name.clone(), size, kind: .Other, parent: .Some(0) })
+    snap.tree.nodes[0].children.push(ix)
+    snap.tree.nodes[0].size += size
+    snap.done.push(exact)
+    snap.settled.push(.None)
+}
+
+/// Accumulate children before parents. Keep folders in first-seen order so
+/// growing slices don't repeatedly jump over their neighbours.
+pub fn live_snapshot(mut p: Progress, root: str) -> LiveSnapshot needs { TimeControl, std.sys.Clock } {
+    let now = now_ms()
+    if p.live.is_empty() { let _ = live_node(mut p, root, .None) }
+    let nodes = p.live.clone()
+    let remaining = nodes.len()
+    while remaining > 0 {
+        remaining -= 1
+        let ix = remaining
+        if p.done[ix] && p.settled[ix].is_none() { p.settled[ix] = .Some(now) }
+        if nodes[ix].parent is .Some(at) {
+            let bytes = nodes[ix].size
+            let files = nodes[ix].items
+            nodes[at].size += bytes
+            nodes[at].items += files
+        }
+        if nodes[ix].children.is_empty() { continue }
+        sort_children(mut nodes, ix)
+        let kids = std.mem.take(mut nodes[ix].children)
+        for c in kids {
+            if nodes[c].size > 0 && p.seen[c] == std.u64.MAX {
+                p.seen[c] = p.sequence
+                p.sequence += 1
+            }
+        }
+        kids.sort_by { a, b => p.seen[a].cmp(p.seen[b]) }
+        nodes[ix].children = move kids
+    }
+    let snap = LiveSnapshot {
+        tree: Tree { root_path: root.clone(), nodes }, done: p.done.clone(), settled: p.settled.clone(),
+    }
+    if p.layout is .Some(layout) {
+        let tail = layout.data_used.saturating_sub(snap.tree.nodes[0].size)
+        for extra in layout.extras { live_volume(mut snap, extra.name, extra.size, true) }
+        live_volume(mut snap, NOT_SCANNED, tail, false)
+        snap.tree.nodes[0].name = layout.name.clone()
+    }
+    snap
+}
+
+test "live snapshots settle once and preserve arrival order" {
+    provide { RealTime, std.sys.Clock.Fixed } {
+        let p = Progress {}
+        let root = live_node(mut p, "/", .None)
+        let a = live_node(mut p, "/a", .Some(root))
+        let b = live_node(mut p, "/b", .Some(root))
+        p.live[b].size = 10
+        p.done[b] = true
+        let first = live_snapshot(mut p, "/")
+        assert first.tree.nodes[0].size == 10
+        assert first.tree.nodes[0].children[0] == b
+        assert first.settled[b].is_some()
+        p.live[a].size = 20
+        let second = live_snapshot(mut p, "/")
+        assert second.tree.nodes[0].size == 30
+        assert second.tree.nodes[0].children[0] == b
+        assert second.settled[b] == first.settled[b]
+    }
+}

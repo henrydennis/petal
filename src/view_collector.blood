@@ -1,0 +1,80 @@
+namespace petal
+
+pub fn Petal.shared_bytes(a: Petal) -> u64 {
+    let .Some(frees) = a.session.collector_frees else { return 0 }
+    if a.session.trashing { return 0 }
+    let size = a.session.collected_size()
+    let shared = size.saturating_sub(frees)
+    if shared > size / 100 { shared } else { 0 }
+}
+
+priv fn collector_groups(s: Session) -> Vec<(u64, u64)> {
+    let counts: Map<str, u64> = Map.new()
+    let indices: Vec<u64> = []
+    for ix in s.collector {
+        let name = s.tree.nodes[ix].name
+        let n = counts.lookup(name) ?? 0
+        if n == 0 { indices.push(ix) }
+        counts.insert(name.clone(), n + 1)
+    }
+    let groups: Vec<(u64, u64)> = []
+    for ix in indices { groups.push((ix, counts.lookup(s.tree.nodes[ix].name) ?? 1)) }
+    groups
+}
+
+pub fn Petal.collector(a: Petal, mut v: ui.View<UiMsg>) {
+    let s = a.session
+    let h = a.collector_height() - 24.0
+    let lit = if a.grab is .Some(g) { g.dragging && a.over_collector(g.x, g.y) } else { false }
+    let style = v.style(ui.Style { bg: .Some(ui_rgb(if lit { CARD } else { BACK })), radius: 8.0, border_w: 1.0,
+        border: .Some(ui_rgb(if lit { BLUE } else { LINE })) })
+    v.stack("collector", ui.Box { h: .Fixed(h), style }) { mut v =>
+        caption(mut v, "title", 12.0, 12.0, 100.0, 22.0, "Collector", 14.0, true, TEXT, .Left)
+        if s.collector.is_empty() {
+            caption(mut v, "intro", 12.0, 41.0, 312.0, 18.0, "Drag items here (or press + on a row) to collect them", 12.0, false, DIM, .Left)
+            caption(mut v, "purpose", 12.0, 61.0, 312.0, 18.0, "for deletion.", 12.0, false, DIM, .Left)
+        } else {
+            let count = s.collector.len()
+            let items = if count == 1 { "1 item" } else { "${format_count(count)} items" }
+            let estimate = if s.collector_frees is .Some(n) { "frees ${format_size(n)}" } else { "calculating…" }
+            caption(mut v, "summary", 104.0, 12.0, 220.0, 22.0, "$items · $estimate", 13.0, false, DIM, .Right)
+            let groups = collector_groups(s)
+            let lines = (std.num.min(groups.len(), 6) + 1) / 2
+            let shown = std.num.min(groups.len(), 12)
+            let group_h = lines.to_f32() * 27.0
+            v.stack("selection", point_box(12.0, 36.0, 312.0, group_h)) { mut v =>
+                v.scroll("chips", ui.Box.fill()) { mut v =>
+                    v.col("groups", ui.Box { gap: 4.0 }) { mut v =>
+                        for row in 0..((shown + 1) / 2) {
+                            v.row("chips-$row", ui.Box { gap: 4.0 }) { mut v =>
+                                for i in (2 * row)..std.num.min(shown, 2 * row + 2) {
+                                    let (ix, n) = groups[i]
+                                    let w: f32 = if n > 1 { 98.0 } else { 128.0 }
+                                    let label = fit_text(mut v, s.tree.nodes[ix].name, font(13.0, true), w)
+                                    if n > 1 { label.push(" ×$n") }
+                                    if !s.trashing { label.push("  ×") }
+                                    let action: UiMsg = if s.trashing { .Idle } else { .RemoveGroup(ix) }
+                                    control(mut v, "chip-$i", label, 154.0, 23.0, CARD, TEXT, action)
+                                }
+                            }
+                        }
+                        if groups.len() > shown {
+                            v.label_styled("+${groups.len() - shown} more", v.style(ui.Style { color: .Some(ui_rgb(DIM)) }))
+                        }
+                    }
+                }
+            }
+            let shared = a.shared_bytes()
+            if shared > 0 {
+                caption(mut v, "shared", 12.0, h - 80.0, 312.0, 16.0, "${format_size(shared)} is shared with other files (APFS clones", 12.0, false, DIM, .Left)
+                caption(mut v, "reason", 12.0, h - 64.0, 312.0, 16.0, "or hard links), so deleting won’t free that space.", 12.0, false, DIM, .Left)
+            }
+            if s.trashing {
+                button_at(mut v, "busy", 162.0, h - 40.0, 162.0, "Moving to Trash…", RED, .Idle)
+            } else {
+                button_at(mut v, "clear", 110.0, h - 40.0, 65.0, "Clear", CARD, .Clear)
+                button_at(mut v, "trash", 183.0, h - 40.0, 141.0, "Move to Trash…", RED, .Trash)
+            }
+        }
+    }
+}

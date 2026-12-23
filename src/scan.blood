@@ -1,0 +1,33 @@
+namespace petal
+
+pub fn display_name(path: str) -> str { std.path.file_name(path) ?? path.clone() }
+
+pub fn format_size(bytes: u64) -> str {
+    if bytes < 1000 { return "$bytes bytes" }
+    let units: Vec<str> = ["KB", "MB", "GB", "TB", "PB"]
+    let value = bytes.to_f64() / 1000.0
+    let unit: u64 = 0
+    while value >= 1000.0 && unit + 1 < units.len() {
+        value /= 1000.0
+        unit += 1
+    }
+    let digits: u64 = if value >= 100.0 { 0 } else if value >= 10.0 { 1 } else { 2 }
+    "${std.text.fmt_f64_fixed_ties_even(value, digits)} ${units[unit]}"
+}
+
+pub fn format_count(n: u64) -> str {
+    let digits = "$n"
+    let out = ""
+    for i in 0..digits.len() {
+        if i > 0 && (digits.len() - i) % 3 == 0 { out.push(",") }
+        out.push(digits[i..i + 1])
+    }
+    out
+}
+
+test "formats sizes and counts" {
+    assert format_size(512) == "512 bytes"
+    assert format_size(1_500_000) == "1.50 MB"
+    assert format_size(13_400_000_000) == "13.4 GB"
+    assert format_count(1345677) == "1,345,677"
+}

@@ -1,0 +1,79 @@
+namespace petal
+
+// Exercise the real channels, scanner and savings walks with private fixtures.
+// The UI can switch roots while the first scan is still pending.
+priv fn worker_cycle(w: Worker, first: str, second: str) -> bool needs { Platform, std.sys.Env, DialogServices } {
+    let s = Session {}
+    s.start(first)
+    let _ = s.poll(w)
+    s.start(second)
+    let _ = s.poll(w)
+    let deadline = now_ms() + 8000
+    while s.scanning && now_ms() < deadline {
+        std.sys.Clock.sleep(std.time.millis(10))
+        let _ = s.poll(w)
+    }
+    if s.root != second || s.scanning || s.files != 1 || s.tree.nodes.is_empty() { return false }
+    let .Some(ix) = s.tree.find("$second/file") else { return false }
+    s.collect(ix)
+    let _ = s.poll(w)
+    while s.collector_frees.is_none() && now_ms() < deadline {
+        std.sys.Clock.sleep(std.time.millis(10))
+        let _ = s.poll(w)
+    }
+    if (s.collector_frees ?? 0) != 65536 { return false }
+    let _ = std.sys.write_text("$second/added", "visible after refresh") ?? return false
+    // Supply a deterministic event to exercise the entire refresh path even
+    // when FSEvents delivery is delayed on a loaded build host.
+    w.send_update(s.generation, .Events { folders: [second.clone()], lost: false })
+    while s.tree.find("$second/added").is_none() && now_ms() < deadline {
+        std.sys.Clock.sleep(std.time.millis(10))
+        let _ = s.poll(w)
+    }
+    let ok = s.tree.nodes[0].items == 2 && s.tree.find("$second/added").is_some() && s.is_collected(ix)
+    s.stop()
+    let _ = s.poll(w)
+    ok
+}
+
+test "worker switches roots, refreshes files and estimates selected space" {
+    provide { RealTime, Darwin, std.sys.Host, std.os.Libc, ScanSys, AdminSys, std.tasks.PoolTasks,
+              Dialog, objc.Runtime, objc.ArcRuntime, objc.TryRuntime, objc.DarwinArc, objc.DarwinAutoreleasePool } {
+        let temp = std.r#test.TempDir.with_prefix("petal-worker")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = temp.path()
+        let first = "$root/first"
+        let second = "$root/second"
+        scan_file("$first/miss", 512)?
+        scan_file("$second/file", 65536)?
+        let env = std.sys.EnvMap.from([("PETAL_STATE_DIR", "$root/state")])?
+        provide { UserHome(root.clone()), std.sys.Env.Fixed(move env) } {
+            let w = Worker.new()
+            defer Worker.release(move w)
+            let ok = scope {
+                let scan = fork { process_requests(w, false) }
+                let surveys = fork { process_requests(w, true) }
+                let events = fork { watch_roots(w) }
+                let result = worker_cycle(w, first, second)
+                w.shutdown()
+                std.tasks.Task.join_ok(move events)
+                std.tasks.Task.join_ok(move surveys)
+                std.tasks.Task.join_ok(move scan)
+                result
+            }
+            assert ok && !is_first_run()
+        }
+    }
+}
+
+test "obsolete estimates skip their walks before opening the selected root" {
+    provide { std.sys.Host, std.os.Libc, ScanSys, std.tasks.PoolTasks } {
+        let temp = std.r#test.TempDir.with_prefix("petal-estimate")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = temp.path()
+        scan_file("$root/file", 65536)?
+        let token = std.sync.Atomic.new(4u64)
+        assert frees_while_current([root.clone()], token, 3) == 0
+        assert frees_while_current([root.clone()], token, 4) >= 65536
+    }
+}

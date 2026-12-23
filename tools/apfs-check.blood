@@ -1,0 +1,88 @@
+namespace petal.apfs_check
+
+// Optional integration check. Every file is created on a private sparse
+// disk image, and the only paths removed are the six fixtures below.
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, petal.RealTime, petal.Darwin,
+              petal.ScanSys, petal.UserHome("/tmp") } {
+        let temp = std.r#test.TempDir.with_prefix("petal-clones") ?? return 1
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let base = temp.path()
+        let image = "$base/clones.sparseimage"
+        let path = "$base/volume"
+        if !command("/usr/bin/hdiutil", ["create", "-size", "300m", "-fs", "APFS", "-volname",
+            "PetalClones", "-type", "SPARSE", image.clone()]) { return 1 }
+        if !command("/usr/bin/hdiutil", ["attach", "-nobrowse", "-mountpoint", path.clone(), move image]) { return 1 }
+        let passed = measure(path)
+        let detached = command("/usr/bin/hdiutil", ["detach", path.clone()])
+        if passed && detached { 0 } else { 1 }
+    }
+}
+
+priv fn command(exe: str, move args: Vec<str>) -> bool needs { std.sys.Process, std.sys.Stdio } {
+    let request = std.sys.command(exe)
+    request.args = move args
+    let result = std.sys.Process.run_status(request) ?? return false
+    if result.status == .Code(0) { return true }
+    std.sys.Stdio.eprintln("$exe: ${result.stderr}")
+    false
+}
+
+priv fn usage(mount: str) -> Option<u64> needs { petal.Darwin, std.sys.Clock, std.sys.Process, std.sys.Stdio } {
+    if !command("/bin/sync", []) { return .None }
+    std.sys.Clock.sleep(std.time.millis(500))
+    petal.volume_used(mount)
+}
+
+priv fn write_sample(path: str, mib: u64) -> bool needs { std.sys.Fs } {
+    let data = Vec.zeroed_u8(mib << 20)
+    let state: u64 = 0x9e3779b97f4a7c15 ^ mib
+    let i: u64 = 0
+    while i < data.len() {
+        state ^= state << 13
+        state ^= state >> 7
+        state ^= state << 17
+        std.bytes.store_u64_le(mut data.items, i, state)
+        i += 8
+    }
+    let _ = std.sys.Fs.write(path, data) ?? return false
+    true
+}
+
+priv fn measure(path: str) -> bool
+    needs { petal.Platform, petal.ScanSys, std.tasks.Tasks, std.sys.Stdio, std.sys.Process } {
+    let .Some(mount) = petal.canonical_path(path) else { return false }
+    let .Some(initial) = usage(mount) else { return false }
+    let names: Vec<str> = ["plain", "edited", "copies", "original", "linked", "link"]
+    for name in names { let _ = std.sys.Fs.make_dir_all("$mount/$name") ?? return false }
+    let original = "$mount/original/file"
+    if !write_sample(original, 40) || !write_sample("$mount/plain/file", 8) || !write_sample("$mount/linked/file", 6) {
+        return false
+    }
+    for i in 1..4 {
+        if !command("/bin/cp", ["-c", original.clone(), "$mount/copies/$i"]) { return false }
+    }
+    if !command("/bin/cp", ["-c", original.clone(), "$mount/edited/file"]) { return false }
+    if !command("/bin/ln", ["$mount/linked/file", "$mount/link/file"]) { return false }
+    let fd = std.sys.Fs.open("$mount/edited/file", .ReadWriteNoFollow) ?? return false
+    let written = fd.pwrite(Vec.filled(4 << 20, 7u8), 10 << 20) ?? 0
+    std.sys.Fs.close_quiet(move fd)
+    if written != (4 << 20) { return false }
+    let .Some(used) = usage(mount) else { return false }
+    let tree = petal.scan(mount)
+    let counted = tree.nodes[0].size
+    std.sys.Stdio.eprintln("Volume used ${petal.format_size(used.saturating_sub(initial))}, allocated ${petal.format_size(counted)}")
+    let passed = true
+    for name in names {
+        let dir = "$mount/$name"
+        let predicted = petal.frees_of([dir.clone()])
+        let .Some(before) = usage(mount) else { return false }
+        let _ = std.sys.Fs.remove_tree(dir) ?? return false
+        let .Some(after) = usage(mount) else { return false }
+        let freed = before.saturating_sub(after)
+        std.sys.Stdio.eprintln("$name predicted ${petal.format_size(predicted)}, freed ${petal.format_size(freed)}")
+        // Changes to the volume's own metadata are independent of the files.
+        if std.num.max(predicted, freed) - std.num.min(predicted, freed) > (1 << 20) { passed = false }
+    }
+    passed
+}

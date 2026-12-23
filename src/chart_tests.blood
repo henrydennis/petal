@@ -1,0 +1,197 @@
+namespace petal
+
+priv fn chart_example() -> Session {
+    let tree = Tree { root_path: "/chart", nodes: [
+        Node { name: "chart", kind: .Dir, size: 1000, children: [1, 2, 3] },
+        Node { name: "Music", kind: .Dir, size: 500, parent: .Some(0), children: [4, 5] },
+        Node { name: "Downloads", kind: .Dir, size: 300, parent: .Some(0), children: [6] },
+        Node { name: "file.txt", kind: .File, size: 200, parent: .Some(0) },
+        Node { name: "Albums", kind: .Dir, size: 400, parent: .Some(1), children: [7] },
+        Node { name: "track.wav", kind: .File, size: 100, parent: .Some(1) },
+        Node { name: "App.app", kind: .Dir, size: 300, parent: .Some(2), children: [8] },
+        Node { name: "song.m4a", kind: .File, size: 400, parent: .Some(4) },
+        Node { name: "Contents", kind: .Dir, size: 300, parent: .Some(6), children: [9] },
+        Node { name: "binary", kind: .File, size: 300, parent: .Some(8) }
+    ] }
+    Session { root: "/chart", tree, generation: 1, revision: 1 }
+}
+
+priv fn approximate(x: f32, y: f32) -> bool { (x - y).abs() < 0.0001 }
+
+priv fn steady_chart(s: Session, mode: ChartType) -> Chart {
+    let c = Chart {}
+    assert c.update(s, mode, .Folder, 800.0, 720.0, 100)
+    assert c.update(s, mode, .Folder, 800.0, 720.0, 1200)
+    assert !c.update(s, mode, .Folder, 800.0, 720.0, 1216)
+    c
+}
+
+test "partition accounts for each tiny run and preserves the pinned volume" {
+    let tree = Tree { nodes: [Node { name: "root", size: 1000, kind: .Dir }] }
+    let sizes: Vec<u64> = [1, 1, 400, 3, 2, 0, 4, 588, 1]
+    for size in sizes {
+        let i = tree.nodes.len()
+        tree.nodes[0].children.push(i)
+        let extra = i == 8
+        tree.nodes.push(Node { name: if extra { NOT_SCANNED.clone() } else { "f$i" },
+            kind: if extra { .Other } else { .File }, size, parent: .Some(0) })
+    }
+    let parts = partition(tree, 0, RING_COUNT)
+    assert parts.len() == 5
+    assert parts[0].hit == .Small { parent: 0, count: 2, size: 2 }
+    assert parts[1].hit == .Node(3)
+    assert parts[2].hit == .Small { parent: 0, count: 3, size: 5 }
+    assert parts[2].first == 4
+    assert parts[3].hit == .Node(7)
+    assert parts[4].hit == .Node(8) && parts[4].kind == .Other
+    assert approximate(parts[4].end, 0.999)
+}
+
+test "a directory of individually invisible files still has one sized segment" {
+    let t = Tree { nodes: [Node { name: "/", kind: .Dir, size: 50000 }] }
+    for i in 1..50001 {
+        t.nodes.push(Node { name: "n", kind: .File, size: 1, parent: .Some(0) })
+        t.nodes[0].children.push(i)
+    }
+    let parts = partition(t, 0, 1)
+    assert parts.len() == 1 && parts[0].hit == .Small { parent: 0, count: 50000, size: 50000 }
+    assert parts[0].start == 0.0 && parts[0].end == 1.0
+    assert folder_color(parts[0]).alpha == 0.5
+    assert partition(t, 0, 0).is_empty()
+}
+
+test "depth-limited partition and camera use the same extents" {
+    let s = chart_example()
+    let top = partition(s.tree, 0, 1)
+    assert top.len() == 3 && top[1].hit == .Node(2)
+    let all = partition(s.tree, 0, RING_COUNT)
+    assert all.len() == 9
+    for p in all {
+        let .Node(ix) = p.hit else { assert false; return }
+        let .Some(f) = frame_of(s.tree, 0, ix) else { assert false; return }
+        assert approximate(f.x0, p.start) && approximate(f.x1, p.end)
+        assert f.y0 == p.depth.to_f32() + 1.0
+    }
+    assert frame_of(s.tree, 2, 4).is_none()
+}
+
+test "ring projection thins outward and icicle rows meet precisely" {
+    let edges = ring_edges(.Sunburst, 800.0, 720.0)
+    assert edges.len() == 7 && approximate(edges[0], 336.0 * 0.24)
+    assert approximate(edges[6], 336.0)
+    for i in 1..6 { assert approximate(edges[i + 1] - edges[i], (edges[i] - edges[i - 1]) * 0.84) }
+    let rows = ring_edges(.Icicle, 800.0, 720.0)
+    assert approximate(rows[6], 704.0)
+    assert approximate(rows[1] - rows[0], 2.0 * (rows[0] - 52.0))
+    assert edge_at(rows, -2.0) == rows[0] && edge_at(rows, 12.0) == rows[6]
+    assert approximate(edge_at(edges, 2.5), (edges[2] + edges[3]) * 0.5)
+}
+
+test "sunburst and icicle hit tests use their drawn geometry" {
+    let s = chart_example()
+    let ring = steady_chart(s, .Sunburst)
+    assert ring.hit(400.0, 360.0) == .Some(.Center)
+    assert ring.hit(515.0, 360.0) == .Some(.Node(1))
+    assert ring.hit(285.0, 360.0) == .Some(.Node(2))
+    assert ring.hit(350.0, 255.0) == .Some(.Node(3))
+    assert ring.hit(0.0, 0.0).is_none()
+    let rows = steady_chart(s, .Icicle)
+    assert rows.hit(120.0, 53.0) == .Some(.Center)
+    assert rows.hit(80.0, 22.0).is_none() && rows.hit(15.0, 60.0).is_none()
+    assert rows.hit(70.0, 650.0).is_none()
+    for m in rows.marks {
+        let f = m.at
+        assert rows.hit((f.x0 + f.x1) * 0.5, (f.y0 + f.y1) * 0.5) == m.hit
+    }
+}
+
+test "treemap goes through almost full folders and returns in one step" {
+    let s = chart_example()
+    assert treemap_opened(s.tree, 2) == 8
+    assert treemap_opened(s.tree, 1) == 1
+    assert treemap_enclosing(s.tree, 8) == .Some(0)
+    assert treemap_enclosing(s.tree, 4) == .Some(1)
+    assert treemap_enclosing(s.tree, 0).is_none()
+    s.tree.nodes[2].size = 100000
+    s.tree.nodes[6].size = 99801
+    assert treemap_opened(s.tree, 2) == 6
+    s.tree.nodes[6].size = 99800
+    assert treemap_opened(s.tree, 2) == 2
+}
+
+test "treemap keeps unshown allocation blank and ignores zero-area slots" {
+    let s = chart_example()
+    s.tree.nodes[0].size = 2000
+    let sectors = partition(s.tree, 0, 1)
+    let area = Frame { x1: 600.0, y1: 500.0 }
+    let tiles = squarify(sectors, area)
+    let drawn: f32 = 0.0
+    for t in tiles { drawn += (t.x1 - t.x0) * (t.y1 - t.y0) }
+    assert (drawn - 150000.0).abs() < 0.1
+    let zero = sectors[0]
+    zero.end = zero.start
+    let one = sectors[1]
+    one.start = 0.0
+    one.end = 1.0
+    let pair = squarify([zero, one], area)
+    assert !pair[0].usable() && pair[1] == area
+}
+
+test "irregular treemaps preserve relative areas without overlaps" {
+    let seed: u64 = 17
+    for n in 1..56 {
+        let t = Tree { nodes: [Node { name: "root", size: 0, kind: .Dir }] }
+        for i in 1..(n + 1) {
+            seed = (seed * 48271) % 2147483647
+            let size = 500 + seed % 1500
+            t.nodes[0].size += size
+            t.nodes[0].children.push(i)
+            t.nodes.push(Node { name: "file", kind: .File, size, parent: .Some(0) })
+        }
+        let parts = partition(t, 0, 1)
+        let area = Frame { x0: 10.0, x1: 651.0, y0: 32.0, y1: 443.0 }
+        let tiles = squarify(parts, area)
+        for i in 0..tiles.len() {
+            let a = tiles[i]
+            assert a.usable() && a.x0 >= area.x0 && a.y0 >= area.y0 && a.x1 <= area.x1 && a.y1 <= area.y1
+            assert approximate((a.x1 - a.x0) * (a.y1 - a.y0) / (641.0 * 411.0), parts[i].end - parts[i].start)
+            for j in 0..i {
+                let b = tiles[j]
+                assert a.x1 <= b.x0 || b.x1 <= a.x0 || a.y1 <= b.y0 || b.y1 <= a.y0
+            }
+        }
+    }
+}
+
+test "treemap hit testing respects gaps and does not expose lower levels" {
+    let s = chart_example()
+    let c = steady_chart(s, .Treemap)
+    assert c.marks.len() == 3
+    assert c.hit(16.0, 53.0) == .Some(.Center)
+    assert c.hit(17.0, 75.0).is_none() && c.hit(16.0, 80.0).is_none()
+    for m in c.marks {
+        assert c.hit(m.at.x0 + 1.0, m.at.y0 + 1.0) == m.hit
+    }
+}
+
+test "palette round-trips packed bytes and picks text by luminance" {
+    for k in file_kinds() { assert tint_from_rgb(kind_color(k)).rgb() == kind_color(k) }
+    for verdict in safety_legend() { assert tint_from_rgb(safety_color(verdict)).rgb() == safety_color(verdict) }
+    assert light_background(0xffff00) && !light_background(0x0000ff)
+    assert !light_background(0x000000) && light_background(0xffffff)
+    let light = highlighted(tint_from_rgb(0x777777), .Folder, true, false)
+    assert light.lightness > 0.5
+    assert highlighted(light, .Kind, false, true).lightness < highlighted(light, .Kind, false, false).lightness
+}
+
+test "colour by kind and safety refreshes swatches and the visible legend" {
+    let s = chart_example()
+    let c = steady_chart(s, .Sunburst)
+    assert !c.has_kind(.Media)
+    assert c.update(s, .Sunburst, .Kind, 800.0, 720.0, 1300)
+    assert c.has_kind(.Media) && c.kind_of(7) == .Media
+    assert c.swatch(1) == kind_color(c.kind_of(1))
+    assert c.update(s, .Sunburst, .Safety, 800.0, 720.0, 1400)
+    assert c.swatch(1) == safety_color(.None)
+    assert !c.has_kind(.Media)
+}

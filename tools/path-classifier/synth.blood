@@ -1,0 +1,642 @@
+namespace petal
+
+// xorshift64* keeps generated training examples and shuffle order reproducible.
+@derive(Copy)
+priv struct SynthRng { state: u64 }
+
+@overflow(wrap)
+priv fn SynthRng.new(seed: u64) -> SynthRng {
+    SynthRng { state: (seed * 0x9e3779b97f4a7c15) | 1 }
+}
+
+@overflow(wrap)
+priv fn SynthRng.next(mut r: SynthRng) -> u64 {
+    r.state ^= r.state >> 12
+    r.state ^= r.state << 25
+    r.state ^= r.state >> 27
+    r.state * 0x2545f4914f6cdd1d
+}
+
+priv fn SynthRng.below(mut r: SynthRng, n: u64) -> u64 { r.next() % n }
+
+priv fn shuffle_examples(mut rng: SynthRng, mut order: Vec<u64>) {
+    let end = order.len()
+    while end > 1 {
+        order.swap(end - 1, rng.below(end))
+        end -= 1
+    }
+}
+
+priv fn shuffle_rng() -> SynthRng { SynthRng.new(7) }
+
+priv fn SynthRng.pick(mut r: SynthRng, options: Vec<str>) -> str {
+    options[r.below(options.len())].clone()
+}
+
+priv fn SynthRng.chance(mut r: SynthRng, p: f64) -> bool {
+    (r.next() >> 11).to_f64() / 9007199254740992.0 <= p
+}
+
+priv fn SynthRng.letters(mut r: SynthRng, alphabet: str, n: u64) -> str {
+    let s = ""
+    for _ in 0..n {
+        let i = r.below(alphabet.len())
+        s.push(alphabet[i..i + 1])
+    }
+    s
+}
+
+priv fn SynthRng.hex(mut r: SynthRng, n: u64) -> str { r.letters("0123456789ABCDEF", n) }
+priv fn SynthRng.lower(mut r: SynthRng, n: u64) -> str { r.letters("abcdefghijklmnopqrstuvwxyz", n) }
+priv fn SynthRng.uuid(mut r: SynthRng) -> str {
+    "${r.hex(8)}-${r.hex(4)}-${r.hex(4)}-${r.hex(4)}-${r.hex(12)}"
+}
+
+priv fn SynthRng.year(mut r: SynthRng) -> u64 { 2015 + r.below(11) }
+priv fn SynthRng.version(mut r: SynthRng) -> str {
+    "${1 + r.below(20)}.${r.below(10)}.${r.below(20)}"
+}
+
+priv fn two_digits(n: u64) -> str { if n < 10 { "0$n" } else { "$n" } }
+priv fn SynthRng.date(mut r: SynthRng) -> str {
+    "${r.year()}-${two_digits(1 + r.below(12))}-${two_digits(1 + r.below(28))}"
+}
+
+priv struct PathExample { path: str, is_file: bool, kind: FileKind }
+priv struct Vocab {
+    apps: Vec<str> = []
+    bundles: Vec<str> = []
+    projects: Vec<str>
+    games: Vec<str>
+    topics: Vec<str>
+    docs: Vec<str>
+    events: Vec<str>
+    tools: Vec<str>
+}
+
+// Reserve roughly one fifth of names plus anything mentioned in the hand-labelled set.
+priv fn held_out(name: str, paths: Vec<PathExample>) -> bool {
+    if feature_hash(name) % 5 == 0 { return true }
+    let lower = std.text.lower(name)
+    for item in paths {
+        let path = std.text.lower(item.path)
+        if lower.len() >= 5 && path.contains(lower) { return true }
+        if path.replace(".", "/").replace(" ", "/").split("/").contains(lower) { return true }
+    }
+    false
+}
+
+priv fn vocab_split(names: Vec<str>, paths: Vec<PathExample>, reserve: bool) -> Vec<str> {
+    names.filter { name => held_out(name, paths) == reserve }
+}
+
+priv fn vocabulary(reserve: bool) -> Vocab {
+    let paths = labelled_paths()
+    let apps: Vec<(str, str)> = [
+        ("Slack", "com.tinyspeck.slackmacgap"), ("Discord", "com.hnc.Discord"), ("Spotify", "com.spotify.client"), ("zoom.us", "us.zoom.xos"),
+        ("Figma", "com.figma.Desktop"), ("Notion", "notion.id"), ("Code", "com.microsoft.VSCode"), ("Cursor", "com.todesktop.230313mzl4w4u92"),
+        ("Obsidian", "md.obsidian"), ("Signal", "org.whispersystems.signal-desktop"), ("WhatsApp", "net.whatsapp.WhatsApp"),
+        ("Telegram", "ru.keepcoder.Telegram"), ("Microsoft Teams", "com.microsoft.teams2"), ("Postman", "com.postmanlabs.mac"),
+        ("Firefox", "org.mozilla.firefox"), ("Brave", "com.brave.Browser"), ("Arc", "company.thebrowser.Browser"), ("Linear", "com.linear"),
+        ("Loom", "com.loom.desktop"), ("Raycast", "com.raycast.macos"), ("Dropbox", "com.getdropbox.dropbox"), ("Microsoft Word", "com.microsoft.Word"),
+        ("Microsoft Excel", "com.microsoft.Excel"), ("Microsoft Outlook", "com.microsoft.Outlook"), ("Steam", "com.valvesoftware.steam"),
+        ("Blender", "org.blenderfoundation.blender"), ("Unity", "com.unity3d.UnityEditor5.x"), ("Android Studio", "com.google.android.studio"),
+        ("IntelliJ IDEA", "com.jetbrains.intellij"), ("PyCharm", "com.jetbrains.pycharm"), ("Sketch", "com.bohemiancoding.sketch3"),
+        ("Adobe Photoshop", "com.adobe.Photoshop"), ("Adobe Premiere Pro", "com.adobe.PremierePro"), ("DaVinci Resolve", "com.blackmagic-design.DaVinciResolve"),
+        ("Kindle", "com.amazon.Lassen"), ("Messenger", "com.facebook.archon"), ("Skype", "com.skype.skype"), ("Webex", "Cisco-Systems.Spark"),
+        ("Evernote", "com.evernote.Evernote"), ("Todoist", "com.todoist.mac.Todoist"), ("Bear", "net.shinyfrog.bear"), ("Things", "com.culturedcode.ThingsMac"),
+        ("Tower", "com.fournova.Tower3"), ("GitHub Desktop", "com.github.GitHubClient"), ("Insomnia", "com.insomnia.app"), ("TablePlus", "com.tinyapp.TablePlus"),
+        ("Warp", "dev.warp.Warp-Stable"), ("iTerm2", "com.googlecode.iterm2"), ("Ghostty", "com.mitchellh.ghostty"), ("Zed", "dev.zed.Zed"),
+        ("Sublime Text", "com.sublimetext.4"), ("OBS", "com.obsproject.obs-studio"), ("VLC", "org.videolan.vlc"), ("IINA", "com.colliderli.iina"),
+        ("Audacity", "org.audacityteam.audacity"), ("Ableton Live", "com.ableton.live"), ("Affinity Photo", "com.seriflabs.affinityphoto2"),
+        ("Canva", "com.canva.CanvaDesktop"), ("ChatGPT", "com.openai.chat"), ("Claude", "com.anthropic.claudefordesktop"), ("Perplexity", "ai.perplexity.mac"),
+        ("Microsoft Edge", "com.microsoft.edgemac"), ("Opera", "com.operasoftware.Opera"), ("Vivaldi", "com.vivaldi.Vivaldi"), ("Mattermost", "Mattermost.Desktop"),
+        ("Element", "im.riot.app"), ("Miro", "com.electron.realtimeboard"), ("Asana", "com.electron.asana"), ("ClickUp", "com.clickup.desktop-app"),
+        ("Superhuman", "com.superhuman.electron"), ("Spark", "com.readdle.SparkDesktop"), ("Mimestream", "com.mimestream.Mimestream"), ("Tidal", "com.tidal.desktop"),
+        ("Plex", "tv.plex.desktop"), ("Battle.net", "net.battle.app"), ("Epic Games Launcher", "com.epicgames.EpicGamesLauncher"),
+        ("Minecraft", "com.mojang.minecraftlauncher"), ("Roblox", "com.roblox.RobloxPlayer"), ("Parallels Desktop", "com.parallels.desktop.console"),
+        ("Logseq", "com.electron.logseq"), ("Anki", "net.ankiweb.dtop"), ("Calibre", "net.kovidgoyal.calibre"), ("Transmission", "org.m0k.transmission"),
+        ("Bitwarden", "com.bitwarden.desktop"), ("NordVPN", "com.nordvpn.macos"), ("Grammarly", "com.grammarly.ProjectLlama"), ("DBeaver", "org.jkiss.dbeaver.core.product"),
+    ]
+    let v = Vocab {
+        projects: vocab_split([
+            "website", "petal", "api", "backend", "frontend", "dashboard", "blog", "portfolio", "landing-page", "chat-app", "todo", "notes-app", "game",
+            "engine", "compiler", "parser", "cli", "bot", "scraper", "ml-experiments", "data-pipeline", "infra", "ios-app", "android-app", "app", "mobile",
+            "shop", "admin", "auth-service", "payments", "analytics", "search", "indexer", "crawler", "renderer", "synth", "midi-tool", "raytracer",
+            "kernel", "emulator", "wasm-demo", "rust-book", "advent-of-code", "leetcode", "homework", "thesis-code", "research", "sandbox", "playground",
+            "scratch", "experiments", "prototype", "monorepo", "design-system", "components", "docs-site", "extension", "plugin", "weather", "budget-tracker",
+            "photo-sorter", "invoice-gen", "home-automation", "keyboard-firmware", "discord-bot", "slack-bot", "chess", "tetris", "snake", "pong",
+            "recipes", "habit-tracker", "markdown-editor", "static-site", "image-resizer", "video-tools", "tts", "llm-eval", "rag-demo", "agent",
+        ], paths, reserve),
+        games: vocab_split([
+            "Baldurs Gate 3", "Cyberpunk 2077", "Stardew Valley", "Hades", "Civilization VI", "Disco Elysium", "Factorio", "Hollow Knight", "Celeste",
+            "Dota 2", "Counter-Strike 2", "Death Stranding", "Resident Evil Village", "No Mans Sky", "Terraria", "Portal 2", "Balatro", "Hades II",
+            "Lies of P", "Control", "Dave the Diver", "Frostpunk", "Satisfactory", "Rimworld", "Valheim", "Slay the Spire", "Outer Wilds", "Inscryption",
+        ], paths, reserve),
+        topics: vocab_split([
+            "Taxes", "Work", "Personal", "School", "Finance", "Health", "Travel", "House", "Car", "Kids", "Recipes", "Writing", "Receipts", "Contracts",
+            "Insurance", "Legal", "Clients", "Archive", "University", "Pension", "Mortgage", "Wedding Planning", "Job Applications", "Medical", "Bank Statements",
+        ], paths, reserve),
+        docs: vocab_split([
+            "invoice", "resume", "cv", "contract", "notes", "report", "budget", "receipt", "letter", "proposal", "plan", "essay", "thesis", "slides",
+            "presentation", "lease", "passport-scan", "itinerary", "boarding-pass", "statement", "payslip", "quote", "agenda", "minutes", "manuscript",
+            "chapter", "recipe", "cover-letter", "offer-letter", "tax-return", "birth-certificate", "portfolio", "dissertation", "syllabus", "timesheet",
+        ], paths, reserve),
+        events: vocab_split([
+            "Wedding", "Holiday", "Graduation", "Birthday", "Trip to Japan", "Family Reunion", "Recital", "Honeymoon", "Summer", "Christmas",
+            "Road Trip", "Baby", "New Year", "Camping", "Skiing", "Lisbon", "Iceland", "Band Practice", "Album Sessions", "Podcast",
+        ], paths, reserve),
+        tools: vocab_split([
+            "Homebrew", "pip", "Yarn", "pnpm", "ms-playwright", "go-build", "JetBrains", "CocoaPods", "typescript", "node-gyp", "electron", "deno",
+            "bazel", "puppeteer", "Cypress", "Google/Chrome", "SiriTTS", "com.apple.Safari", "com.apple.Music", "GeoServices", "pypoetry",
+            "org.swift.swiftpm", "com.apple.dt.Xcode", "Mozilla/Firefox", "camoufox", "Arc", "esbuild", "prisma-nodejs", "vscode-cpptools",
+        ], paths, reserve),
+    }
+    for (name, bundle) in apps {
+        if held_out(name, paths) == reserve {
+            v.apps.push(name.clone())
+            v.bundles.push(bundle.clone())
+        }
+    }
+    v
+}
+
+priv fn cap(s: str) -> str {
+    let first = std.text.ascii_upper_str(s[0..1].clone())
+    first.push(s[1..s.len()])
+    first
+}
+
+priv fn sample_dir(move path: str) -> (str, bool) { (path, false) }
+priv fn sample_file(move path: str) -> (str, bool) { (path, true) }
+
+priv fn synth_project(mut r: SynthRng, v: Vocab) -> str {
+    let root = r.pick(["~/code", "~/src", "~/dev", "~/Projects", "~/Developer", "~/repos", "~/work", "~/git", "~/Documents/GitHub"])
+    let name = r.pick(v.projects)
+    if r.chance(0.25) {
+        let sub = r.pick(["packages/web", "packages/api", "apps/mobile", "frontend", "backend", "ios", "android", "client", "server", "crates/core"])
+        "${root}/${name}/${sub}"
+    } else {
+        "${root}/${name}"
+    }
+}
+
+priv fn app_support(mut r: SynthRng, v: Vocab) -> str {
+    "~/Library/Application Support/${r.pick(v.apps)}"
+}
+
+priv fn doc_name(mut r: SynthRng, v: Vocab) -> str {
+    let doc = r.pick(v.docs)
+    match r.below(3) {
+        0 => doc,
+        1 => "${doc}-${r.year()}",
+        _ => "${doc} final v${1 + r.below(5)}",
+    }
+}
+
+// Pick from weighted templates, preserving the distribution for each category.
+priv fn sample_path(mut r: SynthRng, v: Vocab) -> PathExample {
+    let ticket = r.below(177)
+
+    // Caches
+    if ticket < 6 {
+        let (path, is_file) = sample_dir("~/Library/Caches/${r.pick(v.bundles)}")
+        return PathExample { path, is_file, kind: .Caches }
+    }
+    if ticket < 9 {
+        let (path, is_file) = sample_dir("~/Library/Caches/${r.pick(v.apps)}")
+        return PathExample { path, is_file, kind: .Caches }
+    }
+    if ticket < 13 {
+        let (path, is_file) = sample_dir("~/Library/Caches/${r.pick(v.tools)}")
+        return PathExample { path, is_file, kind: .Caches }
+    }
+    if ticket < 14 {
+        let (path, is_file) = sample_dir(r.pick(["~/Library/Caches", "~/.cache", "~/Library/Logs", "/Library/Caches", "/Library/Logs", "/private/var/log"]))
+        return PathExample { path, is_file, kind: .Caches }
+    }
+    if ticket < 22 {
+        let (path, is_file) = {
+            let cache = r.pick(["Cache", "Code Cache", "GPUCache", "DawnCache", "DawnGraphiteCache", "ShaderCache", "GrShaderCache", "CachedData", "Crashpad/completed", "logs", "Service Worker/CacheStorage", "Service Worker/ScriptCache", "component_crx_cache", "Cache/Cache_Data", "media-cache"])
+            sample_dir("${app_support(mut r, v)}/${cache}")
+        }
+        return PathExample { path, is_file, kind: .Caches }
+    }
+    if ticket < 25 {
+        let (path, is_file) = {
+            let browser = r.pick(["Google/Chrome", "BraveSoftware/Brave-Browser", "Microsoft Edge", "Vivaldi", "Arc/User Data"])
+            let profile = r.pick(["Default", "Profile 1", "Profile 2", "Guest Profile"])
+            let cache = r.pick(["Cache", "Code Cache", "GPUCache", "Service Worker/CacheStorage", "Service Worker/ScriptCache"])
+            sample_dir("~/Library/Application Support/${browser}/${profile}/${cache}")
+        }
+        return PathExample { path, is_file, kind: .Caches }
+    }
+    if ticket < 28 {
+        let (path, is_file) = sample_dir("~/Library/Containers/${r.pick(v.bundles)}/Data/Library/Caches")
+        return PathExample { path, is_file, kind: .Caches }
+    }
+    if ticket < 31 {
+        let (path, is_file) = {
+            let app = r.below(v.apps.len())
+            let name = v.apps[app].clone()
+            let bundle = v.bundles[app].clone()
+            sample_dir("~/Library/Logs/${if r.chance(0.5) { name } else { bundle }}")
+        }
+        return PathExample { path, is_file, kind: .Caches }
+    }
+    if ticket < 33 {
+        let (path, is_file) = sample_dir("~/Library/Logs/${r.pick(["DiagnosticReports", "CoreSimulator", "JetBrains", "Homebrew", "zoom.us"])}")
+        return PathExample { path, is_file, kind: .Caches }
+    }
+    if ticket < 36 {
+        let (path, is_file) = {
+            let kind = r.pick(["C", "T", "X"])
+            sample_dir("/private/var/folders/${r.lower(2)}/${r.lower(6)}${r.below(10_000)}/${kind}/${r.pick(v.bundles)}")
+        }
+        return PathExample { path, is_file, kind: .Caches }
+    }
+    if ticket < 37 {
+        let (path, is_file) = sample_dir("/Library/Caches/${r.pick(v.bundles)}")
+        return PathExample { path, is_file, kind: .Caches }
+    }
+
+    // Developer
+    if ticket < 49 {
+        let (path, is_file) = {
+            let build = r.pick(["node_modules", "target", "build", "dist", ".next", ".nuxt", ".svelte-kit", ".venv", "venv", "__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache", ".tox", ".gradle", "Pods", ".build", "DerivedData", ".parcel-cache", ".turbo", ".angular/cache", "coverage", "cmake-build-debug", "cmake-build-release", ".dart_tool", ".expo", "vendor/bundle", ".terraform", ".zig-cache", "_build", "elm-stuff", "bower_components", ".stack-work", "dist-newstyle", "node_modules/.cache", "app/build", "out"])
+            sample_dir("${synth_project(mut r, v)}/${build}")
+        }
+        return PathExample { path, is_file, kind: .Developer }
+    }
+    if ticket < 57 {
+        let (path, is_file) = {
+            let part = r.pick(["", "/src", "/lib", "/.git", "/assets", "/docs", "/tests", "/public", "/scripts", "/migrations", "/src/cache", "/src/build", "/design", "/Sources", "/app/src/main"])
+            sample_dir("${synth_project(mut r, v)}${part}")
+        }
+        return PathExample { path, is_file, kind: .Developer }
+    }
+    if ticket < 59 {
+        let (path, is_file) = sample_file("${synth_project(mut r, v)}/${r.pick(["Cargo.toml", "package.json", "README.md", "build.rs", "Makefile", "build.gradle", "cache.ts", "main.rs"])}")
+        return PathExample { path, is_file, kind: .Developer }
+    }
+    if ticket < 61 {
+        let (path, is_file) = {
+            let what = r.pick(["data", "datasets", "checkpoints", "models", "recordings", "fixtures/large", "renders"])
+            sample_dir("${synth_project(mut r, v)}/${what}")
+        }
+        return PathExample { path, is_file, kind: .Developer }
+    }
+    if ticket < 62 {
+        let (path, is_file) = sample_dir(r.pick(["~/code", "~/src", "~/dev", "~/Projects", "~/Developer", "~/repos", "~/Documents/GitHub", "~/go", "~/.local/share/mise"]))
+        return PathExample { path, is_file, kind: .Developer }
+    }
+    if ticket < 64 {
+        let (path, is_file) = sample_dir("~/Library/Developer/Xcode/DerivedData/${cap(r.pick(v.projects))}-${r.lower(28)}")
+        return PathExample { path, is_file, kind: .Developer }
+    }
+    if ticket < 66 {
+        let (path, is_file) = {
+            let os = r.pick(["iOS", "watchOS", "tvOS", "visionOS"])
+            sample_dir("~/Library/Developer/Xcode/${os} DeviceSupport/${15 + r.below(4)}.${r.below(6)} (${19 + r.below(4)}${r.letters("ABCDEFG", 1)}${100 + r.below(400)})")
+        }
+        return PathExample { path, is_file, kind: .Developer }
+    }
+    if ticket < 68 {
+        let (path, is_file) = {
+            sample_dir(r.pick([
+                "~/Library/Developer", "~/Library/Developer/Xcode", "~/Library/Developer/Xcode/DerivedData", "~/Library/Developer/CoreSimulator",
+                "~/Library/Developer/CoreSimulator/Caches", "/Library/Developer/CommandLineTools", "/opt/homebrew/Cellar", "/opt/homebrew/lib",
+                "/usr/local/Cellar", "/Library/Developer/CoreSimulator/Volumes",
+            ]))
+        }
+        return PathExample { path, is_file, kind: .Developer }
+    }
+    if ticket < 76 {
+        let (path, is_file) = {
+            sample_dir(r.pick([
+                "~/.npm/_cacache", "~/.npm", "~/.cache/pip", "~/.cache/yarn", "~/.cache/pre-commit", "~/.cache/bazel", "~/.cache/go-build",
+                "~/.cache/uv", "~/.cache/puppeteer", "~/.cache/node-gyp", "~/.cache/typescript", "~/.cache/deno", "~/.cargo/registry",
+                "~/.cargo/registry/cache", "~/.cargo/registry/src", "~/.cargo/git", "~/.gradle/caches", "~/.gradle/wrapper/dists",
+                "~/.m2/repository", "~/go/pkg/mod", "~/.pub-cache", "~/.cocoapods/repos", "~/Library/pnpm/store", "~/.bun/install/cache",
+                "~/.yarn/berry/cache", "~/.nuget/packages", "~/.ivy2/cache", "~/.cache/bun", "~/.cache/zig", "~/.cache/ccache", "~/.cargo",
+                "~/.rustup", "~/.gradle", "~/.m2", "~/.bun", "~/.pyenv/versions", "~/.nvm/versions/node", "~/miniconda3", "~/anaconda3/pkgs",
+            ]))
+        }
+        return PathExample { path, is_file, kind: .Developer }
+    }
+    if ticket < 78 {
+        let (path, is_file) = {
+            let date = r.date()
+            if r.chance(0.5) {
+                sample_dir("~/Library/Developer/Xcode/Archives/${date}")
+            } else {
+                sample_dir("~/Library/Developer/Xcode/Archives/${date}/${cap(r.pick(v.projects))} ${date}.xcarchive")
+            }
+        }
+        return PathExample { path, is_file, kind: .Developer }
+    }
+    if ticket < 80 {
+        let (path, is_file) = {
+            if r.chance(0.3) {
+                sample_dir("~/Library/Developer/CoreSimulator/Devices")
+            } else {
+                sample_dir("~/Library/Developer/CoreSimulator/Devices/${r.uuid()}")
+            }
+        }
+        return PathExample { path, is_file, kind: .Developer }
+    }
+    if ticket < 82 {
+        let (path, is_file) = match r.below(3) {
+            0 => sample_dir("~/Library/Containers/com.docker.docker"),
+            1 => sample_dir("~/Library/Containers/com.docker.docker/Data/vms/0"),
+            _ => sample_file("~/Library/Containers/com.docker.docker/Data/vms/0/data/Docker.raw"),
+        }
+        return PathExample { path, is_file, kind: .Developer }
+    }
+    if ticket < 86 {
+        let (path, is_file) = {
+            let model = r.pick(["meta-llama--Llama-3.1-8B", "mistralai--Mistral-7B-v0.3", "Qwen--Qwen2.5-7B", "google--gemma-2-9b", "openai--whisper-large-v3", "stabilityai--stable-diffusion-xl-base-1.0", "black-forest-labs--FLUX.1-dev"])
+            sample_dir(match r.below(5) {
+                0 => "~/.ollama/models",
+                1 => "~/.cache/huggingface/hub/models--${model}",
+                2 => "~/.cache/lm-studio/models/${model.replace("--", "/")}",
+                3 => "~/.cache/torch/hub",
+                _ => "~/.lmstudio/models/${model.replace("--", "/")}",
+            })
+        }
+        return PathExample { path, is_file, kind: .Developer }
+    }
+    if ticket < 88 {
+        let (path, is_file) = {
+            sample_dir(match r.below(3) {
+                0 => "~/.rustup/toolchains/${r.pick(["stable", "nightly", "1.80.0", "1.85.1"])}-aarch64-apple-darwin",
+                1 => "~/Library/Android/sdk/system-images/android-${28 + r.below(8)}",
+                _ => "~/.android/avd/Pixel_${4 + r.below(5)}_API_${28 + r.below(8)}.avd",
+            })
+        }
+        return PathExample { path, is_file, kind: .Developer }
+    }
+
+    // Downloads
+    if ticket < 90 {
+        let (path, is_file) = sample_dir(r.pick(["~/Downloads", "~/.Trash"]))
+        return PathExample { path, is_file, kind: .Downloads }
+    }
+    if ticket < 96 {
+        let (path, is_file) = {
+            let name = r.pick(v.apps)
+            let ext = r.pick(["dmg", "pkg", "zip", "xip", "iso", "tar.gz", "mp4", "mov", "zip"])
+            sample_file("~/Downloads/${name.replace(" ", "")}-${r.version()}.${ext}")
+        }
+        return PathExample { path, is_file, kind: .Downloads }
+    }
+    if ticket < 99 {
+        let (path, is_file) = sample_file("~/Downloads/${doc_name(mut r, v)}.${r.pick(["zip", "pdf", "mp4", "csv", "tar.gz", "jpg", "heic", "docx"])}")
+        return PathExample { path, is_file, kind: .Downloads }
+    }
+    if ticket < 101 {
+        let (path, is_file) = sample_dir("~/Downloads/${match r.below(3) {
+            0 => doc_name(mut r, v),
+            1 => "${r.pick(v.apps)}-${r.version()}",
+            _ => r.pick(v.topics),
+        }}")
+        return PathExample { path, is_file, kind: .Downloads }
+    }
+    if ticket < 104 {
+        let (path, is_file) = match r.below(3) {
+            0 => sample_file("~/.Trash/${doc_name(mut r, v)}.${r.pick(["pdf", "zip", "dmg", "mov"])}"),
+            1 => sample_dir("~/.Trash/${r.pick(v.projects)}"),
+            _ => sample_file("~/.Trash/${r.pick(v.apps).replace(" ", "")}-${r.version()}.dmg"),
+        }
+        return PathExample { path, is_file, kind: .Downloads }
+    }
+
+    // Apps
+    if ticket < 109 {
+        let (path, is_file) = {
+            let name = r.pick(v.apps)
+            sample_dir(match r.below(4) {
+                0 => "~/Applications/${name}.app",
+                1 => "/Applications/${name}.app/Contents",
+                _ => "/Applications/${name}.app",
+            })
+        }
+        return PathExample { path, is_file, kind: .Apps }
+    }
+    if ticket < 113 {
+        let (path, is_file) = {
+            let game = r.pick(v.games)
+            sample_dir(match r.below(3) {
+                0 => "~/Library/Application Support/Steam/steamapps/common/${game}",
+                1 => "/Applications/${game}.app",
+                _ => "~/Library/Application Support/Epic/${game}",
+            })
+        }
+        return PathExample { path, is_file, kind: .Apps }
+    }
+    if ticket < 114 {
+        let (path, is_file) = sample_dir(r.pick(["/Applications", "~/Applications", "/Applications/Utilities", "~/Library/Application Support/Steam/steamapps", "~/Applications/Chrome Apps.localized"]))
+        return PathExample { path, is_file, kind: .Apps }
+    }
+
+    // Media
+    if ticket < 116 {
+        let (path, is_file) = sample_dir(r.pick(["~/Pictures/Photos Library.photoslibrary", "~/Pictures", "~/Movies", "~/Music", "~/Music/Music/Music Library.musiclibrary", "~/Music/Music/Media", "~/Pictures/Photos Library.photoslibrary/resources/derivatives"]))
+        return PathExample { path, is_file, kind: .Media }
+    }
+    if ticket < 120 {
+        let (path, is_file) = {
+            let event = r.pick(v.events)
+            let year = r.year()
+            sample_dir(match r.below(4) {
+                0 => "~/Pictures/${event} ${year}",
+                1 => "~/Movies/${event} ${year}",
+                2 => "~/Movies/${event} ${year} RAW",
+                _ => "~/Music/${event}",
+            })
+        }
+        return PathExample { path, is_file, kind: .Media }
+    }
+    if ticket < 122 {
+        let (path, is_file) = {
+            let event = r.pick(v.events)
+            sample_file(match r.below(4) {
+                0 => "~/Pictures/${event} ${r.year()}/IMG_${1000 + r.below(9000)}.HEIC",
+                1 => "~/Movies/${event}.mov",
+                2 => "~/Music/${event}/${two_digits(1 + r.below(15))} Track.m4a",
+                _ => "~/Movies/Screen Recording ${r.date()}.mov",
+            })
+        }
+        return PathExample { path, is_file, kind: .Media }
+    }
+    if ticket < 124 {
+        let (path, is_file) = sample_dir("~/Music/${r.pick(["Logic", "GarageBand", "Ableton", "Projects", "Audio Music Apps"])}/${r.pick(v.events)}")
+        return PathExample { path, is_file, kind: .Media }
+    }
+    if ticket < 126 {
+        let (path, is_file) = {
+            let event = r.pick(v.events)
+            sample_dir(match r.below(3) {
+                0 => "~/Movies/${event}.fcpbundle/${event}/Render Files",
+                1 => "~/Movies/${event}.fcpbundle",
+                _ => "~/Desktop/Screenshots",
+            })
+        }
+        return PathExample { path, is_file, kind: .Media }
+    }
+    if ticket < 127 {
+        let (path, is_file) = sample_dir(r.pick(["/Library/Audio/Apple Loops", "/Library/Application Support/Logic", "/Library/Audio/Impulse Responses", "~/Music/Audio Music Apps"]))
+        return PathExample { path, is_file, kind: .Media }
+    }
+
+    // Documents
+    if ticket < 135 {
+        let (path, is_file) = {
+            let topic = r.pick(v.topics)
+            match r.below(3) {
+                0 => sample_dir("~/Documents/${topic}"),
+                1 => sample_dir("~/Documents/${topic}/${r.year()}"),
+                _ => sample_file("~/Documents/${topic}/${doc_name(mut r, v)}.${r.pick(["pdf", "docx", "pages", "key", "xlsx", "numbers", "txt", "md"])}"),
+            }
+        }
+        return PathExample { path, is_file, kind: .Documents }
+    }
+    if ticket < 138 {
+        let (path, is_file) = match r.below(3) {
+            0 => sample_file("~/Desktop/${doc_name(mut r, v)}.${r.pick(["pdf", "docx", "pages", "key"])}"),
+            1 => sample_dir("~/Desktop/${r.pick(v.topics)}"),
+            _ => sample_dir("~/Library/Mobile Documents/com~apple~CloudDocs/${r.pick(v.topics)}"),
+        }
+        return PathExample { path, is_file, kind: .Documents }
+    }
+    if ticket < 139 {
+        let (path, is_file) = sample_dir(r.pick(["~/Documents", "~/Desktop", "~/Library/Mobile Documents/com~apple~CloudDocs", "~/Library/CloudStorage/Dropbox", "~/Library/CloudStorage/GoogleDrive-me@example.com/My Drive"]))
+        return PathExample { path, is_file, kind: .Documents }
+    }
+
+    // AppData
+    if ticket < 144 {
+        let (path, is_file) = {
+            let data = r.pick(["", "/IndexedDB", "/Local Storage", "/databases", "/Session Storage", "/User Data", "/Backups", "/profiles", "/Local Storage/leveldb", "/storage", "/data"])
+            sample_dir("${app_support(mut r, v)}${data}")
+        }
+        return PathExample { path, is_file, kind: .AppData }
+    }
+    if ticket < 146 {
+        let (path, is_file) = sample_dir(r.pick(["~/Library/Application Support/Google/Chrome/Default", "~/Library/Application Support/Firefox/Profiles", "~/Library/Application Support/1Password", "~/Library/Group Containers/2BUA8C4S2C.com.1password"]))
+        return PathExample { path, is_file, kind: .AppData }
+    }
+    if ticket < 149 {
+        let (path, is_file) = {
+            let bundle = r.pick(v.bundles)
+            sample_dir(match r.below(3) {
+                0 => "~/Library/Containers/${bundle}",
+                1 => "~/Library/Containers/${bundle}/Data/Documents",
+                _ => "~/Library/Group Containers/group.${bundle}",
+            })
+        }
+        return PathExample { path, is_file, kind: .AppData }
+    }
+    if ticket < 155 {
+        let (path, is_file) = {
+            sample_dir(r.pick([
+                "~/Library/Messages", "~/Library/Messages/Attachments", "~/Library/Mail/V10/MailData", "~/Library/Keychains", "~/Library/Preferences",
+                "~/Library/Containers/com.apple.Notes", "~/Library/Group Containers/group.com.apple.notes", "~/Library/Application Support/AddressBook",
+                "~/Library/Calendars", "~/Library/Application Support/CallHistoryDB", "~/Library/Application Support/Knowledge", "~/Library/Safari",
+                "~/Library/Containers/com.apple.mail", "~/Library/Accounts", "~/.ssh", "~/.gnupg", "~/.config", "~/Library/Mail",
+                "~/Library/Application Support/MobileSync", "~/Library/Application Support/MobileSync/Backup", "~/Library/Containers/com.apple.Safari",
+            ]))
+        }
+        return PathExample { path, is_file, kind: .AppData }
+    }
+    if ticket < 157 {
+        let (path, is_file) = sample_file(r.pick(["~/Library/Messages/chat.db", "~/.zshrc", "~/.gitconfig", "~/Library/Keychains/login.keychain-db"]))
+        return PathExample { path, is_file, kind: .AppData }
+    }
+    if ticket < 158 {
+        let (path, is_file) = sample_file("~/Library/Preferences/${r.pick(v.bundles)}.plist")
+        return PathExample { path, is_file, kind: .AppData }
+    }
+    if ticket < 160 {
+        let (path, is_file) = sample_dir("~/Library/Application Support/MobileSync/Backup/${r.hex(8)}-${r.hex(16)}")
+        return PathExample { path, is_file, kind: .AppData }
+    }
+    if ticket < 161 {
+        let (path, is_file) = sample_dir("~/Library/Mail/V10/${r.uuid()}/${r.pick(["INBOX", "Sent Messages", "Archive", "[Gmail]/All Mail"])}.mbox")
+        return PathExample { path, is_file, kind: .AppData }
+    }
+    if ticket < 165 {
+        let (path, is_file) = {
+            let os = r.pick(["Windows 11", "Windows 10", "Ubuntu 24.04", "Ubuntu 22.04", "Debian 12", "Fedora 40", "macOS Sonoma", "Kali Linux"])
+            sample_dir(match r.below(4) {
+                0 => "~/Parallels/${os}.pvm",
+                1 => "~/Library/Containers/com.utmapp.UTM/Data/Documents/${os}.utm",
+                2 => "~/Virtual Machines.localized/${os}.vmwarevm",
+                _ => "~/VirtualBox VMs/${os}",
+            })
+        }
+        return PathExample { path, is_file, kind: .AppData }
+    }
+
+    // System
+    if ticket < 170 {
+        let (path, is_file) = {
+            sample_dir(r.pick([
+                "/System", "/System/Library", "/Library", "/Library/Application Support", "/Library/Frameworks", "/Library/Updates",
+                "/Library/Apple", "/Library/Fonts", "/Library/Extensions", "/Library/Printers", "/Library/Keychains", "/Library/Preferences",
+                "/private/var/db", "/private/var/vm", "/private/var/protected", "/private/var/root", "/private/var/db/uuidtext",
+                "/private/var/db/diagnostics", "/usr", "/usr/libexec", "/usr/standalone", "/bin", "/sbin", "/cores", "/Library/Application Support/Apple",
+                "/Library/Application Support/com.apple.TCC", "/private/var/db/dyld", "/private/var/MobileSoftwareUpdate",
+            ]))
+        }
+        return PathExample { path, is_file, kind: .System }
+    }
+    if ticket < 171 {
+        let (path, is_file) = sample_dir("/Library/Application Support/${r.pick(v.apps)}")
+        return PathExample { path, is_file, kind: .System }
+    }
+
+    // Mixed
+    if ticket < 176 {
+        let (path, is_file) = {
+            sample_dir(match r.below(12) {
+                0 => "/",
+                1 => "/Users",
+                2 => "/Users/${r.pick(["sam", "alex.kim", "jo", "admin", "rlee", "maria"])}",
+                3 => "/Users/${r.pick(["sam", "alex.kim", "jo", "admin", "rlee", "maria"])}/Library",
+                4 => "~/Library/Application Support",
+                5 => "~/Library/Containers",
+                6 => "~/Library/Group Containers",
+                7 => "/Users/Shared",
+                8 => "/private",
+                9 => "/private/var",
+                10 => "/Volumes/${r.pick(["External", "Samsung T7", "Untitled", "Time Machine", "SanDisk", "Media", "Work SSD"])}",
+                _ => "/Volumes/${r.pick(["External", "Samsung T7", "Untitled", "SanDisk", "Work SSD"])}/${r.pick(v.topics)}",
+            })
+        }
+        return PathExample { path, is_file, kind: .Mixed }
+    }
+    let (path, is_file) = sample_dir(r.pick(["~/Library", "~/.local", "~/Library/Application Support/Google", "~/Library/Application Support/Microsoft"]))
+    PathExample { path, is_file, kind: .Mixed }
+}
+
+priv fn generate_paths(reserve: bool, count: u64, seed: u64) -> Vec<PathExample> {
+    let v = vocabulary(reserve)
+    let rng = SynthRng.new(seed)
+    let items = Vec.with_capacity<PathExample>(count)
+    for _ in 0..count { items.push(sample_path(mut rng, v)) }
+    items
+}
+
+test "training and test vocabularies are disjoint and hand labelled names stay held out" {
+    let train = vocabulary(false)
+    let held = vocabulary(true)
+    assert !held.apps.is_empty() && !held.projects.is_empty() && !held.games.is_empty()
+    for a in train.apps { assert !held.apps.contains(a) }
+    for p in train.projects { assert !held.projects.contains(p) }
+    let apps: Vec<str> = ["Spotify", "Slack", "Code", "Obsidian", "Claude", "Steam", "Microsoft Excel"]
+    let projects: Vec<str> = ["petal", "website", "dashboard", "app", "android-app", "ml-experiments", "scratch", "infra"]
+    for a in apps { assert !train.apps.contains(a) }
+    for p in projects { assert !train.projects.contains(p) }
+    assert generate_paths(true, 2000, 2).len() == 2000
+}

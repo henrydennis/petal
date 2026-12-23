@@ -1,0 +1,119 @@
+namespace petal
+
+// File names are data. Finder gets a fixed AppleScript with literal, escaped
+// POSIX paths on stdin. Never interpolate a path into a shell command.
+priv fn finder_script(paths: Vec<str>) -> str {
+    let items: Vec<str> = []
+    for path in paths {
+        let escaped = path.replace("\\", "\\\\").replace("\"", "\\\"")
+        items.push("POSIX file \"$escaped\"")
+    }
+    let list = std.text.join(items, ", ")
+    "tell application \"Finder\" to delete { $list }"
+}
+
+priv fn via_finder(paths: Vec<str>) -> str needs { std.sys.Process } {
+    let cmd = std.sys.command("/usr/bin/osascript")
+    let child = std.sys.spawn_stdin(cmd) ?? return "Couldn’t start Finder automation."
+    let written = try child.write_all(finder_script(paths))
+    let out = std.sys.PipeChild.close(move child) ?? return "Couldn’t get a reply from Finder."
+    if written.is_ok() && out.status == .Code(0) { return "" }
+    if out.stderr.trim().is_empty() { return "Finder could not move the selection." }
+    out.stderr.trim()
+}
+
+pub extern service Dialog {
+    @objc_class("NSAlert")
+    fn alert_class() -> objc.ObjcClass
+    @objc_class("NSString")
+    fn string_class() -> objc.ObjcClass
+    @objc_class("NSFileManager")
+    fn file_class() -> objc.ObjcClass
+    @objc_class("NSURL")
+    fn url_class() -> objc.ObjcClass
+    @objc("new")
+    fn alert(cls: objc.ObjcClass) -> objc.Retained<objc.AnyObj>
+    @objc("stringWithUTF8String:")
+    fn string(cls: objc.ObjcClass, text: std.ffi.CStr) -> objc.Id<objc.AnyObj>
+    @objc("setMessageText:")
+    fn title(alert: objc.Id<objc.AnyObj>, title: objc.Id<objc.AnyObj>)
+    @objc("setInformativeText:")
+    fn detail(alert: objc.Id<objc.AnyObj>, detail: objc.Id<objc.AnyObj>)
+    @objc("addButtonWithTitle:")
+    fn button(alert: objc.Id<objc.AnyObj>, text: objc.Id<objc.AnyObj>) -> objc.Id<objc.AnyObj>
+    @objc("runModal")
+    fn run(alert: objc.Id<objc.AnyObj>) -> i64
+    @objc("defaultManager")
+    fn manager(cls: objc.ObjcClass) -> objc.Id<objc.AnyObj>
+    @objc("fileURLWithPath:")
+    fn file_url(cls: objc.ObjcClass, path: objc.Id<objc.AnyObj>) -> objc.Id<objc.AnyObj>
+    @objc("trashItemAtURL:resultingItemURL:error:")
+    fn trash(manager: objc.Id<objc.AnyObj>, url: objc.Id<objc.AnyObj>, output: u64, error: u64) -> bool
+}
+
+pub bundle DialogServices = { Dialog, objc.AutoreleasePool, objc.Runtime, objc.ObjcArc }
+
+// Cancel is the default button. An ordinary Return should never authorize a move.
+priv fn confirm_action(title: str, detail: str, action: str) -> bool needs { DialogServices } {
+    provide { std.mem.Arena } {
+        let a = std.ffi.CStr.from_str(title) ?? return false
+        let b = std.ffi.CStr.from_str(detail) ?? return false
+        let c = std.ffi.CStr.from_str(action) ?? return false
+        let alert = Dialog.alert(Dialog.alert_class())
+        defer objc.release(move alert)
+        objc.with_id(alert) { box =>
+            let cls = Dialog.string_class()
+            let heading = Dialog.string(cls, a)
+            defer objc.end_autoreleased(move heading)
+            let body = Dialog.string(cls, b)
+            defer objc.end_autoreleased(move body)
+            let cancel = Dialog.string(cls, c"Cancel")
+            defer objc.end_autoreleased(move cancel)
+            let label = Dialog.string(cls, c)
+            defer objc.end_autoreleased(move label)
+            Dialog.title(box, heading)
+            Dialog.detail(box, body)
+            let first = Dialog.button(box, cancel)
+            defer objc.end_autoreleased(move first)
+            let second = Dialog.button(box, label)
+            defer objc.end_autoreleased(move second)
+            Dialog.run(box) == 1001
+        }
+    }
+}
+
+priv fn trash_via_manager(path: str) -> bool needs { DialogServices } {
+    provide { std.mem.Arena } {
+        let c = std.ffi.CStr.from_str(path) ?? return false
+        let name = Dialog.string(Dialog.string_class(), c)
+        defer objc.end_autoreleased(move name)
+        let url = Dialog.file_url(Dialog.url_class(), name)
+        defer objc.end_autoreleased(move url)
+        let manager = Dialog.manager(Dialog.file_class())
+        defer objc.end_autoreleased(move manager)
+        Dialog.trash(manager, url, 0, 0)
+    }
+}
+
+// Finder can succeed for a prefix of the request. Only ENOENT proves an item
+// has gone. Keep inaccessible items in the Collector and surface the failure.
+priv fn still_there(path: str) -> Result<bool, str> needs { std.sys.Fs } {
+    let _ = std.sys.Fs.lstat(path) catch {
+        std.sys.IoError { kind: .NotFound, .. } => return .Ok(false)
+        std.sys.IoError { kind, .. } => return .Err("$path: $kind")
+    }
+    .Ok(true)
+}
+
+test "Finder literals quote backslashes and double quotes" {
+    assert finder_script(["/a/plain", "/b/say \"hi\"\\now"]) ==
+        "tell application \"Finder\" to delete { POSIX file \"/a/plain\", POSIX file \"/b/say \\\"hi\\\"\\\\now\" }"
+}
+
+test "missing files are distinguished from items still awaiting Trash" {
+    provide { std.sys.MemFs } {
+        std.sys.write_text("/here", "test")?
+        assert still_there("/here") == .Ok(true)
+        assert still_there("/gone") == .Ok(false)
+    }
+}

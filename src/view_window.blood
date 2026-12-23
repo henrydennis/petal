@@ -1,0 +1,218 @@
+namespace petal
+
+@derive(Copy, Eq)
+pub enum Tooltip {
+    Sunburst, Icicle, Treemap, Up, Rescan, Disks, Purgeable, Cloud, Unreadable,
+    Snapshots, Reveal, Path, Add, Remove, Command, Admin
+}
+
+priv fn attach_tip(mut v: ui.View<UiMsg>, id: Tooltip, file_row: bool) {
+    v.on_input() { move e =>
+        match e.kind {
+            .Move => .Send(.Tip(id, e.rect.x + e.x, e.rect.y + e.y))
+            .Wheel { dy, .. } if file_row => .Send(.Scroll(dy))
+            .Leave => .Send(.LeaveTip)
+            _ => .Pass
+        }
+    }
+}
+
+priv fn tip(mut v: ui.View<UiMsg>, id: Tooltip) { attach_tip(mut v, id, false) }
+
+priv fn tip_text(id: Tooltip) -> str {
+    match id {
+        .Sunburst => "Sunburst · rings around the folder (⌘1)"
+        .Icicle => "Icicle · rows falling from the folder (⌘2)"
+        .Treemap => "Treemap · boxes sized by space (⌘3)"
+        .Up => "Enclosing Folder (⌘↑)"
+        .Rescan => "Scan this folder again (⌘R)"
+        .Disks => "Back to the list of disks (⇧⌘D)"
+        .Purgeable => "macOS can reclaim purgeable space automatically."
+        .Cloud => "Cloud-only files use no space on this Mac."
+        .Unreadable => "Some folders could not be read with current permissions."
+        .Snapshots => "Snapshots keep earlier files and can delay freeing space."
+        .Reveal => "Reveal in Finder"
+        .Path => "Copy Path"
+        .Add => "Add to Collector"
+        .Remove => "Remove from Collector"
+        .Command => "Copy Command"
+        .Admin => "macOS asks for an administrator’s password."
+    }
+}
+
+priv fn chart_option(mut v: ui.View<UiMsg>, key: str, mode: ChartType, current: ChartType, wide: bool, id: Tooltip) {
+    let w: f32 = if !wide { 32.0 } else if mode == .Icicle { 66.0 } else { 90.0 }
+    let color = if current == mode { TEXT } else { DIM }
+    let style = v.style(ui.Style {
+        bg: .Some(ui_rgb(if current == mode { OVER } else { PANEL })), hover_bg: .Some(ui_rgb(OVER)),
+        radius: 5.0, font: font(12.0, false), color: .Some(ui_rgb(color)), hover_color: .Some(ui_rgb(TEXT)),
+        pad: ui.Insets { left: 28.0 }, text_trim: .Cap
+    })
+    v.stack(key, ui.Box.fixed(w, 24.0)) { mut v =>
+        v.button_box("pick", if wide { key } else { "" }, .Fixed(w), .Fixed(24.0), style, .Chart(mode))
+        tip(mut v, id)
+        v.stack("symbol", point_box(9.0, 5.0, 14.0, 14.0)) { mut v => chart_icon(mut v, mode, color) }
+    }
+}
+
+priv fn Petal.toolbar(a: Petal, mut v: ui.View<UiMsg>, w: f32) {
+    let wide = w >= 1100.0
+    v.row("toolbar", ui.Box { h: .Fixed(TOOLBAR), align: .Center, gap: 8.0,
+        pad: ui.Insets { left: 84.0, right: 12.0 }, style: fill(mut v, PANEL, 0.0) }) { mut v =>
+        mark(mut v, 0.0, TOOLBAR - 1.0, w, 1.0, LINE, 0.0)
+        if a.results() {
+            control(mut v, "up", "‹", 28.0, 28.0, CARD, if a.up().is_some() { TEXT } else { DIM }, .Up)
+            tip(mut v, .Up)
+            // Reserve the measured controls and their gaps before distributing
+            // space across crumbs. Drop the oldest crumbs first.
+            let available = std.num.max(w - (if wide { 938.0 } else { 688.0 }), 40.0)
+            let chain = a.session.tree.ancestry(a.session.focus)
+            let start = chain.len().saturating_sub(std.num.max(1, (available / 72.0).to_u64()))
+            let remaining = available - (chain.len() - start - 1).to_f32() * 23.0
+            for i in start..chain.len() {
+                let ix = chain[i]
+                let last = ix == a.session.focus
+                let name = a.session.tree.nodes[ix].name
+                let width = std.num.min(remaining / (chain.len() - i).to_f32(), v.measure_text(name, font(13.0, true)) + 10.0)
+                let label = fit_text(mut v, name, font(13.0, true), width - 6.0)
+                control(mut v, "crumb-$i", label, width, 24.0, PANEL, if last { TEXT } else { DIM }, .Crumb(ix))
+                remaining -= width
+                if !last {
+                    v.label_styled("›", v.style(ui.Style { color: .Some(ui_rgb(DIM)) }))
+                }
+            }
+        } else { v.text("name", "Petal", v.style(ui.Style { font: font(14.0, true), color: .Some(ui_rgb(TEXT)) })) }
+        v.spacer("gap", .Fill, .Fixed(1.0))
+        if !a.session.root.is_empty() {
+            let muted = v.style(ui.Style { font: font(12.0, false), color: .Some(ui_rgb(DIM)), text_align: .Some(.Center) })
+            let group = ui.Box { w: .Hug, h: .Fixed(30.0), align: .Center, pad: ui.Insets.all(3.0),
+                style: v.style(ui.Style { radius: 8.0, border: .Some(ui_rgb(LINE)), border_w: 1.0 }) }
+            v.row("modes", group) { mut v =>
+                if wide { v.text_box("chart", "Chart", .Fixed(42.0), .Fixed(24.0), muted) }
+                chart_option(mut v, "Sunburst", .Sunburst, a.mode, wide, .Sunburst)
+                chart_option(mut v, "Icicle", .Icicle, a.mode, wide, .Icicle)
+                chart_option(mut v, "Treemap", .Treemap, a.mode, wide, .Treemap)
+            }
+            if a.results() {
+                v.row("colours", group) { mut v =>
+                    if wide { v.text_box("colour", "Colour", .Fixed(48.0), .Fixed(24.0), muted) }
+                    let choices: Vec<ColorBy> = [.Folder, .Kind, .Safety]
+                    for by in choices {
+                        let label = match by { .Folder => "Folder", .Kind => "Kind", .Safety => "Safety" }
+                        control(mut v, label, label, if by == .Kind { 46.0 } else { 58.0 }, 24.0, if a.by == by { OVER } else { PANEL }, if a.by == by { TEXT } else { DIM }, .Colour(by))
+                    }
+                }
+                let status = if a.session.out_of_date { "Out of date" } else { "Scanned in ${seconds(a.session.elapsed)}s" }
+                let short = fit_text(mut v, status, font(12.0, false), 100.0)
+                v.text_box("status", short, .Fixed(100.0), .Fixed(24.0), muted)
+                control(mut v, "rescan", "Rescan", 72.0, 32.0, CARD, TEXT, .Rescan)
+                tip(mut v, .Rescan)
+                control(mut v, "disks", "Disks", 58.0, 32.0, CARD, TEXT, .Disks)
+                tip(mut v, .Disks)
+            }
+        }
+    }
+}
+
+priv fn disk_card(mut v: ui.View<UiMsg>, d: Volume, i: u64) {
+    let used = d.total.saturating_sub(d.free)
+    let fraction = used.to_f32() / std.num.max(d.total, 1).to_f32()
+    v.stack("disk-$i", ui.Box { w: .Fixed(560.0), h: .Fixed(94.0), style: fill(mut v, CARD, 12.0) }) { mut v =>
+        meter(mut v, 78.0, 68.0, 380.0, fraction)
+        v.stack("ring", point_box(16.0, 24.0, 46.0, 46.0)) { mut v => gauge(mut v, fraction) }
+        caption(mut v, "name", 78.0, 14.0, 380.0, 24.0, d.name, 16.0, true, TEXT, .Left)
+        let detail = "${format_size(used)} used · ${format_size(d.free)} free of ${format_size(d.total)}"
+        if d.purgeable is .Some(p) && p >= 1000000 { detail.push(" · ${format_size(p)} purgeable") }
+        caption(mut v, "usage", 78.0, 40.0, 380.0, 20.0, detail, 13.0, false, DIM, .Left)
+        tip(mut v, .Purgeable)
+        button_at(mut v, "scan", 478.0, 33.0, 66.0, "Scan", BLUE, .Disk(i))
+    }
+}
+
+priv fn start_pad(count: u64, h: f32, show_tip: bool) -> f32 {
+    let content = 132.0 + 106.0 * count.to_f32() + (if show_tip { 42.0 } else { 0.0 })
+    std.num.max(32.0, (h - content) / 2.0)
+}
+
+priv fn Petal.start_page(a: Petal, mut v: ui.View<UiMsg>, h: f32) {
+    let show_tip = a.access != .Granted && a.access != .Changed
+    let pad = start_pad(a.disks.len(), h, show_tip)
+    v.scroll("start-scroll", ui.Box.fill()) { mut v =>
+        v.col("page", ui.Box { align: .Center, gap: 12.0, pad: ui.Insets { top: pad, bottom: 32.0 }}) { mut v =>
+            v.text("title", "Petal", v.style(ui.Style { font: font(30.0, true), color: .Some(ui_rgb(TEXT)) }))
+            v.text("intro", "Find out what’s taking up space on your disk.", v.style(ui.Style { font: font(14.0, false), color: .Some(ui_rgb(DIM)) }))
+            v.spacer("above", .Fixed(1.0), .Fixed(1.0))
+            for i in 0..a.disks.len() { disk_card(mut v, a.disks[i], i) }
+            v.spacer("below", .Fixed(1.0), .Fixed(1.0))
+            v.row("actions", ui.Box { w: .Hug, gap: 12.0 }) { mut v =>
+                if !a.home.is_empty() { control(mut v, "home", "Scan Home Folder", 148.0, 30.0, CARD, TEXT, .Home) }
+                control(mut v, "open", "Choose Folder…  ⌘O", 166.0, 30.0, CARD, TEXT, .Open)
+            }
+            if show_tip {
+                v.text("tip", "Tip: grant Full Disk Access in System Settings › Privacy & Security to include protected folders.",
+                    v.style(ui.Style { font: font(12.0, false), color: .Some(ui_rgb(DIM)) }))
+            }
+        }
+    }
+}
+
+priv fn overlay_label(mut v: ui.View<UiMsg>, key: str, x: f32, y: f32, w: f32, label: str, action: UiMsg) {
+    let error = action == .DismissNotice && label.starts_with("Couldn’t")
+    let fitted = fit_text(mut v, label, font(13.0, true), w - 24.0)
+    v.stack(key, point_box(x, y, w, 32.0)) { mut v =>
+        let style = v.style(ui.Style { overlay: true, blocks_input: false, bg: .Some(ui_rgb(if error { RED } else { CARD })), border_w: 1.0,
+            border: .Some(ui_rgb(LINE)), shadow_blur: 8.0, shadow_alpha: 0.25, radius: 10.0,
+            color: .Some(ui_rgb(TEXT)), font: font(13.0, true), text_align: .Some(.Center), text_trim: .Cap, pad: ui.Insets.zero() })
+        if action == .Idle {
+            v.stack("bubble", ui.Box { w: .Fixed(w), h: .Fixed(32.0), style }) { mut v =>
+                draw_text(mut v, "hint", 0.0, 0.0, w, 32.0, fitted, 13.0, true, ui_rgb(TEXT), .Center)
+            }
+        }
+        else { v.button_box("notice", fitted, .Fixed(w), .Fixed(32.0), style, action) }
+    }
+}
+
+pub fn Petal.draw_window(a: Petal, mut v: ui.View<UiMsg>) {
+    let w = v.width()
+    let h = v.height()
+    v.stack("petal", ui.Box { h: .Fill, style: fill(mut v, BACK, 0.0) }) { mut v =>
+        v.key(.Escape, ui.Mods {}, .Up)
+        v.key(.Backspace, ui.Mods {}, .Up)
+        v.key(.Up, ui.Mods { cmd: true }, .Up)
+        v.key(.Char('o'), ui.Mods { cmd: true }, .Open)
+        v.key(.Char('r'), ui.Mods { cmd: true }, .Rescan)
+        v.key(.Char('d'), ui.Mods { cmd: true, shift: true }, .Disks)
+        v.key(.Char('1'), ui.Mods { cmd: true }, .Chart(.Sunburst))
+        v.key(.Char('2'), ui.Mods { cmd: true }, .Chart(.Icicle))
+        v.key(.Char('3'), ui.Mods { cmd: true }, .Chart(.Treemap))
+        v.col("main", ui.Box.fill()) { mut v =>
+            a.toolbar(mut v, w)
+            if a.session.root.is_empty() { a.start_page(mut v, h - TOOLBAR) }
+            else {
+                v.row("content", ui.Box.fill()) { mut v =>
+                    a.sidebar(mut v)
+                    a.chart_view(mut v)
+                }
+            }
+        }
+        decorate_frame(mut v, a.cursor, a.now)
+        if !a.notice.is_empty() {
+            let width = std.num.min(w - 40.0, v.measure_text(a.notice, font(13.0, true)) + 36.0)
+            overlay_label(mut v, "notice", (w - width) / 2.0, h - 52.0, width, a.notice, .DismissNotice)
+        }
+        if a.grab is .Some(g) && g.dragging && g.ix < a.session.tree.nodes.len() {
+            let node = a.session.tree.nodes[g.ix]
+            overlay_label(mut v, "drag", g.x + 10.0, g.y + 10.0, 220.0, "${node.name} · ${format_size(node.size)}", .Idle)
+        } else if a.tip is .Some(t) && a.now >= a.tip_at {
+            let (id, x, y) = t
+            let label = tip_text(id)
+            let width = v.measure_text(label, font(13.0, true)) + 28.0
+            overlay_label(mut v, "tooltip", std.num.min(x + 10.0, w - width - 8.0), std.num.min(y + 18.0, h - 36.0), width, label, .Idle)
+        }
+    }
+}
+
+test "a long list of volumes starts within reach and short lists are centred" {
+    assert start_pad(15, 550.0, false) == 32.0
+    assert start_pad(1, 750.0, false) == 256.0
+}

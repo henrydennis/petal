@@ -1,0 +1,182 @@
+namespace petal
+
+// The real layout and event router run with synthetic data. No disk reads,
+// permission requests, native windows or trash operations are needed here.
+priv fn ui_fixture() -> Petal {
+    let tree = Tree { root_path: "/sample", nodes: [
+        Node { name: "sample", size: 600, kind: .Dir, children: [1, 2], items: 2 },
+        Node { name: "Downloads", size: 500, kind: .Dir, parent: .Some(0), children: [3], items: 1 },
+        Node { name: "note.txt", size: 100, kind: .File, parent: .Some(0) },
+        Node { name: "archive.zip", size: 500, kind: .File, parent: .Some(1) },
+    ] }
+    let a = Petal { session: Session { root: "/sample", tree }, capture: true }
+    let _ = a.chart.update(a.session, a.mode, a.by, a.width - SIDEBAR, a.chart_height(), 100)
+    let _ = a.chart.update(a.session, a.mode, a.by, a.width - SIDEBAR, a.chart_height(), 1100)
+    a
+}
+
+test "toolbar keys and menu actions agree on chart modes" {
+    let a = ui_fixture()
+    let scene = ui.Scene.open<UiMsg>(512, a.width, a.height)
+    let shell = ui.FakeShell {}
+    let _ = scene.step(a, mut shell, ui.OutlineText {})
+    for i in 0..3 {
+        scene.input(mut a, .Key { key: .Char('1' + i.to_u32()), mods: ui.Mods { cmd: true } })
+        assert a.messages[a.messages.len() - 1] == menu_message(5 + i)
+    }
+    scene.input(mut a, .Key { key: .Escape })
+    assert a.messages[a.messages.len() - 1] == .Up
+    scene.input(mut a, .Key { key: .Backspace })
+    assert a.messages[a.messages.len() - 1] == .Up
+}
+
+test "file row keeps pointer capture to the collector and never opens a file" {
+    let a = ui_fixture()
+    let scene = ui.Scene.open<UiMsg>(512, a.width, a.height)
+    let shell = ui.FakeShell {}
+    let _ = scene.step(a, mut shell, ui.OutlineText {})
+    scene.input(mut a, .Down { x: 72.0, y: 143.0 })
+    scene.input(mut a, .Move { x: 103.0, y: 756.0 })
+    scene.input(mut a, .Up { x: 103.0, y: 756.0 })
+    assert a.messages.contains(.Grab(1, 72.0, 143.0))
+    assert a.messages.contains(.Drag(1, 103.0, 756.0))
+    assert a.messages.contains(.Drop(103.0, 756.0))
+    assert a.over_collector(103.0, 756.0)
+    assert !a.over_collector(390.0, 756.0)
+    a.navigate(2, true)
+    assert a.session.focus == 0
+    a.scroll = 60.0
+    a.navigate(1, true)
+    assert a.session.focus == 1 && a.scroll == 0.0 && a.up() == .Some(0)
+}
+
+test "collector counts duplicate names and explains shared storage" {
+    let a = ui_fixture()
+    a.session.tree.nodes[3].name = "note.txt"
+    a.session.collect(2)
+    a.session.collect(3)
+    let groups = collector_groups(a.session)
+    assert groups.len() == 1 && groups[0] == (2, 2)
+    a.session.collector_frees = .Some(100)
+    assert a.shared_bytes() == 500
+    a.session.collector_frees = .Some(598)
+    assert a.shared_bytes() == 0
+}
+
+test "narrow windows keep file rows reachable even with several cards" {
+    let a = ui_fixture()
+    a.width = 860.0
+    a.height = 560.0
+    a.access = .Missing
+    a.session.tree.snapshots.push(Snapshot { name: "sample", created: 0 })
+    for i in 0..12 {
+        a.session.findings.push(Finding {
+            title: "Cache $i", blurb: "Temporary files", safety: .Safe, size: 500,
+            allocated: 500, nodes: [1], fix: .Trash
+        })
+    }
+    let scene = ui.Scene.open<UiMsg>(512, a.width, a.height)
+    let shell = ui.FakeShell {}
+    let _ = scene.step(a, mut shell, ui.OutlineText {})
+    assert a.over_collector(100.0, 540.0)
+    assert a.row_space() > 2.0 * ROW_H
+    assert a.info_height() > 100.0
+}
+
+test "scrolling a large folder keeps the number of rendered controls bounded" {
+    let a = ui_fixture()
+    for ix in 4..5004 {
+        a.session.tree.nodes.push(Node { name: "File $ix", kind: .File, size: 0, parent: .Some(0) })
+        a.session.tree.nodes[0].children.push(ix)
+    }
+    let scene = ui.Scene.open<UiMsg>(512, a.width, a.height)
+    let shell = ui.FakeShell {}
+    let _ = scene.step(a, mut shell, ui.OutlineText {})
+    assert scene.slab.v.node_count() < 512
+    scene.input(mut a, .Wheel { x: 80.0, y: 151.0, dy: 60.0, precise: true })
+    assert a.messages.contains(.Scroll(60.0))
+    scene.input(mut a, .Wheel { x: 80.0, y: 151.0, dy: 40.0 })
+    assert a.messages.contains(.Scroll(40.0))
+    a.scroll = a.scroll_max()
+    scene.invalidate()
+    let _ = scene.step(a, mut shell, ui.OutlineText {})
+    assert scene.slab.v.node_count() < 512
+}
+
+test "clicking a folder after a watch removal cannot open a detached index" {
+    let a = ui_fixture()
+    a.session.tree.remove(1)
+    a.navigate(1, true)
+    assert a.session.focus == 0
+    a.navigate(999, true)
+    assert a.session.focus == 0
+}
+
+test "hover labels distinguish unreviewed files from collectable findings" {
+    let a = ui_fixture()
+    a.by = .Safety
+    a.hover = .Some(.Node(3))
+    let (name, lines) = a.chart_labels()
+    assert name == "archive.zip"
+    assert lines.contains("No finding · safety unknown")
+    a.session.findings.push(Finding {
+        title: "Downloaded archives", blurb: "Check these first", safety: .Review, size: 500,
+        allocated: 500, nodes: [1], fix: .Trash
+    })
+    a.session.labels = Labels.new(a.session.findings)
+    let (_, reviewed) = a.chart_labels()
+    assert reviewed.contains("Review first (Downloaded archives)")
+}
+
+test "findings scroll to the last card without moving the folder listing" {
+    let a = ui_fixture()
+    for i in 0..12 {
+        a.session.findings.push(Finding {
+            title: "Cache $i", blurb: "Temporary files", safety: .Safe, size: 500,
+            allocated: 500, nodes: [1], fix: .Trash
+        })
+    }
+    let scene = ui.Scene.open<UiMsg>(512, a.width, a.height)
+    let shell = ui.FakeShell {}
+    let _ = scene.step(a, mut shell, ui.OutlineText {})
+    assert a.info_height() == FINDINGS_HEADER + 5.0 * FINDING_H + 12.0
+    scene.input(mut a, .Wheel { x: 80.0, y: 200.0, dy: 1000.0, precise: true })
+    let _ = scene.step(a, mut shell, ui.OutlineText {})
+    assert !a.messages.contains(.Scroll(1000.0))
+    let y = TOOLBAR + 82.0 + a.info_height() - 60.0
+    scene.input(mut a, .Down { x: 65.0, y })
+    scene.input(mut a, .Up { x: 65.0, y })
+    assert a.messages.contains(.Finding(11))
+    scene.input(mut a, .Wheel { x: 70.0, y: y + 76.0, dy: 40.0 })
+    assert a.messages.contains(.Scroll(40.0))
+}
+
+test "collector feedback protects app contents and explains ancestor selections" {
+    let a = ui_fixture()
+    a.session.tree.nodes[1].name = "Example.app"
+    a.request_collect(3)
+    assert a.session.collector.is_empty()
+    assert a.session.notice.contains("break the app")
+    a.request_collect(1)
+    assert a.session.collector == [1]
+    a.request_remove(3)
+    assert a.session.collector == [1]
+    assert a.session.notice.contains("collected folder")
+    a.request_remove(1)
+    assert a.session.collector.is_empty()
+}
+
+test "sunburst pointer coordinates are local to the chart and centre" {
+    let a = ui_fixture()
+    let scene = ui.Scene.open<UiMsg>(512, a.width, a.height)
+    let shell = ui.FakeShell {}
+    let _ = scene.step(a, mut shell, ui.OutlineText {})
+    let x = (a.width - SIDEBAR) / 2.0
+    let y = a.chart_height() / 2.0
+    scene.input(mut a, .Move { x: SIDEBAR + x, y: TOOLBAR + y })
+    assert a.messages.contains(.Hover(x, y))
+    assert a.chart.hit(x, y) == .Some(.Center)
+    scene.input(mut a, .Down { x: SIDEBAR + x + 110.0, y: TOOLBAR + y })
+    assert a.messages.contains(.Pick(x + 110.0, y))
+    assert a.chart.hit(x + 110.0, y) == .Some(.Node(1))
+}

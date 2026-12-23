@@ -1,0 +1,139 @@
+namespace petal
+
+// Synthetic listings exercise the same flat indices used by worker replies.
+// Use an isolated home so the real Downloads rule and threshold apply.
+priv const REFRESH_HOME: str = "/petal-refresh-fixture"
+
+priv fn refresh_session(bytes: u64) -> Session {
+    let tree = Tree { root_path: REFRESH_HOME.clone(), nodes: [
+        Node { name: "petal-refresh-fixture", kind: .Dir, size: bytes, children: [1], items: 1 },
+        Node { name: "Downloads", kind: .Dir, size: bytes, parent: .Some(0), children: [2], items: 1 },
+        Node { name: "archive.zip", kind: .File, size: bytes, parent: .Some(1), items: 1 },
+    ] }
+    Session { root: REFRESH_HOME.clone(), tree }
+}
+
+priv fn download_listing(bytes: u64) -> FoldersRead {
+    FoldersRead { fresh: [Fresh { ix: 1, nodes: [
+        Node { name: "Downloads", kind: .Dir, size: 0, children: [1] },
+        Node { name: "archive.zip", kind: .File, size: bytes, parent: .Some(0), items: 1 },
+    ] }] }
+}
+
+test "watch relisting a selected file invalidates its old savings estimate" {
+    provide { RealTime, Darwin, UserHome(REFRESH_HOME.clone()), std.sys.Host, std.os.Libc } {
+        let session = refresh_session(4096)
+        session.collect(2)
+        let version = session.collector_version
+        session.estimate_due = false
+        session.collector_frees = .Some(4096)
+        session.splice(download_listing(16384), .None)
+        assert session.collector.len() == 1 && session.collector[0] == 2
+        assert session.collected_size() == 16384
+        assert session.collector_frees.is_none()
+        assert session.estimate_due
+        assert session.collector_version > version
+    }
+}
+
+test "watch refresh adds and removes findings and labels at the size threshold" {
+    provide { RealTime, Darwin, UserHome(REFRESH_HOME.clone()), std.sys.Host, std.os.Libc } {
+        let session = refresh_session(MIN_SIZE - 1)
+        session.splice(download_listing(MIN_SIZE), .None)
+        assert session.findings.len() == 1
+        assert session.findings[0].title == "Downloads"
+        assert session.findings[0].nodes[0] == 1
+        assert session.findings[0].allocated == MIN_SIZE
+        assert session.findings[0].pending && session.surveys_due
+        assert session.labels.of(session.tree, 2) == .Some(Label { safety: .Review, title: "Downloads" })
+        session.splice(download_listing(MIN_SIZE - 1), .None)
+        assert session.findings.is_empty()
+        assert session.labels.of(session.tree, 2).is_none()
+    }
+}
+
+test "watch refresh discovers a new eligible folder in a parent listing" {
+    provide { RealTime, Darwin, UserHome(REFRESH_HOME.clone()), std.sys.Host, std.os.Libc } {
+        let session = refresh_session(MIN_SIZE)
+        let nodes = session.tree.nodes.clone()
+        session.tree.remove(1)
+        let read = FoldersRead { fresh: [Fresh { ix: 0, nodes }] }
+        session.splice(move read, .None)
+        let current = session.tree.find("$REFRESH_HOME/Downloads") ?? 0
+        assert current != 0 && current != 1
+        assert session.findings.len() == 1
+        assert session.findings[0].nodes[0] == current
+        assert session.labels.of(session.tree, current).is_some()
+    }
+}
+
+test "watch refresh inside a selected folder updates ancestors and savings" {
+    provide { RealTime, Darwin, UserHome(REFRESH_HOME.clone()), std.sys.Host, std.os.Libc } {
+        let session = refresh_session(MIN_SIZE)
+        session.tree.nodes[2] = Node { name: "inner", size: MIN_SIZE, kind: .Dir, parent: .Some(1), children: [3], items: 1 }
+        session.tree.nodes.push(Node { name: "archive.zip", size: MIN_SIZE, kind: .File, parent: .Some(2), items: 1 })
+        session.rebuild_findings()
+        session.collect(1)
+        session.collector_frees = .Some(MIN_SIZE)
+        session.estimate_due = false
+        let read = download_listing(MIN_SIZE + 4096)
+        read.fresh[0].ix = 2
+        read.fresh[0].nodes[0].name = "inner"
+        session.splice(move read, .None)
+        assert session.tree.nodes[0].size == MIN_SIZE + 4096
+        assert session.collected_size() == MIN_SIZE + 4096
+        assert session.collector_frees.is_none() && session.estimate_due
+        assert session.findings[0].allocated == MIN_SIZE + 4096
+    }
+}
+
+test "watch subtree replacement remaps focus and labels without retaining detached IDs" {
+    provide { RealTime, Darwin, UserHome(REFRESH_HOME.clone()), std.sys.Host, std.os.Libc } {
+        let session = refresh_session(MIN_SIZE)
+        session.focus = 1
+        session.rebuild_findings()
+        session.collect(2)
+        let read = FoldersRead { fresh: [Fresh { ix: 0, recursive: true, nodes: session.tree.nodes.clone() }] }
+        session.splice(move read, .None)
+        let current = session.tree.find("$REFRESH_HOME/Downloads") ?? 0
+        assert current != 0 && current != 1
+        assert !session.tree.is_attached(1) && !session.tree.is_attached(2)
+        assert session.focus == current
+        assert !session.collector.contains(2)
+        assert session.findings.len() == 1
+        assert session.findings[0].nodes[0] == current
+        assert session.labels.of(session.tree, 1).is_none()
+        assert session.labels.of(session.tree, current).is_some()
+        session.splice(FoldersRead { fresh: [Fresh { ix: current, gone: true }] }, .None)
+        assert session.focus == 0
+        assert session.collector.is_empty()
+        assert session.findings.is_empty()
+    }
+}
+
+test "same-size clone replacements invalidate savings without duplicating surveys" {
+    provide { RealTime, Darwin, UserHome(REFRESH_HOME.clone()), std.sys.Host, std.os.Libc,
+              Dialog, objc.Runtime, objc.ArcRuntime, objc.TryRuntime, objc.DarwinArc, objc.DarwinAutoreleasePool } {
+        let w = Worker.new()
+        defer Worker.release(move w)
+        defer w.shutdown()
+        let s = refresh_session(MIN_SIZE)
+        s.rebuild_findings()
+        s.findings[0].pending = false
+        s.findings[0].size = 0
+        s.splice(download_listing(MIN_SIZE), .None)
+        assert s.findings[0].pending
+        s.queue_surveys(w)
+        assert w.surveys.try_recv().is_ok()
+        s.splice(download_listing(MIN_SIZE), .None)
+        s.queue_surveys(w)
+        assert !w.surveys.try_recv().is_ok()
+        s.receive(w, .Survey { title: "Downloads", nodes: [1], allocated: MIN_SIZE, bytes: 0 }, 1000)
+        assert s.findings[0].pending && s.surveys_due
+        s.queue_surveys(w)
+        assert w.surveys.try_recv().is_ok()
+        s.receive(w, .Survey { title: "Downloads", nodes: [1], allocated: MIN_SIZE, bytes: MIN_SIZE }, 1200)
+        assert !s.findings[0].pending && s.findings[0].size == MIN_SIZE
+        assert !s.surveys_due && !w.surveys.try_recv().is_ok()
+    }
+}

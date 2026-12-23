@@ -1,0 +1,55 @@
+namespace petal
+
+pub fn safety_color(safety: Option<Safety>) -> u32 {
+    match safety {
+        .Some(.Safe) => 0x3fb950,
+        .Some(.Review) => 0xd29922,
+        .Some(.ManageInApp) => 0xa371f7,
+        .None => 0x5c5f66,
+    }
+}
+
+pub fn safety_label(safety: Safety) -> str {
+    match safety {
+        .Safe => "Safe to delete",
+        .Review => "Review first",
+        .ManageInApp => "Manage in app",
+    }
+}
+
+pub fn safety_legend() -> Vec<Option<Safety>> {
+    [.Some(.Safe), .Some(.Review), .Some(.ManageInApp), .None]
+}
+
+priv fn care(safety: Safety) -> u8 {
+    match safety { .Safe => 0, .Review => 1, .ManageInApp => 2 }
+}
+
+@derive(Eq)
+pub struct Label { pub safety: Safety, pub title: str }
+
+pub struct Labels { priv by_node: Map<u64, Label> = Map.new() }
+
+pub fn Labels.new(found: Vec<Finding>) -> Labels {
+    let labels = Labels {}
+    for f in found {
+        // Never colour a repository as disposable just because it needs packing.
+        if f.fix is .GitGc { continue }
+        for ix in f.nodes {
+            if labels.by_node.get_view(ix) is .Some(old) && care(old.safety) >= care(f.safety) { continue }
+            labels.by_node.insert(ix, Label { safety: f.safety, title: f.title.clone() })
+        }
+    }
+    labels
+}
+
+/// Nested findings override broader ones. Holding a finding conveys no safety.
+pub fn Labels.of(labels: Labels, tree: Tree, ix: u64) -> Option<Label> {
+    if labels.by_node.len() == 0 { return .None }
+    let at: Option<u64> = .Some(ix)
+    while at is .Some(i) && i < tree.nodes.len() {
+        if labels.by_node.lookup(i) is .Some(label) { return .Some(label) }
+        at = tree.nodes[i].parent
+    }
+    .None
+}

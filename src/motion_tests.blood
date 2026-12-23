@@ -1,0 +1,178 @@
+namespace petal
+
+priv fn advance_chart(mut c: Chart, s: Session, tick: u64) -> bool {
+    let (mode, by, w, h) = (c.mode, c.by, c.w, c.h)
+    c.update(s, mode, by, w, h, tick)
+}
+
+priv fn marked(c: Chart, id: u64) -> Option<Frame> {
+    for m in c.marks { if m.hit == .Some(.Node(id)) { return .Some(m.at) } }
+    .None
+}
+
+test "first reveal opens outwards and hands hit testing to the visible pieces" {
+    let s = chart_example()
+    let c = Chart {}
+    assert c.update(s, .Sunburst, .Folder, 800.0, 720.0, 100)
+    assert c.marks.is_empty()
+    assert advance_chart(mut c, s, 250)
+    assert marked(c, 1).is_some() && marked(c, 4).is_none()
+    assert advance_chart(mut c, s, 1000)
+    assert c.marks.len() == 9
+    assert !advance_chart(mut c, s, 1010)
+    let box = Chart {}
+    assert box.update(s, .Treemap, .Folder, 800.0, 720.0, 100)
+    assert advance_chart(mut box, s, 200)
+    assert marked(box, 1).is_some() && marked(box, 3).is_none()
+    assert advance_chart(mut box, s, 1000) && box.marks.len() == 3
+    assert !advance_chart(mut box, s, 1001)
+}
+
+test "the chart uses covered bytes while the progress bar uses file counts" {
+    let s = chart_example()
+    s.scanning = true
+    s.expected = .Some(2000)
+    s.bytes = 1000
+    s.fraction = 0.9
+    let c = steady_chart(s, .Sunburst)
+    let .Some(first) = marked(c, 1) else { assert false; return }
+    assert approximate(first.x1, 0.25)
+    assert c.hit(285.0, 360.0).is_none()
+    s.tree.nodes[3].name = NOT_SCANNED.clone()
+    s.tree.nodes[3].kind = .Other
+    assert scanned_share(s) == 1.0
+}
+
+test "critical spring retains velocity on retarget and returns to rest" {
+    let pose = stationary(Frame { x1: 1.0, y1: 1.0 })
+    pose.aim(Frame { x1: 0.5, y1: 1.0 })
+    assert pose.advance(0.1, 0.0001)
+    let x = pose.right.x
+    let v = pose.right.v
+    assert 0.5 < x && x < 1.0 && v < 0.0
+    pose.aim(Frame { x1: 0.8, y1: 1.0 })
+    assert x == pose.right.x && v == pose.right.v
+    assert !pose.advance(2.0, 0.0001)
+    assert pose.right.x == 0.8 && pose.right.v == 0.0
+}
+
+test "stable order keeps the longest subsequence and never invents a match" {
+    let values: Vec<Option<u64>> = [.Some(4), .Some(1), .None, .Some(3), .Some(2), .Some(6), .Some(7)]
+    let keep = stable_order(values)
+    assert keep == [false, true, false, false, true, true, true]
+    assert stable_order([]).is_empty()
+}
+
+test "inserted and removed wedges open and close along shared seams" {
+    let s = chart_example()
+    let c = steady_chart(s, .Sunburst)
+    s.tree.nodes.push(Node { name: "new", kind: .File, size: 200, parent: .Some(0) })
+    s.tree.nodes[0].children = [1, 10, 2, 3]
+    s.tree.nodes[0].size = 1200
+    s.revision += 1
+    assert advance_chart(mut c, s, 1300)
+    for tick in 1..36 {
+        let _ = advance_chart(mut c, s, 1300 + tick * 16)
+        let .Some(a) = marked(c, 1) else { assert false; return }
+        let .Some(b) = marked(c, 10) else { assert false; return }
+        let .Some(d) = marked(c, 2) else { assert false; return }
+        assert approximate(a.x1, b.x0) && approximate(b.x1, d.x0)
+        assert b.x0 < b.x1
+    }
+    s.tree.remove(10)
+    s.revision += 1
+    assert advance_chart(mut c, s, 2000)
+    assert advance_chart(mut c, s, 2050)
+    assert marked(c, 10).is_none() && !c.retiring.is_empty()
+    assert advance_chart(mut c, s, 4000)
+    assert c.retiring.is_empty() && !c.moving
+    assert c.marks.len() == 9
+}
+
+test "a reorder never slides a sibling across another one" {
+    let s = chart_example()
+    let c = steady_chart(s, .Icicle)
+    s.tree.nodes[0].children = [3, 1, 2]
+    s.revision += 1
+    assert advance_chart(mut c, s, 1300)
+    assert !c.retiring.is_empty()
+    for i in 1..40 {
+        let _ = advance_chart(mut c, s, 1300 + i * 16)
+        let .Some(a) = marked(c, 3) else { assert false; return }
+        let .Some(b) = marked(c, 1) else { assert false; return }
+        let .Some(d) = marked(c, 2) else { assert false; return }
+        assert (a.x1 - b.x0).abs() < 0.01 && (b.x1 - d.x0).abs() < 0.01
+    }
+}
+
+test "relating cousins in a deep hierarchy moves through a shared camera" {
+    let s = chart_example()
+    let .Some(cam) = camera(s.tree, 0, 4) else { assert false; return }
+    let .Some(initial) = frame_of(s.tree, 0, 4) else { assert false; return }
+    let full = cam.map(initial)
+    assert approximate(full.x0, 0.0) && approximate(full.x1, 1.0) && full.y0 == 0.0
+    assert approximate(cam.inverse().map(full).x1, initial.x1)
+    let .Some(lateral) = camera(s.tree, 4, 6) else { assert false; return }
+    assert lateral.shift == 0.0 && lateral.offset < 0.0
+    assert camera(s.tree, 2, 2).is_none()
+}
+
+test "zoom and back settle with every projection and hit the new tree" {
+    let modes: Vec<ChartType> = [.Sunburst, .Icicle, .Treemap]
+    for mode in modes {
+        let s = chart_example()
+        let c = steady_chart(s, mode)
+        s.focus = 4
+        assert advance_chart(mut c, s, 1300) && c.phase == .Zoom
+        assert advance_chart(mut c, s, 1550)
+        assert advance_chart(mut c, s, 3300) && !c.moving
+        assert c.marks.len() == 1 && c.marks[0].hit == .Some(.Node(7))
+        if mode == .Treemap { assert c.hit(400.0, 360.0) == .Some(.Node(7)) }
+        s.focus = 0
+        assert advance_chart(mut c, s, 3400)
+        assert advance_chart(mut c, s, 5400)
+        assert marked(c, 1).is_some() && c.retiring.is_empty() && !c.moving
+    }
+}
+
+test "fold schedules small groups first and fills new results from the start" {
+    let groups: Vec<FoldGroup> = [FoldGroup { start: 0.0, width: 0.6 }, FoldGroup { start: 0.6, width: 0.3 },
+        FoldGroup { start: 0.9, width: 0.1 }]
+    schedule_fold(mut groups)
+    assert groups[2].delay == 0.0 && groups[0].delay > groups[1].delay && groups[1].delay > 0.0
+    let (before, begin) = fold_positions(groups, 0.0)
+    assert begin == 0.0 && before[0].width == 0.6
+    let (half, reach) = fold_positions(groups, 0.05)
+    assert half[2].width < 0.1 && half[1].width == 0.3 && reach > 0.0
+    let (_, end) = fold_positions(groups, 1.2)
+    assert approximate(end, 1.0)
+}
+
+test "empty results end the scan transition and clear stale hits" {
+    let modes: Vec<ChartType> = [.Sunburst, .Icicle, .Treemap]
+    for mode in modes {
+        let s = chart_example()
+        s.scanning = true
+        let c = steady_chart(s, mode)
+        s.tree.nodes[0].children.clear()
+        s.tree.nodes[0].size = 0
+        s.scanning = false
+        s.revision += 1
+        assert advance_chart(mut c, s, 1300) && c.phase == .Fold
+        assert c.hit(515.0, 360.0).is_none()
+        assert advance_chart(mut c, s, 2500) && c.marks.is_empty() && !c.moving
+        assert !advance_chart(mut c, s, 2600)
+    }
+}
+
+test "changing window size, plot or scan invalidates old bounds" {
+    let s = chart_example()
+    let c = steady_chart(s, .Treemap)
+    assert c.update(s, .Treemap, .Folder, 400.0, 400.0, 1300)
+    for mark in c.marks { assert mark.at.x1 < 400.0 && mark.at.y1 < 400.0 }
+    assert c.update(s, .Icicle, .Folder, 400.0, 400.0, 1400)
+    assert c.marks.is_empty()
+    s.stop()
+    assert advance_chart(mut c, s, 1500)
+    assert c.marks.is_empty() && c.parts.is_empty() && !c.moving
+}

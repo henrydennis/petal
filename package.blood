@@ -1,0 +1,30 @@
+Package {
+    name: "petal"
+    version: "0.5.1"
+    deps: [
+        Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] },
+        Dep { name: "ui.desktop", source: .Blood, allow_ffi: true },
+        Dep { name: "objc", source: .Blood, allow_ffi: true },
+        Dep { name: "walk", source: .Blood, caps: [.Env, .Fs], allow_ffi: true },
+        Dep { name: "watch", source: .Blood, caps: [.Clock, .Env, .Fs], allow_ffi: true },
+        Dep { name: "motion", source: .Blood },
+    ]
+    ffi: Ffi {
+        symbols: [
+            "getattrlist", "getattrlistat", "getattrlistbulk", "setiopolicy_np", "getrlimit", "setrlimit",
+            "realpath", "getuid", "geteuid", "setuid", "getpid", "getppid", "confstr", "stat", "lstat",
+            "statfs", "getfsstat", "statvfs", "fs_snapshot_list", "open", "close", "localtime_r", "strftime",
+            "CFURLCreateFromFileSystemRepresentation", "CFURLCopyResourcePropertyForKey", "CFNumberGetValue",
+            "calloc", "free", "memcpy", "CFRelease", "CFStringCreateWithCString", "mkstemp", "unlink", "write", "fread", "fclose", "waitpid",
+            "AuthorizationCreate", "AuthorizationCopyRights", "AuthorizationExecuteWithPrivileges", "AuthorizationFree",
+            "NSApplication", "NSMenu", "NSMutableArray", "NSString", "sharedApplication", "mainMenu",
+            "new", "stringWithUTF8String:", "insertItemWithTitle:action:keyEquivalent:atIndex:",
+            "setTitle:", "setSubmenu:", "setTarget:", "setTag:", "setState:", "itemAtIndex:", "submenu",
+            "count", "firstObject", "tag", "removeObjectAtIndex:",
+            "NSAlert", "setMessageText:", "setInformativeText:", "addButtonWithTitle:", "runModal",
+            "NSFileManager", "defaultManager", "NSURL", "fileURLWithPath:", "trashItemAtURL:resultingItemURL:error:",
+        ]
+        macos: Link { frameworks: ["AppKit", "CoreFoundation", "Foundation", "Security"] }
+    }
+    toolchain: "0.0.19"
+}

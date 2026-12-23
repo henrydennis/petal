@@ -1,0 +1,180 @@
+namespace petal
+
+pub fn Petal.chart_labels(a: Petal) -> (str, Vec<str>) {
+    let s = a.session
+    let t = s.tree
+    if !a.results() {
+        if s.root == "/" && !t.nodes.is_empty() && s.expected.is_some() {
+            return (t.nodes[0].name.clone(), ["${format_size(s.expected ?? 0)} used", "${format_size(s.bytes)} scanned"])
+        }
+        let size = if t.nodes.is_empty() { s.bytes } else { std.num.max(t.nodes[0].size, s.bytes) }
+        let expected = if s.expected is .Some(total) { "of ${format_size(total)} used" } else { "scanning…" }
+        return (format_size(size), [expected])
+    }
+    if a.hover is .Some(hit) {
+        match hit {
+            .Center => {
+                if a.up() is .Some(ix) { return ("↑ Back", ["to “${t.nodes[ix].name}”"]) }
+            }
+            .Small { count, size, .. } => {
+                let items = if count == 1 { "1 item" } else { "${format_count(count)} items" }
+                return ("Smaller objects", [format_size(size), "$items too small to show"])
+            }
+            .Node(ix) => {
+                if ix < t.nodes.len() {
+                    let n = t.nodes[ix]
+                    let detail = match n.kind {
+                        .Dir => file_count(n.items)
+                        .File => "file"
+                        .Other if n.name == NOT_READABLE => "not readable without more access"
+                        .Other if n.name == SNAPSHOTS_AND_UNREADABLE => "held by APFS snapshots, or not readable"
+                        .Other => "exact, from APFS"
+                    }
+                    let lines: Vec<str> = [format_size(n.size), detail]
+                    if n.kind != .Other {
+                        if a.by == .Kind { lines.push(kind_label(a.chart.kind_of(ix))) }
+                        if a.by == .Safety {
+                            if s.labels.of(t, ix) is .Some(label) {
+                                lines.push("${safety_label(label.safety)} (${label.title})")
+                            } else { lines.push("No finding · safety unknown") }
+                        }
+                    }
+                    return (n.name.clone(), move lines)
+                }
+            }
+        }
+    }
+    if a.mode == .Treemap { return ("", []) }
+    let n = t.nodes[s.focus]
+    (n.name.clone(), [format_size(n.size)])
+}
+
+priv struct LegendEntry {
+    label: str
+    color: u32
+    kind: Option<FileKind> = .None
+}
+
+priv fn Petal.entries(a: Petal) -> Vec<LegendEntry> {
+    let entries: Vec<LegendEntry> = []
+    if a.results() && a.by == .Kind {
+        for kind in file_kinds() {
+            if a.chart.has_kind(kind) { entries.push(LegendEntry { label: kind_label(kind), color: kind_color(kind), kind: .Some(kind) }) }
+        }
+    }
+    if a.results() && a.by == .Safety {
+        for verdict in safety_legend() {
+            let label = if verdict is .Some(level) { safety_label(level) } else { "No finding" }
+            entries.push(LegendEntry { label, color: safety_color(verdict) })
+        }
+    }
+    entries
+}
+
+priv fn Petal.legend_columns(a: Petal) -> u64 {
+    if a.mode == .Sunburst { return 1 }
+    std.num.max(((a.width - SIDEBAR - 24.0) / 152.0).to_u64(), 1)
+}
+
+priv fn Petal.legend_height(a: Petal) -> f32 {
+    if !a.results() || a.by == .Folder { return 0.0 }
+    let cols = a.legend_columns()
+    let rows = (a.entries().len() + cols - 1) / cols
+    16.0 + rows.to_f32() * 20.0
+}
+
+pub fn Petal.chart_height(a: Petal) -> f32 {
+    let legend = if a.mode == .Sunburst { 0.0 } else { a.legend_height() }
+    a.height - TOOLBAR - legend
+}
+
+priv fn Petal.legend_view(a: Petal, mut v: ui.View<UiMsg>, w: f32, h: f32) {
+    let entries = a.entries()
+    if entries.is_empty() { return }
+    let cols = a.legend_columns()
+    let rings = a.mode == .Sunburst
+    let height = a.legend_height()
+    let width = std.num.min(cols, entries.len()).to_f32() * 152.0 + 16.0
+    let left = if rings { 16.0 } else { (w - width) / 2.0 }
+    let top = if rings { h - height - 16.0 } else { h }
+    v.stack("legend-wrap", point_box(left, top, width, height)) { mut v =>
+        v.stack("legend", ui.Box { h: .Fill, style: if rings { fill(mut v, PANEL, 8.0) } else { ui.StyleId.none() } }) { mut v =>
+            for i in 0..entries.len() {
+                let entry = entries[i]
+                let x = 8.0 + (i % cols).to_f32() * 152.0
+                let y = 8.0 + (i / cols).to_f32() * 20.0
+                let lit = a.legend.is_none() || a.legend == entry.kind
+                v.stack("slot-$i", point_box(x, y, 152.0, 20.0)) { mut v =>
+                    v.stack("item", ui.Box.fill()) { mut v =>
+                        mark(mut v, 4.0, 5.0, 10.0, 10.0, entry.color, 5.0)
+                        caption(mut v, "label", 20.0, 0.0, 132.0, 20.0, entry.label, 11.5, false, if lit { TEXT } else { DIM }, .Left)
+                    }
+                    if entry.kind.is_some() {
+                        v.on_input() { move e =>
+                            match e.kind {
+                                .Move => .Send(.Legend(entry.kind))
+                                .Leave => .Send(.Legend(.None))
+                                _ => .Pass
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn Petal.draw_labels(a: Petal, mut v: ui.View<UiMsg>, w: f32, h: f32) {
+    let (title, lines) = a.chart_labels()
+    let banner = a.results() && a.now < a.banner_until
+    if a.mode == .Sunburst {
+        let width = std.num.max(90.0, a.chart.center_radius() * 1.7)
+        let x = (w - width) / 2.0
+        let y = (h - 24.0 - 18.0 * lines.len().to_f32()) / 2.0
+        caption(mut v, "title", x, y, width, 24.0, title, 16.0, true, TEXT, .Center)
+        for i in 0..lines.len() {
+            caption(mut v, "detail-$i", x, y + 24.0 + i.to_f32() * 18.0, width, 18.0, lines[i], 12.0, false, DIM, .Center)
+        }
+    } else {
+        let available = if banner { w - 272.0 } else { w - 36.0 }
+        let width = std.num.min(available * 0.6, v.measure_text(title, font(16.0, true)) + 4.0)
+        caption(mut v, "title", 18.0, 0.0, width, 52.0, title, 16.0, true, TEXT, .Left)
+        caption(mut v, "detail", 30.0 + width, 0.0, available - width - 12.0, 52.0, std.text.join(lines, " · "), 12.0, false, DIM, .Left)
+    }
+    if banner {
+        let s = a.session
+        let summary = "✓  Scan complete in ${seconds(s.elapsed)} s"
+        if a.mode == .Sunburst {
+            summary.push("   ${format_size(s.tree.nodes[0].size)} accounted for")
+            let safe = safe_total(s.findings)
+            if safe > 0 { summary.push(" · ${format_size(safe)} safe to delete") }
+        }
+        let width = std.num.min(w - 32.0, v.measure_text(summary, font(13.0, true)) + 28.0)
+        let left = if a.mode == .Sunburst { (w - width) / 2.0 } else { w - width - 16.0 }
+        overlay_label(mut v, "banner", left, 10.0, width, summary, .DismissBanner)
+    }
+}
+
+pub fn Petal.chart_view(a: Petal, mut v: ui.View<UiMsg>) {
+    let w = a.width - SIDEBAR
+    let h = a.chart_height()
+    v.stack("chart-area", ui.Box.fill()) { mut v =>
+        v.stack("chart", ui.Box { h: .Fixed(h), style: v.style(ui.Style { clip_children: true }) }) { mut v =>
+            if !a.session.tree.nodes.is_empty() {
+                paint_chart(mut v, a.chart, a.session, a.hover, a.legend)
+            }
+            a.draw_labels(mut v, w, h)
+        }
+        if a.results() {
+            v.on_input() { move e =>
+                match e.kind {
+                    .Move => .Send(.Hover(e.x, e.y))
+                    .Down { .. } => .Send(.Pick(e.x, e.y))
+                    .Leave => .Send(.LeaveChart)
+                    _ => .Pass
+                }
+            }
+            a.legend_view(mut v, w, h)
+        }
+    }
+}

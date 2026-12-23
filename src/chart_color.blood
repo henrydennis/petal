@@ -1,0 +1,103 @@
+namespace petal
+
+@derive(Copy)
+pub struct Tint {
+    hue: f32 = 0.0
+    saturation: f32 = 0.0
+    lightness: f32 = 0.5
+    alpha: f32 = 1.0
+}
+
+priv fn unit_interval(x: f32) -> f32 { std.num.clamp(x, 0.0, 1.0) }
+
+priv fn smooth_step(x: f32) -> f32 {
+    let t = unit_interval(x)
+    t * t * (3.0 - 2.0 * t)
+}
+
+priv fn channel(color: u32, shift: u32) -> f32 { ((color >> shift) & 255).to_f32() / 255.0 }
+
+priv fn tint_from_rgb(color: u32) -> Tint {
+    let r = channel(color, 16)
+    let g = channel(color, 8)
+    let b = channel(color, 0)
+    let lo = std.num.min(r, std.num.min(g, b))
+    let hi = std.num.max(r, std.num.max(g, b))
+    let lightness = (lo + hi) * 0.5
+    let d = hi - lo
+    if d <= 0.0 { return Tint { lightness } }
+    let hue = if hi == r { (g - b) / d } else if hi == g { (b - r) / d + 2.0 } else { (r - g) / d + 4.0 }
+    let saturation = d / (1.0 - (lightness * 2.0 - 1.0).abs())
+    Tint { hue: (if hue < 0.0 { hue + 6.0 } else { hue }) / 6.0, saturation, lightness }
+}
+
+priv fn to_byte(value: f32) -> u32 { (unit_interval(value) * 255.0 + 0.5).to_u32() }
+
+pub fn Tint.rgb(t: Tint) -> u32 {
+    let l = t.lightness
+    let c = (1.0 - (l * 2.0 - 1.0).abs()) * t.saturation
+    let m = l - 0.5 * c
+    let h = (t.hue - t.hue.floor()) * 6.0
+    let x = c * (1.0 - (h - (h * 0.5).floor() * 2.0 - 1.0).abs())
+    let (r, g, b): (f32, f32, f32) = match h.to_u32() {
+        0 => (c, x, 0.0)
+        1 => (x, c, 0.0)
+        2 => (0.0, c, x)
+        3 => (0.0, x, c)
+        4 => (x, 0.0, c)
+        _ => (c, 0.0, x)
+    }
+    (to_byte(r + m) << 16) | (to_byte(g + m) << 8) | to_byte(b + m)
+}
+
+priv fn folder_color(sector: Sector) -> Tint {
+    let d = sector.depth.to_f32()
+    let hue = (sector.start + sector.end) * 0.5
+    if sector.hit is .Small { return Tint { lightness: 0.50 + d * 0.02, alpha: 0.5 } }
+    match sector.kind {
+        .Other => Tint { lightness: 0.45 }
+        .File => Tint { hue, saturation: 0.10, lightness: 0.50 + d * 0.02 }
+        .Dir => Tint { hue, saturation: 0.70 - d * 0.06, lightness: 0.52 + d * 0.035 }
+    }
+}
+
+priv fn color_for(s: Session, sector: Sector, by: ColorBy, kind: Option<FileKind>) -> Tint {
+    if s.scanning || by == .Folder { return folder_color(sector) }
+    let base = if by == .Kind {
+        let .Some(k) = kind else { return folder_color(sector) }
+        kind_color(k)
+    } else {
+        let label = s.labels.of(s.tree, sector.owner())
+        safety_color(if label is .Some(l) { .Some(l.safety) } else { .None })
+    }
+    let tint = tint_from_rgb(base)
+    tint.lightness = std.num.min(0.9, tint.lightness + 0.015 * sector.depth.to_f32())
+    if sector.hit is .Small { tint.alpha = 0.5 }
+    tint
+}
+
+priv fn highlighted(base: Tint, by: ColorBy, lit: bool, legend: bool) -> Tint {
+    let t = base
+    if lit {
+        if by == .Folder {
+            t.saturation = std.num.min(t.saturation + 0.1, 1.0)
+            t.lightness = std.num.min(t.lightness + 0.14, 0.9)
+        } else {
+            t.saturation = std.num.min(t.saturation, 0.8)
+            t.lightness = std.num.min(t.lightness + 0.10, 0.85)
+        }
+    } else {
+        t.saturation *= if legend { 0.3 } else { 0.8 }
+        t.lightness *= if legend { 0.6 } else { 0.82 }
+    }
+    t
+}
+
+priv fn linear_channel(c: f32) -> f32 {
+    if c <= 0.04045 { c / 12.92 } else { ((c + 0.055) / 1.055).pow(2.4) }
+}
+
+priv fn light_background(color: u32) -> bool {
+    0.2126 * linear_channel(channel(color, 16)) + 0.7152 * linear_channel(channel(color, 8))
+        + 0.0722 * linear_channel(channel(color, 0)) > 0.18
+}
