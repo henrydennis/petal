@@ -25,10 +25,15 @@ cli="$app/Contents/MacOS/petal"
 plist="$app/Contents/Info.plist"
 codesign --verify --strict "$app"
 lipo "$cli" -verify_arch arm64
-[[ "$(readlink "$mount/Applications")" == /Applications ]]
-[[ "$(plutil -extract CFBundleShortVersionString raw "$plist")" == "$version" ]]
-[[ "$(plutil -extract LSMinimumSystemVersion raw "$plist")" == "15.0" ]]
-[[ "$("$cli" --version)" == "petal $version" ]]
+# Standalone assignments preserve the commands' exit status under set -e.
+applications=$(readlink "$mount/Applications")
+bundle_version=$(plutil -extract CFBundleShortVersionString raw "$plist")
+minimum_system=$(plutil -extract LSMinimumSystemVersion raw "$plist")
+cli_version=$("$cli" --version)
+[[ "$applications" == /Applications ]]
+[[ "$bundle_version" == "$version" ]]
+[[ "$minimum_system" == "15.0" ]]
+[[ "$cli_version" == "petal $version" ]]
 
 echo fixture > "$work/fixture/documents/hello.txt"
 "$cli" scan "$work/fixture" --json > "$work/scan.json"

@@ -24,7 +24,8 @@ if [[ $(uname -sm) != "Darwin arm64" ]]; then
 fi
 VERSION=$(awk -F'"' '/^[[:space:]]*version:/ {print $2; exit}' package.blood)
 TOOLCHAIN=$(awk -F'"' '/^[[:space:]]*toolchain:/ {print $2; exit}' package.blood)
-if [[ -z "$VERSION" || -z "$TOOLCHAIN" || $(blood --version) != "blood $TOOLCHAIN "* ]]; then
+COMPILER_VERSION=$(blood --version)
+if [[ -z "$VERSION" || -z "$TOOLCHAIN" || "$COMPILER_VERSION" != "blood $TOOLCHAIN "* ]]; then
     echo "Check package.blood and install the pinned Blood toolchain ($TOOLCHAIN)." >&2
     exit 1
 fi
@@ -35,7 +36,8 @@ trap 'rm -rf "$STAGE"' EXIT
 APP="$STAGE/Petal.app"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 blood build --release petal.main -o "$APP/Contents/MacOS/petal"
-if [[ $("$APP/Contents/MacOS/petal" --version) != "petal $VERSION" ]]; then
+CLI_VERSION=$("$APP/Contents/MacOS/petal" --version)
+if [[ "$CLI_VERSION" != "petal $VERSION" ]]; then
     echo "Version mismatch. Run node scripts/sync-version.mjs before bundling." >&2
     exit 1
 fi
