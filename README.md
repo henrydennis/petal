@@ -18,16 +18,19 @@
 </p>
 
 <p align="center">
-  <a href="https://cdn.jsdelivr.net/gh/henrydennis/petal@main/docs/petal.mp4"><img src="docs/video-poster.jpg" width="820" alt="Petal in 50 seconds: play the video"></a><br>
-  <sub>▶ <b><a href="https://cdn.jsdelivr.net/gh/henrydennis/petal@main/docs/petal.mp4">Watch Petal in 50 seconds</a></b> (with sound)</sub>
+  <a href="docs/results.png"><img src="docs/results.png" width="920" alt="Petal in Split view with a storage map and expandable folder list"></a><br>
+  <sub>Split view keeps the storage map and folder list on the same selection.</sub>
 </p>
 
 ---
 
-Petal shows your disk as a sunburst: the centre is the folder you're looking at, each ring is one
-level deeper, and the size of a slice is how much space it takes. Prefer bars or boxes? The same
-picture also comes as an icicle or a treemap. It draws the picture *while* it reads, tells you which
-big folders are safe to clear, and tells you exactly how much deleting them will free.
+Start with **Orbit** to see which folders take the most space. Open **Split** to follow a
+slice into the folder list, or **Outline** to compare files and inspect a folder in detail.
+Switch views without losing your place. Petal shows which items are safe to clear and calculates
+how much disk space you would get back.
+
+The screenshots and shortcuts below describe the current source tree. The latest published
+download may have an earlier interface.
 
 ## What Petal tells you
 
@@ -37,7 +40,7 @@ Petal shows them (the sizes are only examples):
 | Finding | Label | Why, in Petal's words | What you get back |
 |---|---|---|---|
 | Xcode build files | **Safe to delete** | Xcode rebuilds these when you next build | What deleting the folder frees, e.g. 14.2 GB |
-| Downloads | **Review first** | Old installers and archives tend to pile up here | Whatever you pick out of it: click the finding to open the folder |
+| Downloads | **Review first** | Old installers and archives tend to pile up here | Choose **Explore** to inspect the folder and pick individual items |
 | Unpacked Git data | **Review first** | In 3 repos; `git gc` packs it | Petal deletes nothing here; it copies the `git gc` commands for you to paste in Terminal |
 
 A third label, **Manage in app**, marks data an app looks after itself, such as Docker's disk image
@@ -57,9 +60,12 @@ size.
 - **Live from the first second.** The chart appears straight away and fills in as Petal reads. Folders
   turn from muted to full colour the moment their total is final. The chart grows in place as one
   piece, folds over into size order when the scan finishes, and zooms like a camera.
-- **Three ways to see it.** A sunburst; an icicle, the sunburst unrolled into rows that fall from the
-  folder you're in, one per level, with room for names; or a treemap, the folder's contents as boxes
-  sized by the space they take. Switch with the **Chart** toggle in the toolbar or ⌘1, ⌘2, ⌘3.
+- **Three layouts.** Switch with ⌘1, ⌘2 and ⌘3. Petal remembers the layout, light or dark
+  appearance and sidebar visibility between launches.
+- **Three chart types.** Use the controls below the map for a sunburst, an icicle with a row for
+  each level, or a treemap with boxes sized by space. Choose folder, file kind or safety colours.
+- **Search the scan.** Press ⌘F to find files, folders and cleanup suggestions anywhere in the
+  scanned tree. Search runs locally and stops at 100 matches.
 - **Parallel scanning.** Petal reads directory entries in batches with `getattrlistbulk` and
   opens subfolders with `openat`. The [performance notes](docs/PERFORMANCE.md) include measured
   times and file counts for several scan roots.
@@ -82,8 +88,9 @@ size.
 - **Snapshots and purgeable space.** On the startup disk Petal lists the APFS snapshots that keep
   deleted files' space in use, and can delete Time Machine's (macOS asks for your password). It also
   shows how much space is *purgeable*, meaning macOS frees it by itself when it needs room.
-- **Collect, then clean up.** Drag folders (or press **+**) into the Collector, check the total, and
-  move them to the Trash in one go. Nothing is deleted outright; you can put things back from the Trash.
+- **Collect, then clean up.** Drag a row or an Orbit label onto **Collector**, or use **Collect**.
+  Check the paths and reclaimable total before confirming **Move to Trash…**. You can put items back
+  from the Trash in Finder.
 - **Reads protected folders too.** Folders that belong to macOS or other users can be read as an
   administrator. Only those folders are read again, and their sizes slot into the results without a rescan.
 - **Safe by design.** Petal only reads file metadata. It never downloads iCloud files that are only in
@@ -93,17 +100,20 @@ size.
 
 | | |
 |---|---|
-| ![Results with findings](docs/results.png) | ![Scanning, with the chart filling in live](docs/live.png) |
-| **Results.** Findings, folder list and the full chart. | **Scanning.** Final folders in colour, the rest still counting. |
-| ![Zoomed into Library, hovering Caches](docs/zoom.png) | ![Collector with two items](docs/collector.png) |
-| **Explore.** Click a slice to zoom in; hover for sizes. | **Collector.** What deleting your selection frees, exactly. |
-| ![The same folder as an icicle](docs/icicle.png) | ![The same folder as a treemap, hovering Library](docs/treemap.png) |
-| **Icicle.** One row per level, falling from the folder, with names on the bars. | **Treemap.** The folder's contents as boxes sized by space; click one to go inside. |
+| ![Orbit with labels for the largest folders](docs/orbit.png) | ![Outline with an inspector for Library](docs/outline.png) |
+| **Orbit** shows where space goes. Each ring takes you one level deeper. | **Outline** shows file counts, each folder’s share of the total and a preview of the selection. |
+| ![A scan in progress with the first finding](docs/live.png) | ![Searching for Xcode across the home folder](docs/search.png) |
+| **Live scan** shows the current path and early findings while the chart fills in. | **Search** brings up matching findings and paths together. |
+| ![Cleanup suggestions limited to Library](docs/findings.png) | ![Collector with three paths selected](docs/collector.png) |
+| **Findings** explains each recommendation and how to act on it. | **Collector** shows what the selected paths would free together. |
+| ![Icicle chart of the example home folder](docs/icicle.png) | ![Treemap of the same home folder](docs/treemap.png) |
+| **Icicle** shows a row for each folder level. | **Treemap** compares the size of sibling folders. |
 
-<p align="center"><img src="docs/live-scan.gif" width="720" alt="A live scan, slowed down 8×"><br><sub>A real scan of a sample home folder, slowed down 8×.</sub></p>
+[See Split in dark mode inside Library](docs/zoom.png). The screenshots use a sample home folder
+generated by [`scripts/make-demo-home.py`](scripts/make-demo-home.py).
 
-<sub>All screenshots and the video use a made-up home folder generated by
-[`scripts/make-demo-home.py`](scripts/make-demo-home.py), not anyone's real files.</sub>
+The [50-second video](https://cdn.jsdelivr.net/gh/henrydennis/petal@main/docs/petal.mp4)
+and [slow-motion scan](docs/live-scan.gif) show an earlier version of the interface.
 
 ## Install
 
@@ -165,9 +175,10 @@ blood build --release petal.main -o petal
 ### Full Disk Access
 
 macOS keeps some folders private (Mail, Messages, Safari, other apps' data) unless an app has Full
-Disk Access. Petal works without it, but shows how much it couldn't read, and offers a button
-that opens **System Settings › Privacy & Security › Full Disk Access**. Turn Petal on there; the card
-in Petal notices within a couple of seconds and offers to rescan.
+Disk Access. Petal works without it. Open **Scan details** using the information or warning
+icon in the toolbar to see what Petal could read. Choose **Open Settings…** to open
+**System Settings › Privacy & Security › Full Disk Access**. Turn on Petal, then rescan to
+include the newly accessible folders.
 
 When you run Petal from a terminal, macOS asks about the terminal app instead of Petal.
 
@@ -175,55 +186,81 @@ When you run Petal from a terminal, macOS asks about the terminal app instead of
 
 Some folders can't be read even with Full Disk Access: other users' home folders, and parts of
 `/Library` and `/private/var` that belong to macOS. Choose **File › Read Protected Folders as
-Administrator…** (or click the button on the card Petal shows) and macOS asks for an administrator's
-password. Petal then reads just those folders and updates the results in place. Petal itself never runs
+Administrator…** and macOS asks for an administrator's password. When Full Disk Access is on
+and protected folders remain unreadable, **Scan details** also offers **Read as administrator…**
+until you’ve tried it. If Full Disk Access is off, **Scan details** offers **Open Settings…**
+even after you dismiss the reminder. The File menu command is still available.
+
+Petal reads just those folders and updates the results in place. Petal itself never runs
 as root. It starts a one-off copy of itself with administrator rights, which reads names and sizes,
 sends them back and exits. A few folders stay private even to administrators.
 
 ### Snapshots and purgeable space
 
 APFS snapshots are frozen copies of a volume. While a snapshot exists, deleting a file doesn't free its
-space. Petal lists the startup disk's snapshots with their dates. APFS doesn't report how much space
+space. **Scan details** shows snapshot counts and the oldest date for the startup disk. APFS doesn't report how much space
 each one holds, so when there are snapshots the slice for what Petal couldn't read is called
 **Snapshots and unreadable**. Time Machine's local snapshots (a day's worth of quick undo; your backups
-are elsewhere) can be deleted from the snapshots card, and Petal then tells you how much that freed.
+are elsewhere) can be deleted from **Scan details**, and Petal then tells you how much that freed.
 Snapshots from macOS updates and other apps are left to whatever made them.
 
 *Purgeable* space is space macOS frees by itself when it runs short, such as Time Machine snapshots,
-iCloud files it can download again, and some caches. Petal shows it on the Disks screen and at the top of
-the results. It's already included in the chart's sizes.
+iCloud files it can download again, and some caches. Petal shows it under **All disks** and in **Scan details** when available. It's already included in the chart's sizes.
 
 ## Using Petal
 
-The first time you open Petal it starts scanning your startup disk straight away. After that it opens
-on the **Disks** screen, with your volumes, **Scan Home Folder** and **Choose Folder…**.
+On first launch Petal starts scanning the startup disk. Later launches open **All disks**.
+Choose a volume, **Scan Home Folder** or **Open folder…**. You can also open a folder from
+the command line with `petal ~/Library`.
 
-- **Hover** a slice or a row to see its size; the two stay in sync.
-- **Click** a folder (in the chart or the list) to zoom in. Click the centre (the bar along the top of
-  the icicle or treemap), or use the breadcrumbs, to go back up. In the treemap, a folder that holds
-  little but one other folder (an app's `Contents`, say) opens straight through to what's inside.
-- **Chart** in the toolbar draws the same folders as a sunburst, icicle or treemap; **Colour** colours
-  them by folder, kind or safety.
-- **Colour: Safety** colours what the findings cover: green if safe to delete, amber if worth a
-  review first, purple if it's for its app to manage. Everything else is grey, which means no
-  finding covers it, not that it's safe.
-- **Click a finding** to open its folder in the chart; press **+** on it to collect it.
-- In the list, **⌕** reveals an item in Finder and **+** adds it to the Collector.
-- **Move to Trash…** asks for confirmation, moves the collected items to the Trash, and updates every
-  total in place without rescanning.
-- **File › Read Protected Folders as Administrator…** reads the folders that couldn't be read, after
-  asking for an administrator's password.
+### Explore
+
+- Click a slice, label or row to select it. Double-click to open a folder or inspect a file.
+  In **Split**, click the sunburst centre to open the selection. In **Orbit**, the centre takes
+  you up a level. The top bar of the icicle and treemap also takes you up.
+- Use the sidebar for common locations and the breadcrumbs for enclosing folders. Back and
+  Forward return to previous locations, including a folder’s findings. **All disks** lets you
+  look at other volumes without closing the current results.
+- Expand a folder with its disclosure arrow. Sort by **Name**, **Size** or **Files** where shown.
+  Sorting leaves the chart in place. In **Outline**, the inspector previews the selection.
+- Use the colour menu under the chart to switch between **Folder**, **File kind** and **Safety**.
+  Safety colours are green for safe to delete, amber for review first and purple for manage in app.
+  Grey means Petal has no finding for that item and its safety is unknown.
+
+### Review and collect
+
+Open **Findings** for the whole scan, or choose **Review** on a folder to limit the list to
+that folder. A grouped cleanup appears in a folder only when all its paths are inside it.
+Select a finding to see why it matters. Depending on the item you can explore it, add it to
+the Collector, copy a suggested command or manage it in its own app.
+
+**Collector** shows paths, sizes and the estimated space you could reclaim. Long paths may be
+shortened. To check a full path, click **Copy Path** (the two sheets on the row) and paste it
+into a text editor. Remove a row or choose **Clear all** to change the selection. **Undo** is
+available briefly for those changes.
+
+Check the paths before choosing **Move to Trash…**. The confirmation shows the item name or
+the number of items. After a move, use Finder to restore items or empty the Trash to free space.
 
 | Keys | Action |
 |---|---|
+| ⌘1, ⌘2, ⌘3 | Switch to Orbit, Split or Outline |
+| ⌥⌘1, ⌥⌘2, ⌥⌘3 | Show a sunburst, icicle or treemap |
+| ⌃⌘S | Hide or show the sidebar |
+| ⌘F or / | Search the current scan |
+| ⌘[ or ⌘] | Go back or forward |
+| ↑ or ↓ in Split or Outline | Select the previous or next row |
+| ↑ or ↓ in Search | Select the previous or next result |
+| ← or → | In Split or Outline, collapse, move to a parent, expand or move to the first child |
+| Return | Open the selection in Explore or choose a search result |
+| Space or ⌘I | Inspect the selected item in Explore |
+| ⌘↑ | Go to the enclosing folder |
+| Esc | Close a panel, return to Explore or go up a level |
+| ⌘Z | Undo a recent removal or clear in Collector |
 | ⌘O | Choose a folder to scan |
 | ⌘R | Rescan |
-| ⌫, Esc or ⌘↑ | Go to the enclosing folder |
-| ⇧⌘D | Back to the Disks screen |
-| ⌘1, ⌘2, ⌘3 | Show the chart as a sunburst, icicle or treemap |
+| ⇧⌘D | Show all disks |
 | ⌘Q | Quit |
-
-You can also pass a folder on the command line: `petal ~/Library`.
 
 ## Command line
 
@@ -345,7 +382,9 @@ same top-level entries as rectangles. The `motion` package animates changes to t
 | Source | Responsibility |
 |---|---|
 | [main.blood](src/main.blood), [cli.blood](src/cli.blood) | Launch modes, CLI arguments and output |
-| [app.blood](src/app.blood), [ui_loop.blood](src/ui_loop.blood), [view_window.blood](src/view_window.blood) | Window, input, navigation and controls |
+| [app.blood](src/app.blood), [ui_loop.blood](src/ui_loop.blood), [view_window.blood](src/view_window.blood) | Window, input and controls |
+| [navigation.blood](src/navigation.blood), [search.blood](src/search.blood) | Layouts, selection, history and search |
+| [view_orbit.blood](src/view_orbit.blood), [view_outline.blood](src/view_outline.blood), [view_selection.blood](src/view_selection.blood) | Chart labels, folder outline and inspector |
 | [worker.blood](src/worker.blood), [session.blood](src/session.blood) | Worker queues, cancellation, scan state and refresh |
 | [scan_passes.blood](src/scan_passes.blood), [scan_walk.blood](src/scan_walk.blood), [dirlist.blood](src/dirlist.blood) | Directory traversal and metadata |
 | [disk.blood](src/disk.blood), [scan_frees.blood](src/scan_frees.blood) | APFS volumes, snapshots, hard links and clone accounting |
@@ -392,18 +431,19 @@ allocates about 8 GB of real files. Use a fresh temporary directory for each run
 demo=$(mktemp -d)
 scripts/make-demo-home.py "$demo"
 HOME="$demo/alex" PETAL_STATE_DIR="$demo/state" PETAL_HIDE_ACCESS=1 \
-PETAL_SNAPSHOT="$demo/petal" PETAL_SCRIPT="until-done 10; wait 1.2; shot results; quit" \
+PETAL_SNAPSHOT="$demo/petal" PETAL_SCRIPT="until-done 10; wait 1.2; click 1064 105; move 600 75; wait 0.6; shot results; quit" \
 ./petal "$demo/alex"
 
 HOME="$demo/alex" PETAL_STATE_DIR="$demo/state" PETAL_HIDE_ACCESS=1 \
 PETAL_VIDEO="$demo/petal.mp4" \
-PETAL_SCRIPT="hide-pointer; until-done 10; wait 1; show-pointer; move 1100 700; glide 904 363 1; click; wait 2; quit" \
+PETAL_SCRIPT="hide-pointer; until-done 10; wait 1; show-pointer; move 1100 700; glide 1064 105 1; click; wait 2; quit" \
 ./petal "$demo/alex"
 ```
 
 Both modes accept `wait S`, `move X Y`, `click`, `until-done MAX` and `quit`.
-Coordinates are in points within the window. For PNGs, use `shot NAME` or
-`burst NAME COUNT MS`. Video adds `glide X Y S`, `slow-motion N`, `hide-pointer` and
+Coordinates are in points within the window, which defaults to 1240 × 800. Set `PETAL_SIZE=860x560`
+to check the smallest layout. PNG scripts also accept `shot NAME`, `burst NAME COUNT MS`,
+`type TEXT` and `key NAME` (for example `key down` or `key return`). Video adds `glide X Y S`, `slow-motion N`, `hide-pointer` and
 `show-pointer`.
 
 ### Packaging for other Macs

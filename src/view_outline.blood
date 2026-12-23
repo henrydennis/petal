@@ -1,0 +1,152 @@
+namespace petal
+
+priv fn row_event(move e: ui.InputEvent, ix: u64) -> ui.Reply<UiMsg> {
+    let x = e.rect.x + e.x
+    let y = e.rect.y + e.y
+    match e.kind {
+        .Move => .Send(.Drag(ix, x, y))
+        .Wheel { dy, .. } => .Send(.Scroll(dy))
+        .Down { .. } => .Send(.Grab(ix, x, y))
+        .Up { .. } => .Send(.Drop(x, y))
+        .Cancel => .Send(.CancelDrag)
+        .Leave => .Send(.LeaveRow(ix))
+        _ => .Pass
+    }
+}
+
+priv fn wheel(move e: ui.InputEvent) -> ui.Reply<UiMsg> {
+    match e.kind {
+        .Wheel { dy, .. } => .Send(.Scroll(dy))
+        _ => .Pass
+    }
+}
+
+@derive(Copy)
+priv struct Columns {
+    count: bool
+    share: bool
+    name_end: f32
+    share_x: f32
+    size_x: f32
+}
+
+priv fn columns(w: f32) -> Columns {
+    let count = w >= 520.0
+    let share = w >= 385.0
+    let size_x = w - 112.0
+    let share_x = if share { size_x - 73.0 } else { size_x }
+    Columns { count, share, name_end: share_x - (if count { 76.0 } else { 8.0 }), share_x, size_x }
+}
+
+priv fn Petal.table_header(a: Petal, mut v: ui.View<UiMsg>, w: f32, cols: Columns) {
+    let p = a.ink()
+    let order = a.nav.order
+    let names = order == .Name || order == .ReverseName
+    let sizes = order == .Size || order == .Smallest
+    v.stack("columns", ui.Box.fixed(w, TABLE_HEAD)) { mut v =>
+        mark(mut v, 0.0, TABLE_HEAD - 1.0, w, 1.0, p.line, 0.0)
+        hot_area(mut v, "by-name", 12.0, 5.0, cols.name_end - 14.0, 31.0, p.base, p.panel, .Sort(if order == .Name { .ReverseName } else { .Name }))
+        caption(mut v, "name", 23.0, 0.0, cols.name_end - 26.0, TABLE_HEAD, "Name", 12.5, true, p.dim, .Left)
+        if names { glyph(mut v, "name-sort", 63.0, 14.0, 14.0, if order == .Name { "chevron.up" } else { "chevron.down" }, 9.0, p.dim) }
+        if cols.count {
+            hot_area(mut v, "by-count", cols.share_x - 74.0, 5.0, 70.0, 31.0, p.base, p.panel, .Sort(if order == .Files { .Fewest } else { .Files }))
+            caption(mut v, "files", cols.share_x - 74.0, 0.0, 62.0, TABLE_HEAD, if order == .Files { "Files ↓" } else if order == .Fewest { "Files ↑" } else { "Files" }, 12.5, true, p.dim, .Right)
+        }
+        if cols.share { caption(mut v, "share", cols.share_x, 0.0, 62.0, TABLE_HEAD, "Share", 12.5, true, p.dim, .Left) }
+        hot_area(mut v, "by-size", cols.size_x, 5.0, 93.0, 31.0, p.base, p.panel, .Sort(if order == .Size { .Smallest } else { .Size }))
+        caption(mut v, "size", cols.size_x, 0.0, 74.0, TABLE_HEAD, "Size", 12.5, true, p.dim, .Right)
+        if sizes { glyph(mut v, "size-sort", w - 34.0, 14.0, 14.0, if order == .Size { "chevron.down" } else { "chevron.up" }, 9.0, p.dim) }
+    }
+}
+
+pub fn Petal.row_ink(a: Petal, row: TreeRow) -> u32 {
+    if a.session.tree.nodes[row.ix].kind == .Other { return a.ink().muted }
+    if a.nav.layout == .Split && a.by != .Folder {
+        if a.by == .Kind { return kind_color(a.chart.kind_of(row.ix)) }
+        let label = a.session.labels.of(a.session.tree, row.ix)
+        return safety_color(if label is .Some(l) { .Some(l.safety) } else { .None })
+    }
+    branch_tint(row.group, std.num.min(3, row.depth)).rgb()
+}
+
+priv fn Petal.file_row(a: Petal, mut v: ui.View<UiMsg>, row: TreeRow, w: f32, columns: Columns) {
+    let ix = row.ix
+    let s = a.session
+    let n = s.tree.nodes[ix]
+    let p = a.ink()
+    let chosen = ix == a.nav.selected
+    let hover = if a.hover is .Some(.Node(target)) {
+        ix == target || (!a.nav.expanded.contains(ix) && s.tree.is_ancestor_or_self(ix, target))
+    } else { false }
+    let ink = if chosen { p.accent } else { p.text }
+    let bg = if chosen { p.selected } else if hover { p.hover } else { p.base }
+    let shade = a.row_ink(row)
+    let expanded = a.nav.expanded.contains(ix)
+    let depth = std.num.min(row.depth, ((columns.name_end - 108.0) / 16.0).to_u64())
+    let dx = depth.to_f32() * 16.0
+    let collected = if a.nav.members.is_empty() || a.nav.member_version != s.collector_version { s.is_collected(ix) }
+        else { covered_by_member(s.tree, a.nav.members, ix) }
+    let pad: f32 = if collected { 22.0 } else { 0.0 }
+    v.stack("item-$ix", ui.Box { h: .Fixed(ROW_H), style: fill(mut v, bg, 7.0) }) { mut v =>
+        if depth > 0 { mark(mut v, dx - 7.0, 0.0, 1.0, ROW_H, if chosen { p.muted } else { p.line }, 0.0) }
+        if columns.share {
+            let share = unit_interval(n.size.to_f32() / std.num.max(1, s.tree.nodes[s.focus].size).to_f32())
+            mark(mut v, columns.share_x - 12.0, 17.0, 61.0, 4.0, if chosen { p.track } else { p.control }, 2.0)
+            if n.size > 0 { mark(mut v, columns.share_x - 12.0, 17.0, std.num.max(2.0, 61.0 * share), 4.0, shade, 2.0) }
+        }
+        glyph(mut v, "icon", dx + 18.0, 9.0, 20.0, item_symbol(n), 14.0, shade)
+        caption(mut v, "name", dx + 43.0, 0.0, columns.name_end - 56.0 - dx - pad, ROW_H, n.name, 14.0, chosen, ink, .Left)
+        if collected { glyph(mut v, "added", columns.name_end - 34.0, 11.0, 16.0, "checkmark.circle.fill", 12.0, p.accent) }
+        if columns.count {
+            let count = if n.kind == .Other { "–" } else { format_count(listed_files(n)) }
+            caption(mut v, "count", columns.share_x - 90.0, 0.0, 66.0, ROW_H, count, 13.0, chosen, if chosen { ink } else { p.dim }, .Right)
+        }
+        caption(mut v, "size", columns.size_x - 12.0, 0.0, 79.0, ROW_H, format_size(n.size), 13.5, chosen, if chosen { ink } else { p.dim }, .Right)
+        v.spacer("hit", .Fill, .Fill)
+        v.on_input() { move e => row_event(move e, ix) }
+        let state = if chosen { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }
+        v.describe(if expanded { state | ui.EXPANDED } else { state }, "${n.name}, ${format_size(n.size)}")
+        if !n.children.is_empty() {
+            hot_area(mut v, "toggle", dx, 4.0, 19.0, 30.0, bg, if chosen { p.selected } else { p.hover }, .Toggle(ix))
+            glyph(mut v, "chevron", dx + 2.0, 11.0, 16.0, if expanded { "chevron.down" } else { "chevron.right" }, 10.0, if chosen { ink } else { p.dim })
+        }
+        if chosen || hover {
+            hot_area(mut v, "open", w - 47.0, 4.0, 22.0, 30.0, bg, p.hover, .Navigate(ix))
+            glyph(mut v, "arrow", w - 44.0, 11.0, 16.0, if n.kind == .Dir { "arrow.up.right" } else { "info.circle" }, 11.0, ink)
+        }
+    }
+}
+
+pub fn Petal.outline(a: Petal, mut v: ui.View<UiMsg>) {
+    let w = a.tree_width()
+    let h = a.row_space()
+    let p = a.ink()
+    let cols = columns(w)
+    let count = a.nav.rows.len()
+    let offset = std.num.min(a.scroll, a.scroll_max())
+    let first = (offset / ROW_H).to_u64()
+    let end = std.num.min(count, first + (h / ROW_H).to_u64() + 2)
+    let at = ui.ListAt { first, end, count, anchor: first, top: first.to_f32() * ROW_H - offset, sticky: .None }
+    v.stack("outline", ui.Box.fixed(w, a.explore_height())) { mut v =>
+        if a.nav.layout == .Split { mark(mut v, 0.0, 0.0, 1.0, a.explore_height(), p.line, 0.0) }
+        v.col("table", ui.Box.fill()) { mut v =>
+            a.table_header(mut v, w, cols)
+            v.spacer("gap", .Fixed(1.0), .Fixed(6.0))
+            if count == 0 {
+                v.stack("empty", ui.Box.fill()) { mut v =>
+                    caption(mut v, "empty", 10.0, h * 0.5 - 12.0, w - 20.0, 24.0, if a.nav.layout == .Split { "No items" } else { "This folder is empty" }, 14.0, false, p.dim, .Center)
+                }
+            } else {
+                v.list("rows", ui.Box { h: .Fixed(h), pad: ui.Insets.xy(12.0, 0.0) }, at) { mut v =>
+                    for i in first..end { a.file_row(mut v, a.nav.rows[i], w, cols) }
+                }
+                v.on_input(wheel)
+            }
+        }
+        let max = a.scroll_max()
+        if max > 0.0 {
+            let thumb = std.num.max(30.0, h * h / (h + max))
+            box_at(mut v, "thumb", w - 6.0, TABLE_HEAD + 6.0 + (h - thumb) * offset / max, 3.0, thumb, fill(mut v, p.track, 1.5))
+        }
+    }
+}

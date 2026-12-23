@@ -1,9 +1,13 @@
 namespace petal
 
 // The radial and icicle projections share one partition. Angles are clockwise
-// turns from twelve o'clock. Depth zero denotes the first ring outside the hub.
+// turns from the first spoke. Depth zero denotes the first ring outside the hub.
 priv const RING_COUNT: u64 = 6
 priv const MIN_TURNS: f64 = 0.004
+
+// Start the largest branch at ten o'clock to balance the two label columns.
+priv const START_TURN: f32 = -0.16666667
+priv fn ring_angle(turn: f32) -> f32 { (turn + START_TURN - 0.25) * motion.TAU }
 
 @derive(Copy, Eq)
 pub enum ChartHit { Center, Node(u64), Small { parent: u64, count: u64, size: u64 } }
@@ -106,24 +110,26 @@ priv fn frame_of(t: Tree, ancestor: u64, ix: u64) -> Option<Frame> {
     .Some(Frame { x0: x.to_f32(), x1: (x + span).to_f32(), y0: depth, y1: depth + 1.0 })
 }
 
-priv fn ring_edges(mode: ChartType, w: f32, h: f32) -> Vec<f32> {
-    let edges: Vec<f32> = []
+priv fn ring_edges(mode: ChartType, w: f32, h: f32, levels: u64) -> Vec<f32> {
+    let edges = Vec.with_capacity<f32>(RING_COUNT + 1)
     if mode == .Sunburst {
-        let radius = std.num.max(40.0, std.num.min(w, h) * 0.5 - 24.0)
+        let half = std.num.min(w, h) * 0.5
+        let scale: f32 = if levels == 1 { 0.78 } else if levels == 2 { 0.9 } else { 1.0 }
+        let radius = std.num.max(40.0, half - std.num.min(20.0, half * 0.07)) * scale
         let sum: f32 = 0.0
         let weight: f32 = 1.0
-        for _ in 0..RING_COUNT {
+        for _ in 0..levels {
             sum += weight
             weight *= 0.84
         }
-        let edge = radius * 0.24
+        let edge = radius * (if levels == 1 { 0.55 } else if levels == 2 { 0.42 } else { 0.35 })
         let width = (radius - edge) / sum
-        for _ in 0..RING_COUNT {
+        for _ in 0..levels {
             edges.push(edge)
             edge += width
             width *= 0.84
         }
-        edges.push(radius)
+        for _ in levels..(RING_COUNT + 1) { edges.push(radius) }
     } else {
         let unit = std.num.max(1.0, h - 68.0) / (RING_COUNT.to_f32() + 0.5)
         for i in 0..(RING_COUNT + 1) { edges.push(52.0 + (i.to_f32() + 0.5) * unit) }

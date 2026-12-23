@@ -37,7 +37,7 @@ test "the chart uses covered bytes while the progress bar uses file counts" {
     let c = steady_chart(s, .Sunburst)
     let .Some(first) = marked(c, 1) else { assert false; return }
     assert approximate(first.x1, 0.25)
-    assert c.hit(285.0, 360.0).is_none()
+    assert c.hit(400.0 - c.center_radius() - 15.0, 360.0).is_none()
     s.tree.nodes[3].name = NOT_SCANNED.clone()
     s.tree.nodes[3].kind = .Other
     assert scanned_share(s) == 1.0
@@ -159,7 +159,7 @@ test "empty results end the scan transition and clear stale hits" {
         s.scanning = false
         s.revision += 1
         assert advance_chart(mut c, s, 1300) && c.phase == .Fold
-        assert c.hit(515.0, 360.0).is_none()
+        assert c.hit(570.0, 360.0).is_none()
         assert advance_chart(mut c, s, 2500) && c.marks.is_empty() && !c.moving
         assert !advance_chart(mut c, s, 2600)
     }

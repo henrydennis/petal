@@ -1,0 +1,331 @@
+namespace petal
+
+@derive(Copy, Eq)
+pub enum Layout { Orbit, Split, Outline }
+
+@derive(Copy, Eq)
+pub enum Workspace { Explore, Findings, Collector }
+
+@derive(Copy, Eq)
+pub enum Panel { Closed, Colour, Search, Details(u64), ScanInfo, Path, Volumes }
+
+@derive(Copy, Eq)
+pub enum Sort { Size, Smallest, Name, ReverseName, Files, Fewest }
+
+@derive(Copy, Eq)
+pub enum Direction { Previous, Next, Collapse, Expand, First, Last }
+
+@derive(Copy)
+pub struct Location {
+    focus: u64, selected: u64, scroll: f32,
+    page: Workspace = .Explore, scope: u64 = 0, filter: Option<Safety> = .None,
+    finding: Option<u64> = .None,
+}
+
+@derive(Copy)
+pub struct TreeRow { ix: u64, depth: u64, group: u64 }
+
+pub struct Explorer {
+    layout: Layout = .Orbit
+    page: Workspace = .Explore
+    panel: Panel = .Closed
+    dark: bool = false
+    collapsed: bool = false
+    selected: u64 = 0
+    order: Sort = .Size
+    expanded: Set<u64> = Set.new()
+    rows: Vec<TreeRow> = []
+    position: u64 = 0
+    reveal_on_switch: bool = false
+    back: Vec<Location> = []
+    forward: Vec<Location> = []
+    last_click: Option<(u64, u64)> = .None
+    scope: u64 = 0
+    filter: Option<Safety> = .None
+    finding: Option<u64> = .None
+    collector_scroll: f32 = 0.0
+    undo: Option<CollectorUndo> = .None
+    summary: SuggestionCache = SuggestionCache {}
+    members: Set<u64> = Set.new()
+    member_version: u64 = 0
+    search: Search = Search {}
+}
+
+pub fn Explorer.reset(mut e: Explorer) {
+    e = Explorer { layout: e.layout, dark: e.dark, collapsed: e.collapsed, order: e.order }
+}
+
+pub fn Session.valid(s: Session, ix: u64) -> bool {
+    ix < s.tree.nodes.len() && s.tree.is_attached(ix)
+}
+
+pub fn Session.contains(s: Session, ix: u64) -> bool {
+    s.valid(ix) && s.tree.is_ancestor_or_self(s.focus, ix)
+}
+
+pub fn Session.first_child(s: Session) -> u64 {
+    let children = s.tree.nodes[s.focus].children
+    if children.is_empty() { s.focus } else { children[0] }
+}
+
+pub fn Petal.location(a: Petal) -> Location {
+    Location { focus: a.session.focus, selected: a.nav.selected, scroll: a.scroll, page: a.nav.page,
+        scope: a.nav.scope, filter: a.nav.filter, finding: a.nav.finding }
+}
+
+pub fn Petal.restore(mut a: Petal, loc: Location) {
+    a.reset_hover()
+    a.session.focus = loc.focus
+    a.nav.page = loc.page
+    a.nav.scope = loc.scope
+    a.nav.filter = loc.filter
+    a.nav.finding = loc.finding
+    a.nav.panel = .Closed
+    a.nav.last_click = .None
+    a.nav.selected = loc.selected
+    a.scroll = loc.scroll
+    a.sync_selection()
+}
+
+pub fn Petal.history(mut a: Petal, forward: bool) {
+    if !a.results() { return }
+    loop {
+        if !forward && a.nav.back.is_empty() {
+            if a.nav.page != .Explore { a.show_page(.Explore) }
+            else if a.up() is .Some(parent) { a.navigate(parent, false) }
+            return
+        }
+        let loc = if forward { a.nav.forward.pop() ?? return } else { a.nav.back.pop() ?? return }
+        if !a.session.valid(loc.focus) || !a.session.valid(loc.scope) { continue }
+        if loc.focus == a.session.focus && loc.page == a.nav.page && loc.scope == a.nav.scope { continue }
+        let previous = a.location()
+        if forward { a.nav.back.push(previous) } else { a.nav.forward.push(previous) }
+        a.restore(loc)
+        return
+    }
+}
+
+// The scanner owns sibling order. Alternate sorts apply only to a snapshot
+// of the expanded outline, so a table sort cannot move chart wedges.
+priv fn listed_files(n: Node) -> u64 {
+    if n.kind == .File { 1 } else { n.items }
+}
+
+priv fn append_children(mut pending: Vec<TreeRow>, tree: Tree, parent: u64, depth: u64, group: u64, order: Sort) {
+    let children = tree.nodes[parent].children
+    if children.is_empty() { return }
+    let first = pending.len()
+    let i = children.len()
+    while i > 0 {
+        i -= 1
+        pending.push(TreeRow { ix: children[i], depth, group: if depth == 0 { i } else { group } })
+    }
+    if order != .Size {
+        let end = pending.len()
+        let siblings = pending.items.slice_mut(first, end)
+        siblings.sort_by { b, a =>
+            let left = tree.nodes[a.ix]
+            let right = tree.nodes[b.ix]
+            match order {
+                .Name => left.name.cmp(right.name)
+                .ReverseName => right.name.cmp(left.name)
+                .Smallest => left.size.cmp(right.size)
+                .Files => listed_files(right).cmp(listed_files(left))
+                .Fewest => listed_files(left).cmp(listed_files(right))
+                .Size => right.size.cmp(left.size)
+            }
+        }
+    }
+}
+
+// Only expanded branches enter the flat list. Build on a change to the
+// tree or its disclosure state, never on pointer motion or scrolling.
+pub fn Petal.rebuild_rows(mut a: Petal) {
+    let e = a.nav
+    let rows: Vec<TreeRow> = []
+    let position: u64 = 0
+    if a.results() && e.layout != .Orbit {
+        let pending: Vec<TreeRow> = []
+        let tree = a.session.tree
+        append_children(mut pending, tree, a.session.focus, 0, 0, e.order)
+        loop {
+            let row = pending.pop() ?? break
+            if row.ix == e.selected { position = rows.len() }
+            rows.push(row)
+            if e.expanded.contains(row.ix) {
+                append_children(mut pending, tree, row.ix, row.depth + 1, row.group, e.order)
+            }
+        }
+    }
+    a.nav.rows = move rows
+    a.nav.position = position
+    if a.nav.layout != .Orbit { a.scroll = std.num.clamp(a.scroll, 0.0, a.scroll_max()) }
+}
+
+pub fn Petal.reveal_row(mut a: Petal) {
+    if a.nav.rows.is_empty() { return }
+    let top = a.nav.position.to_f32() * ROW_H
+    a.scroll = std.num.clamp(a.scroll, std.num.max(0.0, top + ROW_H - a.row_space()), top)
+}
+
+pub fn Petal.sync_selection(mut a: Petal) {
+    if !a.results() { return }
+    if !a.session.contains(a.nav.selected) || a.nav.selected == a.session.focus {
+        a.nav.selected = a.session.first_child()
+    }
+    if !a.session.valid(a.nav.scope) {
+        // Never broaden a scoped cleanup to the whole disk after a live removal.
+        a.nav.page = .Explore
+        a.nav.scope = 0
+        a.nav.finding = .None
+        a.nav.filter = .None
+        a.nav.panel = .Closed
+        a.session.notice = "The folder you were reviewing is no longer in this scan."
+    }
+    if a.nav.panel is .Details(ix) && !a.session.valid(ix) { a.nav.panel = .Closed }
+    if a.nav.selected != a.session.focus {
+        let parent = a.session.tree.nodes[a.nav.selected].parent
+        while parent is .Some(ix) && ix != a.session.focus {
+            let _ = a.nav.expanded.insert(ix)
+            parent = a.session.tree.nodes[ix].parent
+        }
+    }
+    a.rebuild_rows()
+}
+
+pub fn Petal.remember(mut a: Petal) {
+    let old = a.location()
+    a.nav.back.push(old)
+    a.nav.forward.clear()
+}
+
+pub fn Petal.show_page(mut a: Petal, page: Workspace) {
+    a.workspace(page, 0)
+}
+
+pub fn Petal.workspace(mut a: Petal, page: Workspace, scope: u64) {
+    if !a.results() || !a.session.valid(scope) { return }
+    if page != a.nav.page || scope != a.nav.scope { a.remember() }
+    a.reset_hover()
+    a.nav.last_click = .None
+    a.nav.panel = .Closed
+    a.nav.page = page
+    a.nav.scope = scope
+    if page == .Findings {
+        a.nav.filter = .None
+        a.nav.finding = .None
+    }
+}
+
+pub fn Petal.show_layout(mut a: Petal, layout: Layout) {
+    a.nav.layout = layout
+    a.show_page(.Explore)
+    a.sync_selection()
+    if layout != .Orbit && a.nav.reveal_on_switch {
+        a.reveal_row()
+        a.nav.reveal_on_switch = false
+    }
+}
+
+pub fn Petal.select_item(mut a: Petal, ix: u64) {
+    if !a.results() || !a.session.contains(ix) { return }
+    a.nav.selected = ix
+    a.nav.reveal_on_switch = a.nav.layout == .Orbit
+    for i in 0..a.nav.rows.len() {
+        if a.nav.rows[i].ix == ix {
+            a.nav.position = i
+            a.reveal_row()
+            return
+        }
+    }
+    a.sync_selection()
+    a.reveal_row()
+}
+
+pub fn Petal.open_item(mut a: Petal, ix: u64) {
+    if !a.results() || !a.session.valid(ix) { return }
+    if a.session.tree.nodes[ix].kind == .Dir && ix != a.session.focus {
+        a.navigate(ix, true)
+    } else { a.nav.panel = .Details(ix) }
+}
+
+pub fn Petal.pick_item(mut a: Petal, ix: u64) {
+    if !a.results() || !a.session.contains(ix) { return }
+    if a.nav.last_click is .Some(last) {
+        if last.0 == ix && a.now.saturating_sub(last.1) < 400 {
+            a.nav.last_click = .None
+            a.open_item(ix)
+            return
+        }
+    }
+    a.nav.last_click = .Some((ix, a.now))
+    a.select_item(ix)
+}
+
+pub fn Petal.toggle_branch(mut a: Petal, ix: u64) {
+    if !a.results() || !a.session.contains(ix) || a.session.tree.nodes[ix].children.is_empty() { return }
+    if a.nav.expanded.contains(ix) {
+        let _ = a.nav.expanded.remove(ix)
+        if a.session.tree.is_ancestor_or_self(ix, a.nav.selected) { a.nav.selected = ix }
+    } else { let _ = a.nav.expanded.insert(ix) }
+    a.rebuild_rows()
+    a.nav.last_click = .None
+}
+
+pub fn Petal.move_selection(mut a: Petal, dir: Direction) {
+    if !a.results() || a.nav.rows.is_empty() { return }
+    let i = a.nav.position
+    let ix = a.nav.selected
+    let node = a.session.tree.nodes[ix]
+    let last = a.nav.rows.len() - 1
+    let target = match dir {
+        .Previous => i.saturating_sub(1)
+        .Next => std.num.min(last, i + 1)
+        .First => 0
+        .Last => last
+        .Expand => {
+            if node.children.is_empty() { return }
+            if !a.nav.expanded.contains(ix) { a.toggle_branch(ix); return }
+            std.num.min(last, i + 1)
+        }
+        .Collapse => {
+            if a.nav.expanded.contains(ix) { a.toggle_branch(ix); return }
+            let parent = node.parent ?? return
+            if parent != a.session.focus { a.select_item(parent) }
+            return
+        }
+    }
+    a.nav.position = target
+    a.nav.selected = a.nav.rows[target].ix
+    a.nav.last_click = .None
+    a.reveal_row()
+}
+
+// Show a little of the largest branch on first inspection. Never expand a
+// huge directory automatically, and respect subsequent disclosure choices.
+pub fn Petal.initial_disclosure(mut a: Petal) {
+    if !a.results() { return }
+    let ix = a.session.first_child()
+    for _ in 0..2 {
+        let n = a.session.tree.nodes[ix]
+        if n.kind != .Dir || n.children.is_empty() || n.children.len() > 64 { break }
+        let _ = a.nav.expanded.insert(ix)
+        ix = n.children[0]
+    }
+}
+
+// Undo changes to the staging list only. A refreshed tree or a Trash job
+// invalidates the snapshot before any node ID can be reused.
+pub struct CollectorUndo { prior: Vec<u64>, revision: u64, until: u64 }
+
+pub fn Petal.save_undo(mut a: Petal, prior: Vec<u64>) {
+    a.nav.undo = .Some(CollectorUndo { prior: prior.clone(), revision: a.session.revision, until: a.now + 6000 })
+}
+
+pub fn Petal.undo_collector(mut a: Petal) {
+    let .Some(undo) = std.mem.replace(mut a.nav.undo, .None) else { return }
+    if !a.results() || a.session.trashing || a.session.revision != undo.revision || a.now >= undo.until { return }
+    for ix in undo.prior { if !a.session.can_collect(ix) { return } }
+    a.session.collector = move undo.prior
+    a.session.selection_changed()
+}

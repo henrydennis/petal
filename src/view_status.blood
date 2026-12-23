@@ -1,0 +1,84 @@
+namespace petal
+
+priv fn disk_card(mut v: ui.View<UiMsg>, disk: Volume, i: u64, w: f32, p: Palette) {
+    let used = disk.total.saturating_sub(disk.free)
+    let share = used.to_f32() / std.num.max(disk.total, 1).to_f32()
+    let style = v.style(ui.Style { bg: .Some(ui_rgb(p.panel)), radius: 14.0, border_w: 1.0, border: .Some(ui_rgb(p.line)) })
+    v.stack("volume-$i", ui.Box { w: .Fixed(w), h: .Fixed(112.0), style }) { mut v =>
+        meter(mut v, 92.0, 83.0, w - 212.0, share, p)
+        v.stack("gauge", point_box(23.0, 33.0, 46.0, 46.0)) { mut v => gauge(mut v, share, p) }
+        glyph(mut v, "icon", 35.0, 45.0, 22.0, "internaldrive", 14.0, p.dim)
+        caption(mut v, "name", 92.0, 19.0, w - 212.0, 28.0, disk.name, 17.0, true, p.text, .Left)
+        let detail = "${format_size(used)} used   ·   ${format_size(disk.free)} available of ${format_size(disk.total)}"
+        if disk.purgeable is .Some(bytes) && bytes >= 1000000 { detail.push("   ·   ${format_size(bytes)} purgeable") }
+        caption(mut v, "usage", 92.0, 46.0, w - 212.0, 22.0, detail, 13.0, false, p.dim, .Left)
+        button(mut v, "scan", w - 98.0, 38.0, 78.0, 36.0, "Scan", .Disk(i), p, p.button)
+    }
+}
+
+priv fn start_pad(count: u64, h: f32, show_tip: bool) -> f32 {
+    let content = 181.0 + 126.0 * count.to_f32() + (if show_tip { 66.0 } else { 0.0 })
+    std.num.max(30.0, (h - content) * 0.43)
+}
+
+pub fn Petal.start_page(a: Petal, mut v: ui.View<UiMsg>) {
+    let p = a.ink()
+    let show_tip = a.access == .Missing
+    let area = a.content_width()
+    let w = std.num.min(area - 62.0, 620.0)
+    let pad = start_pad(a.disks.len(), a.height - TOOLBAR, show_tip)
+    v.scroll("start-scroll", ui.Box.fill()) { mut v =>
+        v.col("page", ui.Box { align: .Center, gap: 14.0, pad: ui.Insets { top: pad, bottom: 30.0 } }) { mut v =>
+            v.stack("title", ui.Box.fixed(w, 84.0)) { mut v =>
+                caption(mut v, "intro", 0.0, 0.0, w, 40.0, "Explore your storage", 28.0, true, p.text, .Center)
+                caption(mut v, "prompt", 0.0, 44.0, w, 24.0, "Choose a disk or folder to see where the space goes.", 15.0, false, p.dim, .Center)
+            }
+            for i in 0..a.disks.len() { disk_card(mut v, a.disks[i], i, w, p) }
+            v.stack("actions", ui.Box.fixed(w, 62.0)) { mut v =>
+                if !a.home.is_empty() { button(mut v, "home", w / 2.0 - 172.0, 10.0, 156.0, 37.0, "Scan Home Folder", .Home, p, p.base) }
+                button(mut v, "open", if a.home.is_empty() { (w - 178.0) / 2.0 } else { w / 2.0 }, 10.0, 178.0, 37.0, "Open folder…    ⌘O", .Open, p, p.base)
+            }
+            if show_tip {
+                v.stack("privacy", ui.Box.fixed(w, 62.0)) { mut v =>
+                    caption(mut v, "note", 0.0, 0.0, w, 24.0, "Full Disk Access lets Petal include protected folders like Mail and Messages.", 13.0, false, p.dim, .Center)
+                    hot_area(mut v, "settings", w / 2.0 - 118.0, 28.0, 236.0, 28.0, p.base, p.hover, .Settings)
+                    caption(mut v, "link", 0.0, 28.0, w, 28.0, "Open Privacy & Security  ↗", 13.0, true, p.accent, .Center)
+                }
+            }
+        }
+    }
+}
+
+pub fn Petal.scanning(a: Petal, mut v: ui.View<UiMsg>) {
+    let s = a.session
+    let p = a.ink()
+    let w = a.content_width()
+    let name = if s.tree.nodes.is_empty() { display_name(s.root) } else { s.tree.nodes[0].name.clone() }
+    let stats = "${file_count(s.files)}   ·   ${format_size(s.bytes)}   ·   ${elapsed_text(s.elapsed)}"
+    v.stack("scan-heading", ui.Box.fixed(w, HEADER)) { mut v =>
+        a.heading(mut v, "Scanning $name", stats, 110.0)
+        button(mut v, "cancel", w - 114.0, 29.0, 85.0, 36.0, "Cancel", .Disks, p, p.base)
+    }
+    a.chart_view(mut v)
+    v.stack("progress", ui.Box { h: .Fixed(FOOTER), style: fill(mut v, p.panel, 0.0) }) { mut v =>
+        mark(mut v, 0.0, 0.0, w, 1.0, p.line, 0.0)
+        if s.expected_items.is_some() || s.expected.is_some() { meter(mut v, 28.0, 17.0, w - 56.0, s.fraction, p) }
+        let status = if s.expected_items.is_some() { "${(s.fraction * 100.0).round().to_u64()}% scanned" } else { "Reading folders…" }
+        if !s.eta_text.is_empty() { status.push("   ·   ${s.eta_text}") }
+        let preview = !s.findings.is_empty()
+        let reserve: f32 = if preview { std.num.min(320.0, w * 0.48) } else { 0.0 }
+        caption(mut v, "status", 28.0, 27.0, w - 56.0 - reserve, 22.0, status, 13.0, true, p.text, .Left)
+        if preview {
+            let first = s.findings[0]
+            let early = "Found ${first.title}   ·   ${format_size(first.allocated)}"
+            caption(mut v, "finding", w - reserve - 28.0, 27.0, reserve, 22.0, early, 13.0, true, p.accent, .Right)
+        }
+        let path = fit_path(mut v, a.shorten(s.current), w - 56.0)
+        draw_text(mut v, "current", 28.0, 49.0, w - 56.0, 20.0, path, 12.0, false, ui_rgb(p.dim), .Left)
+    }
+}
+
+test "a long list of volumes starts within reach and short lists have room above" {
+    assert start_pad(15, 550.0, false) == 30.0
+    assert start_pad(1, 750.0, false) > 150.0
+}

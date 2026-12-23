@@ -1,27 +1,29 @@
 namespace petal
 
-priv fn menu_index(mode: ChartType) -> u64 {
-    match mode { .Sunburst => 0, .Icicle => 1, .Treemap => 2 }
-}
-
 priv fn interactive(mut a: Petal, worker: Worker, mut sh: ui.Window, mut scene: ui.Scene<UiMsg>) needs { UiServices } {
     let menu = AppKit.create(AppKit.array_class(), selector(c"new"))
     defer objc.release(move menu)
     objc.with_autorelease_pool() {
         objc.with_id(menu) { q => install_menus(q) }
-        check_menu(menu_index(a.mode))
+        check_menu(a.nav.layout, a.mode)
     }
     let events = Vec.filled(32, ui.engine.HostEvent { kind: 0, mods: 0, a: 0, b: 0, t_ns: 0 })
     let wait: u64 = 0
     loop {
         let alive = sh.poll_inputs(wait, mut events.items.slice_mut(0, 32), mut scene, mut a, ui.OutlineText {})
         if !alive { break }
+        let search_was_open = a.nav.panel == .Search
         let old_mode = a.mode
+        let old_layout = a.nav.layout
+        let dark = a.nav.dark
+        let collapsed = a.nav.collapsed
         let size = scene.slab.v.vp()
         let resized = a.width != size.w || a.height != size.h
-        if resized && size.w > SIDEBAR && size.h > TOOLBAR {
+        if resized && size.w >= 860.0 && size.h >= 560.0 {
             a.width = size.w
             a.height = size.h
+            if a.nav.layout != .Orbit { a.scroll = std.num.min(a.scroll, a.scroll_max()) }
+            a.nav.collector_scroll = std.num.min(a.nav.collector_scroll, a.collector_max())
         }
         let changed = objc.with_autorelease_pool() {
             loop {
@@ -30,14 +32,17 @@ priv fn interactive(mut a: Petal, worker: Worker, mut sh: ui.Window, mut scene: 
                 a.messages.push(menu_message(tag))
             }
             let changed = a.tick(worker, sh)
-            if old_mode != a.mode { check_menu(menu_index(a.mode)) }
+            if dark != a.nav.dark || collapsed != a.nav.collapsed || old_layout != a.nav.layout { a.save_preferences() }
+            if old_mode != a.mode || old_layout != a.nav.layout { check_menu(a.nav.layout, a.mode) }
             changed
         }
+        if dark != a.nav.dark { let _ = sh.set_theme(if a.nav.dark { .Dark } else { .Light }) }
         if changed || resized { scene.invalidate() }
         let frame = scene.step_host(a, mut sh)
+        if !search_was_open && a.nav.panel == .Search { focus_search(mut a, mut scene) }
         let clickable = if a.pointer.is_none() { !scene.hovered().is_none() }
-            else if a.hover is .Some(.Node(ix)) { a.session.tree.nodes[ix].kind == .Dir }
-            else { a.hover == .Some(.Center) && a.up().is_some() }
+            else if a.hover is .Some(.Node(ix)) { a.results() && a.session.valid(ix) }
+            else { a.hover.is_some() && (a.hover != .Some(.Center) || a.up().is_some() || (a.nav.layout == .Split && a.mode == .Sunburst)) }
         let _ = sh.set_cursor(if clickable { .Pointer } else { .Default })
         let active = scene.wants_frame()
         if !(frame is .Idle) || sh.has_pending_submit() || sh.needs_active_disarm(active) {
@@ -53,7 +58,14 @@ pub fn run_app_loop(initial: Option<str>, worker: Worker) -> u8 needs { UiServic
     let prefix = std.sys.Env.var("PETAL_SNAPSHOT") ?? ""
     let capture = !video.is_empty() || !prefix.is_empty()
     let mode: ui.SurfaceMode = if capture { .Headless {} } else { .Standard { min_w_pt: 860.0, min_h_pt: 560.0 } }
-    let sh = ui.Window.open(1240.0, 800.0, "Petal", .Dark, mode)
+    let a = Petal { home: home_path(), capture, checked_at: launched }
+    a.load_preferences()
+    if capture && std.sys.Env.var("PETAL_SIZE") is .Some(size) {
+        let (w, h) = capture_size(size)
+        a.width = w
+        a.height = h
+    }
+    let sh = ui.Window.open(a.width, a.height, "Petal", if a.nav.dark { .Dark } else { .Light }, mode)
     if !sh.is_open() {
         std.sys.Stdio.eprintln("Petal couldn’t open a Metal window.")
         return 2
@@ -62,9 +74,11 @@ pub fn run_app_loop(initial: Option<str>, worker: Worker) -> u8 needs { UiServic
     let access: Access = if capture && std.sys.Env.var("PETAL_HIDE_ACCESS").is_some() { .Dismissed }
         else if has_full_disk_access() { .Granted } else { .Missing }
     let launch_timing: Option<u64> = if std.sys.Env.var("PETAL_TIMING").is_some() { .Some(launched) } else { .None }
-    let a = Petal { home: home_path(), access, capture, launch_timing, checked_at: launched }
+    a.access = access
+    a.launch_timing = launch_timing
+    if initial.is_some() { a.disks = volumes() }
     a.begin(initial ?? "")
-    let scene = ui.Scene.open<UiMsg>(1024, a.width, a.height)
+    let scene = ui.Scene.open<UiMsg>(2048, a.width, a.height)
     if capture {
         let default_script = if video.is_empty() { "wait 3; shot main; quit" } else { "until-done 30; wait 2; quit" }
         let script = std.sys.Env.var("PETAL_SCRIPT") ?? default_script

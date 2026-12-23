@@ -51,25 +51,39 @@ priv fn install_menus(queue: objc.Id<objc.AnyObj>) needs { AppKit, objc.Runtime,
     menu_action(file, queue, c"Show Disks", c"D", 3, 4)
     let charts = menu_view(bar)
     defer objc.end_autoreleased(move charts)
-    menu_action(charts, queue, c"as Sunburst", c"1", 0, 5)
-    menu_action(charts, queue, c"as Icicle", c"2", 1, 6)
-    menu_action(charts, queue, c"as Treemap", c"3", 2, 7)
+    menu_action(charts, queue, c"Orbit", c"1", 0, 5)
+    menu_action(charts, queue, c"Split", c"2", 1, 6)
+    menu_action(charts, queue, c"Outline", c"3", 2, 7)
+    menu_action(charts, queue, c"Sunburst", c"1", 3, 9)
+    menu_action(charts, queue, c"Icicle", c"2", 4, 10)
+    menu_action(charts, queue, c"Treemap", c"3", 5, 11)
+    menu_action(charts, queue, c"Toggle Sidebar", c"s", 6, 14)
+    for i in 3..7 {
+        let item = AppKit.item(charts, selector(c"itemAtIndex:"), i)
+        defer objc.end_autoreleased(move item)
+        // Command + Option for chart types, Command + Control for the sidebar.
+        AppKit.send_number(item, selector(c"setKeyEquivalentModifierMask:"), if i == 6 { 0x140000 } else { 0x180000 })
+    }
     let go = menu_group(bar, c"Go", 4)
     defer objc.end_autoreleased(move go)
-    menu_action(go, queue, c"Enclosing Folder", c"", 0, 8)
+    menu_action(go, queue, c"Back", c"[", 0, 12)
+    menu_action(go, queue, c"Forward", c"]", 1, 13)
+    menu_action(go, queue, c"Enclosing Folder", c"", 2, 8)
 }
 
-priv fn check_menu(index: u64) needs { AppKit, objc.Runtime, objc.AutoreleasePool } {
+priv fn check_menu(layout: Layout, mode: ChartType) needs { AppKit, objc.Runtime, objc.AutoreleasePool } {
     let app = AppKit.singleton(AppKit.app_class(), selector(c"sharedApplication"))
     defer objc.end_autoreleased(move app)
     let bar = AppKit.object(app, selector(c"mainMenu"))
     defer objc.end_autoreleased(move bar)
     let charts = menu_view(bar)
     defer objc.end_autoreleased(move charts)
-    for i in 0..3 {
+    let index: u64 = match layout { .Orbit => 0, .Split => 1, .Outline => 2 }
+    let chart: u64 = match mode { .Sunburst => 3, .Icicle => 4, .Treemap => 5 }
+    for i in 0..6 {
         let item = AppKit.item(charts, selector(c"itemAtIndex:"), i)
         defer objc.end_autoreleased(move item)
-        AppKit.send_number(item, selector(c"setState:"), if i == index { 1 } else { 0 })
+        AppKit.send_number(item, selector(c"setState:"), if i == index || i == chart { 1 } else { 0 })
     }
 }
 

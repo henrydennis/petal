@@ -56,7 +56,7 @@ test "a directory of individually invisible files still has one sized segment" {
     let parts = partition(t, 0, 1)
     assert parts.len() == 1 && parts[0].hit == .Small { parent: 0, count: 50000, size: 50000 }
     assert parts[0].start == 0.0 && parts[0].end == 1.0
-    assert folder_color(parts[0]).alpha == 0.5
+    assert folder_color(parts[0], 0).alpha == 0.5
     assert partition(t, 0, 0).is_empty()
 }
 
@@ -76,11 +76,11 @@ test "depth-limited partition and camera use the same extents" {
 }
 
 test "ring projection thins outward and icicle rows meet precisely" {
-    let edges = ring_edges(.Sunburst, 800.0, 720.0)
-    assert edges.len() == 7 && approximate(edges[0], 336.0 * 0.24)
-    assert approximate(edges[6], 336.0)
+    let edges = ring_edges(.Sunburst, 800.0, 720.0, RING_COUNT)
+    assert edges.len() == 7 && approximate(edges[0], 340.0 * 0.35)
+    assert approximate(edges[6], 340.0)
     for i in 1..6 { assert approximate(edges[i + 1] - edges[i], (edges[i] - edges[i - 1]) * 0.84) }
-    let rows = ring_edges(.Icicle, 800.0, 720.0)
+    let rows = ring_edges(.Icicle, 800.0, 720.0, RING_COUNT)
     assert approximate(rows[6], 704.0)
     assert approximate(rows[1] - rows[0], 2.0 * (rows[0] - 52.0))
     assert edge_at(rows, -2.0) == rows[0] && edge_at(rows, 12.0) == rows[6]
@@ -91,9 +91,9 @@ test "sunburst and icicle hit tests use their drawn geometry" {
     let s = chart_example()
     let ring = steady_chart(s, .Sunburst)
     assert ring.hit(400.0, 360.0) == .Some(.Center)
-    assert ring.hit(515.0, 360.0) == .Some(.Node(1))
-    assert ring.hit(285.0, 360.0) == .Some(.Node(2))
-    assert ring.hit(350.0, 255.0) == .Some(.Node(3))
+    assert ring.hit(540.0, 360.0) == .Some(.Node(1))
+    assert ring.hit(400.0, 500.0) == .Some(.Node(2))
+    assert ring.hit(260.0, 360.0) == .Some(.Node(3))
     assert ring.hit(0.0, 0.0).is_none()
     let rows = steady_chart(s, .Icicle)
     assert rows.hit(120.0, 53.0) == .Some(.Center)
@@ -181,7 +181,7 @@ test "palette round-trips packed bytes and picks text by luminance" {
     assert !light_background(0x000000) && light_background(0xffffff)
     let light = highlighted(tint_from_rgb(0x777777), .Folder, true, false)
     assert light.lightness > 0.5
-    assert highlighted(light, .Kind, false, true).lightness < highlighted(light, .Kind, false, false).lightness
+    assert highlighted(light, .Kind, false, true).alpha < highlighted(light, .Kind, false, false).alpha
 }
 
 test "colour by kind and safety refreshes swatches and the visible legend" {

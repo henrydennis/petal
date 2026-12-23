@@ -170,7 +170,9 @@ test "catalog scopes model stores and history without settings or tokens" {
             if f.title == "App caches" || f.title == "Trash" { total += f.size }
         }
         assert models == 4 && histories == 2
-        assert total == safe_total(found)
+        let all: Vec<u64> = []
+        for i in 0..found.len() { all.push(i) }
+        assert total == safe_total(found, all)
     }
 }
 
@@ -235,7 +237,8 @@ test "nested safe findings count only once at component boundaries" {
         location_finding(c[1], "/h/Downloads", 1000, []),
         location_finding(c[12], "/h/Downloads/big", 5, [])
     ]
-    assert safe_total(findings) == 122
+    assert safe_total(findings, [0, 1, 2, 3, 4, 5]) == 122
+    assert safe_total(findings, [1, 2]) == 47
 }
 
 test "startup Data volume is treated as the root for project protection" {

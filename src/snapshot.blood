@@ -12,11 +12,13 @@ priv struct CursorOverlay {
 }
 
 priv fn decorate_frame(mut v: ui.View<UiMsg>, cursor: CursorOverlay, now: u64) {
-    if !cursor.video { return }
+    // The headless surface has no AppKit titlebar. Keep its controls in
+    // the same reserved space for stills and recordings.
     v.stack("frame", ui.Box.fill()) { mut v =>
-        mark(mut v, 16.0, 16.0, 12.0, 12.0, 0xff5f57, 6.0)
-        mark(mut v, 36.0, 16.0, 12.0, 12.0, 0xfebc2e, 6.0)
-        mark(mut v, 56.0, 16.0, 12.0, 12.0, 0x28c840, 6.0)
+        mark(mut v, 16.0, 22.0, 12.0, 12.0, 0xff5f57, 6.0)
+        mark(mut v, 36.0, 22.0, 12.0, 12.0, 0xfebc2e, 6.0)
+        mark(mut v, 56.0, 22.0, 12.0, 12.0, 0x28c840, 6.0)
+        if !cursor.video { return }
         if cursor.click is .Some(click) {
             let (at, x, y) = click
             let t = now.saturating_sub(at).to_f32() / 350.0
@@ -66,11 +68,13 @@ priv fn capture_png(sh: ui.Window, path: str) -> bool needs { UiServices } {
 
 priv fn draw_capture(mut a: Petal, worker: Worker, mut sh: ui.Window, mut scene: ui.Scene<UiMsg>) needs { UiServices } {
     scene.input(mut a, .Tick { now_ns: now_ms() * 1000000 })
+    let search_was_open = a.nav.panel == .Search
     let _ = a.tick(worker, sh)
     scene.invalidate()
     stop_clock()
     defer start_clock()
     let frame = scene.step_host(a, mut sh)
+    if !search_was_open && a.nav.panel == .Search { focus_search(mut a, mut scene) }
     let _ = sh.present_offscreen(mut scene, frame, false)
 }
 
@@ -88,6 +92,29 @@ priv fn click_cursor(mut a: Petal, mut scene: ui.Scene<UiMsg>) {
     a.cursor.click = .Some((a.now, x, y))
 }
 
+priv fn capture_size(size: str) -> (f32, f32) {
+    let parts = size.split("x")
+    if parts.len() != 2 { return (1240.0, 800.0) }
+    let w = std.num.clamp(number(parts, 0), 860.0, 2560.0)
+    let h = std.num.clamp(number(parts, 1), 560.0, 1600.0)
+    (w, h)
+}
+
+priv fn replay_key(mut a: Petal, mut scene: ui.Scene<UiMsg>, key: str) {
+    let k: ui.KeyIn = match key {
+        "return" => .Enter
+        "escape" => .Escape
+        "up" => .Up
+        "down" => .Down
+        "left" => .Left
+        "right" => .Right
+        "space" => .Space
+        "backspace" => .Backspace
+        _ => return
+    }
+    scene.input(mut a, .Key { key: k })
+}
+
 priv fn snapshots_script(mut a: Petal, worker: Worker, mut sh: ui.Window, mut scene: ui.Scene<UiMsg>, prefix: str, script: str) -> u8 needs { UiServices } {
     draw_capture(mut a, worker, mut sh, mut scene)
     for cmd in script.split(";") {
@@ -100,6 +127,10 @@ priv fn snapshots_script(mut a: Petal, worker: Worker, mut sh: ui.Window, mut sc
         if step == "move" || step == "hover" || step == "click" {
             if parts.len() >= 3 { move_cursor(mut a, mut scene, number(parts, 1), number(parts, 2)) }
             if step == "click" { click_cursor(mut a, mut scene) }
+        } else if step == "type" && parts.len() > 1 {
+            scene.input(mut a, .Commit { text: cmd.trim()[5..cmd.trim().len()].clone() })
+        } else if step == "key" && parts.len() > 1 {
+            replay_key(mut a, mut scene, name)
         } else if step == "wait" || step == "until-done" {
             delay = std.num.max(number(parts, 1) * 1000.0, 0.0).to_u64()
         } else if step == "shot" {
