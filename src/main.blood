@@ -43,7 +43,7 @@ priv fn dispatch(args: Vec<str>) -> u8 needs { UiServices, AdminServices } {
 pub fn main() -> u8 {
     provide {
         std.sys.Host, std.os.Libc, std.tasks.PoolTasks, Darwin, ScanSys, AdminSys,
-        ui.WindowHost, ui.desktop.DesktopSys, ui.desktop.Host.Live, PetalMenu, Dialog,
+        ui.WindowHost, ui.desktop.DesktopSys, ui.desktop.Host.Live, AppKit,
         objc.Runtime, objc.ArcRuntime, objc.TryRuntime, objc.DarwinArc, objc.DarwinAutoreleasePool
     } {
         let home = std.sys.Env.var("HOME") ?? ""

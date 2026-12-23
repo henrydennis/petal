@@ -113,7 +113,7 @@ test "watch subtree replacement remaps focus and labels without retaining detach
 
 test "same-size clone replacements invalidate savings without duplicating surveys" {
     provide { RealTime, Darwin, UserHome(REFRESH_HOME.clone()), std.sys.Host, std.os.Libc,
-              Dialog, objc.Runtime, objc.ArcRuntime, objc.TryRuntime, objc.DarwinArc, objc.DarwinAutoreleasePool } {
+              AppKit, objc.Runtime, objc.ArcRuntime, objc.TryRuntime, objc.DarwinArc, objc.DarwinAutoreleasePool } {
         let w = Worker.new()
         defer Worker.release(move w)
         defer w.shutdown()

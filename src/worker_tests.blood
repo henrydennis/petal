@@ -38,7 +38,7 @@ priv fn worker_cycle(w: Worker, first: str, second: str) -> bool needs { Platfor
 
 test "worker switches roots, refreshes files and estimates selected space" {
     provide { RealTime, Darwin, std.sys.Host, std.os.Libc, ScanSys, AdminSys, std.tasks.PoolTasks,
-              Dialog, objc.Runtime, objc.ArcRuntime, objc.TryRuntime, objc.DarwinArc, objc.DarwinAutoreleasePool } {
+              AppKit, objc.Runtime, objc.ArcRuntime, objc.TryRuntime, objc.DarwinArc, objc.DarwinAutoreleasePool } {
         let temp = std.r#test.TempDir.with_prefix("petal-worker")?
         defer std.r#test.TempDir.close_quiet(move temp)
         let root = temp.path()

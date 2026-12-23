@@ -111,8 +111,8 @@ size.
 
 **[Download Petal 0.5.1 (DMG)](https://github.com/henrydennis/petal/releases/latest/download/Petal-0.5.1.dmg)** for Apple silicon Macs.
 
-The published 0.5.1 release supports macOS 13 and later. The Blood version on `main`
-requires macOS 15 or later. To try it before the next release, [build from source](#build-from-source).
+Petal 0.6 and later require macOS 15 or later. On macOS 13 or 14, use
+[Petal 0.5.1](https://github.com/henrydennis/petal/releases/tag/v0.5.1).
 
 1. Open the DMG and drag **Petal** into **Applications**.
 2. Open Petal. This build isn't notarized by Apple yet, so macOS says it can't verify the app. Click
@@ -149,6 +149,8 @@ scripts/bundle.sh
 
 Open `dist/Petal.app` or drag it into **Applications**. The script signs the app ad hoc
 for use on the Mac that built it. Add `--dmg` to create a disk image as well.
+Run `scripts/verify-dmg.sh dist/Petal.dmg` to verify the image, signature, version
+and CLI using the copy inside the disk image.
 
 To launch the app directly or build a standalone command-line executable, specify
 the `petal.main` entry point. The project also has separate entry points for the
@@ -402,14 +404,16 @@ Coordinates are in points within the window. For PNGs, use `shot NAME` or
 
 ### Packaging for other Macs
 
-`scripts/bundle.sh` signs ad hoc by default, which is fine on the Mac that built it. To distribute,
-sign with a Developer ID and notarize:
+`scripts/bundle.sh` signs ad hoc by default. For a notarized release, use a
+Developer ID and a saved keychain profile.
 
 ```bash
 PETAL_SIGN_ID="Developer ID Application: Your Name (TEAMID)" PETAL_NOTARY_PROFILE=petal-notary scripts/bundle.sh --dmg
 ```
 
-(Save the notary profile once with `xcrun notarytool store-credentials petal-notary`.) macOS ties
+Save the notary profile once with `xcrun notarytool store-credentials petal-notary`.
+Follow the [release checklist](.changeset/README.md#preparing-the-release) to check
+the signer and the stapled ticket on the exact image you plan to upload. macOS ties
 Full Disk Access to the code signature, so a stable Developer ID signature also keeps access granted
 across updates.
 

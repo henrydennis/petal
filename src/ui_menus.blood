@@ -3,135 +3,119 @@ namespace petal
 // Blood's macOS shell provides App, Edit, View and Window. Insert File and Go,
 // preserving the shell's own shortcuts. The menu target is a queue owned by the
 // main thread. AppKit sends addObject: with the selected item as its argument.
-pub extern service PetalMenu {
-    @objc_class("NSApplication")
-    fn app_class() -> objc.ObjcClass
-    @objc_class("NSMenu")
-    fn menu_class() -> objc.ObjcClass
-    @objc_class("NSMutableArray")
-    fn array_class() -> objc.ObjcClass
-    @objc_class("NSString")
-    fn string_class() -> objc.ObjcClass
-    @objc("sharedApplication")
-    fn app(cls: objc.ObjcClass) -> objc.Id<objc.AnyObj>
-    @objc("mainMenu")
-    fn bar(app: objc.Id<objc.AnyObj>) -> objc.Id<objc.AnyObj>
-    @objc("new")
-    fn create(cls: objc.ObjcClass) -> objc.Retained<objc.AnyObj>
-    @objc("stringWithUTF8String:")
-    fn string(cls: objc.ObjcClass, s: std.ffi.CStr) -> objc.Id<objc.AnyObj>
-    @objc("insertItemWithTitle:action:keyEquivalent:atIndex:")
-    fn insert(menu: objc.Id<objc.AnyObj>, title: objc.Id<objc.AnyObj>, action: objc.ObjcSel, key: objc.Id<objc.AnyObj>, index: u64) -> objc.Id<objc.AnyObj>
-    @objc("setTitle:")
-    fn title(menu: objc.Id<objc.AnyObj>, name: objc.Id<objc.AnyObj>)
-    @objc("setSubmenu:")
-    fn attach(item: objc.Id<objc.AnyObj>, submenu: objc.Id<objc.AnyObj>)
-    @objc("setTarget:")
-    fn target(item: objc.Id<objc.AnyObj>, queue: objc.Id<objc.AnyObj>)
-    @objc("setTag:")
-    fn set_tag(item: objc.Id<objc.AnyObj>, tag: u64)
-    @objc("setState:")
-    fn check(item: objc.Id<objc.AnyObj>, state: u64)
-    @objc("itemAtIndex:")
-    fn item(menu: objc.Id<objc.AnyObj>, index: u64) -> objc.Id<objc.AnyObj>
-    @objc("submenu")
-    fn submenu(item: objc.Id<objc.AnyObj>) -> objc.Id<objc.AnyObj>
-    @objc("count")
-    fn count(queue: objc.Id<objc.AnyObj>) -> u64
-    @objc("firstObject")
-    fn first(queue: objc.Id<objc.AnyObj>) -> objc.Id<objc.AnyObj>
-    @objc("tag")
-    fn tag(item: objc.Id<objc.AnyObj>) -> u64
-    @objc("removeObjectAtIndex:")
-    fn remove(queue: objc.Id<objc.AnyObj>, index: u64)
-}
-
-priv fn insert_menu_item(menu: objc.Id<objc.AnyObj>, name: std.ffi.CStr, key: std.ffi.CStr, index: u64) -> objc.Id<objc.AnyObj> needs { PetalMenu, objc.Runtime, objc.AutoreleasePool } {
-    let text = PetalMenu.string(PetalMenu.string_class(), name)
+priv fn insert_menu_item(menu: objc.Id<objc.AnyObj>, name: std.ffi.CStr, key: std.ffi.CStr, index: u64) -> objc.Id<objc.AnyObj> needs { AppKit, objc.Runtime, objc.AutoreleasePool } {
+    let text = AppKit.string(AppKit.string_class(), selector(c"stringWithUTF8String:"), name)
     defer objc.end_autoreleased(move text)
-    let shortcut = PetalMenu.string(PetalMenu.string_class(), key)
+    let shortcut = AppKit.string(AppKit.string_class(), selector(c"stringWithUTF8String:"), key)
     defer objc.end_autoreleased(move shortcut)
-    PetalMenu.insert(menu, text, objc.Runtime.sel_register(std.ffi.cstr_static("addObject:")), shortcut, index)
+    AppKit.insert(menu, selector(c"insertItemWithTitle:action:keyEquivalent:atIndex:"), text, selector(c"addObject:"), shortcut, index)
 }
 
-priv fn menu_action(menu: objc.Id<objc.AnyObj>, queue: objc.Id<objc.AnyObj>, name: std.ffi.CStr, key: std.ffi.CStr, index: u64, tag: u64) needs { PetalMenu, objc.Runtime, objc.AutoreleasePool } {
+priv fn menu_action(menu: objc.Id<objc.AnyObj>, queue: objc.Id<objc.AnyObj>, name: std.ffi.CStr, key: std.ffi.CStr, index: u64, tag: u64) needs { AppKit, objc.Runtime, objc.AutoreleasePool } {
     let item = insert_menu_item(menu, name, key, index)
     defer objc.end_autoreleased(move item)
-    PetalMenu.set_tag(item, tag)
-    PetalMenu.target(item, queue)
+    AppKit.send_number(item, selector(c"setTag:"), tag)
+    AppKit.send_object(item, selector(c"setTarget:"), queue)
 }
 
-priv fn menu_group(bar: objc.Id<objc.AnyObj>, name: std.ffi.CStr, index: u64) -> objc.Id<objc.AnyObj> needs { PetalMenu, objc.Runtime, objc.AutoreleasePool, objc.ObjcArc } {
-    let item = insert_menu_item(bar, name, std.ffi.cstr_static(""), index)
+priv fn menu_group(bar: objc.Id<objc.AnyObj>, name: std.ffi.CStr, index: u64) -> objc.Id<objc.AnyObj> needs { AppKit, objc.Runtime, objc.AutoreleasePool, objc.ObjcArc } {
+    let item = insert_menu_item(bar, name, c"", index)
     defer objc.end_autoreleased(move item)
-    let menu = PetalMenu.create(PetalMenu.menu_class())
+    let menu = AppKit.create(AppKit.menu_class(), selector(c"new"))
     defer objc.release(move menu)
-    let title = PetalMenu.string(PetalMenu.string_class(), name)
+    let title = AppKit.string(AppKit.string_class(), selector(c"stringWithUTF8String:"), name)
     defer objc.end_autoreleased(move title)
     objc.with_id(menu) { m =>
-        PetalMenu.title(m, title)
-        PetalMenu.attach(item, m)
+        AppKit.send_object(m, selector(c"setTitle:"), title)
+        AppKit.send_object(item, selector(c"setSubmenu:"), m)
     }
-    PetalMenu.submenu(item)
+    AppKit.object(item, selector(c"submenu"))
 }
 
-priv fn menu_view(bar: objc.Id<objc.AnyObj>) -> objc.Id<objc.AnyObj> needs { PetalMenu, objc.AutoreleasePool } {
-    let item = PetalMenu.item(bar, 3)
+priv fn menu_view(bar: objc.Id<objc.AnyObj>) -> objc.Id<objc.AnyObj> needs { AppKit, objc.Runtime, objc.AutoreleasePool } {
+    let item = AppKit.item(bar, selector(c"itemAtIndex:"), 3)
     defer objc.end_autoreleased(move item)
-    PetalMenu.submenu(item)
+    AppKit.object(item, selector(c"submenu"))
 }
 
-priv fn install_menus(queue: objc.Id<objc.AnyObj>) needs { PetalMenu, objc.Runtime, objc.AutoreleasePool, objc.ObjcArc } {
-    let app = PetalMenu.app(PetalMenu.app_class())
+priv fn install_menus(queue: objc.Id<objc.AnyObj>) needs { AppKit, objc.Runtime, objc.AutoreleasePool, objc.ObjcArc } {
+    let app = AppKit.singleton(AppKit.app_class(), selector(c"sharedApplication"))
     defer objc.end_autoreleased(move app)
-    let bar = PetalMenu.bar(app)
+    let bar = AppKit.object(app, selector(c"mainMenu"))
     defer objc.end_autoreleased(move bar)
-    let file = menu_group(bar, std.ffi.cstr_static("File"), 1)
+    let file = menu_group(bar, c"File", 1)
     defer objc.end_autoreleased(move file)
-    menu_action(file, queue, std.ffi.cstr_static("Open Folder…"), std.ffi.cstr_static("o"), 0, 1)
-    menu_action(file, queue, std.ffi.cstr_static("Rescan"), std.ffi.cstr_static("r"), 1, 2)
-    menu_action(file, queue, std.ffi.cstr_static("Read Protected Folders as Administrator…"), std.ffi.cstr_static(""), 2, 3)
-    menu_action(file, queue, std.ffi.cstr_static("Show Disks"), std.ffi.cstr_static("D"), 3, 4)
+    menu_action(file, queue, c"Open Folder…", c"o", 0, 1)
+    menu_action(file, queue, c"Rescan", c"r", 1, 2)
+    menu_action(file, queue, c"Read Protected Folders as Administrator…", c"", 2, 3)
+    menu_action(file, queue, c"Show Disks", c"D", 3, 4)
     let charts = menu_view(bar)
     defer objc.end_autoreleased(move charts)
-    menu_action(charts, queue, std.ffi.cstr_static("as Sunburst"), std.ffi.cstr_static("1"), 0, 5)
-    menu_action(charts, queue, std.ffi.cstr_static("as Icicle"), std.ffi.cstr_static("2"), 1, 6)
-    menu_action(charts, queue, std.ffi.cstr_static("as Treemap"), std.ffi.cstr_static("3"), 2, 7)
-    let go = menu_group(bar, std.ffi.cstr_static("Go"), 4)
+    menu_action(charts, queue, c"as Sunburst", c"1", 0, 5)
+    menu_action(charts, queue, c"as Icicle", c"2", 1, 6)
+    menu_action(charts, queue, c"as Treemap", c"3", 2, 7)
+    let go = menu_group(bar, c"Go", 4)
     defer objc.end_autoreleased(move go)
-    menu_action(go, queue, std.ffi.cstr_static("Enclosing Folder"), std.ffi.cstr_static(""), 0, 8)
+    menu_action(go, queue, c"Enclosing Folder", c"", 0, 8)
 }
 
-priv fn check_menu(index: u64) needs { PetalMenu, objc.AutoreleasePool } {
-    let app = PetalMenu.app(PetalMenu.app_class())
+priv fn check_menu(index: u64) needs { AppKit, objc.Runtime, objc.AutoreleasePool } {
+    let app = AppKit.singleton(AppKit.app_class(), selector(c"sharedApplication"))
     defer objc.end_autoreleased(move app)
-    let bar = PetalMenu.bar(app)
+    let bar = AppKit.object(app, selector(c"mainMenu"))
     defer objc.end_autoreleased(move bar)
     let charts = menu_view(bar)
     defer objc.end_autoreleased(move charts)
     for i in 0..3 {
-        let item = PetalMenu.item(charts, i)
+        let item = AppKit.item(charts, selector(c"itemAtIndex:"), i)
         defer objc.end_autoreleased(move item)
-        PetalMenu.check(item, if i == index { 1 } else { 0 })
+        AppKit.send_number(item, selector(c"setState:"), if i == index { 1 } else { 0 })
     }
 }
 
-priv fn next_menu(queue: objc.Id<objc.AnyObj>) -> u64 needs { PetalMenu, objc.AutoreleasePool } {
-    if PetalMenu.count(queue) == 0 { return 0 }
-    let item = PetalMenu.first(queue)
+priv fn next_menu(queue: objc.Id<objc.AnyObj>) -> u64 needs { AppKit, objc.Runtime, objc.AutoreleasePool } {
+    if AppKit.number(queue, selector(c"count")) == 0 { return 0 }
+    let item = AppKit.object(queue, selector(c"firstObject"))
     defer objc.end_autoreleased(move item)
-    let tag = PetalMenu.tag(item)
-    PetalMenu.remove(queue, 0)
+    let tag = AppKit.number(item, selector(c"tag"))
+    AppKit.send_number(queue, selector(c"removeObjectAtIndex:"), 0)
     tag
 }
 
 test "native menu queue starts empty" {
-    provide { PetalMenu, objc.Runtime, objc.ArcRuntime, objc.TryRuntime, objc.DarwinArc, objc.DarwinAutoreleasePool } {
+    provide { AppKit, objc.Runtime, objc.ArcRuntime, objc.TryRuntime, objc.DarwinArc, objc.DarwinAutoreleasePool } {
         let tag = objc.with_autorelease_pool() {
-            let queue = PetalMenu.create(PetalMenu.array_class())
+            let queue = AppKit.create(AppKit.array_class(), selector(c"new"))
             defer objc.release(move queue)
             objc.with_id(queue) { q => next_menu(q) }
         }
         assert tag == 0
+    }
+}
+
+// Use the same target action as a menu click, without opening a window.
+// Release the sender's ownership before the UI drains the queue.
+priv fn enqueue_menu_item(q: objc.Id<objc.AnyObj>, tag: u64) needs { AppKit, objc.Runtime, objc.ObjcArc } {
+    let item = AppKit.create(AppKit.item_class(), selector(c"new"))
+    defer objc.release(move item)
+    objc.with_id(item) { i =>
+        AppKit.send_number(i, selector(c"setTag:"), tag)
+        AppKit.send_object(q, selector(c"addObject:"), i)
+    }
+}
+
+test "native menu queue delivers each action once and in order" {
+    provide { AppKit, objc.Runtime, objc.ArcRuntime, objc.TryRuntime, objc.DarwinArc, objc.DarwinAutoreleasePool } {
+        let correct = objc.with_autorelease_pool() {
+            let queue = AppKit.create(AppKit.array_class(), selector(c"new"))
+            defer objc.release(move queue)
+            objc.with_id(queue) { q =>
+                enqueue_menu_item(q, 5)
+                enqueue_menu_item(q, 7)
+                enqueue_menu_item(q, 2)
+                next_menu(q) == 5 && next_menu(q) == 7 && next_menu(q) == 2 && next_menu(q) == 0
+            }
+        }
+        assert correct
     }
 }

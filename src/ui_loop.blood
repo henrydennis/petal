@@ -5,7 +5,7 @@ priv fn menu_index(mode: ChartType) -> u64 {
 }
 
 priv fn interactive(mut a: Petal, worker: Worker, mut sh: ui.Window, mut scene: ui.Scene<UiMsg>) needs { UiServices } {
-    let menu = PetalMenu.create(PetalMenu.array_class())
+    let menu = AppKit.create(AppKit.array_class(), selector(c"new"))
     defer objc.release(move menu)
     objc.with_autorelease_pool() {
         objc.with_id(menu) { q => install_menus(q) }
