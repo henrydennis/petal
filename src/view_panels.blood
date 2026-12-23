@@ -171,10 +171,18 @@ pub fn Petal.panel(a: Petal, mut v: ui.View<UiMsg>) {
     let scrim = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0x101b30, if panel == .Colour { 0.035 } else { 0.23 })), blocks_input: true })
     v.rect("backdrop", ui.Box { w: .Fill, h: .Fill, style: scrim })
     v.on_click(.Panel(.Closed))
+    v.decorative()
     v.stack("panel-at", point_box(x, y, w, h)) { mut v =>
         let style = v.style(ui.Style { bg: .Some(ui_rgb(p.base)), radius: 16.0, border_w: 1.0,
             border: .Some(ui_rgb(p.line)), shadow_alpha: 0.18, shadow_blur: 22.0, blocks_input: true })
         v.stack("sheet", ui.Box { w: .Fixed(w), h: .Fixed(h), style }) { mut v =>
+            v.describe_dialog()
+            v.key(.Escape, ui.Mods {}, .Panel(.Closed))
+            if panel == .Search {
+                v.key(.Down, ui.Mods {}, .SearchStep(true))
+                v.key(.Up, ui.Mods {}, .SearchStep(false))
+                v.key(.Enter, ui.Mods {}, .Choose(a.nav.search.cursor))
+            }
             match panel {
                 .Details(ix) => a.details(mut v, ix, w)
                 .ScanInfo => a.scan_info(mut v, w)
@@ -208,6 +216,5 @@ pub fn Petal.panel(a: Petal, mut v: ui.View<UiMsg>) {
                 .Closed => {}
             }
         }
-        v.describe_dialog()
     }
 }

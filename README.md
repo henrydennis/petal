@@ -186,8 +186,12 @@ When you run Petal from a terminal, macOS asks about the terminal app instead of
 
 Some folders can't be read even with Full Disk Access: other users' home folders, and parts of
 `/Library` and `/private/var` that belong to macOS. Choose **File › Read Protected Folders as
-Administrator…** (also available in **Scan details**) and macOS asks for an administrator's
-password. Petal then reads just those folders and updates the results in place. Petal itself never runs
+Administrator…** and macOS asks for an administrator's password. When Full Disk Access is on
+and protected folders remain unreadable, **Scan details** also offers **Read as administrator…**
+until you’ve tried it. If Full Disk Access is off, **Scan details** offers **Open Settings…**
+even after you dismiss the reminder. The File menu command is still available.
+
+Petal reads just those folders and updates the results in place. Petal itself never runs
 as root. It starts a one-off copy of itself with administrator rights, which reads names and sizes,
 sends them back and exits. A few folders stay private even to administrators.
 
@@ -230,10 +234,13 @@ that folder. A grouped cleanup appears in a folder only when all its paths are i
 Select a finding to see why it matters. Depending on the item you can explore it, add it to
 the Collector, copy a suggested command or manage it in its own app.
 
-**Collector** shows the full paths, sizes and estimated space you could reclaim. Remove a row
-or choose **Clear all** to change the selection. **Undo** is available briefly for those changes.
-**Move to Trash…** asks for confirmation. Use Finder to restore items after a move or empty the
-Trash to free space.
+**Collector** shows paths, sizes and the estimated space you could reclaim. Long paths may be
+shortened. To check a full path, click **Copy Path** (the two sheets on the row) and paste it
+into a text editor. Remove a row or choose **Clear all** to change the selection. **Undo** is
+available briefly for those changes.
+
+Check the paths before choosing **Move to Trash…**. The confirmation shows the item name or
+the number of items. After a move, use Finder to restore items or empty the Trash to free space.
 
 | Keys | Action |
 |---|---|
@@ -242,10 +249,11 @@ Trash to free space.
 | ⌃⌘S | Hide or show the sidebar |
 | ⌘F or / | Search the current scan |
 | ⌘[ or ⌘] | Go back or forward |
-| ↑ or ↓ | Select the previous or next row or search result |
-| ← or → | Collapse, move to a parent, expand or move to the first child |
-| Return | Open the selection or choose a search result |
-| Space or ⌘I | Inspect the selected item |
+| ↑ or ↓ in Split or Outline | Select the previous or next row |
+| ↑ or ↓ in Search | Select the previous or next result |
+| ← or → | In Split or Outline, collapse, move to a parent, expand or move to the first child |
+| Return | Open the selection in Explore or choose a search result |
+| Space or ⌘I | Inspect the selected item in Explore |
 | ⌘↑ | Go to the enclosing folder |
 | Esc | Close a panel, return to Explore or go up a level |
 | ⌘Z | Undo a recent removal or clear in Collector |

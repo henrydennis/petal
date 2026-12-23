@@ -216,7 +216,7 @@ pub fn Petal.action(mut a: Petal, sh: ui.Window, msg: UiMsg) needs { UiServices 
             a.rebuild_rows()
             a.scroll = 0.0
         }
-        .Move(dir) => a.move_selection(dir)
+        .Move(dir) => { if a.nav.panel == .Closed { a.move_selection(dir) } }
         .Review(scope, filter, i) => a.show_finding(scope, filter, i)
         .Filter(filter) => { a.nav.filter = filter; a.nav.finding = .None }
         .CollectorScroll(dy) => a.nav.collector_scroll = std.num.clamp(a.nav.collector_scroll + dy, 0.0, a.collector_max())
@@ -279,9 +279,12 @@ pub fn Petal.action(mut a: Petal, sh: ui.Window, msg: UiMsg) needs { UiServices 
         }
         .Up => { if a.up() is .Some(ix) { a.navigate(ix, false) } }
         .Crumb(ix) => a.navigate(ix, false)
-        .Navigate(ix) => a.open_item(ix)
+        .Navigate(ix) => { if a.nav.panel == .Closed { a.open_item(ix) } }
         .Clear => { if !a.session.trashing { a.session.empty_collector() } }
-        .Trash => { if a.results() && !a.session.collector.is_empty() { a.session.trash_collector() } }
+        .Trash => {
+            // Another message in this frame may have opened a panel or left Collector.
+            if a.results() && a.nav.page == .Collector && a.nav.panel == .Closed { a.session.trash_collector() }
+        }
         .Undo => a.undo_collector()
         .Collect(ix) => a.request_collect(ix)
         .Remove(ix) => a.request_remove(ix)

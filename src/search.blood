@@ -71,9 +71,12 @@ pub fn Petal.choose_hit(mut a: Petal, i: u64) {
     }
 }
 
+priv fn search_field_id() -> ui.Id {
+    ui.key("petal").child("modal").child("panel-at").child("sheet").child("search-at").child("query")
+}
+
 // The search field does not exist in the frame that received Cmd-F. Focus it
 // once the new frame is laid out, in both the live window and the recorder.
 priv fn focus_search(mut a: Petal, mut scene: ui.Scene<UiMsg>) {
-    let id = ui.key("petal").child("panel-at").child("sheet").child("search-at").child("query")
-    scene.input(mut a, .Focus { id })
+    scene.input(mut a, .Focus { id: search_field_id() })
 }

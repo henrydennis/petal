@@ -10,7 +10,6 @@ priv fn row_event(move e: ui.InputEvent, ix: u64) -> ui.Reply<UiMsg> {
         .Up { .. } => .Send(.Drop(x, y))
         .Cancel => .Send(.CancelDrag)
         .Leave => .Send(.LeaveRow(ix))
-        .Key { key, .. } if key == .Enter => .Send(.Navigate(ix))
         _ => .Pass
     }
 }

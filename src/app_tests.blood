@@ -208,7 +208,7 @@ test "the search shortcut focuses the field, accepts Unicode, and keeps arrows l
     a.nav.panel = .Search
     scene.invalidate()
     let _ = scene.step(a, mut shell, ui.OutlineText {})
-    let id = ui.key("petal").child("panel-at").child("sheet").child("search-at").child("query")
+    let id = search_field_id()
     assert scene.rect_of(id).is_some()
     focus_search(mut a, mut scene)
     assert scene.focused() == id
@@ -216,8 +216,107 @@ test "the search shortcut focuses the field, accepts Unicode, and keeps arrows l
     assert a.messages.contains(.Query("Café"))
     scene.input(mut a, .Key { key: .Down })
     assert a.messages.contains(.SearchStep(true)) && !a.messages.contains(.Move(.Next))
+    scene.input(mut a, .Key { key: .Enter })
+    assert a.messages.contains(.Choose(0)) && !a.messages.contains(.Navigate(1))
     scene.input(mut a, .Key { key: .Escape })
     assert a.messages.contains(.Panel(.Closed))
+}
+
+test "Details blocks Return on a previously focused folder and keeps Escape local" {
+    let a = ui_fixture()
+    a.show_layout(.Split)
+    let scene = ui.Scene.open<UiMsg>(1024, a.width, a.height)
+    let shell = ui.FakeShell {}
+    let _ = scene.step(a, mut shell, ui.OutlineText {})
+    scene.input(mut a, .Down { x: 890.0, y: 219.0 })
+    scene.input(mut a, .Up { x: 890.0, y: 219.0 })
+    assert a.messages.contains(.Grab(1, 890.0, 219.0))
+    assert !scene.focused().is_none()
+    scene.input(mut a, .Key { key: .Space })
+    assert a.messages.contains(.Panel(.Details(1)))
+    a.nav.panel = .Details(1)
+    scene.invalidate()
+    let _ = scene.step(a, mut shell, ui.OutlineText {})
+    a.messages.clear()
+    scene.input(mut a, .Key { key: .Enter })
+    scene.input(mut a, .Key { key: .Down })
+    assert !a.messages.contains(.Navigate(1))
+    assert !a.messages.contains(.Move(.Next))
+    scene.input(mut a, .Key { key: .Escape })
+    assert a.messages.contains(.Panel(.Closed)) && !a.messages.contains(.Up)
+}
+
+test "Return opens the current selection after moving away from a clicked row" {
+    let a = ui_fixture()
+    a.show_layout(.Split)
+    let scene = ui.Scene.open<UiMsg>(1024, a.width, a.height)
+    let shell = ui.FakeShell {}
+    let _ = scene.step(a, mut shell, ui.OutlineText {})
+    scene.input(mut a, .Down { x: 890.0, y: 219.0 })
+    scene.input(mut a, .Up { x: 890.0, y: 219.0 })
+    scene.input(mut a, .Key { key: .Down })
+    assert a.messages.contains(.Move(.Next))
+    a.move_selection(.Next)
+    assert a.nav.selected == 2
+    scene.invalidate()
+    let _ = scene.step(a, mut shell, ui.OutlineText {})
+    a.messages.clear()
+    scene.input(mut a, .Key { key: .Enter })
+    assert a.messages.contains(.Navigate(2)) && !a.messages.contains(.Navigate(1))
+}
+
+test "Scan details offers Settings until access is granted and the File menu keeps its admin command" {
+    let a = ui_fixture()
+    a.session.tree.unreadable.push(Unreadable { path: "/sample/private", whole: true, errors: 1 })
+    a.nav.panel = .ScanInfo
+    let scene = ui.Scene.open<UiMsg>(1024, a.width, a.height)
+    let shell = ui.FakeShell {}
+    for access in [Access.Missing, .Dismissed, .Granted] {
+        a.access = access
+        scene.invalidate()
+        let _ = scene.step(a, mut shell, ui.OutlineText {})
+        a.messages.clear()
+        scene.input(mut a, .Down { x: 443.0, y: 416.0 })
+        scene.input(mut a, .Up { x: 443.0, y: 416.0 })
+        assert a.messages.contains(.Settings) == (access != .Granted)
+        assert a.messages.contains(.Admin) == (access == .Granted)
+        assert menu_message(3) == .Admin
+    }
+}
+
+test "Collector requests confirmation only from the exposed Move to Trash button" {
+    let a = ui_fixture()
+    a.session.collect(1)
+    a.session.collect(2)
+    a.show_page(.Collector)
+    let scene = ui.Scene.open<UiMsg>(1024, a.width, a.height)
+    let shell = ui.FakeShell {}
+    let _ = scene.step(a, mut shell, ui.OutlineText {})
+    scene.input(mut a, .Down { x: 1155.0, y: 185.0 })
+    scene.input(mut a, .Up { x: 1155.0, y: 185.0 })
+    assert a.messages.contains(.CopyPath(1)) && !a.messages.contains(.Trash)
+    scene.input(mut a, .Down { x: 1128.0, y: 759.0 })
+    scene.input(mut a, .Up { x: 1128.0, y: 759.0 })
+    assert a.messages.contains(.Trash)
+    a.nav.panel = .Details(1)
+    scene.invalidate()
+    let _ = scene.step(a, mut shell, ui.OutlineText {})
+    a.messages.clear()
+    scene.input(mut a, .Key { key: .Enter })
+    scene.input(mut a, .Key { key: .Space })
+    assert !a.messages.contains(.Trash)
+    scene.input(mut a, .Down { x: 1128.0, y: 759.0 })
+    scene.input(mut a, .Up { x: 1128.0, y: 759.0 })
+    assert a.messages.contains(.Panel(.Closed)) && !a.messages.contains(.Trash)
+    assert a.session.collector == [1, 2]
+    a.nav.panel = .Closed
+    a.session.trashing = true
+    scene.invalidate()
+    let _ = scene.step(a, mut shell, ui.OutlineText {})
+    a.messages.clear()
+    scene.input(mut a, .Down { x: 1128.0, y: 759.0 })
+    scene.input(mut a, .Up { x: 1128.0, y: 759.0 })
+    assert !a.messages.contains(.Trash)
 }
 
 test "clicking the scrim dismisses details without opening a folder underneath" {

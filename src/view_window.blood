@@ -183,15 +183,6 @@ priv fn Petal.explorer(a: Petal, mut v: ui.View<UiMsg>) {
 
 priv fn Petal.keys(a: Petal, mut v: ui.View<UiMsg>) {
     let cmd = ui.Mods { cmd: true }
-    if a.nav.panel != .Closed {
-        v.key(.Escape, ui.Mods {}, .Panel(.Closed))
-        if a.nav.panel == .Search {
-            v.key(.Down, ui.Mods {}, .SearchStep(true))
-            v.key(.Up, ui.Mods {}, .SearchStep(false))
-            v.key(.Enter, ui.Mods {}, .Choose(a.nav.search.cursor))
-        }
-        return
-    }
     v.key(.Char('o'), cmd, .Open)
     v.key(.Char('r'), cmd, .Rescan)
     v.key(.Char('d'), ui.Mods { cmd: true, shift: true }, .Disks)
@@ -270,7 +261,7 @@ pub fn Petal.draw_window(a: Petal, mut v: ui.View<UiMsg>) {
     let h = v.height()
     let p = a.ink()
     v.stack("petal", ui.Box { h: .Fill, style: fill(mut v, p.base, 0.0) }) { mut v =>
-        a.keys(mut v)
+        if a.nav.panel == .Closed { a.keys(mut v) }
         v.row("workspace", ui.Box.fill()) { mut v =>
             a.sidebar(mut v)
             v.col("main", ui.Box.fill()) { mut v =>
@@ -286,7 +277,12 @@ pub fn Petal.draw_window(a: Petal, mut v: ui.View<UiMsg>) {
                 }
             }
         }
-        if a.results() && a.nav.panel != .Closed { a.panel(mut v) }
+        if a.results() && a.nav.panel != .Closed {
+            // A full-window blocking overlay isolates previously focused controls.
+            v.stack("modal", ui.Box { w: .Fill, h: .Fill, style: v.style(ui.Style { overlay: true, blocks_input: true }) }) { mut v =>
+                a.panel(mut v)
+            }
+        }
         if !a.notice.is_empty() {
             let width = std.num.min(w - 40.0, v.measure_text(a.notice, font(13.0, true)) + 36.0)
             overlay_label(mut v, "notice", (w - width) / 2.0, h - 53.0, width, a.notice, .DismissNotice)
