@@ -1,0 +1,98 @@
+namespace petal
+
+@derive(Copy)
+priv struct Callout {
+    ix: u64, color: u32, angle: f32, radius: f32, target: f32,
+}
+
+priv fn callout_order(a: Callout, b: Callout) -> Ordering {
+    if a.target < b.target { .Less } else if a.target > b.target { .Greater } else { .Equal }
+}
+
+// Connect labels to the outside of the occupied rings on each ray. No
+// leader crosses a descendant or jumps to a sibling as a branch opens.
+priv fn orbit_labels(c: Chart, max_per_side: u64) -> (Vec<Callout>, Vec<Callout>) {
+    let left: Vec<Callout> = []
+    let right: Vec<Callout> = []
+    for m in c.marks {
+        if left.len() + right.len() == 8 { break }
+        let .Some(.Node(ix)) = m.hit else { continue }
+        if c.swatches.lookup(ix).is_none() || m.at.x1 <= m.at.x0 || m.tint.alpha < 0.45 { continue }
+        let turn = (m.at.x0 + m.at.x1) * 0.5
+        let angle = ring_angle(turn)
+        let on_left = angle.cos() < 0.0
+        if (on_left && left.len() >= max_per_side) || (!on_left && right.len() >= max_per_side) { continue }
+        let radius = m.at.y1
+        for layer in c.marks {
+            if layer.at.x0 <= turn && layer.at.x1 >= turn && layer.hit.is_some() { radius = std.num.max(radius, layer.at.y1) }
+        }
+        let tag = Callout { ix, angle, radius, color: m.tint.rgb(), target: angle.sin() * c.edges[RING_COUNT] }
+        if on_left { left.push(tag) } else { right.push(tag) }
+    }
+    left.sort_by(callout_order)
+    right.sort_by(callout_order)
+    (move left, move right)
+}
+
+priv fn callout_y(index: u64, count: u64, h: f32, target: f32) -> f32 {
+    if count <= 1 { return std.num.clamp(h * 0.5 + target, 38.0, h - 38.0) }
+    let room = std.num.min(h - std.num.min(132.0, h * 0.25), (count - 1).to_f32() * 118.0)
+    (h - room) * 0.5 + room * index.to_f32() / (count - 1).to_f32()
+}
+
+priv fn Petal.label_side(a: Petal, mut v: ui.View<UiMsg>, items: Vec<Callout>, left: bool, w: f32, h: f32) {
+    if items.is_empty() { return }
+    let p = a.ink()
+    let outside = a.chart.edges[RING_COUNT]
+    let gap = std.num.clamp((w * 0.5 - outside) * 0.20, 26.0, 64.0)
+    let width = std.num.min(184.0, w * 0.5 - outside - gap - 12.0)
+    let edge = w * 0.5 + (if left { -outside - gap } else { outside + gap })
+    let x = if left { edge - width } else { edge }
+    let align: ui.TextAlign = if left { .Right } else { .Left }
+    let hovered = if a.hover is .Some(.Node(ix)) { ix } else { a.nav.selected }
+    v.stack(if left { "left" } else { "right" }, ui.Box.fixed(w, h)) { mut v =>
+        v.canvas_static("leaders", ui.Size { w, h }) { mut ctx =>
+            for i in 0..items.len() {
+                let item = items[i]
+                let y = callout_y(i, items.len(), h, item.target)
+                let dx = item.angle.cos()
+                let dy = item.angle.sin()
+                let start = ui.canvas.Pt.new(w * 0.5 + dx * (item.radius + 2.0), h * 0.5 + dy * (item.radius + 2.0))
+                let end = ui.canvas.Pt.new(edge + (if left { 2.0 } else { -2.0 }), y)
+                let elbow = ui.canvas.Pt.new(w * 0.5 + dx * (outside + 4.0), h * 0.5 + dy * (outside + 4.0))
+                let ink = ui.Color.from_rgb(item.color, if a.nav.dark { 0.8 } else { 0.60 })
+                let line = ui.canvas.StrokeStyle { width: 1.0, ink }
+                let sign: f32 = if left { -1.0 } else { 1.0 }
+                let bend = std.num.min(46.0, (end.x - elbow.x).abs() * 0.48)
+                let midway = ui.canvas.Pt.new(elbow.x + sign * bend, elbow.y)
+                let landing = ui.canvas.Pt.new(end.x - sign * bend, y)
+                ctx.line(start, elbow, line)
+                ctx.cubic_bezier(elbow, midway, landing, end, line)
+            }
+        }
+        for i in 0..items.len() {
+            let item = items[i]
+            let ix = item.ix
+            let n = a.session.tree.nodes[ix]
+            let y = callout_y(i, items.len(), h, item.target)
+            let active = a.session.tree.is_ancestor_or_self(ix, hovered)
+            let ink = if active { p.accent } else { p.text }
+            let text_x: f32 = if left { 8.0 } else { 22.0 }
+            v.stack("label-$ix", point_box(x, y - 25.0, width, 50.0)) { mut v =>
+                v.stack("hit", ui.Box.fixed(width, 50.0)) { mut v =>
+                    if active { mark(mut v, 0.0, 0.0, width, 50.0, p.hover, 9.0) }
+                    mark(mut v, if left { width - 15.0 } else { 7.0 }, 11.0, 8.0, 8.0, item.color, 4.0)
+                    caption(mut v, "name", text_x, 4.0, width - 30.0, 21.0, n.name, if width < 138.0 { 13.5 } else { 15.0 }, true, ink, align)
+                    caption(mut v, "size", text_x, 25.0, width - 30.0, 19.0, format_size(n.size), 13.0, false, p.dim, align)
+                }
+                v.on_input() { move e => row_event(move e, ix) }
+            }
+        }
+    }
+}
+
+pub fn Petal.callouts(a: Petal, mut v: ui.View<UiMsg>, w: f32, h: f32) {
+    let (left, right) = orbit_labels(a.chart, ((h - 14.0) / 58.0).to_u64())
+    a.label_side(mut v, left, true, w, h)
+    a.label_side(mut v, right, false, w, h)
+}

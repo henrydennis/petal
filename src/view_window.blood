@@ -2,8 +2,8 @@ namespace petal
 
 @derive(Copy, Eq)
 pub enum Tooltip {
-    Sunburst, Icicle, Treemap, Up, Rescan, Disks, Purgeable, Cloud, Unreadable,
-    Snapshots, Reveal, Path, Add, Remove, Command, Admin
+    Sunburst, Icicle, Treemap, Up, Rescan, Disks, Reveal, Path, Add, Remove,
+    Sidebar, Back, Forward, Search, Theme, Info, Details, Orbit, Split, Outline, Open, Close, Picker
 }
 
 priv fn attach_tip(mut v: ui.View<UiMsg>, id: Tooltip, file_row: bool) {
@@ -21,138 +21,213 @@ priv fn tip(mut v: ui.View<UiMsg>, id: Tooltip) { attach_tip(mut v, id, false) }
 
 priv fn tip_text(id: Tooltip) -> str {
     match id {
-        .Sunburst => "Sunburst · rings around the folder (⌘1)"
-        .Icicle => "Icicle · rows falling from the folder (⌘2)"
-        .Treemap => "Treemap · boxes sized by space (⌘3)"
+        .Sunburst => "Sunburst · rings around the folder (⌥⌘1)"
+        .Icicle => "Icicle · rows falling from the folder (⌥⌘2)"
+        .Treemap => "Treemap · boxes sized by space (⌥⌘3)"
+        .Sidebar => "Toggle sidebar (⌃⌘S)"
+        .Back => "Back (⌘[)"
+        .Forward => "Forward (⌘])"
+        .Search => "Search this scan (⌘F)"
+        .Theme => "Switch between light and dark"
+        .Info => "Scan details and disk access"
+        .Details => "Show details (⌘I)"
+        .Orbit => "Orbit (⌘1)"
+        .Split => "Split (⌘2)"
+        .Outline => "Outline (⌘3)"
+        .Open => "Open folder (Return)"
+        .Close => "Close (Esc)"
+        .Picker => "Choose a folder to scan (⌘O)"
         .Up => "Enclosing Folder (⌘↑)"
         .Rescan => "Scan this folder again (⌘R)"
         .Disks => "Back to the list of disks (⇧⌘D)"
-        .Purgeable => "macOS can reclaim purgeable space automatically."
-        .Cloud => "Cloud-only files use no space on this Mac."
-        .Unreadable => "Some folders could not be read with current permissions."
-        .Snapshots => "Snapshots keep earlier files and can delay freeing space."
         .Reveal => "Reveal in Finder"
         .Path => "Copy Path"
         .Add => "Add to Collector"
         .Remove => "Remove from Collector"
-        .Command => "Copy Command"
-        .Admin => "macOS asks for an administrator’s password."
     }
 }
 
-priv fn chart_option(mut v: ui.View<UiMsg>, key: str, mode: ChartType, current: ChartType, wide: bool, id: Tooltip) {
-    let w: f32 = if !wide { 32.0 } else if mode == .Icicle { 66.0 } else { 90.0 }
-    let color = if current == mode { TEXT } else { DIM }
-    let style = v.style(ui.Style {
-        bg: .Some(ui_rgb(if current == mode { OVER } else { PANEL })), hover_bg: .Some(ui_rgb(OVER)),
-        radius: 5.0, font: font(12.0, false), color: .Some(ui_rgb(color)), hover_color: .Some(ui_rgb(TEXT)),
-        pad: ui.Insets { left: 28.0 }, text_trim: .Cap
-    })
-    v.stack(key, ui.Box.fixed(w, 24.0)) { mut v =>
-        v.button_box("pick", if wide { key } else { "" }, .Fixed(w), .Fixed(24.0), style, .Chart(mode))
-        tip(mut v, id)
-        v.stack("symbol", point_box(9.0, 5.0, 14.0, 14.0)) { mut v => chart_icon(mut v, mode, color) }
+priv fn Petal.breadcrumbs(a: Petal, mut v: ui.View<UiMsg>, start: f32, end: f32) {
+    let s = a.session
+    let p = a.ink()
+    let mid = TOOLBAR / 2.0
+    if !a.results() {
+        let title = if s.root.is_empty() { "All disks" } else { display_name(s.root) }
+        glyph(mut v, "root-icon", start, mid - 10.0, 20.0, if s.root.is_empty() { "externaldrive" } else { "folder" }, 14.0, p.dim)
+        caption(mut v, "root", start + 26.0, 0.0, end - start - 26.0, TOOLBAR, title, 14.0, true, p.text, .Left)
+        return
+    }
+    let chain = s.tree.ancestry(s.focus)
+    let has_disk = !a.disks.is_empty() && s.root != "/"
+    let space = end - start
+    let x = start
+    if has_disk && space >= 300.0 && chain.len() < 3 {
+        let disk = a.disks[a.volume_index()]
+        let dw = std.num.min(146.0, v.measure_text(disk.name, font(14.0, false)) + 34.0)
+        hot_area(mut v, "disks", x, mid - 15.0, dw, 30.0, p.base, p.hover, .Disks)
+        glyph(mut v, "disk", x + 3.0, mid - 10.0, 20.0, "internaldrive", 13.0, p.dim)
+        caption(mut v, "volume", x + 27.0, 0.0, dw - 28.0, TOOLBAR, disk.name, 14.0, false, p.dim, .Left)
+        x += dw + 15.0
+        glyph(mut v, "divider", x - 16.0, mid - 7.0, 14.0, "chevron.right", 9.0, p.muted)
+    }
+    let count = std.num.max(1, std.num.min(4, ((end - x) / 130.0).to_u64()))
+    let first = chain.len().saturating_sub(count)
+    if first > 0 {
+        icon_button(mut v, "more", x, mid - 16.0, "ellipsis", .Panel(.Path), p, p.base, p.dim, .Up)
+        x += 36.0
+    }
+    for i in first..chain.len() {
+        let ix = chain[i]
+        let current = ix == s.focus
+        let name = s.tree.nodes[ix].name
+        let width = std.num.min((end - x) / (chain.len() - i).to_f32(), v.measure_text(name, font(14.0, current)) + 52.0)
+        let ink = if current { p.text } else { p.dim }
+        hot_area(mut v, "crumb-$i", x, mid - 16.0, width - 2.0, 32.0, p.base, p.hover, if current { .Panel(.Path) } else { .Crumb(ix) })
+        let icon = if s.shown_path(ix) == a.home { "house" } else if ix == 0 && s.root == "/" { "internaldrive" } else { "folder" }
+        glyph(mut v, "icon-$i", x + 3.0, mid - 10.0, 20.0, icon, 13.0, ink)
+        caption(mut v, "path-$i", x + 26.0, 0.0, width - 45.0, TOOLBAR, name, 14.0, current, ink, .Left)
+        glyph(mut v, "arrow-$i", x + width - 17.0, mid - 7.0, 14.0, if current { "chevron.down" } else { "chevron.right" }, 9.0, p.muted)
+        x += width + 2.0
     }
 }
 
 priv fn Petal.toolbar(a: Petal, mut v: ui.View<UiMsg>, w: f32) {
-    let wide = w >= 1100.0
-    v.row("toolbar", ui.Box { h: .Fixed(TOOLBAR), align: .Center, gap: 8.0,
-        pad: ui.Insets { left: 84.0, right: 12.0 }, style: fill(mut v, PANEL, 0.0) }) { mut v =>
-        mark(mut v, 0.0, TOOLBAR - 1.0, w, 1.0, LINE, 0.0)
-        if a.results() {
-            control(mut v, "up", "‹", 28.0, 28.0, CARD, if a.up().is_some() { TEXT } else { DIM }, .Up)
-            tip(mut v, .Up)
-            // Reserve the measured controls and their gaps before distributing
-            // space across crumbs. Drop the oldest crumbs first.
-            let available = std.num.max(w - (if wide { 938.0 } else { 688.0 }), 40.0)
-            let chain = a.session.tree.ancestry(a.session.focus)
-            let start = chain.len().saturating_sub(std.num.max(1, (available / 72.0).to_u64()))
-            let remaining = available - (chain.len() - start - 1).to_f32() * 23.0
-            for i in start..chain.len() {
-                let ix = chain[i]
-                let last = ix == a.session.focus
-                let name = a.session.tree.nodes[ix].name
-                let width = std.num.min(remaining / (chain.len() - i).to_f32(), v.measure_text(name, font(13.0, true)) + 10.0)
-                let label = fit_text(mut v, name, font(13.0, true), width - 6.0)
-                control(mut v, "crumb-$i", label, width, 24.0, PANEL, if last { TEXT } else { DIM }, .Crumb(ix))
-                remaining -= width
-                if !last {
-                    v.label_styled("›", v.style(ui.Style { color: .Some(ui_rgb(DIM)) }))
-                }
-            }
-        } else { v.text("name", "Petal", v.style(ui.Style { font: font(14.0, true), color: .Some(ui_rgb(TEXT)) })) }
-        v.spacer("gap", .Fill, .Fixed(1.0))
-        if !a.session.root.is_empty() {
-            let muted = v.style(ui.Style { font: font(12.0, false), color: .Some(ui_rgb(DIM)), text_align: .Some(.Center) })
-            let group = ui.Box { w: .Hug, h: .Fixed(30.0), align: .Center, pad: ui.Insets.all(3.0),
-                style: v.style(ui.Style { radius: 8.0, border: .Some(ui_rgb(LINE)), border_w: 1.0 }) }
-            v.row("modes", group) { mut v =>
-                if wide { v.text_box("chart", "Chart", .Fixed(42.0), .Fixed(24.0), muted) }
-                chart_option(mut v, "Sunburst", .Sunburst, a.mode, wide, .Sunburst)
-                chart_option(mut v, "Icicle", .Icicle, a.mode, wide, .Icicle)
-                chart_option(mut v, "Treemap", .Treemap, a.mode, wide, .Treemap)
-            }
-            if a.results() {
-                v.row("colours", group) { mut v =>
-                    if wide { v.text_box("colour", "Colour", .Fixed(48.0), .Fixed(24.0), muted) }
-                    let choices: Vec<ColorBy> = [.Folder, .Kind, .Safety]
-                    for by in choices {
-                        let label = match by { .Folder => "Folder", .Kind => "Kind", .Safety => "Safety" }
-                        control(mut v, label, label, if by == .Kind { 46.0 } else { 58.0 }, 24.0, if a.by == by { OVER } else { PANEL }, if a.by == by { TEXT } else { DIM }, .Colour(by))
-                    }
-                }
-                let status = if a.session.out_of_date { "Out of date" } else { "Scanned in ${seconds(a.session.elapsed)}s" }
-                let short = fit_text(mut v, status, font(12.0, false), 100.0)
-                v.text_box("status", short, .Fixed(100.0), .Fixed(24.0), muted)
-                control(mut v, "rescan", "Rescan", 72.0, 32.0, CARD, TEXT, .Rescan)
-                tip(mut v, .Rescan)
-                control(mut v, "disks", "Disks", 58.0, 32.0, CARD, TEXT, .Disks)
-                tip(mut v, .Disks)
-            }
+    let p = a.ink()
+    let y = (TOOLBAR - 32.0) / 2.0
+    let ready = a.results()
+    let start: f32 = if a.nav.collapsed { 125.0 } else { 18.0 }
+    let back: UiMsg = if ready && (a.nav.page != .Explore || !a.nav.back.is_empty()) { .Back }
+        else if a.up().is_some() { .Up } else { .Idle }
+    let forward: UiMsg = if ready && !a.nav.forward.is_empty() { .Forward } else { .Idle }
+    v.stack("toolbar", ui.Box { h: .Fixed(TOOLBAR) }) { mut v =>
+        mark(mut v, 0.0, TOOLBAR - 1.0, w, 1.0, p.line, 0.0)
+        mark(mut v, start + 71.0, y + 8.0, 1.0, 16.0, p.line, 0.0)
+        if a.nav.collapsed {
+            icon_button(mut v, "show", 82.0, y, "sidebar.left", .ToggleSidebar, p, p.base, p.dim, .Sidebar)
+        }
+        icon_button(mut v, "back", start, y, "chevron.left", back, p, p.base, p.second, .Back)
+        icon_button(mut v, "forward", start + 31.0, y, "chevron.right", forward, p, p.base, p.second, .Forward)
+        a.breadcrumbs(mut v, start + 83.0, w - 174.0)
+        if ready {
+            let attention = a.access_card() || a.admin_card() || a.session.out_of_date
+            icon_button(mut v, "info", w - 162.0, y, if attention { "exclamationmark.circle" } else { "info.circle" },
+                .Panel(.ScanInfo), p, p.base, if attention { p.warn } else { p.second }, .Info)
+            icon_button(mut v, "rescan", w - 126.0, y, "arrow.clockwise", .Rescan, p, p.base, p.second, .Rescan)
+            icon_button(mut v, "search", w - 90.0, y, "magnifyingglass", .Panel(.Search), p, p.base, p.second, .Search)
+        } else {
+            icon_button(mut v, "open", w - 90.0, y, "folder.badge.plus", .Open, p, p.base, p.second, .Picker)
+        }
+        icon_button(mut v, "theme", w - 54.0, y, if a.nav.dark { "sun.max" } else { "moon" }, .Theme, p, p.base, p.second, .Theme)
+    }
+}
+
+priv fn segment(mut v: ui.View<UiMsg>, key: str, x: f32, y: f32, width: f32, text: str, icon: str,
+    action: UiMsg, chosen: bool, p: Palette) {
+    let ink = if chosen { p.accent } else { p.dim }
+    v.stack(key, point_box(x, y, width, 32.0)) { mut v =>
+        let style = v.style(ui.Style { radius: 7.0, bg: .Some(ui_rgb(if chosen { p.base } else { p.control })),
+            hover_bg: .Some(ui_rgb(if chosen { p.base } else { p.hover })), shadow_blur: if chosen { 3.0 } else { 0.0 },
+            shadow_alpha: if chosen { 0.12 } else { 0.0 }, border_w: if chosen { 0.7 } else { 0.0 }, border: .Some(ui_rgb(p.line)) })
+        v.rect("switch", ui.Box { w: .Fixed(width), h: .Fixed(32.0), style })
+        v.on_click(action.clone())
+        v.describe(if chosen { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, text)
+        if action is .Layout(layout) {
+            tip(mut v, match layout { .Orbit => .Orbit, .Split => .Split, .Outline => .Outline })
+        }
+        if icon.is_empty() {
+            caption(mut v, "label", 0.0, 0.0, width, 32.0, text, 13.5, true, ink, .Center)
+        } else {
+            let left = (width - 23.0 - v.measure_text(text, font(13.5, true))) / 2.0
+            glyph(mut v, "icon", left, 7.0, 18.0, icon, 13.0, ink)
+            caption(mut v, "label", left + 23.0, 0.0, width - 23.0 - left, 32.0, text, 13.5, true, ink, .Left)
         }
     }
 }
 
-priv fn disk_card(mut v: ui.View<UiMsg>, d: Volume, i: u64) {
-    let used = d.total.saturating_sub(d.free)
-    let fraction = used.to_f32() / std.num.max(d.total, 1).to_f32()
-    v.stack("disk-$i", ui.Box { w: .Fixed(560.0), h: .Fixed(94.0), style: fill(mut v, CARD, 12.0) }) { mut v =>
-        meter(mut v, 78.0, 68.0, 380.0, fraction)
-        v.stack("ring", point_box(16.0, 24.0, 46.0, 46.0)) { mut v => gauge(mut v, fraction) }
-        caption(mut v, "name", 78.0, 14.0, 380.0, 24.0, d.name, 16.0, true, TEXT, .Left)
-        let detail = "${format_size(used)} used · ${format_size(d.free)} free of ${format_size(d.total)}"
-        if d.purgeable is .Some(p) && p >= 1000000 { detail.push(" · ${format_size(p)} purgeable") }
-        caption(mut v, "usage", 78.0, 40.0, 380.0, 20.0, detail, 13.0, false, DIM, .Left)
-        tip(mut v, .Purgeable)
-        button_at(mut v, "scan", 478.0, 33.0, 66.0, "Scan", BLUE, .Disk(i))
+pub fn Petal.heading(a: Petal, mut v: ui.View<UiMsg>, title: str, detail: str, space: f32) {
+    let p = a.ink()
+    let w = a.content_width()
+    mark(mut v, 0.0, HEADER - 1.0, w, 1.0, p.line, 0.0)
+    caption(mut v, "title", 28.0, 16.0, w - 58.0 - space, 35.0, title, 27.0, true, p.text, .Left)
+    caption(mut v, "subtitle", 29.0, 51.0, w - 58.0 - space, 24.0, detail, 14.0, false, p.dim, .Left)
+}
+
+priv fn Petal.explorer_heading(a: Petal, mut v: ui.View<UiMsg>) {
+    let s = a.session
+    let p = a.ink()
+    let x = a.content_width() - 300.0
+    let layout = a.nav.layout
+    let n = s.tree.nodes[s.focus]
+    let title = if s.shown_path(s.focus) == a.home { "Home folder" } else { n.name.clone() }
+    let detail = "${file_count(n.items)}   ·   ${format_size(n.size)}"
+    if s.out_of_date { detail.push("   ·   Rescan for changes") }
+    else if a.now < a.banner_until { detail.push("   ·   Scanned in ${elapsed_text(s.elapsed)}") }
+    v.stack("heading", ui.Box { h: .Fixed(HEADER) }) { mut v =>
+        mark(mut v, x, 28.0, 272.0, 38.0, p.control, 10.0)
+        a.heading(mut v, title, detail, 282.0)
+        segment(mut v, "orbit", x + 3.0, 31.0, 85.0, "Orbit", "circle.circle", .Layout(.Orbit), layout == .Orbit, p)
+        segment(mut v, "split", x + 88.0, 31.0, 84.0, "Split", "sidebar.right", .Layout(.Split), layout == .Split, p)
+        segment(mut v, "outline", x + 172.0, 31.0, 97.0, "Outline", "list.bullet", .Layout(.Outline), layout == .Outline, p)
     }
 }
 
-priv fn start_pad(count: u64, h: f32, show_tip: bool) -> f32 {
-    let content = 132.0 + 106.0 * count.to_f32() + (if show_tip { 42.0 } else { 0.0 })
-    std.num.max(32.0, (h - content) / 2.0)
+priv fn Petal.explorer(a: Petal, mut v: ui.View<UiMsg>) {
+    a.explorer_heading(mut v)
+    v.row("explorer", ui.Box { h: .Fixed(a.explore_height()) }) { mut v =>
+        if a.nav.layout != .Outline { a.chart_view(mut v) }
+        if a.nav.layout != .Orbit { a.outline(mut v) }
+        if a.nav.layout == .Outline { a.inspector(mut v) }
+    }
+    if a.nav.layout != .Outline { a.selection_bar(mut v) }
 }
 
-priv fn Petal.start_page(a: Petal, mut v: ui.View<UiMsg>, h: f32) {
-    let show_tip = a.access != .Granted && a.access != .Changed
-    let pad = start_pad(a.disks.len(), h, show_tip)
-    v.scroll("start-scroll", ui.Box.fill()) { mut v =>
-        v.col("page", ui.Box { align: .Center, gap: 12.0, pad: ui.Insets { top: pad, bottom: 32.0 }}) { mut v =>
-            v.text("title", "Petal", v.style(ui.Style { font: font(30.0, true), color: .Some(ui_rgb(TEXT)) }))
-            v.text("intro", "Find out what’s taking up space on your disk.", v.style(ui.Style { font: font(14.0, false), color: .Some(ui_rgb(DIM)) }))
-            v.spacer("above", .Fixed(1.0), .Fixed(1.0))
-            for i in 0..a.disks.len() { disk_card(mut v, a.disks[i], i) }
-            v.spacer("below", .Fixed(1.0), .Fixed(1.0))
-            v.row("actions", ui.Box { w: .Hug, gap: 12.0 }) { mut v =>
-                if !a.home.is_empty() { control(mut v, "home", "Scan Home Folder", 148.0, 30.0, CARD, TEXT, .Home) }
-                control(mut v, "open", "Choose Folder…  ⌘O", 166.0, 30.0, CARD, TEXT, .Open)
-            }
-            if show_tip {
-                v.text("tip", "Tip: grant Full Disk Access in System Settings › Privacy & Security to include protected folders.",
-                    v.style(ui.Style { font: font(12.0, false), color: .Some(ui_rgb(DIM)) }))
-            }
+priv fn Petal.keys(a: Petal, mut v: ui.View<UiMsg>) {
+    let cmd = ui.Mods { cmd: true }
+    if a.nav.panel != .Closed {
+        v.key(.Escape, ui.Mods {}, .Panel(.Closed))
+        if a.nav.panel == .Search {
+            v.key(.Down, ui.Mods {}, .SearchStep(true))
+            v.key(.Up, ui.Mods {}, .SearchStep(false))
+            v.key(.Enter, ui.Mods {}, .Choose(a.nav.search.cursor))
         }
+        return
+    }
+    v.key(.Char('o'), cmd, .Open)
+    v.key(.Char('r'), cmd, .Rescan)
+    v.key(.Char('d'), ui.Mods { cmd: true, shift: true }, .Disks)
+    v.key(.Char('s'), ui.Mods { cmd: true, ctrl: true }, .ToggleSidebar)
+    v.key(.Char('1'), cmd, .Layout(.Orbit))
+    v.key(.Char('2'), cmd, .Layout(.Split))
+    v.key(.Char('3'), cmd, .Layout(.Outline))
+    let chart = ui.Mods { cmd: true, opt: true }
+    v.key(.Char('1'), chart, .Chart(.Sunburst))
+    v.key(.Char('2'), chart, .Chart(.Icicle))
+    v.key(.Char('3'), chart, .Chart(.Treemap))
+    if !a.results() { return }
+    if a.nav.undo.is_some() { v.key(.Char('z'), cmd, .Undo) }
+    v.key(.Char('['), cmd, .Back)
+    v.key(.Char(']'), cmd, .Forward)
+    v.key(.Char('f'), cmd, .Panel(.Search))
+    v.key(.Char('/'), ui.Mods {}, .Panel(.Search))
+    v.key(.Up, cmd, .Up)
+    if a.nav.page != .Explore {
+        v.key(.Escape, ui.Mods {}, .Page(.Explore))
+        v.key(.Backspace, ui.Mods {}, .Page(.Explore))
+        return
+    }
+    v.key(.Escape, ui.Mods {}, .Up)
+    v.key(.Backspace, ui.Mods {}, .Up)
+    v.key(.Enter, ui.Mods {}, .Navigate(a.nav.selected))
+    v.key(.Down, cmd, .Navigate(a.nav.selected))
+    v.key(.Char('i'), cmd, .Panel(.Details(a.nav.selected)))
+    v.key(.Space, ui.Mods {}, .Panel(.Details(a.nav.selected)))
+    if a.nav.layout != .Orbit {
+        v.key(.Up, ui.Mods {}, .Move(.Previous))
+        v.key(.Down, ui.Mods {}, .Move(.Next))
+        v.key(.Left, ui.Mods {}, .Move(.Collapse))
+        v.key(.Right, ui.Mods {}, .Move(.Expand))
+        v.key(.Home, ui.Mods {}, .Move(.First))
+        v.key(.End, ui.Mods {}, .Move(.Last))
     }
 }
 
@@ -160,59 +235,74 @@ priv fn overlay_label(mut v: ui.View<UiMsg>, key: str, x: f32, y: f32, w: f32, l
     let error = action == .DismissNotice && label.starts_with("Couldn’t")
     let fitted = fit_text(mut v, label, font(13.0, true), w - 24.0)
     v.stack(key, point_box(x, y, w, 32.0)) { mut v =>
-        let style = v.style(ui.Style { overlay: true, blocks_input: false, bg: .Some(ui_rgb(if error { RED } else { CARD })), border_w: 1.0,
-            border: .Some(ui_rgb(LINE)), shadow_blur: 8.0, shadow_alpha: 0.25, radius: 10.0,
-            color: .Some(ui_rgb(TEXT)), font: font(13.0, true), text_align: .Some(.Center), text_trim: .Cap, pad: ui.Insets.zero() })
+        let style = v.style(ui.Style { overlay: true, blocks_input: false, bg: .Some(ui_rgb(if error { 0xb73640 } else { 0x242b39 })),
+            shadow_blur: 8.0, shadow_alpha: 0.18, radius: 9.0,
+            color: .Some(ui_rgb(0xffffff)), font: font(13.0, true), text_align: .Some(.Center), text_trim: .Cap, pad: ui.Insets.zero() })
         if action == .Idle {
             v.stack("bubble", ui.Box { w: .Fixed(w), h: .Fixed(32.0), style }) { mut v =>
-                draw_text(mut v, "hint", 0.0, 0.0, w, 32.0, fitted, 13.0, true, ui_rgb(TEXT), .Center)
+                draw_text(mut v, "hint", 0.0, 0.0, w, 32.0, fitted, 13.0, true, ui_rgb(0xffffff), .Center)
             }
-        }
-        else { v.button_box("notice", fitted, .Fixed(w), .Fixed(32.0), style, action) }
+        } else { v.button_box("notice", fitted, .Fixed(w), .Fixed(32.0), style, action.clone()) }
     }
+}
+
+// The hub can only fit a short name. Keep long names, APFS explanations
+// and the exact cleanup verdict readable without capturing the pointer.
+priv fn Petal.map_hint(a: Petal, mut v: ui.View<UiMsg>) {
+    if !a.results() || a.nav.page != .Explore || a.nav.panel != .Closed || a.mode != .Sunburst { return }
+    let .Some(point) = a.pointer else { return }
+    let .Some(.Node(ix)) = a.hover else { return }
+    let n = a.session.tree.nodes[ix]
+    if a.by == .Folder && n.kind != .Other && v.measure_text(n.name, font(14.0, false)) < a.chart.center_radius() * 1.64 { return }
+    let (name, lines) = a.chart_labels()
+    let detail = lines[lines.len() - 1]
+    let room = std.num.min(520.0, a.content_width() - 28.0)
+    let fitted = fit_text(mut v, name, font(13.0, true), std.num.max(90.0, room - v.measure_text(detail, font(13.0, true)) - 58.0))
+    let text = "$fitted   ·   $detail"
+    let w = std.num.min(room, v.measure_text(text, font(13.0, true)) + 30.0)
+    let x = a.sidebar_width() + (a.map_width() - a.chart_width()) / 2.0 + point.0
+    let y = TOOLBAR + HEADER + point.1
+    overlay_label(mut v, "map-hint", std.num.clamp(x - w / 2.0, 8.0, a.width - w - 8.0), y - 48.0, w, text, .Idle)
 }
 
 pub fn Petal.draw_window(a: Petal, mut v: ui.View<UiMsg>) {
     let w = v.width()
     let h = v.height()
-    v.stack("petal", ui.Box { h: .Fill, style: fill(mut v, BACK, 0.0) }) { mut v =>
-        v.key(.Escape, ui.Mods {}, .Up)
-        v.key(.Backspace, ui.Mods {}, .Up)
-        v.key(.Up, ui.Mods { cmd: true }, .Up)
-        v.key(.Char('o'), ui.Mods { cmd: true }, .Open)
-        v.key(.Char('r'), ui.Mods { cmd: true }, .Rescan)
-        v.key(.Char('d'), ui.Mods { cmd: true, shift: true }, .Disks)
-        v.key(.Char('1'), ui.Mods { cmd: true }, .Chart(.Sunburst))
-        v.key(.Char('2'), ui.Mods { cmd: true }, .Chart(.Icicle))
-        v.key(.Char('3'), ui.Mods { cmd: true }, .Chart(.Treemap))
-        v.col("main", ui.Box.fill()) { mut v =>
-            a.toolbar(mut v, w)
-            if a.session.root.is_empty() { a.start_page(mut v, h - TOOLBAR) }
-            else {
-                v.row("content", ui.Box.fill()) { mut v =>
-                    a.sidebar(mut v)
-                    a.chart_view(mut v)
+    let p = a.ink()
+    v.stack("petal", ui.Box { h: .Fill, style: fill(mut v, p.base, 0.0) }) { mut v =>
+        a.keys(mut v)
+        v.row("workspace", ui.Box.fill()) { mut v =>
+            a.sidebar(mut v)
+            v.col("main", ui.Box.fill()) { mut v =>
+                a.toolbar(mut v, a.content_width())
+                if a.session.root.is_empty() { a.start_page(mut v) }
+                else if !a.results() { a.scanning(mut v) }
+                else {
+                    match a.nav.page {
+                        .Explore => a.explorer(mut v)
+                        .Findings => a.findings_page(mut v)
+                        .Collector => a.collector(mut v)
+                    }
                 }
             }
         }
-        decorate_frame(mut v, a.cursor, a.now)
+        if a.results() && a.nav.panel != .Closed { a.panel(mut v) }
         if !a.notice.is_empty() {
             let width = std.num.min(w - 40.0, v.measure_text(a.notice, font(13.0, true)) + 36.0)
-            overlay_label(mut v, "notice", (w - width) / 2.0, h - 52.0, width, a.notice, .DismissNotice)
+            overlay_label(mut v, "notice", (w - width) / 2.0, h - 53.0, width, a.notice, .DismissNotice)
+        } else if a.nav.undo.is_some() && a.nav.panel == .Closed {
+            let message = if a.session.collector.is_empty() { "Collector cleared     Undo" } else { "Removed from Collector     Undo" }
+            overlay_label(mut v, "undo", (w - 256.0) * 0.5, h - FOOTER - 44.0, 256.0, message, .Undo)
         }
         if a.grab is .Some(g) && g.dragging && g.ix < a.session.tree.nodes.len() {
             let node = a.session.tree.nodes[g.ix]
-            overlay_label(mut v, "drag", g.x + 10.0, g.y + 10.0, 220.0, "${node.name} · ${format_size(node.size)}", .Idle)
+            overlay_label(mut v, "drag", std.num.min(w - 230.0, g.x + 10.0), std.num.min(h - 36.0, g.y + 10.0), 220.0, "${node.name} · ${format_size(node.size)}", .Idle)
         } else if a.tip is .Some(t) && a.now >= a.tip_at {
             let (id, x, y) = t
             let label = tip_text(id)
             let width = v.measure_text(label, font(13.0, true)) + 28.0
             overlay_label(mut v, "tooltip", std.num.min(x + 10.0, w - width - 8.0), std.num.min(y + 18.0, h - 36.0), width, label, .Idle)
-        }
+        } else { a.map_hint(mut v) }
+        if a.capture { decorate_frame(mut v, a.cursor, a.now) }
     }
-}
-
-test "a long list of volumes starts within reach and short lists are centred" {
-    assert start_pad(15, 550.0, false) == 32.0
-    assert start_pad(1, 750.0, false) == 256.0
 }

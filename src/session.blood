@@ -9,6 +9,7 @@ pub struct Session {
     scanning: bool = false
     tree: Tree = Tree {}
     findings: Vec<Finding> = []
+    finding_order: u64 = 0
     labels: Labels = Labels.new([])
     done: Vec<bool> = []
     settled: Vec<Option<u64>> = []
@@ -262,6 +263,7 @@ pub fn Session.receive(mut s: Session, w: Worker, move result: Update, now: u64)
                     f.size = bytes
                     f.pending = false
                     s.findings.sort_by { a, b => b.size.cmp(a.size) }
+                    s.finding_order += 1
                     return
                 }
             }

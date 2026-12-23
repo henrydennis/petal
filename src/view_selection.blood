@@ -1,0 +1,239 @@
+namespace petal
+
+priv struct Suggestions {
+    indices: Vec<u64> = []
+    safe: u64 = 0
+    reviews: u64 = 0
+    pending: bool = false
+}
+
+priv struct SuggestionCache {
+    for_node: Option<u64> = .None
+    revision: u64 = 0
+    order: u64 = 0
+    items: Suggestions = Suggestions {}
+}
+
+// A large grouped finding can cover thousands of paths. Refresh membership
+// and folder totals on a change, not on every mouse move or animation frame.
+pub fn Petal.refresh_workspace(mut a: Petal) {
+    if !a.results() { return }
+    let s = a.session
+    if a.nav.member_version != s.collector_version {
+        a.nav.member_version = s.collector_version
+        a.nav.members.clear()
+        if s.collector.len() >= 32 {
+            for ix in s.collector { let _ = a.nav.members.insert(ix) }
+        }
+    }
+    if a.nav.page == .Collector { return }
+    let ix = if a.nav.page == .Findings { a.nav.scope } else { a.nav.selected }
+    let old = a.nav.summary
+    if old.matches(s, ix) { return }
+    a.nav.summary = SuggestionCache { for_node: .Some(ix), revision: s.revision, order: s.finding_order, items: suggestions(s, ix) }
+}
+
+priv fn SuggestionCache.matches(cache: SuggestionCache, s: Session, ix: u64) -> bool {
+    cache.for_node == .Some(ix) && cache.revision == s.revision && cache.order == s.finding_order
+}
+
+pub fn Petal.summary_for(a: Petal, ix: u64) -> Suggestions {
+    let cache = a.nav.summary
+    if cache.matches(a.session, ix) {
+        return cache.items.clone()
+    }
+    suggestions(a.session, ix)
+}
+
+// A grouped action is available in a folder only when every affected path
+// belongs to that folder. This keeps a local review from acting elsewhere.
+priv fn suggestions(s: Session, ix: u64) -> Suggestions {
+    let result = Suggestions {}
+    for i in 0..s.findings.len() {
+        let f = s.findings[i]
+        if ix != 0 {
+            let within = !f.nodes.is_empty()
+            for node in f.nodes {
+                if !s.tree.is_ancestor_or_self(ix, node) { within = false; break }
+            }
+            if !within { continue }
+        }
+        result.indices.push(i)
+        if f.safety != .Safe { result.reviews += 1; continue }
+        if f.pending { result.pending = true }
+    }
+    if !result.pending { result.safe = safe_total(s.findings, result.indices) }
+    result
+}
+
+priv fn safe_text(items: Suggestions) -> str {
+    if items.pending { "Calculating reclaimable space…" }
+    else { "${format_size(items.safe)} safe to delete" }
+}
+
+priv fn share_text(s: Session, ix: u64) -> str {
+    let node = s.tree.nodes[ix]
+    // Collector details can refer to another branch of this scan.
+    let root = s.tree.nodes[if s.contains(ix) { s.focus } else { 0 }]
+    if ix == s.focus { return if node.children.is_empty() { "No items in this folder" } else { file_count(node.items) } }
+    let ratio = node.size.to_f64() / std.num.max(1, root.size).to_f64()
+    let tenths = (ratio * 1000.0).round().to_u64()
+    let detail = if node.kind == .Dir { file_count(node.items) } else if node.kind == .File { "File" } else { "System storage" }
+    "$detail  ·  ${tenths / 10}.${tenths % 10}% of ${root.name}"
+}
+
+priv fn safety_ink(p: Palette, level: Safety) -> u32 {
+    match level { .Safe => p.safe, .Review => p.warn, .ManageInApp => if p.base == 0xffffff { 0x7551c8 } else { 0xbe9fff } }
+}
+
+pub fn Petal.item_ink(a: Petal, ix: u64) -> u32 {
+    if a.nav.position < a.nav.rows.len() && a.nav.rows[a.nav.position].ix == ix { return a.row_ink(a.nav.rows[a.nav.position]) }
+    let s = a.session
+    let parent = ix
+    while s.tree.nodes[parent].parent is .Some(next) && next != s.focus { parent = next }
+    a.chart.swatch(parent)
+}
+
+pub fn Petal.selection_detail(a: Petal, ix: u64, items: Suggestions) -> (str, u32) {
+    let s = a.session
+    let p = a.ink()
+    if s.tree.nodes[ix].kind == .Other {
+        let name = s.tree.nodes[ix].name
+        if name == NOT_READABLE { return ("Not readable with current permissions", p.warn) }
+        if name == SNAPSHOTS_AND_UNREADABLE { return ("Held by APFS snapshots or not readable", p.warn) }
+        return ("Reported by APFS", p.dim)
+    }
+    if s.labels.of(s.tree, ix) is .Some(label) {
+        return ("${label.title}  ·  ${safety_label(label.safety)}", safety_ink(p, label.safety))
+    }
+    if items.safe > 0 || items.pending {
+        let summary = safe_text(items)
+        if items.reviews > 0 { summary.push("  ·  ${items.reviews} to review") }
+        return (move summary, p.safe)
+    }
+    if items.reviews > 0 { return ("${items.reviews} to review", p.warn) }
+    (share_text(s, ix), p.dim)
+}
+
+pub fn Petal.selection_bar(a: Petal, mut v: ui.View<UiMsg>) {
+    let p = a.ink()
+    let s = a.session
+    let ix = a.nav.selected
+    let n = s.tree.nodes[ix]
+    let w = a.content_width()
+    let items = a.summary_for(ix)
+    let (detail, ink) = a.selection_detail(ix, items)
+    let added = s.is_collected(ix)
+    let can = s.can_collect(ix)
+    let review = !items.indices.is_empty() && !added && s.labels.of(s.tree, ix).is_none()
+    let open = n.kind == .Dir && ix != s.focus
+    let more = if n.kind == .Other { UiMsg.Panel(.ScanInfo) } else { UiMsg.Panel(.Details(ix)) }
+    let action: UiMsg = if review { .Review(ix, .None, .None) } else if added { .Remove(ix) } else if can { .Collect(ix) } else { more.clone() }
+    let label = if review { "Review  →" } else if added { "✓  Collected" } else if can { "＋  Collect" } else { "Details" }
+    let available = w - 326.0
+    v.stack("selection", ui.Box { h: .Fixed(FOOTER), style: fill(mut v, p.panel, 0.0) }) { mut v =>
+        mark(mut v, 0.0, 0.0, w, 1.0, p.line, 0.0)
+        hot_area(mut v, "inspect", 17.0, 10.0, w - 274.0, 62.0, p.panel, p.hover, more)
+        glyph(mut v, "icon", 26.0, 20.0, 42.0, item_symbol(n), 29.0, a.item_ink(ix))
+        let name_w = std.num.min(available - 85.0, v.measure_text(n.name, font(15.0, true)) + 4.0)
+        caption(mut v, "name", 80.0, 17.0, name_w, 25.0, n.name, 15.0, true, p.text, .Left)
+        caption(mut v, "size", 86.0 + name_w, 17.0, 90.0, 25.0, format_size(n.size), 14.0, false, p.dim, .Left)
+        let offset: f32 = if ink == p.dim { 0.0 } else { 20.0 }
+        if offset > 0.0 { glyph(mut v, "status", 79.0, 45.0, 16.0, if ink == p.safe { "sparkles" } else { "info.circle" }, 12.0, ink) }
+        caption(mut v, "detail", 80.0 + offset, 42.0, available - offset, 22.0, detail, 13.0, ink != p.dim, ink, .Left)
+        if open { button(mut v, "open", w - 233.0, 22.0, 88.0, 38.0, "Open  ↗", .Navigate(ix), p, p.base) }
+        else if n.kind != .Other {
+            button(mut v, "reveal", w - 233.0, 22.0, 88.0, 38.0, "Finder  ↗", .Reveal(ix), p, p.base)
+        }
+        button(mut v, "action", w - 136.0, 22.0, 108.0, 38.0, label, action, p, if added { p.base } else { p.button })
+    }
+}
+
+priv fn Petal.inspector_notes(a: Petal, mut v: ui.View<UiMsg>, ix: u64, w: f32, h: f32) {
+    let p = a.ink()
+    let s = a.session
+    let items = a.summary_for(ix)
+    let (detail, ink) = a.selection_detail(ix, items)
+    let shown: u64 = 0
+    mark(mut v, 0.0, 0.0, w, 1.0, p.line, 0.0)
+    if items.indices.is_empty() {
+        glyph(mut v, "status", 0.0, 14.0, 18.0, "info.circle", 13.0, ink)
+        let prompt = if ink == p.dim && s.tree.nodes[ix].kind != .Other { "No findings here" } else { detail.clone() }
+        caption(mut v, "summary", 23.0, 10.0, w - 23.0, 26.0, prompt, 13.5, true, ink, .Left)
+        if h >= 74.0 {
+            let short = a.shorten(s.shown_path(ix))
+            let path = fit_path(mut v, short, w)
+            caption(mut v, "path", 0.0, 39.0, w, 21.0, path, 12.0, false, p.dim, .Left)
+        }
+        return
+    }
+    let top = if items.safe > 0 || items.pending { safe_text(items) } else { "${items.reviews} to review" }
+    let color = if items.safe > 0 || items.pending { p.safe } else { p.warn }
+    hot_area(mut v, "review", 0.0, 6.0, w, 33.0, p.panel, p.hover, .Review(ix, .None, .None))
+    glyph(mut v, "status", 0.0, 13.0, 18.0, "sparkles", 14.0, color)
+    caption(mut v, "summary", 23.0, 8.0, w - 25.0, 29.0, top, 14.0, true, color, .Left)
+    let y: f32 = 41.0
+    let tail: f32 = if items.reviews > 0 && color == p.safe { 34.0 } else { 0.0 }
+    for i in items.indices {
+        let f = s.findings[i]
+        if color == p.safe && f.safety != .Safe { continue }
+        if y + 29.0 + tail > h || shown == 3 { break }
+        hot_area(mut v, "open-$i", 0.0, y, w, 28.0, p.panel, p.hover, .Review(ix, .None, .Some(i)))
+        caption(mut v, "label-$i", 1.0, y, w - 85.0, 28.0, f.title, 13.0, false, p.second, .Left)
+        caption(mut v, "bytes-$i", w - 82.0, y, 66.0, 28.0, if f.pending { "…" } else { format_size(f.size) }, 12.5, false, p.dim, .Right)
+        glyph(mut v, "arrow-$i", w - 12.0, y + 8.0, 12.0, "chevron.right", 9.0, p.dim)
+        y += 29.0
+        shown += 1
+    }
+    if tail > 0.0 && y + 32.0 <= h {
+        hot_area(mut v, "pending", 0.0, y + 3.0, w, 28.0, p.panel, p.hover, .Review(ix, .Some(.Review), .None))
+        caption(mut v, "note", 0.0, y + 3.0, w, 28.0, "ⓘ  ${items.reviews} to review   ›", 13.0, true, p.warn, .Left)
+    }
+}
+
+pub fn Petal.inspector(a: Petal, mut v: ui.View<UiMsg>) {
+    let p = a.ink()
+    let s = a.session
+    let ix = a.nav.selected
+    let n = s.tree.nodes[ix]
+    let w = a.inspector_width()
+    let h = a.content_height()
+    let d = a.preview_diameter()
+    let inset: f32 = 20.0
+    let size = format_size(n.size)
+    let has_children = n.size > 0 && !n.children.is_empty()
+    v.stack("inspector", ui.Box { w: .Fixed(w), h: .Fill, style: fill(mut v, p.panel, 0.0) }) { mut v =>
+        mark(mut v, 0.0, 0.0, 1.0, h, p.line, 0.0)
+        glyph(mut v, "folder", inset, 21.0, 22.0, item_symbol(n), 16.0, a.item_ink(ix))
+        caption(mut v, "name", 48.0, 15.0, w - 100.0, 34.0, n.name, 19.0, true, p.text, .Left)
+        icon_button(mut v, "info", w - 48.0, 16.0, "info.circle", .Panel(.Details(ix)), p, p.panel, p.dim, .Details)
+        caption(mut v, "share", inset, 48.0, w - 40.0, 22.0, share_text(s, ix), 13.0, false, p.dim, .Left)
+        v.stack("preview-at", point_box((w - d) * 0.5, 75.0, d, d)) { mut v =>
+            v.stack("preview", ui.Box.fixed(d, d)) { mut v =>
+                if has_children {
+                    paint_chart(mut v, a.preview, s, .None, .None, p, p.panel)
+                } else {
+                    glyph(mut v, "file", d * 0.5 - 34.0, d * 0.5 - 52.0, 68.0, item_symbol(n), 52.0, a.item_ink(ix))
+                }
+                let pt: f32 = if d < 190.0 { 12.0 } else { 16.0 }
+                let y = d * 0.5 + (if has_children { -12.0 } else { 22.0 })
+                caption(mut v, "bytes", 0.0, y, d, 24.0, size, pt, true, p.text, .Center)
+                v.spacer("hit", .Fill, .Fill)
+                v.on_click(.Navigate(ix))
+            }
+        }
+        let y = 86.0 + d
+        v.stack("notes-at", point_box(inset, y, w - 40.0, h - y - 66.0)) { mut v =>
+            v.stack("notes", ui.Box.fill()) { mut v => a.inspector_notes(mut v, ix, w - 40.0, h - y - 66.0) }
+        }
+        let can_open = ix != s.focus && n.kind == .Dir
+        let added = s.is_collected(ix)
+        let collect = added || s.can_collect(ix)
+        let room: f32 = if collect { 45.0 } else { 0.0 }
+        button(mut v, "open", inset, h - 58.0, w - 40.0 - room, 37.0, if can_open { "Open folder  →" } else { "Details" },
+            if can_open { .Navigate(ix) } else { .Panel(.Details(ix)) }, p, p.button)
+        if collect {
+            button(mut v, "collect", w - 57.0, h - 58.0, 37.0, 37.0, if added { "✓" } else { "＋" }, if added { .Remove(ix) } else { .Collect(ix) }, p, p.base)
+        }
+    }
+}

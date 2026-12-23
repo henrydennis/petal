@@ -46,3 +46,58 @@ test "first launch is remembered in the application state folder" {
         assert !is_first_run()
     }
 }
+
+pub fn Petal.load_preferences(mut a: Petal) needs { Platform, std.sys.Env } {
+    if a.capture { return }
+    let dir = state_dir() ?? return
+    let prefs = std.sys.Fs.read_text(std.path.join(dir, "appearance")) ?? return
+    for value in prefs.split("\n") {
+        match value {
+            "split" => a.nav.layout = .Split
+            "outline" => a.nav.layout = .Outline
+            "dark" => a.nav.dark = true
+            "collapsed" => a.nav.collapsed = true
+            _ => {}
+        }
+    }
+}
+
+pub fn Petal.save_preferences(a: Petal) needs { Platform, std.sys.Env } {
+    if a.capture { return }
+    let dir = state_dir() ?? return
+    let prefs = match a.nav.layout { .Orbit => "orbit", .Split => "split", .Outline => "outline" }
+    if a.nav.dark { prefs.push("\ndark") }
+    if a.nav.collapsed { prefs.push("\ncollapsed") }
+    std.sys.Fs.make_dir_all(dir) ?? return
+    std.sys.write_text(std.path.join(dir, "appearance"), prefs) ?? return
+}
+
+test "layout, theme and sidebar persist across launches without recording scan state" {
+    provide { Darwin, RealTime, UserHome("/home/test"), std.sys.MemFs, std.sys.Clock.Fixed, std.os.Libc, std.sys.Env.Fixed(std.sys.EnvMap.empty()) } {
+        let first = Petal {}
+        first.load_preferences()
+        assert first.nav.layout == .Orbit && !first.nav.dark && !first.nav.collapsed
+        first.nav.layout = .Outline
+        first.nav.dark = true
+        first.nav.collapsed = true
+        first.nav.selected = 418
+        first.nav.page = .Collector
+        first.save_preferences()
+        let capture = Petal { capture: true }
+        capture.load_preferences()
+        assert capture.nav.layout == .Orbit && !capture.nav.dark && !capture.nav.collapsed
+        capture.save_preferences()
+        let next = Petal {}
+        next.load_preferences()
+        assert next.nav.layout == .Outline && next.nav.dark && next.nav.collapsed
+        assert next.nav.page == .Explore && next.nav.selected == 0
+        next.nav.layout = .Split
+        next.nav.dark = false
+        next.nav.collapsed = false
+        next.save_preferences()
+        let third = Petal {}
+        third.load_preferences()
+        assert third.nav.layout == .Split && !third.nav.dark && !third.nav.collapsed
+        assert is_first_run()
+    }
+}

@@ -111,13 +111,15 @@ priv fn at_or_under(path: str, base: str) -> bool {
 }
 
 /// Count nested locations (e.g. Homebrew in App caches) only once.
-pub fn safe_total(found: Vec<Finding>) -> u64 {
+pub fn safe_total(found: Vec<Finding>, included: Vec<u64>) -> u64 {
     let total: u64 = 0
-    for f in found {
+    for i in included {
+        let f = found[i]
         if f.safety != .Safe { continue }
         let nested = false
         if f.path is .Some(path) {
-            for other in found {
+            for j in included {
+                let other = found[j]
                 if other.safety == .Safe && other.path is .Some(base) && path != base && at_or_under(path, base) {
                     nested = true
                     break

@@ -1,0 +1,79 @@
+namespace petal
+
+@derive(Copy, Eq)
+pub enum Match { Item(u64), Finding(u64) }
+
+pub struct Search {
+    text: str = ""
+    needle: str = ""
+    hits: Vec<Match> = []
+    cursor: u64 = 0
+    next: u64 = 0
+    limited: bool = false
+}
+
+// Scan the in-memory names incrementally. A rare name on a multi-million
+// node volume must not block typing or redraw. Edits discard unfinished work.
+pub fn Search.start(mut q: Search, s: Session, text: str) {
+    q = Search { text: text.clone(), needle: std.text.lower(text.trim()) }
+    if q.needle.is_empty() { return }
+    for i in 0..s.findings.len() {
+        if !std.text.lower(s.findings[i].title).contains(q.needle) { continue }
+        if q.hits.len() >= 100 { q.limited = true; break }
+        q.hits.push(.Finding(i))
+    }
+}
+
+pub fn Search.advance(mut q: Search, s: Session) -> bool {
+    let t = s.tree
+    if q.needle.is_empty() || q.limited || q.next >= t.nodes.len() { return false }
+    let end = std.num.min(q.next + 16000, t.nodes.len())
+    for i in q.next..end {
+        let node = t.nodes[i]
+        if node.kind == .Other || !std.text.lower(node.name).contains(q.needle) || !t.is_attached(i) { continue }
+        if q.hits.len() >= 100 { q.limited = true; break }
+        q.hits.push(.Item(i))
+    }
+    q.next = end
+    true
+}
+
+pub fn Petal.show_finding(mut a: Petal, scope: u64, filter: Option<Safety>, index: Option<u64>) {
+    if !a.results() || !a.session.valid(scope) { return }
+    a.workspace(.Findings, scope)
+    a.nav.filter = filter
+    // A background survey can reorder findings between frames. Store the
+    // first affected node, not a position in a changing ranking.
+    a.nav.finding = .None
+    if index is .Some(i) && i < a.session.findings.len() && !a.session.findings[i].nodes.is_empty() {
+        a.nav.finding = .Some(a.session.findings[i].nodes[0])
+    }
+}
+
+pub fn Petal.visit(mut a: Petal, ix: u64) {
+    if !a.results() || !a.session.valid(ix) { return }
+    let node = a.session.tree.nodes[ix]
+    if node.kind == .Dir { a.navigate(ix, false) }
+    else {
+        let parent = node.parent ?? return
+        a.navigate(parent, false)
+        a.select_item(ix)
+        if a.nav.layout == .Orbit { a.nav.panel = .Details(ix) }
+    }
+}
+
+pub fn Petal.choose_hit(mut a: Petal, i: u64) {
+    if !a.results() || i >= a.nav.search.hits.len() { return }
+    let hit = a.nav.search.hits[i]
+    match hit {
+        .Finding(f) => a.show_finding(0, .None, .Some(f))
+        .Item(ix) => a.visit(ix)
+    }
+}
+
+// The search field does not exist in the frame that received Cmd-F. Focus it
+// once the new frame is laid out, in both the live window and the recorder.
+priv fn focus_search(mut a: Petal, mut scene: ui.Scene<UiMsg>) {
+    let id = ui.key("petal").child("panel-at").child("sheet").child("search-at").child("query")
+    scene.input(mut a, .Focus { id })
+}

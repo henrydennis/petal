@@ -1,0 +1,242 @@
+namespace petal
+
+test "the outline follows chart selections and expands just the ancestor chain" {
+    let a = Petal { session: chart_example() }
+    a.sync_selection()
+    assert a.nav.layout == .Orbit && a.nav.selected == 1 && a.nav.rows.is_empty()
+    a.show_layout(.Split)
+    assert a.nav.rows.len() == 3
+    a.select_item(7)
+    assert a.nav.rows.len() == 6 && a.nav.rows[a.nav.position].ix == 7
+    assert a.nav.expanded.contains(1) && a.nav.expanded.contains(4)
+    assert !a.nav.expanded.contains(2)
+    a.show_layout(.Outline)
+    assert a.nav.selected == 7
+    a.move_selection(.Previous)
+    assert a.nav.selected == 4
+    a.toggle_branch(1)
+    assert a.nav.selected == 1 && a.nav.rows.len() == 3
+    a.move_selection(.Expand)
+    a.move_selection(.Expand)
+    assert a.nav.selected == 4
+    a.show_layout(.Orbit)
+    assert a.nav.selected == 4 && a.nav.rows.is_empty()
+}
+
+test "outline sorting does not disturb map order or history" {
+    let a = Petal { session: chart_example() }
+    a.show_layout(.Split)
+    a.nav.order = .Name
+    a.rebuild_rows()
+    assert a.nav.rows[0].ix == 2 && a.nav.rows[0].group == 1 && a.session.tree.nodes[0].children == [1, 2, 3]
+    a.select_item(4)
+    a.navigate(4, false)
+    assert a.session.focus == 4 && a.nav.selected == 7
+    a.history(false)
+    assert a.session.focus == 0 && a.nav.selected == 4
+    a.history(true)
+    assert a.session.focus == 4
+    a.history(false)
+    a.navigate(2, false)
+    assert a.nav.forward.is_empty()
+    a.session.tree.remove(1)
+    a.history(false)
+    assert a.session.focus == 0 && a.nav.selected == 2
+}
+
+test "search visits only attached names and a new query supersedes the old one" {
+    let a = Petal { session: chart_example() }
+    a.nav.search.start(a.session, "M4A")
+    assert a.nav.search.advance(a.session)
+    assert a.nav.search.hits == [.Item(7)]
+    a.choose_hit(0)
+    assert a.session.focus == 4 && a.nav.selected == 7
+    a.session.tree.remove(4)
+    a.nav.search.start(a.session, "m4a")
+    assert a.nav.search.advance(a.session) && a.nav.search.hits.is_empty()
+    a.nav.search.start(a.session, "Downloads")
+    assert a.nav.search.advance(a.session) && a.nav.search.hits == [.Item(2)]
+}
+
+test "reviewing a folder excludes out-of-scope grouped actions and overlapping bytes" {
+    let a = Petal { session: chart_example() }
+    a.session.findings = [
+        Finding { title: "Music", blurb: "", safety: .Safe, size: 500, allocated: 500, path: .Some("/chart/Music"), nodes: [1], fix: .Trash },
+        Finding { title: "Albums", blurb: "", safety: .Safe, size: 400, allocated: 400, path: .Some("/chart/Music/Albums"), nodes: [4], fix: .Trash },
+        Finding { title: "Track", blurb: "", safety: .Review, size: 100, allocated: 100, nodes: [5], fix: .Trash },
+        Finding { title: "Song", blurb: "", safety: .ManageInApp, size: 400, allocated: 400, nodes: [7], fix: .InApp },
+        Finding { title: "Grouped", blurb: "", safety: .Safe, size: 700, allocated: 700, nodes: [4, 6], fix: .Trash }
+    ]
+    let local = suggestions(a.session, 1)
+    assert local.indices == [0, 1, 2, 3] && local.reviews == 2 && local.safe == 500
+    let deeper = suggestions(a.session, 4)
+    assert deeper.indices == [1, 3] && deeper.safe == 400
+    assert include_finding(a.session.findings[3], .Some(.Review))
+    assert !include_finding(a.session.findings[3], .Some(.Safe))
+    a.session.findings[0].pending = true
+    let pending = suggestions(a.session, 1)
+    assert pending.pending && pending.safe == 0
+    assert !suggestions(a.session, 4).pending
+}
+
+test "history restores a scoped review without widening it when its folder disappears" {
+    let a = Petal { session: chart_example() }
+    a.show_layout(.Split)
+    a.select_item(4)
+    a.show_finding(1, .Some(.Review), .None)
+    a.show_page(.Findings)
+    assert a.nav.scope == 0
+    a.history(false)
+    assert a.nav.page == .Findings && a.nav.scope == 1 && a.nav.filter == .Some(.Review)
+    a.show_page(.Collector)
+    a.history(false)
+    assert a.nav.page == .Findings && a.nav.scope == 1
+    a.nav.panel = .Details(4)
+    a.session.tree.remove(1)
+    a.sync_selection()
+    assert a.nav.page == .Explore && a.nav.scope == 0 && a.nav.filter.is_none()
+    assert a.nav.selected == 2 && a.nav.panel == .Closed
+    assert a.session.notice.contains("no longer")
+    a.history(true)
+    assert a.nav.page == .Collector
+    a.history(false)
+    assert a.nav.page == .Explore && a.nav.selected == 2
+}
+
+test "undo restores only the staged items and requests a new space estimate" {
+    let a = Petal { session: chart_example(), now: 1000 }
+    a.request_collect(4)
+    a.request_collect(3)
+    let previous = a.session.collector.clone()
+    a.save_undo(previous)
+    a.session.empty_collector()
+    let version = a.session.collector_version
+    a.undo_collector()
+    assert a.session.collector == [4, 3] && a.session.collector_version > version
+    assert a.session.collector_frees.is_none() && a.session.estimate_due && a.nav.undo.is_none()
+    a.session.empty_collector()
+    a.save_undo(previous)
+    a.session.revision += 1
+    a.undo_collector()
+    assert a.session.collector.is_empty()
+    a.save_undo(previous)
+    a.now += 6000
+    a.undo_collector()
+    assert a.session.collector.is_empty()
+    a.save_undo(previous)
+    a.session.trashing = true
+    a.undo_collector()
+    assert a.session.collector.is_empty()
+}
+
+test "an Orbit selection below the fold is revealed on the next layout switch" {
+    let a = Petal { session: chart_example(), width: 860.0, height: 560.0 }
+    for _ in 0..120 {
+        let i = a.session.tree.nodes.len()
+        a.session.tree.nodes[0].children.push(i)
+        a.session.tree.nodes.push(Node { name: "item-$i", kind: .File, size: 1, parent: .Some(0) })
+    }
+    let last = a.session.tree.nodes.len() - 1
+    a.select_item(last)
+    a.show_layout(.Split)
+    assert a.nav.selected == last && a.scroll == a.scroll_max() && a.scroll > 0.0
+    a.scroll = 125.0
+    a.show_layout(.Orbit)
+    a.show_layout(.Outline)
+    assert a.nav.selected == last && a.scroll == 125.0
+    a.move_selection(.First)
+    assert a.nav.selected == 1 && a.scroll == 0.0
+}
+
+test "search stays bounded for common names and cancels an incomplete pass" {
+    let a = Petal { session: chart_example() }
+    for i in 0..16100 {
+        a.session.tree.nodes.push(Node { name: "café-$i", kind: .File, size: 1, parent: .Some(0) })
+    }
+    a.nav.search.start(a.session, "CAFÉ-16099")
+    assert a.nav.search.advance(a.session)
+    assert a.nav.search.hits.is_empty() && a.nav.search.next == 16000
+    assert a.nav.search.advance(a.session) && a.nav.search.hits == [.Item(16109)]
+    a.nav.search.start(a.session, "  café ")
+    assert a.nav.search.advance(a.session)
+    assert a.nav.search.hits.len() == 100 && a.nav.search.limited
+    a.nav.search.start(a.session, "   ")
+    assert a.nav.search.hits.is_empty() && !a.nav.search.limited && !a.nav.search.advance(a.session)
+}
+
+test "an inspector chart can resize and switch folders without moving the main chart" {
+    let a = Petal { session: chart_example() }
+    a.chart = steady_chart(a.session, .Sunburst)
+    assert a.chart.levels == RING_COUNT
+    assert a.preview.update_focus(a.session, 1, .Sunburst, .Folder, 180.0, 180.0, 10)
+    assert a.preview.levels == 3 && a.preview.focus == 1
+    assert a.preview.update_focus(a.session, 2, .Sunburst, .Folder, 400.0, 400.0, 20)
+    assert a.preview.levels == 4 && a.preview.focus == 2
+    assert a.preview.update_focus(a.session, 2, .Sunburst, .Folder, 800.0, 800.0, 1000)
+    assert a.preview.levels == RING_COUNT
+    assert a.chart.focus == 0 && a.session.focus == 0
+    assert a.preview.hit(400.0, 400.0) == .Some(.Center)
+}
+
+test "a completed survey or live refresh invalidates cached folder estimates" {
+    let a = Petal { session: chart_example() }
+    a.session.findings.push(Finding { title: "Temporary files", blurb: "", size: 400, allocated: 400,
+        nodes: [4], safety: .Safe, pending: true, fix: .Trash })
+    a.sync_selection()
+    a.refresh_workspace()
+    assert a.summary_for(1).pending && a.summary_for(2).indices.is_empty()
+    a.session.findings[0].pending = false
+    a.session.findings[0].size = 190
+    a.session.finding_order += 1
+    a.refresh_workspace()
+    assert a.summary_for(1).safe == 190 && !a.summary_for(1).pending
+    a.session.findings.clear()
+    a.session.revision += 1
+    a.refresh_workspace()
+    assert a.summary_for(1).indices.is_empty() && a.summary_for(1).safe == 0
+}
+
+test "name, file count and size sorting use the underlying sibling order for chart colours" {
+    let a = Petal { session: chart_example() }
+    a.session.tree.nodes[1].items = 2
+    a.session.tree.nodes[2].items = 0
+    a.show_layout(.Outline)
+    a.nav.order = .Files
+    a.rebuild_rows()
+    assert a.nav.rows[0].ix == 1 && a.nav.rows[1].ix == 3
+    a.nav.order = .Fewest
+    a.rebuild_rows()
+    assert a.nav.rows[0].ix == 2 && a.nav.rows[2].ix == 1
+    a.nav.order = .Smallest
+    a.rebuild_rows()
+    assert a.nav.rows[0].ix == 3 && a.nav.rows[0].group == 2
+    assert a.session.tree.nodes[0].children == [1, 2, 3]
+    assert a.nav.rows[a.nav.position].ix == a.nav.selected
+}
+
+test "a repeated click opens the selection but widely spaced clicks just select" {
+    let a = Petal { session: chart_example(), now: 1000 }
+    a.show_layout(.Split)
+    a.pick_item(2)
+    a.now += 450
+    a.pick_item(2)
+    assert a.session.focus == 0 && a.nav.selected == 2
+    a.now += 120
+    a.pick_item(2)
+    assert a.session.focus == 2 && a.nav.selected == 6
+    a.history(false)
+    a.pick_item(3)
+    a.now += 95
+    a.pick_item(3)
+    assert a.session.focus == 0 && a.nav.panel == .Details(3)
+}
+
+test "details use the scan root when a collected item is outside the open folder" {
+    let a = Petal { session: chart_example(), home: "/chart" }
+    a.navigate(4, false)
+    assert share_text(a.session, 3) == "File  ·  20.0% of chart"
+    assert share_text(a.session, 7) == "File  ·  100.0% of Albums"
+    assert a.shorten("/chart") == "~" && a.shorten("/chart/Music") == "~/Music"
+    assert a.shorten("/charts/other") == "/charts/other"
+    assert elapsed_text(0) == "<1 ms" && elapsed_text(41) == "41 ms" && elapsed_text(1306) == "1.3 s"
+}

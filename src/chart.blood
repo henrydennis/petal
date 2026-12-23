@@ -34,6 +34,7 @@ pub struct Chart {
     tick: u64 = 0
     since: u64 = 0
     phase: Transition = .Still
+    levels: u64 = RING_COUNT
     edges: Vec<f32> = []
     parts: Vec<Piece> = []
     retiring: Vec<Piece> = []
@@ -44,7 +45,7 @@ pub struct Chart {
     visible: Set<FileKind> = Set.new()
 }
 
-pub fn Chart.swatch(c: Chart, ix: u64) -> u32 { c.swatches.lookup(ix) ?? 0x616161 }
+pub fn Chart.swatch(c: Chart, ix: u64) -> u32 { c.swatches.lookup(ix) ?? 0x5287f6 }
 pub fn Chart.kind_of(c: Chart, ix: u64) -> FileKind {
     let .Some(i) = c.category_parts.lookup(ix) else { return .Mixed }
     c.parts[i].category ?? .Mixed
@@ -66,7 +67,7 @@ pub fn Chart.hit(c: Chart, x: f32, y: f32) -> Option<ChartHit> {
         v = (dx * dx + dy * dy).sqrt()
         if v < c.center_radius() { return .Some(.Center) }
         if v > c.edges[RING_COUNT] { return .None }
-        u = dx.atan2(-dy) / motion.TAU
+        u = dx.atan2(-dy) / motion.TAU - START_TURN
         if u < 0.0 { u += 1.0 }
     } else if c.focus_bar().contains(x, y) { return .Some(.Center) }
     // Reverse paint order also covers a click while zooming. Departing
@@ -78,6 +79,22 @@ pub fn Chart.hit(c: Chart, x: f32, y: f32) -> Option<ChartHit> {
         if mark.hit.is_some() && mark.at.contains(u, v) { return mark.hit }
     }
     .None
+}
+
+// The inspector has room for fewer rings than a full window. Repartition
+// only when crossing a density threshold, not for every point of a resize.
+priv fn chart_levels(mode: ChartType, w: f32, h: f32) -> u64 {
+    if mode == .Treemap { return 1 }
+    if mode == .Icicle { return RING_COUNT }
+    let d = std.num.min(w, h)
+    if d < 260.0 { 3 } else if d < 600.0 { 4 } else { RING_COUNT }
+}
+
+priv fn projection_edges(mode: ChartType, w: f32, h: f32, parts: Vec<Piece>) -> Vec<f32> {
+    if mode != .Sunburst { return ring_edges(mode, w, h, RING_COUNT) }
+    let depth: u64 = 1
+    for part in parts { depth = std.num.max(depth, part.sector.depth + 1) }
+    ring_edges(mode, w, h, depth)
 }
 
 priv fn scanned_share(s: Session) -> f32 {
@@ -107,7 +124,7 @@ priv fn Chart.layout(mut c: Chart, s: Session) -> Vec<Piece> {
     c.visible.clear()
     let tiled = c.mode == .Treemap
     let share = scanned_share(s)
-    let sectors = partition(s.tree, s.focus, if tiled { 1 } else { RING_COUNT })
+    let sectors = partition(s.tree, c.focus, c.levels)
     let area = tile_area(c.w, c.h)
     area.x1 = area.x0 + (area.x1 - area.x0) * share
     let tiles = if tiled { squarify(sectors, area) } else { [] }
@@ -124,7 +141,7 @@ priv fn Chart.layout(mut c: Chart, s: Session) -> Vec<Piece> {
             let _ = c.visible.insert(kind)
             category = .Some(kind)
         }
-        let tint = color_for(s, seg, c.by, category)
+        let tint = color_for(s, seg, c.by, category, group)
         if seg.depth == 0 && seg.hit is .Node(ix) { c.swatches.insert(ix, tint.rgb()) }
         let target = if tiled { tiles[i] } else {
             Frame { x0: seg.start * share, x1: seg.end * share, y0: seg.depth.to_f32(), y1: seg.depth.to_f32() + 1.0 }
@@ -137,22 +154,23 @@ priv fn Chart.layout(mut c: Chart, s: Session) -> Vec<Piece> {
     parts
 }
 
-priv fn Chart.retarget(mut c: Chart, s: Session, mode: ChartType, by: ColorBy, w: f32, h: f32, now: u64) {
+priv fn Chart.retarget(mut c: Chart, s: Session, focus: u64, mode: ChartType, by: ColorBy, w: f32, h: f32, now: u64) {
     let reset = c.generation != s.generation || mode != c.mode || c.edges.is_empty()
     let finish = !reset && c.scanning && !s.scanning && !c.parts.is_empty()
-    let zoom = !reset && !finish && s.focus != c.focus && c.revision == s.revision
+    let zoom = !reset && !finish && focus != c.focus && c.revision == s.revision
     let resized = c.w != w || c.h != h
     let from = c.focus
-    c.focus = s.focus
+    c.focus = focus
     c.generation = s.generation
     c.revision = s.revision
     c.mode = mode
     c.by = by
     c.scanning = s.scanning
-    c.edges = ring_edges(mode, w, h)
+    c.levels = chart_levels(mode, w, h)
     c.w = w
     c.h = h
     let next = c.layout(s)
+    c.edges = projection_edges(mode, w, h, next)
     if reset || (c.parts.is_empty() && !next.is_empty()) {
         c.retiring.clear()
         c.folding.clear()
@@ -172,7 +190,7 @@ priv fn Chart.retarget(mut c: Chart, s: Session, mode: ChartType, by: ColorBy, w
         c.since = now
     } else if zoom {
         c.retiring = std.mem.take(mut c.parts)
-        zoom_between(s.tree, from, s.focus, mode, tile_area(w, h), mut c.retiring, mut next)
+        zoom_between(s.tree, from, focus, mode, tile_area(w, h), mut c.retiring, mut next)
         c.phase = .Zoom
         c.since = now
     } else if resized || c.phase == .Fold {
@@ -193,7 +211,7 @@ priv fn Chart.retarget(mut c: Chart, s: Session, mode: ChartType, by: ColorBy, w
 // bounds, recomputing pixel tiles only for a treemap. As in a full retarget,
 // reset the springs while preserving the current reveal, fold or zoom phase.
 priv fn Chart.resize(mut c: Chart, w: f32, h: f32, now: u64) {
-    c.edges = ring_edges(c.mode, w, h)
+    c.edges = projection_edges(c.mode, w, h, c.parts)
     c.w = w
     c.h = h
     c.tick = now
@@ -207,10 +225,14 @@ priv fn Chart.resize(mut c: Chart, w: f32, h: f32, now: u64) {
 }
 
 pub fn Chart.update(mut c: Chart, s: Session, mode: ChartType, by: ColorBy, w: f32, h: f32, now: u64) -> bool {
+    c.update_focus(s, s.focus, mode, by, w, h, now)
+}
+
+pub fn Chart.update_focus(mut c: Chart, s: Session, focus: u64, mode: ChartType, by: ColorBy, w: f32, h: f32, now: u64) -> bool {
     let dirty = c.edges.is_empty() || c.generation != s.generation || c.revision != s.revision
-        || c.focus != s.focus || c.mode != mode || c.by != by || c.scanning != s.scanning
+        || c.focus != focus || c.mode != mode || c.by != by || c.scanning != s.scanning
     let resized = c.w != w || c.h != h
-    if dirty || (resized && s.scanning) { c.retarget(s, mode, by, w, h, now) }
+    if dirty || (resized && (s.scanning || c.levels != chart_levels(mode, w, h))) { c.retarget(s, focus, mode, by, w, h, now) }
     else if resized { c.resize(w, h, now) }
     else if !c.moving { return false }
     let dt = now.saturating_sub(c.tick).to_f32() / 1000.0

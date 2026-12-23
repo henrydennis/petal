@@ -50,21 +50,44 @@ pub fn Tint.rgb(t: Tint) -> u32 {
     (to_byte(r + m) << 16) | (to_byte(g + m) << 8) | to_byte(b + m)
 }
 
-priv fn folder_color(sector: Sector) -> Tint {
-    let d = sector.depth.to_f32()
-    let hue = (sector.start + sector.end) * 0.5
-    if sector.hit is .Small { return Tint { lightness: 0.50 + d * 0.02, alpha: 0.5 } }
-    match sector.kind {
-        .Other => Tint { lightness: 0.45 }
-        .File => Tint { hue, saturation: 0.10, lightness: 0.50 + d * 0.02 }
-        .Dir => Tint { hue, saturation: 0.70 - d * 0.06, lightness: 0.52 + d * 0.035 }
+// Root children carry the same ink in the chart, outline and inspector.
+// Descendants keep the hue of their branch and lighten with depth.
+pub fn branch_color(group: u64) -> u32 {
+    match group % 10 {
+        0 => 0x407af2
+        1 => 0x12b99f
+        2 => 0xee8960
+        3 => 0xeb6e94
+        4 => 0x9b72eb
+        5 => 0xe7b24c
+        6 => 0x5bb7dc
+        7 => 0x7793c5
+        8 => 0x76b688
+        _ => 0xc28eaf
     }
 }
 
-priv fn color_for(s: Session, sector: Sector, by: ColorBy, kind: Option<FileKind>) -> Tint {
-    if s.scanning || by == .Folder { return folder_color(sector) }
+pub fn branch_tint(group: u64, depth: u64) -> Tint {
+    let tint = tint_from_rgb(branch_color(group))
+    tint.lightness = std.num.min(0.91, tint.lightness + 0.061 * depth.to_f32())
+    tint
+}
+
+priv fn folder_color(sector: Sector, group: u64) -> Tint {
+    if sector.hit is .Small {
+        if sector.depth == 0 { return Tint { hue: 0.60, saturation: 0.18, lightness: 0.65, alpha: 0.5 } }
+        let tint = branch_tint(group, sector.depth)
+        tint.alpha = 0.65
+        return tint
+    }
+    if sector.kind == .Other { return tint_from_rgb(0x8695a9) }
+    branch_tint(group, sector.depth)
+}
+
+priv fn color_for(s: Session, sector: Sector, by: ColorBy, kind: Option<FileKind>, group: u64) -> Tint {
+    if s.scanning || by == .Folder { return folder_color(sector, group) }
     let base = if by == .Kind {
-        let .Some(k) = kind else { return folder_color(sector) }
+        let .Some(k) = kind else { return folder_color(sector, group) }
         kind_color(k)
     } else {
         let label = s.labels.of(s.tree, sector.owner())
@@ -81,14 +104,14 @@ priv fn highlighted(base: Tint, by: ColorBy, lit: bool, legend: bool) -> Tint {
     if lit {
         if by == .Folder {
             t.saturation = std.num.min(t.saturation + 0.1, 1.0)
-            t.lightness = std.num.min(t.lightness + 0.14, 0.9)
+            t.lightness = std.num.min(t.lightness + 0.045, 0.9)
         } else {
             t.saturation = std.num.min(t.saturation, 0.8)
             t.lightness = std.num.min(t.lightness + 0.10, 0.85)
         }
     } else {
-        t.saturation *= if legend { 0.3 } else { 0.8 }
-        t.lightness *= if legend { 0.6 } else { 0.82 }
+        t.saturation *= if legend { 0.35 } else { 0.85 }
+        t.alpha *= if legend { 0.28 } else { 0.64 }
     }
     t
 }

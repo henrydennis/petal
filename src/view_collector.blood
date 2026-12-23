@@ -8,74 +8,79 @@ pub fn Petal.shared_bytes(a: Petal) -> u64 {
     if shared > size / 100 { shared } else { 0 }
 }
 
-priv fn collector_groups(s: Session) -> Vec<(u64, u64)> {
-    let positions: Map<str, u64> = Map.new()
-    let groups: Vec<(u64, u64)> = []
-    for ix in s.collector {
-        let name = s.tree.nodes[ix].name
-        if positions.lookup(name) is .Some(i) {
-            groups[i].1 += 1
-        } else {
-            positions.insert(name.clone(), groups.len())
-            groups.push((ix, 1))
-        }
+priv fn Petal.collector_item(a: Petal, mut v: ui.View<UiMsg>, ix: u64, width: f32) {
+    let p = a.ink()
+    let s = a.session
+    let n = s.tree.nodes[ix]
+    let path = fit_path(mut v, a.shorten(s.shown_path(ix)), width - 277.0)
+    v.stack("item-$ix", ui.Box.fixed(width, COLLECTOR_ROW)) { mut v =>
+        mark(mut v, 52.0, COLLECTOR_ROW - 1.0, width - 52.0, 1.0, p.line, 0.0)
+        hot_area(mut v, "details", 0.0, 3.0, width - 225.0, 60.0, p.base, p.panel, .Panel(.Details(ix)))
+        glyph(mut v, "glyph", 7.0, 17.0, 32.0, item_symbol(n), 23.0, 0x588bf3)
+        caption(mut v, "name", 53.0, 9.0, width - 280.0, 24.0, n.name, 15.0, true, p.text, .Left)
+        caption(mut v, "path", 53.0, 33.0, width - 280.0, 22.0, path, 12.0, false, p.dim, .Left)
+        caption(mut v, "size", width - 225.0, 0.0, 92.0, COLLECTOR_ROW, format_size(n.size), 14.0, true, p.second, .Right)
+        icon_button(mut v, "reveal", width - 113.0, 17.0, "arrow.up.right.square", .Reveal(ix), p, p.base, p.dim, .Reveal)
+        icon_button(mut v, "copy", width - 75.0, 17.0, "doc.on.doc", .CopyPath(ix), p, p.base, p.dim, .Path)
+        icon_button(mut v, "remove", width - 37.0, 17.0, "minus.circle", if s.trashing { .Idle } else { .Remove(ix) }, p, p.base, p.dim, .Remove)
     }
-    groups
+}
+
+pub fn Petal.empty_page(a: Petal, mut v: ui.View<UiMsg>, title: str, lines: (str, str), icon: str, label: str, action: UiMsg) {
+    let p = a.ink()
+    let w = a.content_width()
+    let top = std.num.max((a.content_height() - 318.0) * 0.43, 10.0)
+    v.stack("empty", ui.Box.fill()) { mut v =>
+        storage_stack(mut v, "graphic", (w - 231.0) * 0.5, top, 140.0, icon, p)
+        caption(mut v, "title", 20.0, top + 158.0, w - 40.0, 33.0, title, 21.0, true, p.text, .Center)
+        caption(mut v, "purpose", 20.0, top + 200.0, w - 40.0, 22.0, lines.0, 14.0, false, p.dim, .Center)
+        caption(mut v, "hint", 20.0, top + 223.0, w - 40.0, 22.0, lines.1, 14.0, false, p.dim, .Center)
+        button(mut v, "browse", w * 0.5 - 90.0, top + 266.0, 180.0, 38.0, label, action, p, p.button)
+    }
 }
 
 pub fn Petal.collector(a: Petal, mut v: ui.View<UiMsg>) {
     let s = a.session
-    let h = a.collector_height() - 24.0
-    let lit = if a.grab is .Some(g) { g.dragging && a.over_collector(g.x, g.y) } else { false }
-    let style = v.style(ui.Style { bg: .Some(ui_rgb(if lit { CARD } else { BACK })), radius: 8.0, border_w: 1.0,
-        border: .Some(ui_rgb(if lit { BLUE } else { LINE })) })
-    v.stack("collector", ui.Box { h: .Fixed(h), style }) { mut v =>
-        caption(mut v, "title", 12.0, 12.0, 100.0, 22.0, "Collector", 14.0, true, TEXT, .Left)
-        if s.collector.is_empty() {
-            caption(mut v, "intro", 12.0, 41.0, 312.0, 18.0, "Drag items here (or press + on a row) to collect them", 12.0, false, DIM, .Left)
-            caption(mut v, "purpose", 12.0, 61.0, 312.0, 18.0, "for deletion.", 12.0, false, DIM, .Left)
-        } else {
-            let count = s.collector.len()
-            let items = if count == 1 { "1 item" } else { "${format_count(count)} items" }
-            let estimate = if s.collector_frees is .Some(n) { "frees ${format_size(n)}" } else { "calculating…" }
-            caption(mut v, "summary", 104.0, 12.0, 220.0, 22.0, "$items · $estimate", 13.0, false, DIM, .Right)
-            let groups = collector_groups(s)
-            let lines = (std.num.min(groups.len(), 6) + 1) / 2
-            let shown = std.num.min(groups.len(), 12)
-            let group_h = lines.to_f32() * 27.0
-            v.stack("selection", point_box(12.0, 36.0, 312.0, group_h)) { mut v =>
-                v.scroll("chips", ui.Box.fill()) { mut v =>
-                    v.col("groups", ui.Box { gap: 4.0 }) { mut v =>
-                        for row in 0..((shown + 1) / 2) {
-                            v.row("chips-$row", ui.Box { gap: 4.0 }) { mut v =>
-                                for i in (2 * row)..std.num.min(shown, 2 * row + 2) {
-                                    let (ix, n) = groups[i]
-                                    let w: f32 = if n > 1 { 98.0 } else { 128.0 }
-                                    let label = fit_text(mut v, s.tree.nodes[ix].name, font(13.0, true), w)
-                                    if n > 1 { label.push(" ×$n") }
-                                    if !s.trashing { label.push("  ×") }
-                                    let action: UiMsg = if s.trashing { .Idle } else { .RemoveGroup(ix) }
-                                    control(mut v, "chip-$i", label, 154.0, 23.0, CARD, TEXT, action)
-                                }
-                            }
-                        }
-                        if groups.len() > shown {
-                            v.label_styled("+${groups.len() - shown} more", v.style(ui.Style { color: .Some(ui_rgb(DIM)) }))
-                        }
-                    }
-                }
-            }
-            let shared = a.shared_bytes()
-            if shared > 0 {
-                caption(mut v, "shared", 12.0, h - 80.0, 312.0, 16.0, "${format_size(shared)} is shared with other files (APFS clones", 12.0, false, DIM, .Left)
-                caption(mut v, "reason", 12.0, h - 64.0, 312.0, 16.0, "or hard links), so deleting won’t free that space.", 12.0, false, DIM, .Left)
-            }
-            if s.trashing {
-                button_at(mut v, "busy", 162.0, h - 40.0, 162.0, "Moving to Trash…", RED, .Idle)
-            } else {
-                button_at(mut v, "clear", 110.0, h - 40.0, 65.0, "Clear", CARD, .Clear)
-                button_at(mut v, "trash", 183.0, h - 40.0, 141.0, "Move to Trash…", RED, .Trash)
-            }
+    let p = a.ink()
+    let w = a.content_width()
+    let count = s.collector.len()
+    let label = if count == 0 { "Review files and folders before moving them to the Trash." } else if count == 1 { "1 item collected" }
+        else { "${format_count(count)} items collected" }
+    v.stack("heading", ui.Box { h: .Fixed(HEADER) }) { mut v =>
+        a.heading(mut v, "Collector", label, 132.0)
+        if count > 0 { button(mut v, "clear", w - 128.0, 29.0, 100.0, 35.0, "Clear all", if s.trashing { .Idle } else { .Clear }, p, p.base) }
+    }
+    if count == 0 {
+        a.empty_page(mut v, "Nothing collected yet", ("Add files or folders from Explore or Findings.",
+            "You’ll see how much space you can reclaim before moving anything to the Trash."), "tray", "Browse findings  →", .Page(.Findings))
+        return
+    }
+    let h = a.content_height() - FOOTER
+    let offset = std.num.min(a.nav.collector_scroll, a.collector_max())
+    let first = (offset / COLLECTOR_ROW).to_u64()
+    let end = std.num.min(count, first + (h / COLLECTOR_ROW).to_u64() + 2)
+    let at = ui.ListAt { first, end, count, anchor: first, top: first.to_f32() * COLLECTOR_ROW - offset, sticky: .None }
+    v.list("collected", ui.Box { h: .Fixed(h), pad: ui.Insets.xy(26.0, 0.0) }, at) { mut v =>
+        for i in first..end { a.collector_item(mut v, s.collector[i], w - 52.0) }
+    }
+    v.on_input() { move e =>
+        match e.kind {
+            .Wheel { dy, .. } => .Send(.CollectorScroll(dy))
+            _ => .Pass
         }
+    }
+    let total = format_size(s.collected_size())
+    let shared = a.shared_bytes()
+    let estimate = if s.trashing { "Moving items to the Trash…" } else if s.collector_frees is .Some(bytes) {
+        "${format_size(bytes)} reclaimable"
+    } else { "Calculating reclaimable space…" }
+    let note = if shared > 0 { "$total selected   ·   ${format_size(shared)} shared with other files" }
+        else { "$total selected   ·   Empty the Trash in Finder to free space." }
+    v.stack("footer", ui.Box { h: .Fixed(FOOTER), style: fill(mut v, p.panel, 0.0) }) { mut v =>
+        mark(mut v, 0.0, 0.0, w, 1.0, p.line, 0.0)
+        caption(mut v, "reclaim", 28.0, 16.0, w - 245.0, 27.0, estimate, 16.0, true, p.text, .Left)
+        caption(mut v, "note", 28.0, 44.0, w - 245.0, 22.0, note, 13.0, false, p.dim, .Left)
+        let disabled = s.trashing || s.deleting_snapshots || s.admin_reading
+        button(mut v, "trash", w - 196.0, 22.0, 168.0, 38.0, "Move to Trash…", if disabled { .Idle } else { .Trash }, p, p.red)
     }
 }

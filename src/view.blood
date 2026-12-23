@@ -1,16 +1,77 @@
 namespace petal
 
-priv const BACK: u32 = 0x1c1d21
-priv const PANEL: u32 = 0x232529
-priv const CARD: u32 = 0x2a2c31
-priv const OVER: u32 = 0x33363c
-priv const LINE: u32 = 0x34363c
-priv const TEXT: u32 = 0xe8e9ec
-priv const DIM: u32 = 0x8d919a
-priv const BLUE: u32 = 0x4f9dff
-priv const RED: u32 = 0xe5484d
-priv const TOOLBAR: f32 = 46.0
-priv const SIDEBAR: f32 = 360.0
+priv const TOOLBAR: f32 = 58.0
+priv const HEADER: f32 = 94.0
+priv const TABLE_HEAD: f32 = 42.0
+priv const FOOTER: f32 = 82.0
+priv const ROW_H: f32 = 38.0
+priv const OPTIONS: f32 = 56.0
+priv const COLLECTOR_ROW: f32 = 66.0
+
+pub struct Palette {
+    base: u32 = 0xffffff, side: u32 = 0xf0f3f8, panel: u32 = 0xf7f9fc,
+    control: u32 = 0xeef1f6, hover: u32 = 0xe8eef8, line: u32 = 0xe0e5ee,
+    text: u32 = 0x222733, second: u32 = 0x37435a, dim: u32 = 0x637087, muted: u32 = 0xa2aec1,
+    accent: u32 = 0x1763ea, selected: u32 = 0xdce9ff, button: u32 = 0x206af3,
+    safe: u32 = 0x007f59, warn: u32 = 0xae5b0b, red: u32 = 0xd63846, track: u32 = 0xdce1ea,
+}
+
+pub fn Petal.ink(a: Petal) -> Palette {
+    if !a.nav.dark { return Palette {} }
+    Palette {
+        base: 0x191c23, side: 0x212630, panel: 0x1e222b, control: 0x2a303b,
+        hover: 0x303a4a, line: 0x333b48, text: 0xeff3fa, second: 0xd3dded, dim: 0xa3b0c6, muted: 0x667288,
+        accent: 0x81b1ff, selected: 0x253e68, button: 0x296df3, safe: 0x5ed6ad,
+        warn: 0xffbd74, red: 0xe04a57, track: 0x3d4555,
+    }
+}
+
+pub fn Petal.sidebar_width(a: Petal) -> f32 {
+    if a.nav.collapsed { return 0.0 }
+    std.num.clamp((a.width * 0.196).round(), 170.0, 230.0)
+}
+
+pub fn Petal.content_width(a: Petal) -> f32 { a.width - a.sidebar_width() }
+
+pub fn Petal.content_height(a: Petal) -> f32 { a.height - TOOLBAR - HEADER }
+
+pub fn Petal.explore_height(a: Petal) -> f32 {
+    if a.results() && a.nav.layout == .Outline { a.content_height() } else { a.content_height() - FOOTER }
+}
+
+pub fn Petal.inspector_width(a: Petal) -> f32 { std.num.clamp((a.content_width() * 0.33).round(), 238.0, 330.0) }
+
+pub fn Petal.preview_diameter(a: Petal) -> f32 {
+    std.num.clamp(a.content_height() - 262.0, 136.0, std.num.min(250.0, a.inspector_width() - 20.0))
+}
+
+pub fn Petal.map_width(a: Petal) -> f32 {
+    let w = a.content_width()
+    if a.results() && a.nav.layout == .Split { return std.num.min((w * 0.56).round(), w - 306.0) }
+    w
+}
+
+pub fn Petal.chart_width(a: Petal) -> f32 {
+    let w = a.map_width()
+    if a.nav.layout == .Orbit && a.mode == .Sunburst && a.results() {
+        return w - 2.0 * std.num.clamp(w * 0.196, 116.0, 230.0)
+    }
+    w
+}
+
+pub fn Petal.tree_width(a: Petal) -> f32 {
+    a.content_width() - (if a.nav.layout == .Split { a.map_width() } else { a.inspector_width() })
+}
+
+pub fn Petal.row_space(a: Petal) -> f32 { a.explore_height() - TABLE_HEAD - 6.0 }
+
+pub fn Petal.scroll_max(a: Petal) -> f32 {
+    std.num.max(0.0, a.nav.rows.len().to_f32() * ROW_H - a.row_space())
+}
+
+pub fn Petal.collector_max(a: Petal) -> f32 {
+    std.num.max(0.0, a.session.collector.len().to_f32() * COLLECTOR_ROW - (a.content_height() - FOOTER))
+}
 
 pub fn ui_rgb(c: u32) -> ui.Color { ui.Color.from_rgb(c, 1.0) }
 
@@ -73,27 +134,83 @@ priv fn mark(mut v: ui.View<UiMsg>, x: f32, y: f32, w: f32, h: f32, color: u32, 
     let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x, y, w, h }, fill: ui_rgb(color), radius })
 }
 
-priv fn control(mut v: ui.View<UiMsg>, key: str, label: str, width: f32, height: f32, bg: u32, color: u32, action: UiMsg) {
-    let style = v.style(ui.Style {
-        bg: .Some(ui_rgb(bg)), color: .Some(ui_rgb(color)), radius: 6.0,
-        hover_bg: .Some(if bg == CARD || bg == PANEL { ui_rgb(OVER) } else { ui_rgb(bg).mix_srgb(ui_rgb(0xffffff), 0.1) }),
-        hover_color: .Some(ui_rgb(0xffffff)), font: font(13.0, true), pad: ui.Insets.zero(),
-        text_trim: .Cap, text_align: .Some(.Center), border_w: if bg == CARD { 1.0 } else { 0.0 }, border: .Some(ui_rgb(LINE))
-    })
-    v.button_box(key, label, .Fixed(width), .Fixed(height), style, action)
-}
-
-priv fn button_at(mut v: ui.View<UiMsg>, key: str, x: f32, y: f32, w: f32, label: str, color: u32, action: UiMsg) {
-    v.stack(key, point_box(x, y, w, 28.0)) { mut v =>
-        control(mut v, "button", label, w, 28.0, color, if color == CARD { TEXT } else { 0xffffff }, action)
+priv fn glyph(mut v: ui.View<UiMsg>, key: str, x: f32, y: f32, box: f32, name: str, size: f32, color: u32) {
+    v.stack(key, point_box(x, y, box, box)) { mut v =>
+        v.system_symbol("symbol", name, box, size, 3, .Color(ui_rgb(color)))
+        v.decorative()
     }
 }
 
-priv fn meter(mut v: ui.View<UiMsg>, x: f32, y: f32, w: f32, fraction: f32) {
-    mark(mut v, x, y, w, 6.0, BACK, 3.0)
-    mark(mut v, x, y, w * std.num.clamp(fraction, 0.0, 1.0), 6.0, if fraction > 0.9 { RED } else { BLUE }, 3.0)
+priv fn item_symbol(n: Node) -> str {
+    match n.kind { .Dir => "folder.fill", .File => "doc.fill", .Other => "internaldrive.fill" }
 }
 
+priv fn hot_area(mut v: ui.View<UiMsg>, key: str, x: f32, y: f32, w: f32, h: f32, bg: u32, hover: u32, action: UiMsg) {
+    let style = v.style(ui.Style { bg: .Some(ui_rgb(bg)), hover_bg: .Some(ui_rgb(hover)), radius: 8.0 })
+    v.stack(key, point_box(x, y, w, h)) { mut v =>
+        v.rect("hit", ui.Box { w: .Fixed(w), h: .Fixed(h), style })
+        v.on_click(action.clone())
+        // Input handlers must attach to the actual hit rectangle. Its
+        // positioning stack also covers all the padding above and left.
+        match action {
+            .Navigate(_) => attach_tip(mut v, .Open, true)
+            .Toggle(_) => v.on_input(wheel)
+            .Panel(.Details(_)) => tip(mut v, .Details)
+            .Chart(mode) => {
+                let hint: Tooltip = match mode { .Sunburst => .Sunburst, .Icicle => .Icicle, .Treemap => .Treemap }
+                v.describe(0u8, tip_text(hint))
+                tip(mut v, hint)
+            }
+            .Disks => tip(mut v, .Disks)
+            .Panel(.Colour) => v.describe(0u8, "Color by")
+            .Choose(_) => v.on_input() { move e =>
+                match e.kind {
+                    .Wheel { dy, .. } => .Send(.SearchStep(dy > 0.0))
+                    _ => .Pass
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+priv fn icon_button(mut v: ui.View<UiMsg>, key: str, x: f32, y: f32, symbol: str, action: UiMsg,
+    p: Palette, bg: u32, color: u32, hint: Tooltip) {
+    v.stack(key, point_box(x, y, 32.0, 32.0)) { mut v =>
+        if action != .Idle {
+            let style = v.style(ui.Style { bg: .Some(ui_rgb(bg)), hover_bg: .Some(ui_rgb(p.hover)), radius: 8.0 })
+            v.rect("hit", ui.Box { w: .Fixed(32.0), h: .Fixed(32.0), style })
+            v.on_click(action.clone())
+            v.describe(0u8, tip_text(hint))
+            tip(mut v, hint)
+        }
+        glyph(mut v, "glyph", 5.0, 5.0, 22.0, symbol, 15.0, if action == .Idle { p.muted } else { color })
+    }
+}
+
+priv fn button(mut v: ui.View<UiMsg>, key: str, x: f32, y: f32, width: f32, height: f32,
+    label: str, action: UiMsg, p: Palette, bg: u32) {
+    let outline = bg == p.base
+    let disabled = action == .Idle
+    let ink = if disabled { p.dim } else if outline { p.text } else { 0xffffff }
+    let style = v.style(ui.Style {
+        bg: .Some(ui_rgb(if disabled { p.control } else { bg })), color: .Some(ui_rgb(ink)), radius: 8.0,
+        hover_bg: .Some(if disabled { ui_rgb(p.control) } else if outline { ui_rgb(p.hover) } else { ui_rgb(bg).mix_srgb(ui_rgb(0x000000), 0.09) }),
+        font: font(13.5, true), pad: ui.Insets.zero(), text_trim: .Cap, text_align: .Some(.Center),
+        border_w: if outline { 1.0 } else { 0.0 }, border: .Some(ui_rgb(p.track))
+    })
+    v.stack(key, point_box(x, y, width, height)) { mut v =>
+        v.button_box("button", label, .Fixed(width), .Fixed(height), style, action.clone())
+        if disabled { v.describe(ui.DISABLED, label) }
+        if action is .Collect(_) { v.describe(0u8, tip_text(.Add)); tip(mut v, .Add) }
+        if action is .Remove(_) { v.describe(0u8, tip_text(.Remove)); tip(mut v, .Remove) }
+    }
+}
+
+priv fn meter(mut v: ui.View<UiMsg>, x: f32, y: f32, w: f32, fraction: f32, p: Palette) {
+    mark(mut v, x, y, w, 5.0, p.track, 2.5)
+    mark(mut v, x, y, w * std.num.clamp(fraction, 0.0, 1.0), 5.0, if fraction > 0.9 { p.red } else { 0x407af2 }, 2.5)
+}
 
 // While scanning, keep the changing filename visible at the end of the path.
 priv fn fit_path(mut v: ui.View<UiMsg>, path: str, width: f32) -> str {

@@ -1,0 +1,213 @@
+namespace petal
+
+priv fn Petal.panel_title(a: Petal, mut v: ui.View<UiMsg>, title: str, w: f32) {
+    let p = a.ink()
+    caption(mut v, "title", 24.0, 16.0, w - 82.0, 33.0, title, 20.0, true, p.text, .Left)
+    icon_button(mut v, "close", w - 47.0, 16.0, "xmark", .Panel(.Closed), p, p.base, p.dim, .Close)
+}
+
+priv fn Petal.details(a: Petal, mut v: ui.View<UiMsg>, ix: u64, w: f32) {
+    let p = a.ink()
+    let s = a.session
+    if !s.valid(ix) { return }
+    let n = s.tree.nodes[ix]
+    let items = a.summary_for(ix)
+    let (label, ink) = a.selection_detail(ix, items)
+    let virtual = n.kind == .Other
+    let added = s.is_collected(ix)
+    mark(mut v, 24.0, 148.0, w - 48.0, 1.0, p.line, 0.0)
+    a.panel_title(mut v, "Item details", w)
+    glyph(mut v, "type", 24.0, 73.0, 44.0, item_symbol(n), 32.0, a.item_ink(ix))
+    caption(mut v, "name", 82.0, 62.0, w - 206.0, 31.0, n.name, 17.0, true, p.text, .Left)
+    caption(mut v, "amount", w - 118.0, 62.0, 94.0, 31.0, format_size(n.size), 16.0, true, p.text, .Right)
+    let detail = if virtual { "Volume accounting" } else { fit_path(mut v, a.shorten(s.shown_path(ix)), w - 108.0) }
+    caption(mut v, "path", 82.0, 94.0, w - 106.0, 23.0, detail, 12.0, false, p.dim, .Left)
+    caption(mut v, "summary", 24.0, 163.0, w - 48.0, 24.0, label, 14.0, true, ink, .Left)
+    let note = if virtual { "Open scan details to check permissions and APFS snapshots." }
+        else if ix == 0 { "Petal keeps the scan root in place. Choose a file or folder inside it to collect." }
+        else if is_inside_bundle(s.tree, ix) { "Part of an app. Collect the whole app to avoid breaking it." }
+        else if s.labels.of(s.tree, ix) is .Some(l) {
+            let explanation = "Open Findings for cleanup guidance."
+            for f in s.findings { if f.title == l.title && f.safety == l.safety { explanation = f.blurb.clone(); break } }
+            explanation
+        }
+        else if !items.indices.is_empty() { "Review the findings in this folder before collecting the whole folder." }
+        else { "No cleanup recommendation. Check that you no longer need this item before collecting it." }
+    paragraph(mut v, note, 24.0, 192.0, w - 48.0, 3, p)
+    if virtual {
+        button(mut v, "scan", 24.0, 270.0, w - 48.0, 36.0, "Scan details", .Panel(.ScanInfo), p, p.button)
+        return
+    }
+    button(mut v, "copy", 24.0, 270.0, 100.0, 36.0, "Copy path", .CopyPath(ix), p, p.base)
+    button(mut v, "reveal", 132.0, 270.0, 130.0, 36.0, "Show in Finder", .Reveal(ix), p, p.base)
+    if !items.indices.is_empty() {
+        button(mut v, "review", 270.0, 270.0, 99.0, 36.0, "Review", .Review(ix, .None, .None), p, p.base)
+    }
+    if added || s.can_collect(ix) {
+        button(mut v, "collect", w - 150.0, 270.0, 126.0, 36.0, if added { "✓  Collected" } else { "＋  Collect" },
+            if added { .Remove(ix) } else { .Collect(ix) }, p, if added { p.base } else { p.button })
+    }
+}
+
+priv fn Petal.scan_info(a: Petal, mut v: ui.View<UiMsg>, w: f32) {
+    let p = a.ink()
+    let s = a.session
+    let t = s.tree
+    let root = t.nodes[0]
+    let room = w - 48.0
+    mark(mut v, 24.0, 166.0, room, 1.0, p.line, 0.0)
+    mark(mut v, 24.0, 307.0, room, 1.0, p.line, 0.0)
+    a.panel_title(mut v, "Scan details", w)
+    caption(mut v, "root", 24.0, 57.0, room, 23.0, a.shorten(s.root), 15.0, true, p.text, .Left)
+    let stats = "${file_count(root.items)}   ·   ${format_size(root.size)}   ·   Scanned in ${elapsed_text(s.elapsed)}"
+    caption(mut v, "stats", 24.0, 86.0, room, 20.0, stats, 13.0, false, p.second, .Left)
+    let cloud = "${format_count(t.cloud_only)} cloud-only   ·   ${format_count(t.errors)} unreadable"
+    if a.unreadable_size > 0 { cloud.push(" (${format_size(a.unreadable_size)})") }
+    if t.purgeable is .Some(bytes) { cloud.push("   ·   ${format_size(bytes)} purgeable") }
+    caption(mut v, "volume", 24.0, 109.0, room, 20.0, cloud, 13.0, false, p.dim, .Left)
+    let live = if s.out_of_date { "Folder monitoring is incomplete. Rescan to refresh." } else { "Watching for changes in this scan." }
+    caption(mut v, "watch", 24.0, 132.0, room, 20.0, live, 13.0, false, if s.out_of_date { p.warn } else { p.dim }, .Left)
+    let missing = a.access == .Missing || a.access == .Dismissed
+    let admin = !missing && !t.unreadable.is_empty() && !s.admin_done
+    let heading = if missing { "Full Disk Access" } else if admin { "Protected folders" } else { "Full Disk Access is on" }
+    caption(mut v, "access", 24.0, 179.0, room, 25.0, heading, 16.0, true, p.text, .Left)
+    let explanation = if missing { "To include Mail, Messages and other private folders, turn on Petal in System Settings. Add Petal with the + button if needed." }
+        else if admin { "${format_count(t.unreadable.len())} folders could not be read. You can ask macOS to read them as an administrator." }
+        else if a.access == .Changed { "Rescan to include previously private folders." }
+        else { "Some folders may still be restricted by macOS." }
+    paragraph(mut v, explanation, 24.0, 207.0, room, 2, p)
+    if missing {
+        button(mut v, "settings", 24.0, 256.0, 152.0, 34.0, "Open Settings…", .Settings, p, p.button)
+        if a.access == .Missing { button(mut v, "later", 185.0, 256.0, 108.0, 34.0, "Not now", .HideAccess, p, p.base) }
+    } else if admin {
+        button(mut v, "admin", 24.0, 256.0, 208.0, 34.0, if s.admin_reading { "Reading…" } else { "Read as administrator…" },
+            if s.admin_reading { .Idle } else { .Admin }, p, p.button)
+        if !a.hide_admin { button(mut v, "later", 242.0, 256.0, 106.0, 34.0, "Not now", .HideAdmin, p, p.base) }
+    } else { button(mut v, "rescan", 24.0, 256.0, 110.0, 34.0, "Rescan", .Rescan, p, p.base) }
+    let title = if t.snapshots.is_empty() { "APFS snapshots" } else { "APFS snapshots (${t.snapshots.len()})" }
+    caption(mut v, "apfs", 24.0, 320.0, room, 25.0, title, 16.0, true, p.text, .Left)
+    let summary = if t.snapshots.is_empty() { "No local snapshots reported by this scan." } else { a.snapshot_summary.clone() }
+    caption(mut v, "summary", 24.0, 347.0, room, 22.0, summary, 13.0, false, p.dim, .Left)
+    if a.time_machine {
+        button(mut v, "delete", 24.0, 380.0, 255.0, 35.0, if s.deleting_snapshots { "Deleting…" } else { "Delete Time Machine snapshots…" },
+            if s.deleting_snapshots { .Idle } else { .DeleteSnapshots }, p, p.base)
+    }
+}
+
+priv fn Petal.path_panel(a: Petal, mut v: ui.View<UiMsg>, w: f32, h: f32) {
+    let p = a.ink()
+    let s = a.session
+    let chain = s.tree.ancestry(s.focus)
+    a.panel_title(mut v, "Enclosing folders", w)
+    v.stack("paths-at", point_box(14.0, 60.0, w - 28.0, h - 76.0)) { mut v =>
+        v.scroll("scroll", ui.Box.fill()) { mut v =>
+            v.col("paths", ui.Box { gap: 2.0 }) { mut v =>
+                for i in 0..chain.len() {
+                    let ix = chain[chain.len() - 1 - i]
+                    let ink = if i == 0 { p.accent } else { p.text }
+                    v.stack("crumb-$ix", ui.Box.fixed(w - 28.0, 42.0)) { mut v =>
+                        hot_area(mut v, "open", 0.0, 0.0, w - 28.0, 42.0, if i == 0 { p.selected } else { p.base }, p.hover, .Crumb(ix))
+                        glyph(mut v, "folder", 10.0, 10.0, 22.0, "folder", 15.0, ink)
+                        caption(mut v, "path", 40.0, 0.0, w - 84.0, 42.0, a.shorten(s.shown_path(ix)), 13.0, i == 0, ink, .Left)
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn Petal.search_panel(a: Petal, mut v: ui.View<UiMsg>, w: f32, h: f32) {
+    let p = a.ink()
+    let s = a.session
+    let q = a.nav.search
+    a.panel_title(mut v, "Search this scan", w)
+    v.stack("search-at", point_box(22.0, 61.0, w - 44.0, 40.0)) { mut v =>
+        let style = v.style(ui.Style { font: font(16.0, false), bg: .Some(ui_rgb(p.control)), color: .Some(ui_rgb(p.text)),
+            radius: 9.0, border_w: 1.0, border: .Some(ui_rgb(p.accent)), pad: ui.Insets.xy(11.0, 10.0) })
+        v.field("query", "Search files, folders and findings", q.text, ui.FieldSpec { w: .Fixed(w - 44.0), h: .Fixed(40.0), style }, |move text| .Query(move text))
+    }
+    let count = q.hits.len()
+    let prompt = if q.needle.is_empty() { "Type a file, folder or finding name." }
+        else if q.limited { "Showing the first 100 matches. Type more to narrow the search." }
+        else if q.next < s.tree.nodes.len() { "Searching…" }
+        else if count == 0 { "No matching items" }
+        else if count == 1 { "1 result" } else { "$count results" }
+    caption(mut v, "count", 23.0, 108.0, w - 46.0, 24.0, prompt, 12.5, false, p.dim, .Left)
+    let capacity = ((h - 156.0) / 50.0).to_u64()
+    let start = std.num.min(q.cursor.saturating_sub(capacity / 2), count.saturating_sub(capacity))
+    let end = std.num.min(start + capacity, count)
+    for i in start..end {
+        let (title, detail, icon) = match q.hits[i] {
+            .Item(ix) => (s.tree.nodes[ix].name.clone(), a.shorten(s.shown_path(ix)), item_symbol(s.tree.nodes[ix]))
+            .Finding(f) => {
+                if f >= s.findings.len() { continue }
+                (s.findings[f].title.clone(), "Finding   ·   ${safety_label(s.findings[f].safety)}", "sparkles")
+            }
+        }
+        let y = 139.0 + (i - start).to_f32() * 50.0
+        hot_area(mut v, "select-$i", 16.0, y, w - 32.0, 49.0, if i == q.cursor { p.selected } else { p.base }, p.hover, .Choose(i))
+        glyph(mut v, "icon-$i", 28.0, y + 13.0, 22.0, icon, 16.0, p.accent)
+        caption(mut v, "name-$i", 61.0, y + 4.0, w - 94.0, 21.0, title, 14.0, true, p.text, .Left)
+        let path = fit_path(mut v, detail, w - 94.0)
+        caption(mut v, "path-$i", 61.0, y + 25.0, w - 94.0, 19.0, path, 12.0, false, p.dim, .Left)
+    }
+}
+
+pub fn Petal.panel(a: Petal, mut v: ui.View<UiMsg>) {
+    let p = a.ink()
+    let panel = a.nav.panel
+    let w: f32 = if panel == .Colour { 208.0 } else if panel == .Search { 590.0 } else if panel == .Volumes { 644.0 } else { 544.0 }
+    let h: f32 = match panel {
+        .Search => std.num.min(510.0, a.height - 78.0)
+        .Volumes => std.num.min(a.height - 86.0, 160.0 + a.disks.len().to_f32() * 126.0)
+        .ScanInfo => 438.0
+        .Details(_) => 330.0
+        .Path => std.num.min(440.0, 79.0 + a.session.tree.ancestry(a.session.focus).len().to_f32() * 44.0)
+        .Colour => 186.0
+        .Closed => return
+    }
+    let x = if panel == .Colour { a.sidebar_width() + a.map_width() / 2.0 - 44.0 } else { (a.width - w) * 0.5 }
+    let y = if panel == .Colour { a.height - FOOTER - OPTIONS - h } else { std.num.max(33.0, (a.height - h) * 0.40) }
+    let scrim = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0x101b30, if panel == .Colour { 0.035 } else { 0.23 })), blocks_input: true })
+    v.rect("backdrop", ui.Box { w: .Fill, h: .Fill, style: scrim })
+    v.on_click(.Panel(.Closed))
+    v.stack("panel-at", point_box(x, y, w, h)) { mut v =>
+        let style = v.style(ui.Style { bg: .Some(ui_rgb(p.base)), radius: 16.0, border_w: 1.0,
+            border: .Some(ui_rgb(p.line)), shadow_alpha: 0.18, shadow_blur: 22.0, blocks_input: true })
+        v.stack("sheet", ui.Box { w: .Fixed(w), h: .Fixed(h), style }) { mut v =>
+            match panel {
+                .Details(ix) => a.details(mut v, ix, w)
+                .ScanInfo => a.scan_info(mut v, w)
+                .Volumes => {
+                    a.panel_title(mut v, "All disks", w)
+                    v.stack("volumes-at", point_box(23.0, 68.0, w - 46.0, h - 146.0)) { mut v =>
+                        v.scroll("volume-list", ui.Box.fill()) { mut v =>
+                            v.col("volumes", ui.Box { gap: 14.0 }) { mut v =>
+                                for i in 0..a.disks.len() { disk_card(mut v, a.disks[i], i, w - 46.0, p) }
+                            }
+                        }
+                    }
+                    button(mut v, "open", w - 200.0, h - 60.0, 176.0, 36.0, "Open folder…    ⌘O", .Open, p, p.base)
+                    button(mut v, "home", 24.0, h - 60.0, 142.0, 36.0, "Home folder", .Home, p, p.base)
+                }
+                .Search => a.search_panel(mut v, w, h)
+                .Path => a.path_panel(mut v, w, h)
+                .Colour => {
+                    a.panel_title(mut v, "Color by", w)
+                    let choices = [ColorBy.Folder, .Kind, .Safety]
+                    for i in 0..3 {
+                        let by = choices[i]
+                        let current = by == a.by
+                        let name = match by { .Folder => "Folder", .Kind => "File kind", .Safety => "Safety" }
+                        let top = 57.0 + i.to_f32() * 39.0
+                        hot_area(mut v, "choose-$i", 12.0, top, w - 24.0, 37.0, if current { p.selected } else { p.base }, p.hover, .Colour(by))
+                        caption(mut v, "name-$i", 26.0, top, w - 68.0, 37.0, name, 14.0, current, if current { p.accent } else { p.text }, .Left)
+                        if current { glyph(mut v, "check", w - 46.0, top + 9.0, 19.0, "checkmark", 13.0, p.accent) }
+                    }
+                }
+                .Closed => {}
+            }
+        }
+        v.describe_dialog()
+    }
+}

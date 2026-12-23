@@ -1,0 +1,163 @@
+namespace petal
+
+priv fn finding_symbol(f: Finding) -> str {
+    if f.title.contains("Xcode") { return "hammer" }
+    if f.title.contains("Docker") { return "shippingbox" }
+    if f.title.contains("Trash") { return "trash" }
+    if f.title.contains("Downloads") { return "arrow.down.circle" }
+    if f.title.contains("device") || f.title.contains("iOS") { return "iphone" }
+    if f.title.contains("cache") || f.title.contains("Cache") { return "square.3.layers.3d" }
+    if f.title.contains("Git") || f.title.contains("node_modules") { return "chevron.left.forwardslash.chevron.right" }
+    if f.fix is .Command(_) { return "terminal" }
+    "folder"
+}
+
+priv fn finding_file_count(s: Session, f: Finding) -> u64 {
+    let total: u64 = 0
+    for ix in f.nodes {
+        let node = s.tree.nodes[ix]
+        total += if node.kind == .File { 1 } else { node.items }
+    }
+    total
+}
+
+priv fn include_finding(f: Finding, filter: Option<Safety>) -> bool {
+    match filter {
+        .None => true
+        .Some(.Safe) => f.safety == .Safe
+        .Some(.Review) => f.safety != .Safe
+        .Some(.ManageInApp) => f.safety == .ManageInApp
+    }
+}
+
+priv fn paragraph(mut v: ui.View<UiMsg>, text: str, x: f32, y: f32, w: f32, max_lines: u64, p: Palette) {
+    let line = ""
+    let index: u64 = 0
+    for word in text.split(" ") {
+        let next = if line.is_empty() { word.clone() } else { "$line $word" }
+        if !line.is_empty() && v.measure_text(next, font(13.0, false)) > w {
+            if index + 1 == max_lines { line.push("…"); break }
+            caption(mut v, "line-$index", x, y + 20.0 * index.to_f32(), w, 20.0, line, 13.0, false, p.dim, .Left)
+            line = word.clone()
+            index += 1
+        } else { line = move next }
+    }
+    caption(mut v, "line-$index", x, y + 20.0 * index.to_f32(), w, 20.0, line, 13.0, false, p.dim, .Left)
+}
+
+priv fn Petal.finding_row(a: Petal, mut v: ui.View<UiMsg>, i: u64, chosen: bool, width: f32, added: bool) {
+    let s = a.session
+    let f = s.findings[i]
+    let p = a.ink()
+    let ink = if chosen { p.accent } else { p.text }
+    let color = safety_ink(p, f.safety)
+    let detail = if added { "In Collector" } else { safety_label(f.safety) }
+    v.stack("finding-$i", ui.Box.fixed(width, 60.0)) { mut v =>
+        hot_area(mut v, "select", 0.0, 1.0, width, 57.0, if chosen { p.selected } else { p.base },
+            if chosen { p.selected } else { p.hover }, .Review(a.nav.scope, a.nav.filter, .Some(i)))
+        box_at(mut v, "tile", 9.0, 11.0, 36.0, 36.0, fill(mut v, if chosen { p.base } else { p.control }, 10.0))
+        glyph(mut v, "symbol", 15.0, 17.0, 24.0, finding_symbol(f), 16.0, color)
+        caption(mut v, "name", 55.0, 8.0, width - 142.0, 24.0, f.title, 14.0, true, ink, .Left)
+        caption(mut v, "safety", 55.0, 31.0, width - 142.0, 20.0, detail, 12.0, false, if added { p.accent } else { p.dim }, .Left)
+        caption(mut v, "amount", width - 85.0, 0.0, 76.0, 58.0, if f.pending { "…" } else { format_size(f.size) }, 13.0, true, p.second, .Right)
+    }
+}
+
+priv fn Petal.finding_detail(a: Petal, mut v: ui.View<UiMsg>, i: u64, w: f32, h: f32, selected: bool) {
+    let p = a.ink()
+    let s = a.session
+    let f = s.findings[i]
+    let color = safety_ink(p, f.safety)
+    let y = h - 262.0
+    let art = std.num.min(217.0, std.num.min(w * 0.56, y - 20.0))
+    let inset: f32 = if w < 380.0 { 16.0 } else { 24.0 }
+    let inner = w - inset * 2.0
+    let command = f.fix is .Command(_) || f.fix is .GitGc
+    let label = if command { "Copy command" } else if selected { "✓  Collected" } else { "＋  Add to Collector" }
+    let plural = f.nodes.len() > 1
+    v.stack("detail", ui.Box { w: .Fixed(w), h: .Fixed(h), style: fill(mut v, p.panel, 16.0) }) { mut v =>
+        mark(mut v, inset, h - 135.0, inner, 1.0, p.line, 0.0)
+        if art >= 64.0 { storage_stack(mut v, "illustration", (w - art * 1.65) / 2.0, (y - art) / 2.0, art, finding_symbol(f), p) }
+        glyph(mut v, "status", inset, y + 1.0, 16.0, if f.safety == .Safe { "checkmark.circle" } else { "info.circle" }, 13.0, color)
+        caption(mut v, "safety", inset + 21.0, y, inner - 21.0, 19.0, safety_label(f.safety), 12.5, true, color, .Left)
+        caption(mut v, "name", inset, y + 21.0, inner, 31.0, f.title, 20.0, true, p.text, .Left)
+        paragraph(mut v, f.blurb, inset, y + 55.0, inner, 3, p)
+        caption(mut v, "estimate", inset, h - 125.0, inner * 0.53, 20.0, if command || f.pending { "Estimated size" } else { "Reclaimable" }, 12.0, false, p.dim, .Left)
+        caption(mut v, "bytes", inset, h - 105.0, inner * 0.53, 26.0, if f.pending { "Calculating…" } else { format_size(f.size) }, 16.0, true, p.text, .Left)
+        let value = if plural { format_count(f.nodes.len()) } else { format_count(finding_file_count(s, f)) }
+        caption(mut v, "scope", inset + inner * 0.55, h - 125.0, inner * 0.45, 20.0, if plural { "Locations" } else { "Files" }, 12.0, false, p.dim, .Left)
+        caption(mut v, "count", inset + inner * 0.55, h - 105.0, inner * 0.45, 26.0, value, 16.0, true, p.text, .Left)
+        let act = command || f.collectable()
+        if act {
+            button(mut v, "fix", inset, h - 60.0, inner - 102.0, 39.0, label, if s.trashing { .Idle } else { .Fix(i) }, p, if selected { p.base } else { p.button })
+        }
+        if !f.nodes.is_empty() {
+            let width = if act { 92.0 } else { inner }
+            button(mut v, "show", w - inset - width, h - 60.0, width, 39.0,
+                if plural { "Show first" } else { "Explore  ↗" }, .Finding(i), p, if act { p.base } else { p.button })
+        }
+    }
+}
+
+pub fn Petal.findings_page(a: Petal, mut v: ui.View<UiMsg>) {
+    let s = a.session
+    let p = a.ink()
+    let scope = a.nav.scope
+    let w = a.content_width()
+    let h = a.content_height() - 40.0
+    let items = a.summary_for(scope)
+    let count = items.indices.len()
+    let name = s.tree.nodes[scope].name
+    let title = if count == 1 { "1 finding in $name" } else { "$count findings in $name" }
+    v.stack("heading", ui.Box { h: .Fixed(HEADER) }) { mut v =>
+        a.heading(mut v, "Findings", title, 310.0)
+        if scope != 0 { button(mut v, "all", w - 318.0, 29.0, 112.0, 34.0, "All findings", .Page(.Findings), p, p.base) }
+        let total = if items.pending { "Calculating…" } else { format_size(items.safe) }
+        caption(mut v, "safe", w - 198.0, 20.0, 130.0, 31.0, total, 20.0, true, p.safe, .Right)
+        caption(mut v, "label", w - 198.0, 51.0, 130.0, 21.0, "Safe to delete", 12.0, false, p.dim, .Right)
+        glyph(mut v, "tick", w - 61.0, 29.0, 36.0, "checkmark.circle", 28.0, p.safe)
+    }
+    if count == 0 {
+        a.empty_page(mut v, "No findings here", ("Petal found no known cleanup opportunities in this folder.",
+            "You can still explore its files by size."), "sparkles", "Back to Explore  →", .Page(.Explore))
+        return
+    }
+    let list = std.num.clamp(((w - 84.0) * 0.48).round(), 284.0, 465.0)
+    let card = w - 84.0 - list
+    let filter = a.nav.filter
+    let visible: Vec<u64> = []
+    for i in items.indices { if include_finding(s.findings[i], filter) { visible.push(i) } }
+    let selected = visible.get_cloned(0) ?? 0
+    if a.nav.finding is .Some(ix) {
+        for i in visible {
+            if !s.findings[i].nodes.is_empty() && s.findings[i].nodes[0] == ix { selected = i; break }
+        }
+    }
+    let members: Set<u64> = Set.new()
+    v.row("review", ui.Box { h: .Fill, gap: 28.0, pad: ui.Insets { left: 28.0, right: 28.0, top: 14.0, bottom: 26.0 } }) { mut v =>
+        v.col("categories", ui.Box { w: .Fixed(list), h: .Fill, gap: 10.0 }) { mut v =>
+            v.stack("filters", ui.Box { h: .Fixed(38.0), style: fill(mut v, p.control, 10.0) }) { mut v =>
+                let third = (list - 6.0) / 3.0
+                segment(mut v, "all", 3.0, 3.0, third, "All $count", "", .Filter(.None), filter.is_none(), p)
+                segment(mut v, "safe", 3.0 + third, 3.0, third, "Safe ${count - items.reviews}", "", .Filter(.Some(.Safe)), filter == .Some(.Safe), p)
+                segment(mut v, "review", 3.0 + third * 2.0, 3.0, third, "Review ${items.reviews}", "", .Filter(.Some(.Review)), filter == .Some(.Review), p)
+            }
+            v.scroll("list", ui.Box.fill()) { mut v =>
+                v.col("items", ui.Box { gap: 2.0 }) { mut v =>
+                    for i in visible {
+                        let added = finding_selected(s, i, mut members)
+                        a.finding_row(mut v, i, i == selected, list, added)
+                    }
+                }
+            }
+        }
+        if !visible.is_empty() {
+            let added = finding_selected(s, selected, mut members)
+            a.finding_detail(mut v, selected, card, h, added)
+        } else {
+            v.stack("empty", ui.Box { w: .Fixed(card), h: .Fixed(h), style: fill(mut v, p.panel, 12.0) }) { mut v =>
+                caption(mut v, "label", 10.0, h / 2.0 - 15.0, card - 20.0, 30.0, "No findings in this category", 14.0, false, p.dim, .Center)
+            }
+        }
+    }
+}

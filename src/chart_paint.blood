@@ -18,9 +18,7 @@ priv fn display_tint(m: ChartMark, tree: Tree, by: ColorBy, hover: Option<ChartH
 
 priv fn paint_rings(mut v: ui.View<UiMsg>, c: Chart, colors: Vec<Tint>, hub: u32) {
     let mid = ui.canvas.Pt.new(c.w * 0.5, c.h * 0.5)
-    let outer = c.edges[RING_COUNT]
     let inner = c.center_radius() - 0.6
-    mark(mut v, mid.x - outer, mid.y - outer, outer * 2.0, outer * 2.0, 0x18191b, outer)
     mark(mut v, mid.x - inner, mid.y - inner, inner * 2.0, inner * 2.0, hub, inner)
     // Stay within the canvas stroke budget even for dense six-level scans.
     let first: u64 = 0
@@ -30,10 +28,11 @@ priv fn paint_rings(mut v: ui.View<UiMsg>, c: Chart, colors: Vec<Tint>, hub: u32
             for i in first..last {
                 let f = c.marks[i].at
                 let radius = 0.5 * (f.y0 + f.y1)
-                let width = f.y1 - f.y0 - 1.2
-                let gap = if f.x1 - f.x0 >= 0.99999 { 0.0 } else { 0.6 / radius }
-                let start = (f.x0 - 0.25) * motion.TAU + gap
-                let end = (f.x1 - 0.25) * motion.TAU - gap
+                let gap_px: f32 = if c.w < 300.0 { 1.0 } else { 1.9 }
+                let width = f.y1 - f.y0 - gap_px
+                let gap = if f.x1 - f.x0 >= 0.99999 { 0.0 } else { gap_px * 0.5 / radius }
+                let start = ring_angle(f.x0) + gap
+                let end = ring_angle(f.x1) - gap
                 if width <= 0.0 || end <= start { continue }
                 let ink = ui.Color.from_rgb(colors[i].rgb(), colors[i].alpha)
                 ctx.arc(mid, radius, start, end, ui.canvas.StrokeStyle { width, ink })
@@ -56,7 +55,7 @@ priv fn tile_label(mut v: ui.View<UiMsg>, s: Session, i: u64, m: ChartMark, t: T
     let f = m.at
     let w = f.x1 - f.x0 - 14.0
     let h = f.y1 - f.y0
-    if w < 12.0 || h < 19.0 || t.alpha < 0.05 { return }
+    if w < 28.0 || h < 19.0 || t.alpha < 0.05 { return }
     let (name, detail) = match hit {
         .Node(ix) => {
             let n = s.tree.nodes[ix]
@@ -69,15 +68,14 @@ priv fn tile_label(mut v: ui.View<UiMsg>, s: Session, i: u64, m: ChartMark, t: T
     let ink = if light_background(t.rgb()) { ui.Color.from_rgb(0x141414, 0.85 * t.alpha) }
         else { ui.Color.from_rgb(0xffffff, 0.92 * t.alpha) }
     chart_line(mut v, "name-$i", f.x0 + 7.0, f.y0 + 3.0, w, 15.0, name, 12.5, true, ink)
-    if h >= 34.0 { chart_line(mut v, "size-$i", f.x0 + 7.0, f.y0 + 18.0, w, 14.0, detail, 11.5, false, ink) }
+    if h >= 34.0 && w >= v.measure_text(detail, font(11.5, false)) { chart_line(mut v, "size-$i", f.x0 + 7.0, f.y0 + 18.0, w, 14.0, detail, 11.5, false, ink) }
 }
 
-priv fn paint_boxes(mut v: ui.View<UiMsg>, c: Chart, s: Session, colors: Vec<Tint>, hub: u32) {
+priv fn paint_boxes(mut v: ui.View<UiMsg>, c: Chart, s: Session, colors: Vec<Tint>, hub: u32, p: Palette) {
     let tiled = c.mode == .Treemap
     let bar = c.focus_bar()
     let width = bar.x1 - bar.x0
     let height = bar.y1 - bar.y0
-    mark(mut v, 10.0, 46.0, c.w - 20.0, c.h - 56.0, 0x18191b, 8.0)
     mark(mut v, bar.x0, bar.y0, width, height - 0.6, hub, 4.0)
     // Paint marks belong to the parent and must precede text child nodes.
     for i in 0..c.marks.len() {
@@ -90,20 +88,20 @@ priv fn paint_boxes(mut v: ui.View<UiMsg>, c: Chart, s: Session, colors: Vec<Tin
         let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: f.x0 + gap, y: f.y0 + gap, w, h },
             fill: ui.Color.from_rgb(colors[i].rgb(), colors[i].alpha), radius })
     }
-    if tiled && c.focus < s.tree.nodes.len() {
+    if height >= 14.0 && c.focus < s.tree.nodes.len() {
         let folder = s.tree.nodes[c.focus]
         let name_w = std.num.min(width - 100.0, v.measure_text(folder.name, font(12.5, true)) + 3.0)
-        chart_line(mut v, "focus-name", 24.0, bar.y0, name_w, height, folder.name, 12.5, true, ui_rgb(TEXT))
-        chart_line(mut v, "focus-size", 30.0 + name_w, bar.y0, 88.0, height, format_size(folder.size), 12.0, false, ui_rgb(TEXT))
+        chart_line(mut v, "focus-name", 24.0, bar.y0, name_w, height, folder.name, 12.5, true, ui_rgb(p.text))
+        chart_line(mut v, "focus-size", 30.0 + name_w, bar.y0, 88.0, height, format_size(folder.size), 12.0, false, ui_rgb(p.text))
     }
     for i in 0..c.marks.len() { tile_label(mut v, s, i, c.marks[i], colors[i]) }
 }
 
-pub fn paint_chart(mut v: ui.View<UiMsg>, c: Chart, s: Session, hover: Option<ChartHit>, legend: Option<FileKind>) {
+pub fn paint_chart(mut v: ui.View<UiMsg>, c: Chart, s: Session, hover: Option<ChartHit>, legend: Option<FileKind>, p: Palette, bg: u32) {
     if c.edges.is_empty() { return }
     let colors: Vec<Tint> = []
     for m in c.marks { colors.push(display_tint(m, s.tree, c.by, hover, legend)) }
-    let hub: u32 = if hover == .Some(.Center) && s.focus != 0 { 0x3a3d44 } else { 0x2b2d33 }
+    let hub = if hover == .Some(.Center) { p.hover } else if c.mode == .Sunburst { bg } else { p.control }
     if c.mode == .Sunburst { paint_rings(mut v, c, colors, hub) }
-    else { paint_boxes(mut v, c, s, colors, hub) }
+    else { paint_boxes(mut v, c, s, colors, hub, p) }
 }

@@ -39,10 +39,74 @@ priv fn chart_icon(mut v: ui.View<UiMsg>, mode: ChartType, color: u32) {
     }
 }
 
-priv fn gauge(mut v: ui.View<UiMsg>, fraction: f32) {
+priv fn gauge(mut v: ui.View<UiMsg>, fraction: f32, p: Palette) {
     v.canvas_static("gauge", ui.Size { w: 46.0, h: 46.0 }) { mut c =>
         let mid = ui.canvas.Pt.new(23.0, 23.0)
-        c.arc(mid, 18.0, -1.5707963, 4.712389, ui.canvas.StrokeStyle { width: 10.0, ink: ui_rgb(BACK) })
-        c.ring(mid, 18.0, -1.5707963, 4.712389, fraction, ui.canvas.StrokeStyle { width: 10.0, ink: ui_rgb(if fraction > 0.9 { RED } else { BLUE }) })
+        c.arc(mid, 18.0, -1.5707963, 4.712389, ui.canvas.StrokeStyle { width: 10.0, ink: ui_rgb(p.track) })
+        c.ring(mid, 18.0, -1.5707963, 4.712389, fraction, ui.canvas.StrokeStyle { width: 10.0, ink: ui_rgb(if fraction > 0.9 { p.red } else { p.button }) })
+    }
+}
+
+priv fn panel_quad(mut c: ui.canvas.Ctx, a: ui.canvas.Pt, b: ui.canvas.Pt, d: ui.canvas.Pt, e: ui.canvas.Pt, color: ui.Color) {
+    c.tri_solid(a, b, d, color, 0)
+    c.tri_solid(a, d, e, color, 0)
+}
+
+// A little stack of volumes for the inspection pane and empty states.
+// Paint at the pane's native scale, with the selected category on top.
+priv fn storage_stack(mut v: ui.View<UiMsg>, key: str, x: f32, y: f32, size: f32, symbol: str, p: Palette) {
+    let w = size * 1.65
+    let r = size * 0.44
+    let cx = w * 0.5
+    let cy = size * 0.36
+    let line = ui_rgb(if p.base == 0xffffff { 0x7692c7 } else { 0x8caef1 })
+    let top = ui_rgb(if p.base == 0xffffff { 0xe1ebfb } else { 0x334669 })
+    let edge = ui_rgb(if p.base == 0xffffff { 0xb2caf1 } else { 0x263857 })
+    let side = ui_rgb(if p.base == 0xffffff { 0x91b0e4 } else { 0x213250 })
+    v.stack(key, point_box(x, y, w, size)) { mut v =>
+        v.stack("art", ui.Box.fixed(w, size)) { mut v =>
+            for i in 0..19 {
+                for j in 0..11 {
+                    let dx = (i.to_f32() - 9.0) / 9.0
+                    let dy = (j.to_f32() - 5.0) / 5.0
+                    if dx * dx + dy * dy > 1.05 || dx.abs() + dy.abs() < 0.58 { continue }
+                    mark(mut v, cx + dx * w * 0.46, size * (0.5 + 0.42 * dy), 1.7, 1.7, p.track, 0.85)
+                }
+            }
+            for i in 0..4 {
+                let left = i == 0 || i == 2
+                let px = cx + (if left { -1.21 } else { 1.30 }) * r
+                let py = size * (if i < 2 { 0.22 } else { 0.76 }) + (if left { 5.0 } else { -5.0 })
+                mark(mut v, px - 4.0, py, 9.0, 1.0, p.muted, 0.5)
+                mark(mut v, px, py - 4.0, 1.0, 9.0, p.muted, 0.5)
+            }
+            for i in 0..3 {
+                let mid = cy + (2.0 - i.to_f32()) * r * 0.28
+                let base = mid + r * 0.14
+                let height = r * 0.51
+                let left = ui.canvas.Pt.new(cx - r, mid)
+                let right = ui.canvas.Pt.new(cx + r, mid)
+                let back = ui.canvas.Pt.new(cx, mid - height)
+                let front = ui.canvas.Pt.new(cx, mid + height)
+                let bl = ui.canvas.Pt.new(cx - r, base)
+                let br = ui.canvas.Pt.new(cx + r, base)
+                let bottom = ui.canvas.Pt.new(cx, base + height)
+                let stroke = ui.canvas.StrokeStyle { ink: line, width: 1.2 }
+                v.canvas_static("layer-$i", ui.Size { w, h: size }) { mut c =>
+                    panel_quad(mut c, left, front, bottom, bl, edge)
+                    panel_quad(mut c, right, br, bottom, front, side)
+                    panel_quad(mut c, left, back, right, front, top)
+                    c.line(left, back, stroke)
+                    c.line(back, right, stroke)
+                    c.line(left, front, stroke)
+                    c.line(front, right, stroke)
+                    c.line(left, bl, stroke)
+                    c.line(right, br, stroke)
+                    c.line(bl, bottom, stroke)
+                    c.line(bottom, br, stroke)
+                }
+            }
+            glyph(mut v, "symbol", cx - r * 0.23, cy - r * 0.23, r * 0.46, symbol, r * 0.31, if p.base == 0xffffff { 0x577bb9 } else { 0xa5c1fa })
+        }
     }
 }

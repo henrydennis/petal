@@ -4,15 +4,19 @@ pub bundle UiServices = { Platform, std.sys.Env, AppKit, objc.AutoreleasePool, o
 
 // Input callbacks only queue values. Petal.tick commits them before it
 // accepts worker updates, so every click refers to the tree that was drawn.
-@derive(Copy, Eq)
+@derive(Eq)
 pub enum UiMsg {
     Idle, Open, Home, Disk(u64), Disks, Rescan, Admin, Settings, HideAccess, HideAdmin,
     DeleteSnapshots, Chart(ChartType), Colour(ColorBy), Up, Crumb(u64), Navigate(u64),
-    Clear, Trash, RemoveGroup(u64), Collect(u64), Remove(u64), Reveal(u64), CopyPath(u64),
-    Finding(u64), Fix(u64), DismissBanner, DismissNotice, Legend(Option<FileKind>),
+    Clear, Trash, Undo, Collect(u64), Remove(u64), Reveal(u64), CopyPath(u64),
+    Finding(u64), Fix(u64), DismissNotice, Legend(Option<FileKind>),
     Hover(f32, f32), LeaveChart, Pick(f32, f32), LeaveRow(u64),
     Grab(u64, f32, f32), Drag(u64, f32, f32), Drop(f32, f32), CancelDrag, Scroll(f32),
-    Tip(Tooltip, f32, f32), LeaveTip
+    Tip(Tooltip, f32, f32), LeaveTip,
+    Layout(Layout), Page(Workspace), ToggleSidebar, Theme, Back, Forward, Panel(Panel),
+    Toggle(u64), Sort(Sort), Move(Direction),
+    Review(u64, Option<Safety>, Option<u64>), Filter(Option<Safety>), CollectorScroll(f32),
+    Query(str), Choose(u64), SearchStep(bool), Shortcut(u64)
 }
 
 @derive(Copy, Eq)
@@ -34,6 +38,8 @@ pub struct Petal {
     cursor: CursorOverlay = CursorOverlay {}
     session: Session = Session {}
     chart: Chart = Chart {}
+    nav: Explorer = Explorer {}
+    preview: Chart = Chart {}
     mode: ChartType = .Sunburst
     by: ColorBy = .Folder
     access: Access = .Granted
@@ -43,6 +49,7 @@ pub struct Petal {
     snapshot_summary: str = ""
     time_machine: bool = false
     disks: Vec<Volume> = []
+    places: Vec<u64> = []
     home: str = ""
     scroll: f32 = 0.0
     hover: Option<ChartHit> = .None
@@ -76,6 +83,9 @@ pub fn Petal.begin(mut a: Petal, path: str) needs { Platform } {
     if a.session.trashing || a.session.deleting_snapshots { return }
     a.reset_hover()
     a.scroll = 0.0
+    a.nav.reset()
+    a.places.clear()
+    a.preview = Chart {}
     a.banner_until = 0
     a.unreadable_size = 0
     a.hide_admin = false
@@ -92,25 +102,32 @@ pub fn Petal.begin(mut a: Petal, path: str) needs { Platform } {
 
 pub fn Petal.up(a: Petal) -> Option<u64> {
     if !a.results() { return .None }
-    if a.mode == .Treemap { return treemap_enclosing(a.session.tree, a.session.focus) }
+    if a.nav.layout != .Outline && a.mode == .Treemap { return treemap_enclosing(a.session.tree, a.session.focus) }
     a.session.tree.nodes[a.session.focus].parent
 }
 
 pub fn Petal.navigate(mut a: Petal, ix: u64, skip: bool) {
     if !a.results() || ix >= a.session.tree.nodes.len() || !a.session.tree.is_attached(ix) || a.session.tree.nodes[ix].kind != .Dir { return }
-    if ix == a.session.focus { return }
-    a.session.focus = if skip && a.mode == .Treemap { treemap_opened(a.session.tree, ix) } else { ix }
-    a.reset_hover()
-    a.scroll = 0.0
+    if ix == a.session.focus { a.show_page(.Explore); return }
+    let previous = a.location()
+    a.remember()
+    let next = if skip && a.nav.layout != .Outline && a.mode == .Treemap { treemap_opened(a.session.tree, ix) } else { ix }
+    let selected = if a.session.tree.is_ancestor_or_self(next, previous.focus) { previous.focus } else { next }
+    a.restore(Location { focus: next, selected, scroll: 0.0 })
+    a.reveal_row()
 }
 
-priv fn seconds(ms: u64) -> str {
+priv fn elapsed_text(ms: u64) -> str {
+    if ms == 0 { return "<1 ms" }
+    if ms < 100 { return "$ms ms" }
     let tenths = (ms + 50) / 100
-    "${tenths / 10}.${tenths % 10}"
+    "${tenths / 10}.${tenths % 10} s"
 }
 
 pub fn Petal.shorten(a: Petal, path: str) -> str {
-    if !a.home.is_empty() && path.starts_with("${a.home}/") { return "~${path[a.home.len()..path.len()]}" }
+    if a.home.is_empty() { return path.clone() }
+    if path == a.home { return "~" }
+    if path.starts_with("${a.home}/") { return "~${path[a.home.len()..path.len()]}" }
     path.clone()
 }
 
@@ -174,8 +191,42 @@ pub fn Petal.action(mut a: Petal, sh: ui.Window, msg: UiMsg) needs { UiServices 
             _ => {}
         }
     }
+    let version = a.session.collector_version
+    let outgoing: Option<Vec<u64>> = match msg {
+        .Clear | .Remove(_) => .Some(a.session.collector.clone())
+        .Fix(i) if i < a.session.findings.len() && a.session.findings[i].collectable() => .Some(a.session.collector.clone())
+        _ => .None
+    }
     match msg {
         .Idle => {}
+        .Page(page) => a.show_page(page)
+        .Layout(layout) => a.show_layout(layout)
+        .ToggleSidebar => { a.nav.collapsed = !a.nav.collapsed; a.reset_hover() }
+        .Theme => a.nav.dark = !a.nav.dark
+        .Back => a.history(false)
+        .Forward => a.history(true)
+        .Panel(panel) => {
+            a.reset_hover()
+            if panel == .Search { a.nav.search = Search {} }
+            a.nav.panel = panel
+        }
+        .Toggle(ix) => a.toggle_branch(ix)
+        .Sort(order) => {
+            a.nav.order = order
+            a.rebuild_rows()
+            a.scroll = 0.0
+        }
+        .Move(dir) => a.move_selection(dir)
+        .Review(scope, filter, i) => a.show_finding(scope, filter, i)
+        .Filter(filter) => { a.nav.filter = filter; a.nav.finding = .None }
+        .CollectorScroll(dy) => a.nav.collector_scroll = std.num.clamp(a.nav.collector_scroll + dy, 0.0, a.collector_max())
+        .Query(value) => { if a.nav.panel == .Search { a.nav.search.start(a.session, value) } }
+        .Choose(i) => a.choose_hit(i)
+        .SearchStep(down) => {
+            let cursor = a.nav.search.cursor
+            a.nav.search.cursor = if down { std.num.min(cursor + 1, a.nav.search.hits.len().saturating_sub(1)) } else { cursor.saturating_sub(1) }
+        }
+        .Shortcut(i) => a.shortcut(i)
         .Open => {
             let chosen = ui.desktop.open_files(ui.desktop.OpenFileOptions {
                 title: .Some("Choose a folder to scan"), prompt: .Some("Scan"), can_choose_files: false, can_choose_directories: true
@@ -187,7 +238,7 @@ pub fn Petal.action(mut a: Petal, sh: ui.Window, msg: UiMsg) needs { UiServices 
         }
         .Home => {
             let path = a.home.clone()
-            a.begin(path)
+            a.go_to_path(path)
         }
         .Disk(i) => {
             if i < a.disks.len() {
@@ -195,7 +246,13 @@ pub fn Petal.action(mut a: Petal, sh: ui.Window, msg: UiMsg) needs { UiServices 
                 a.begin(path)
             }
         }
-        .Disks => a.begin("")
+        .Disks => {
+            if a.results() {
+                a.reset_hover()
+                a.disks = volumes()
+                a.nav.panel = .Volumes
+            } else { a.begin("") }
+        }
         .Rescan => {
             let root = a.session.root.clone()
             if !root.is_empty() { a.begin(root) }
@@ -207,30 +264,25 @@ pub fn Petal.action(mut a: Petal, sh: ui.Window, msg: UiMsg) needs { UiServices 
             }
         }
         .Settings => open_access_settings()
-        .HideAccess => a.access = .Dismissed
-        .HideAdmin => a.hide_admin = true
+        .HideAccess => { a.access = .Dismissed; a.nav.panel = .Closed }
+        .HideAdmin => { a.hide_admin = true; a.nav.panel = .Closed }
         .DeleteSnapshots => { if a.results() && a.time_machine { a.session.delete_snapshots() } }
         .Chart(mode) => {
             a.mode = mode
+            if a.nav.layout == .Outline { a.show_layout(.Orbit) } else { a.show_page(.Explore) }
             a.reset_hover()
         }
         .Colour(by) => {
+            a.nav.panel = .Closed
             a.by = by
             a.reset_hover()
         }
         .Up => { if a.up() is .Some(ix) { a.navigate(ix, false) } }
         .Crumb(ix) => a.navigate(ix, false)
-        .Navigate(ix) => a.navigate(ix, true)
+        .Navigate(ix) => a.open_item(ix)
         .Clear => { if !a.session.trashing { a.session.empty_collector() } }
         .Trash => { if a.results() && !a.session.collector.is_empty() { a.session.trash_collector() } }
-        .RemoveGroup(ix) => {
-            if ix < a.session.tree.nodes.len() && !a.session.trashing {
-                let members = a.session.collector.clone()
-                for member in members {
-                    if a.session.tree.nodes[ix].name == a.session.tree.nodes[member].name { a.session.uncollect(member) }
-                }
-            }
-        }
+        .Undo => a.undo_collector()
         .Collect(ix) => a.request_collect(ix)
         .Remove(ix) => a.request_remove(ix)
         .Reveal(ix) => {
@@ -250,16 +302,10 @@ pub fn Petal.action(mut a: Petal, sh: ui.Window, msg: UiMsg) needs { UiServices 
         .Finding(i) => {
             if a.results() && i < a.session.findings.len() {
                 let f = a.session.findings[i]
-                if f.path.is_some() && !f.nodes.is_empty() {
-                    let ix = f.nodes[0]
-                    let node = a.session.tree.nodes[ix]
-                    let target = if node.kind == .Dir { ix } else { node.parent ?? ix }
-                    a.navigate(target, false)
-                }
+                if !f.nodes.is_empty() { let ix = f.nodes[0]; a.visit(ix) }
             }
         }
         .Fix(i) => a.fix(sh, i)
-        .DismissBanner => a.banner_until = 0
         .DismissNotice => a.notice = ""
         .Legend(kind) => a.legend = kind
         .Hover(x, y) => { a.pointer = .Some((x, y)) }
@@ -270,9 +316,12 @@ pub fn Petal.action(mut a: Petal, sh: ui.Window, msg: UiMsg) needs { UiServices 
         .Pick(x, y) => {
             if a.chart.hit(x, y) is .Some(hit) {
                 match hit {
-                    .Node(ix) => a.navigate(ix, true)
-                    .Center => { if a.up() is .Some(ix) { a.navigate(ix, false) } }
-                    .Small { .. } => {}
+                    .Node(ix) => a.pick_item(ix)
+                    .Center => {
+                        if a.nav.layout == .Split && a.mode == .Sunburst { let ix = a.nav.selected; a.open_item(ix) }
+                        else if a.up() is .Some(ix) { a.navigate(ix, false) }
+                    }
+                    .Small { parent, .. } => { a.navigate(parent, false); a.show_layout(.Outline) }
                 }
             }
         }
@@ -289,7 +338,7 @@ pub fn Petal.action(mut a: Petal, sh: ui.Window, msg: UiMsg) needs { UiServices 
         }
         .Drop(x, y) => {
             if a.grab is .Some(g) && g.ix < a.session.tree.nodes.len() {
-                if !g.dragging { a.navigate(g.ix, true) }
+                if !g.dragging { a.pick_item(g.ix) }
                 else if a.over_collector(x, y) { a.request_collect(g.ix) }
             }
             a.grab = .None
@@ -305,6 +354,12 @@ pub fn Petal.action(mut a: Petal, sh: ui.Window, msg: UiMsg) needs { UiServices 
         }
         .LeaveTip => a.tip = .None
     }
+    if a.session.collector_version != version {
+        if outgoing is .Some(prior) && prior.len() > a.session.collector.len() {
+            a.save_undo(prior)
+        } else { a.nav.undo = .None }
+        a.nav.collector_scroll = std.num.min(a.nav.collector_scroll, a.collector_max())
+    }
 }
 
 priv fn menu_message(tag: u64) -> UiMsg {
@@ -313,10 +368,16 @@ priv fn menu_message(tag: u64) -> UiMsg {
         2 => .Rescan
         3 => .Admin
         4 => .Disks
-        5 => .Chart(.Sunburst)
-        6 => .Chart(.Icicle)
-        7 => .Chart(.Treemap)
+        5 => .Layout(.Orbit)
+        6 => .Layout(.Split)
+        7 => .Layout(.Outline)
         8 => .Up
+        9 => .Chart(.Sunburst)
+        10 => .Chart(.Icicle)
+        11 => .Chart(.Treemap)
+        12 => .Back
+        13 => .Forward
+        14 => .ToggleSidebar
         _ => .Idle
     }
 }
@@ -356,6 +417,7 @@ pub fn Petal.tick(mut a: Petal, worker: Worker, sh: ui.Window) -> bool needs { U
     for msg in messages { a.action(sh, msg) }
     let revision = a.session.revision
     let scanning = a.session.scanning
+    let finding_order = a.session.finding_order
     if a.session.poll(worker) { changed = true }
     if a.launch_timing is .Some(start) && !a.session.tree.nodes.is_empty() {
         std.sys.Stdio.eprintln("timing: first live chart ${a.now.saturating_sub(start)} ms after launch")
@@ -368,12 +430,23 @@ pub fn Petal.tick(mut a: Petal, worker: Worker, sh: ui.Window) -> bool needs { U
             if a.hover is .Some(.Node(ix)) && !a.session.tree.is_attached(ix) { a.hover = .None }
             if a.grab is .Some(g) && !a.session.tree.is_attached(g.ix) { a.grab = .None }
             a.snapshots()
-            a.scroll = std.num.clamp(a.scroll, 0.0, a.scroll_max())
+            a.refresh_places()
+            if scanning { a.initial_disclosure() }
+            a.sync_selection()
+            a.nav.last_click = .None
         }
         changed = true
     }
+    if a.nav.panel == .Search && (a.session.revision != revision || a.session.finding_order != finding_order) {
+        let term = a.nav.search.text.clone()
+        a.nav.search.start(a.session, term)
+    }
     if scanning && a.results() { a.banner_until = a.now + 8000 }
     if scanning && a.session.root.is_empty() { a.disks = volumes() }
+    if a.nav.undo is .Some(undo) && (a.now >= undo.until || a.session.revision != undo.revision || a.session.trashing) {
+        a.nav.undo = .None
+        changed = true
+    }
     if before < a.banner_until && a.now >= a.banner_until { changed = true }
     if before < a.tip_at && a.now >= a.tip_at { changed = true }
     if !a.session.notice.is_empty() {
@@ -391,8 +464,17 @@ pub fn Petal.tick(mut a: Petal, worker: Worker, sh: ui.Window) -> bool needs { U
             changed = true
         }
     }
-    if !a.session.root.is_empty() {
-        if a.chart.update(a.session, a.mode, a.by, a.width - SIDEBAR, a.chart_height(), a.now) { changed = true }
+    if a.nav.panel == .Search && a.results() && a.nav.search.advance(a.session) { changed = true }
+    a.refresh_workspace()
+    if !a.session.root.is_empty() && a.nav.page == .Explore {
+        if a.results() && a.nav.layout == .Outline {
+            let d = a.preview_diameter()
+            if a.preview.update_focus(a.session, a.nav.selected, .Sunburst, .Folder, d, d, a.now) { changed = true }
+        } else {
+            let w = a.chart_width()
+            let h = a.chart_height()
+            if a.chart.update(a.session, a.mode, a.by, w, h, a.now) { changed = true }
+        }
         if a.pointer is .Some(p) && a.results() {
             let (x, y) = p
             let hit = a.chart.hit(x, y)
@@ -407,5 +489,7 @@ pub fn Petal.tick(mut a: Petal, worker: Worker, sh: ui.Window) -> bool needs { U
 
 impl ui.App<UiMsg> for Petal {
     fn draw(a: Petal, mut v: ui.View<UiMsg>) { a.draw_window(mut v) }
-    fn on(mut a: Petal, msg: UiMsg, mut cmds: ui.Cmds<UiMsg>) { a.messages.push(msg) }
+    fn on(mut a: Petal, msg: UiMsg, mut _cmds: ui.Cmds<UiMsg>) {
+        a.messages.push(msg.clone())
+    }
 }
