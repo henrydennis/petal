@@ -1,0 +1,87 @@
+namespace petal
+
+test "administrator job round trips privately and reads only the requested folders" {
+    provide { RealTime, Darwin, UserHome("/tmp"), std.sys.Host, std.os.Libc, ScanSys, AdminSys, std.tasks.PoolTasks } {
+        let temp = std.r#test.TempDir.with_prefix("petal-admin")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = temp.path()
+        scan_file("$root/folder/nested/file", 1024)?
+        let job = AdminJob {
+            root: root.clone(),
+            stale: [Stale { ix: 7, path: "$root/folder", recursive: true, known_dirs: ["nested"] }],
+            hardlinks: [Inode { dev: 1, ino: 2 }, Inode { dev: 3, ino: 4 }],
+        }
+        let .Some(path) = save_job(job) else { assert false; return }
+        defer remove_job(path)
+        let .Some(loaded) = load_job(path) else { assert false; return }
+        assert loaded.hardlinks == job.hardlinks
+        assert loaded.stale[0].known_dirs.contains("nested")
+        let reply = perform_job(path)
+        assert reply.error.is_empty()
+        assert reply.read.errors == 0
+        assert reply.read.fresh[0].ix == 7
+        assert reply.read.fresh[0].nodes[0].items == 1
+    }
+}
+
+test "administrator request validation and truncated replies" {
+    assert valid_volume_id("disk3s5")
+    assert valid_volume_id("disk3s5s1")
+    assert !valid_volume_id("/dev/disk3s5")
+    assert !valid_volume_id("disk3s5; rm")
+    assert !valid_volume_id("disk3s")
+    assert !valid_snapshot_name("com.apple.os.update-ABC")
+    assert !valid_snapshot_name("com.apple.TimeMachine.foo/bar")
+    assert valid_snapshot_name("com.apple.TimeMachine.2026-10-04-101010.local")
+    assert authorization_error(-60006, "failed").cancelled
+    let reply = AdminReply { read: FoldersRead { errors: 2, unreadable: [Unreadable { path: "/a/c", whole: false, errors: 2 }] } }
+    let text = "PTLR\n13\n12\n${std.json.encode(reply)}\nEND!"
+    let decoded = parse_admin_reply(text)
+    assert decoded.read.errors == 2
+    assert decoded.read.unreadable == reply.read.unreadable
+    assert !parse_admin_reply(text[0..text.len() - 2]).error.is_empty()
+    assert !parse_admin_reply("PTLR\n3\n4\nwrong\nEND!").error.is_empty()
+    assert !validate_job(AdminJob { root: "/a", stale: [Stale { path: "/a/../b", ix: 0, recursive: true }] }).is_empty()
+}
+
+test "invalid administrator jobs are rejected before any authorization" {
+    provide { RealTime, Darwin, UserHome("/tmp"), std.sys.Host, std.os.Libc, ScanSys, AdminSys, std.tasks.PoolTasks } {
+        let result = run_admin(AdminJob { device: "invalid", names: ["com.apple.os.update-ABC"] })
+        assert !result.error.is_empty()
+    }
+}
+
+test "administrator metadata patches retain earlier hard-link accounting" {
+    provide { RealTime, Darwin, UserHome("/tmp"), std.sys.Host, std.os.Libc, ScanSys, AdminSys, std.tasks.PoolTasks } {
+        if AdminSys.effective_uid() == 0 { return }
+        let temp = std.r#test.TempDir.with_prefix("petal-locked")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = temp.path()
+        let locked = "$root/locked"
+        scan_file("$root/open/a.bin", 10000)?
+        scan_file("$locked/inner/b.bin", 50000)?
+        scan_file("$locked/c.bin", 7000)?
+        std.os.link_bytes("$root/open/a.bin", "$locked/a-link.bin")?
+        let fd = std.os.DirFd.open_dir_nofollow(locked)?
+        defer std.os.DirFd.close_quiet(move fd)
+        std.os.fchmod(fd.raw_fd(), 0)?
+        let tree = scan(root)
+        std.os.fchmod(fd.raw_fd(), 448)?
+        assert tree.unreadable.len() == 1
+        assert tree.unreadable[0].whole
+        assert tree.hardlinks.len() == 1
+        let ix = tree.find(locked) ?? 0
+        let job = AdminJob { root: root.clone(), stale: [tree.stale(ix, true)], hardlinks: tree.hardlinks.clone() }
+        let .Some(path) = save_job(job) else { assert false; return }
+        defer remove_job(path)
+        let reply = perform_job(path)
+        assert reply.error.is_empty()
+        assert reply.read.errors == 0
+        let n = apply_changes(mut tree, move reply.read.fresh)
+        assert n == 1
+        let full = scan(root)
+        assert tree.nodes[0].size == full.nodes[0].size
+        assert tree.nodes[0].items == full.nodes[0].items
+        assert tree.nodes[tree.find("$locked/a-link.bin") ?? 0].size == 0
+    }
+}

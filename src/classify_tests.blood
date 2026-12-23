@@ -1,0 +1,28 @@
+namespace petal
+
+test "bundled model and features agree on every category" {
+    assert PATH_MODEL.len() == 16 + MODEL_BUCKETS * 12
+    assert PATH_MODEL.starts_with(MODEL_HEADER)
+    assert classify("/System/Volumes/Data/Users/sam/Library/Caches/com.example.app", false) == .Caches
+    assert classify("/Users/sam/code/thing/node_modules", false) == .Developer
+    assert classify("/Users/sam/Downloads/Installer-1.2.dmg", true) == .Downloads
+    assert classify("/Users/sam/Pictures/Photos Library.photoslibrary", false) == .Media
+    assert classify("/Users/sam/Documents/Taxes", false) == .Documents
+    assert classify("/System/Volumes/Data/Applications/Example.app", false) == .Apps
+    assert classify("/Users/sam/Library/Messages", false) == .AppData
+    assert classify("/System/Volumes/Data/private/var/db", false) == .System
+    assert classify("/System/Volumes/Data/Users/sam", false) == .Mixed
+}
+
+test "path features normalize homes and startup data volume" {
+    assert path_components("/Users/sam/Library/Caches") == path_components("~/Library/Caches")
+    assert path_components("/System/Volumes/Data/Users/sam/Movies") == path_components("~/movies")
+    assert path_components("/System/Volumes/Data") == path_components("/")
+    assert path_features("/Users/sam/code/x/target", false) == path_features("~/code/x/target", false)
+    assert path_features("/Users/sam/日本/Été", true) == path_features("~/日本/été", true)
+    assert component_shape("com.spotify.client") == "bundleid"
+    assert component_shape("17.4 (21e219)") == "num"
+    assert component_shape("runner-abcdefghijklmnopqrstuv") == "derived"
+    assert component_shape("00008110-001a2b3c4d5e6f70a1b2c3d4") == "uuid"
+    assert component_shape("node_modules") == "word"
+}

@@ -1,0 +1,336 @@
+namespace petal
+
+// All mutations of the visible tree and the Collector happen here, on the UI
+// thread. The scanner publishes progress snapshots, then transfers the tree.
+pub struct Session {
+    root: str = ""
+    resolved_root: str = ""
+    root_in_bundle: bool = false
+    scanning: bool = false
+    tree: Tree = Tree {}
+    findings: Vec<Finding> = []
+    labels: Labels = Labels.new([])
+    done: Vec<bool> = []
+    settled: Vec<Option<u64>> = []
+    started: u64 = 0
+    elapsed: u64 = 0
+    expected: Option<u64> = .None
+    expected_items: Option<u64> = .None
+    files: u64 = 0
+    dirs: u64 = 0
+    bytes: u64 = 0
+    current: str = ""
+    eta_text: str = ""
+    fraction: f32 = 0.0
+    revision: u64 = 0
+    out_of_date: bool = false
+    admin_reading: bool = false
+    admin_done: bool = false
+    deleting_snapshots: bool = false
+    trashing: bool = false
+    notice: str = ""
+    collector: Vec<u64> = []
+    collector_frees: Option<u64> = .None
+    focus: u64 = 0
+
+    generation: u64 = 0
+    eta: Eta = Eta {}
+    last_frame: u64 = 0
+    last_refresh: u64 = 0
+    refreshing: bool = false
+    changes: Set<str> = Set.new()
+    admin_paths: Vec<str> = []
+    asked: Vec<Stale> = []
+    collector_version: u64 = 0
+    estimate_due: bool = false
+    surveys_due: bool = false
+    // One walk per finding. A true value means its files changed in flight.
+    surveying: Map<u64, bool> = Map.new()
+    admin_due: bool = false
+    trash_due: bool = false
+    reload_at: Vec<u64> = []
+}
+
+pub fn Session.stop(mut s: Session) {
+    s = Session { generation: s.generation + 1, revision: s.revision + 1 }
+}
+
+pub fn Session.start(mut s: Session, path: str) needs { Platform } {
+    if s.trashing || s.deleting_snapshots { return }
+    s.stop()
+    match absolute_folder(path) {
+        .Ok(root) => {
+            s.started = now_ms()
+            s.expected = volume_used(root)
+            s.scanning = true
+            s.resolved_root = canonical_path(root) ?? ""
+            s.root_in_bundle = path_in_bundle(s.resolved_root)
+            s.root = root
+        }
+        .Err(error) => s.notice = "Couldn’t scan $error"
+    }
+}
+
+pub fn Session.shown_path(s: Session, ix: u64) -> str {
+    let path = s.tree.path_of(ix)
+    if s.root == "/" && s.tree.root_path == "/System/Volumes/Data" {
+        if ix == 0 { return "/" }
+        return path[s.tree.root_path.len()..path.len()].clone()
+    }
+    path
+}
+
+pub fn Session.snapshot(mut s: Session, mut p: Progress, now: u64) needs { Platform } {
+    s.files = p.files
+    s.bytes = p.bytes
+    s.dirs = p.dirs
+    s.current = p.current.clone()
+    s.expected_items = p.expected_items
+    let t = s.elapsed.to_f64() / 1000.0
+    let count = p.dirs + p.files
+    s.eta.update(t, count)
+    if p.layout is .Some(layout) { s.expected = .Some(layout.container_used) }
+    if s.expected_items is .Some(total) {
+        s.fraction = fraction(count, total).to_f32()
+        if s.eta.remaining(t, count, total) is .Some(seconds) { s.eta_text = describe(seconds) }
+    } else if s.expected is .Some(total) {
+        s.fraction = fraction(s.bytes, total).to_f32()
+    }
+    if s.last_frame == 0 || now >= s.last_frame + 160 {
+        let path = if p.layout is .Some(layout) { layout.data_root.clone() } else { s.root.clone() }
+        let live = live_snapshot(mut p, path)
+        s.tree = move live.tree
+        s.done = move live.done
+        s.settled = move live.settled
+        s.findings = early_findings(p.early_findings)
+        s.revision += 1
+        s.last_frame = now
+    }
+    s.tree.errors = p.errors
+    s.tree.cloud_only = p.cloud_only
+}
+
+pub fn Session.finish(mut s: Session, move tree: Tree, move findings: Vec<Finding>, now: u64) {
+    if tree.nodes.is_empty() { s.stop(); s.notice = "Couldn’t read this folder."; return }
+    s.tree = move tree
+    s.scanning = false
+    s.done.clear()
+    s.settled.clear()
+    s.files = s.tree.nodes[0].items
+    s.bytes = s.tree.nodes[0].size
+    s.elapsed = now.saturating_sub(s.started)
+    s.fraction = 1.0
+    s.last_refresh = now
+    s.findings = move findings
+    s.labels = Labels.new(s.findings)
+    s.surveys_due = true
+    s.revision += 1
+}
+
+pub fn Session.queue_surveys(mut s: Session, w: Worker) {
+    s.surveys_due = false
+    for f in s.findings {
+        if !f.pending || f.nodes.is_empty() || s.surveying.lookup(f.nodes[0]).is_some() { continue }
+        s.surveying.insert(f.nodes[0], false)
+        let paths: Vec<str> = []
+        for ix in f.nodes { paths.push(s.tree.path_of(ix)) }
+        w.submit(s.generation, .Survey {
+            title: f.title.clone(), nodes: f.nodes.clone(), allocated: f.allocated, paths
+        })
+    }
+}
+
+pub fn Session.rebuild_findings(mut s: Session) needs { Platform } {
+    let found = from_tree(s.tree, Bases.for_root(s.tree.root_path))
+    for f in mut found {
+        if !f.pending { continue }
+        for old in s.findings {
+            if old.title == f.title && old.nodes == f.nodes && !old.pending && old.allocated == f.allocated {
+                f.pending = false
+                f.size = old.size
+                break
+            }
+        }
+    }
+    found.sort_by { a, b => b.size.cmp(a.size) }
+    s.findings = move found
+    s.labels = Labels.new(s.findings)
+    s.surveys_due = true
+}
+
+// Coalesce file events by the nearest known folder. The ordinary watcher
+// must never replace privileged results with an unprivileged, empty listing.
+pub fn Session.refresh(mut s: Session, w: Worker, now: u64) {
+    let folders: Set<u64> = Set.new()
+    let stale: Vec<Stale> = []
+    for path in s.changes.items_view() {
+        let .Some(ix) = s.tree.changed_folder(path) else { continue }
+        if !folders.insert(ix) { continue }
+        let dir = s.tree.path_of(ix)
+        let protected = for admin in s.admin_paths {
+            if within_scan(admin, dir) { break true }
+        } else { false }
+        if protected { s.out_of_date = true; continue }
+        stale.push(s.tree.stale(ix, false))
+    }
+    s.changes.clear()
+    s.last_refresh = now
+    if !stale.is_empty() {
+        s.refreshing = true
+        w.submit(s.generation, .Refresh { root: s.tree.root_path.clone(), stale, startup: s.root == "/" })
+    }
+}
+
+pub fn Session.splice(mut s: Session, move read: FoldersRead, volumes: Option<StartupVolumes>) needs { Platform } {
+    let chain = s.tree.ancestry(s.focus)
+    let old_path = s.tree.path_of(s.focus)
+    // Replacing a clone with an independent copy can leave both the node ID
+    // and allocation unchanged. Only reuse savings outside the read folders.
+    let affected: Set<u64> = Set.new()
+    let listed: Set<u64> = Set.new()
+    for change in read.fresh {
+        if !s.tree.is_attached(change.ix) { continue }
+        let _ = listed.insert(change.ix)
+        let at = change.ix
+        while affected.insert(at) { at = s.tree.nodes[at].parent ?? break }
+    }
+    let selection_changed = for ix in s.collector {
+        if affected.contains(ix) || (s.tree.nodes[ix].kind == .File && listed.contains(s.tree.nodes[ix].parent ?? 0)) {
+            break true
+        }
+    } else { false }
+    for f in mut s.findings {
+        for ix in f.nodes {
+            if affected.contains(ix) || (s.tree.nodes[ix].kind == .File && listed.contains(s.tree.nodes[ix].parent ?? 0)) {
+                f.pending = true
+                if s.surveying.lookup(f.nodes[0]).is_some() { s.surveying.insert(f.nodes[0], true) }
+                break
+            }
+        }
+    }
+    s.tree.errors += read.errors
+    for issue in move read.unreadable {
+        if !s.tree.unreadable.contains(issue) { s.tree.unreadable.push(move issue) }
+    }
+    let changed = apply_changes(mut s.tree, move read.fresh)
+    if volumes is .Some(current) { refresh_volume_slices(mut s.tree, current) }
+    if changed == 0 && volumes.is_none() { return }
+    if !s.tree.is_attached(s.focus) {
+        s.focus = 0
+        for ix in chain {
+            if s.tree.is_attached(ix) { s.focus = ix }
+        }
+        if s.tree.find(old_path) is .Some(ix) && s.tree.nodes[ix].kind == .Dir { s.focus = ix }
+    }
+    let before = s.collector.len()
+    s.collector.retain { ix => s.tree.is_attached(ix) }
+    if s.collector.len() != before || selection_changed { s.selection_changed() }
+    // A new folder, project marker or size threshold can introduce a finding
+    // even when no previously visible finding intersects the changed paths.
+    if changed > 0 { s.rebuild_findings() }
+    s.revision += 1
+}
+
+pub fn Session.receive(mut s: Session, w: Worker, move result: Update, now: u64)
+    needs { Platform, DialogServices } {
+    match move result {
+        .Watching(active) => {
+            s.out_of_date = !active
+            w.submit(s.generation, .Scan(s.root.clone()))
+        }
+        .Events { folders, lost } => {
+            if lost { s.out_of_date = true }
+            for path in move folders {
+                if s.changes.len() >= 32768 { s.out_of_date = true; break }
+                let _ = s.changes.insert(move path)
+            }
+        }
+        .Complete { tree, findings } => s.finish(move tree, move findings, now)
+        .Estimate { version, bytes } => {
+            if s.collector_version == version { s.collector_frees = .Some(bytes) }
+        }
+        .Survey { title, nodes, allocated, bytes } => {
+            if !nodes.is_empty() && (s.surveying.remove(nodes[0]) ?? false) {
+                s.surveys_due = true
+                return
+            }
+            for f in mut s.findings {
+                if f.pending && f.title == title && f.nodes == nodes && f.allocated == allocated {
+                    f.size = bytes
+                    f.pending = false
+                    s.findings.sort_by { a, b => b.size.cmp(a.size) }
+                    return
+                }
+            }
+            // Group membership may have changed while the worker was busy.
+            s.surveys_due = true
+        }
+        .Refreshed { changes, volumes } => {
+            s.refreshing = false
+            s.splice(move changes, volumes)
+        }
+        .Admin { reply, volumes } => s.admin_result(move reply, volumes, now)
+        .Trashed(error) => s.trash_result(error)
+        .Volumes(current) => {
+            if current is .Some(volumes) {
+                refresh_volume_slices(mut s.tree, volumes)
+                s.revision += 1
+            }
+        }
+    }
+}
+
+pub fn Session.poll(mut s: Session, worker: Worker) -> bool needs { Platform, DialogServices, std.sys.Env } {
+    let now = now_ms()
+    let changed = false
+    worker.selection.store(s.collector_version, .Release)
+    if worker.generation.load(.Acquire) != s.generation {
+        worker.generation.store(s.generation, .Release)
+        worker.cancelled.store(true, .Release)
+        if s.scanning {
+            mark_first_run_done()
+            let _ = worker.roots.send(WatchRoot { id: s.generation, path: s.root.clone() })
+        }
+        changed = true
+    }
+    while worker.updates.try_recv() is .Ok(reply) {
+        if reply.id == s.generation {
+            s.receive(worker, move reply.result, now)
+            changed = true
+        }
+    }
+    if s.scanning {
+        s.elapsed = now.saturating_sub(s.started)
+        if worker.active.load(.Acquire) == s.generation {
+            let _ = worker.progress.try_with { mut p =>
+                if !p.live.is_empty() { s.snapshot(mut p, now) }
+            }
+        }
+        return true
+    }
+    if s.root.is_empty() { return changed }
+    if s.trash_due {
+        s.trash_due = false
+        if s.trash_paths() is .Some(paths) {
+            worker.submit(s.generation, .Trash(move paths))
+        } else {
+            s.trashing = false
+            s.notice = "The selection has changed. Rescan before moving it to the Trash."
+        }
+    }
+    if s.admin_due && !s.refreshing { s.send_admin(worker) }
+    if s.estimate_due {
+        worker.selection.store(s.collector_version, .Release)
+        s.estimate_due = false
+        worker.submit(s.generation, .Estimate { version: s.collector_version, paths: s.selection_paths() })
+    }
+    if s.surveys_due { s.queue_surveys(worker) }
+    if !s.refreshing && !s.admin_reading && !s.trashing && !s.deleting_snapshots {
+        if !s.changes.is_empty() && now >= s.last_refresh + 1000 { s.refresh(worker, now) }
+        if !s.reload_at.is_empty() && now >= s.reload_at[s.reload_at.len() - 1] {
+            let _ = s.reload_at.pop() ?? 0
+            worker.submit(s.generation, .Volumes)
+        }
+    }
+    changed
+}

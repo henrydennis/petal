@@ -1,0 +1,161 @@
+namespace petal
+
+// A frame is in (turns, depth) for the partition, pixels for the treemap.
+// Retarget the four boundaries independently using the same analytic spring.
+// Shared edges then stay together whatever the redraw rate.
+@derive(Copy, Eq)
+pub struct Frame {
+    x0: f32 = 0.0, x1: f32 = 0.0, y0: f32 = 0.0, y1: f32 = 0.0
+}
+
+pub fn Frame.contains(f: Frame, x: f32, y: f32) -> bool {
+    x >= f.x0 && x < f.x1 && y >= f.y0 && y < f.y1
+}
+
+pub fn Frame.usable(f: Frame) -> bool { f.x1 > f.x0 && f.y1 > f.y0 }
+
+pub fn Frame.scale(f: Frame, factor: f32) -> Frame {
+    let dx = (f.x1 - f.x0) * (1.0 - factor) * 0.5
+    let dy = (f.y1 - f.y0) * (1.0 - factor) * 0.5
+    Frame { x0: f.x0 + dx, x1: f.x1 - dx, y0: f.y0 + dy, y1: f.y1 - dy }
+}
+
+pub fn Frame.into_tile(f: Frame, area: Frame, tile: Frame) -> Frame {
+    if !area.usable() { return tile }
+    let sx = (tile.x1 - tile.x0) / (area.x1 - area.x0)
+    let sy = (tile.y1 - tile.y0) / (area.y1 - area.y0)
+    Frame { x0: tile.x0 + (f.x0 - area.x0) * sx, x1: tile.x0 + (f.x1 - area.x0) * sx,
+        y0: tile.y0 + (f.y0 - area.y0) * sy, y1: tile.y0 + (f.y1 - area.y0) * sy }
+}
+
+@derive(Copy)
+pub struct SpringFrame {
+    left: motion.Value, right: motion.Value, near: motion.Value, far: motion.Value
+}
+
+priv fn stationary(f: Frame) -> SpringFrame {
+    SpringFrame { left: motion.rest(f.x0), right: motion.rest(f.x1), near: motion.rest(f.y0), far: motion.rest(f.y1) }
+}
+
+pub fn SpringFrame.position(p: SpringFrame) -> Frame {
+    Frame { x0: p.left.x, x1: p.right.x, y0: p.near.x, y1: p.far.x }
+}
+
+pub fn SpringFrame.aim(mut p: SpringFrame, target: Frame) {
+    motion.retarget(mut p.left, target.x0)
+    motion.retarget(mut p.right, target.x1)
+    motion.retarget(mut p.near, target.y0)
+    motion.retarget(mut p.far, target.y1)
+}
+
+pub fn SpringFrame.advance(mut p: SpringFrame, dt: f32, eps: f32) -> bool {
+    let spring = motion.Spring { duration: motion.TAU / 13.0, bounce: 0.0 }
+    let a = motion.advance(mut p.left, spring, dt, eps)
+    let b = motion.advance(mut p.right, spring, dt, eps)
+    let c = motion.advance(mut p.near, spring, dt, eps)
+    let d = motion.advance(mut p.far, spring, dt, eps)
+    a || b || c || d
+}
+
+// Coordinate transform from one focus folder to another, through their
+// nearest common ancestor. Inverse mapping positions newly visible sectors.
+@derive(Copy)
+pub struct Camera { scale: f32, offset: f32, shift: f32 }
+
+priv fn camera(t: Tree, from: u64, to: u64) -> Option<Camera> {
+    if from >= t.nodes.len() || to >= t.nodes.len() || from == to { return .None }
+    let common = to
+    while !t.is_ancestor_or_self(common, from) {
+        let .Some(parent) = t.nodes[common].parent else { return .None }
+        common = parent
+    }
+    let .Some(old) = frame_of(t, common, from) else { return .None }
+    let .Some(next) = frame_of(t, common, to) else { return .None }
+    let span = next.x1 - next.x0
+    if span <= 0.0 || old.x1 <= old.x0 { return .None }
+    .Some(Camera { scale: (old.x1 - old.x0) / span, offset: (old.x0 - next.x0) / span, shift: old.y0 - next.y0 })
+}
+
+pub fn Camera.map(cam: Camera, f: Frame) -> Frame {
+    Frame { x0: unit_interval(f.x0 * cam.scale + cam.offset), x1: unit_interval(f.x1 * cam.scale + cam.offset),
+        y0: f.y0 + cam.shift, y1: f.y1 + cam.shift }
+}
+
+pub fn Camera.inverse(cam: Camera) -> Camera {
+    Camera { scale: 1.0 / cam.scale, offset: -cam.offset / cam.scale, shift: -cam.shift }
+}
+
+// Longest increasing subsequence of the old indices in the new order.
+// Siblings outside it close up and reopen at their new positions, so a
+// refresh that changes the size ranking never slides one through another.
+priv fn stable_order(indices: Vec<Option<u64>>) -> Vec<bool> {
+    let tails: Vec<u64> = []
+    let previous = Vec.filled(indices.len(), std.u64.MAX)
+    for i in 0..indices.len() {
+        let .Some(ix) = indices[i] else { continue }
+        let lo: u64 = 0
+        let hi = tails.len()
+        while lo < hi {
+            let mid = (lo + hi) / 2
+            if (indices[tails[mid]] ?? 0) < ix { lo = mid + 1 } else { hi = mid }
+        }
+        if lo > 0 { previous[i] = tails[lo - 1] }
+        if lo == tails.len() { tails.push(i) } else { tails[lo] = i }
+    }
+    let stable = Vec.filled(indices.len(), false)
+    if tails.is_empty() { return stable }
+    let at = tails[tails.len() - 1]
+    while at < indices.len() {
+        stable[at] = true
+        at = previous[at]
+    }
+    stable
+}
+
+@derive(Copy)
+priv struct FoldGroup { start: f32, width: f32, delay: f32 = 0.0 }
+
+priv fn schedule_fold(mut groups: Vec<FoldGroup>) {
+    let order: Vec<u64> = []
+    let total: f32 = 0.0
+    for i in 0..groups.len() {
+        order.push(i)
+        total += groups[i].width
+    }
+    if total <= 0.0 { return }
+    order.sort_by { i, j =>
+        if groups[i].width < groups[j].width { .Less }
+        else if groups[i].width > groups[j].width { .Greater } else { .Equal }
+    }
+    let before: f32 = 0.0
+    for i in order {
+        groups[i].delay = 0.65 * before / total
+        before += groups[i].width
+    }
+}
+
+// Each old group closes toward its clockwise edge. Freed room is filled
+// by the next layout from zero, in descending size order.
+priv fn fold_positions(groups: Vec<FoldGroup>, seconds: f32) -> (Vec<FoldGroup>, f32) {
+    let out: Vec<FoldGroup> = []
+    let end: f32 = 0.0
+    let total: f32 = 0.0
+    let closed: f32 = 0.0
+    for g in groups {
+        let k = smooth_step((seconds - g.delay) / 0.35)
+        end = std.num.max(end, g.start + g.width)
+        closed += k * g.width
+        total += g.width
+        out.push(FoldGroup { start: g.start, width: g.width * (1.0 - k) })
+    }
+    let slack = if total > 0.0 { (1.0 - end) * closed / total } else { 0.0 }
+    let front: f32 = 1.0
+    let i = out.len()
+    while i > 0 {
+        i -= 1
+        slack += groups[i].width - out[i].width
+        out[i].start += slack
+        front = std.num.min(front, out[i].start)
+    }
+    (out, unit_interval(front))
+}

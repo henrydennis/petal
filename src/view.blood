@@ -1,0 +1,111 @@
+namespace petal
+
+priv const BACK: u32 = 0x1c1d21
+priv const PANEL: u32 = 0x232529
+priv const CARD: u32 = 0x2a2c31
+priv const OVER: u32 = 0x33363c
+priv const LINE: u32 = 0x34363c
+priv const TEXT: u32 = 0xe8e9ec
+priv const DIM: u32 = 0x8d919a
+priv const BLUE: u32 = 0x4f9dff
+priv const RED: u32 = 0xe5484d
+priv const TOOLBAR: f32 = 46.0
+priv const SIDEBAR: f32 = 360.0
+
+pub fn ui_rgb(c: u32) -> ui.Color { ui.Color.from_rgb(c, 1.0) }
+
+priv fn font(pt: f32, bold: bool) -> ui.Font {
+    ui.Font.sized(pt, if bold { ui.FACE_SEMIBOLD } else { ui.FACE_REGULAR })
+}
+
+priv fn fill(mut v: ui.View<UiMsg>, color: u32, radius: f32) -> ui.StyleId {
+    v.style(ui.Style { bg: .Some(ui_rgb(color)), radius })
+}
+
+priv fn point_box(x: f32, y: f32, w: f32, h: f32) -> ui.Box {
+    ui.Box { w: .Fixed(x + w), h: .Fixed(y + h), pad: ui.Insets { left: x, top: y } }
+}
+
+// Fit filenames without splitting a UTF-8 scalar. Use host metrics, including
+// fallback fonts, for both the truncation and the final text run.
+priv fn fit_text(mut v: ui.View<UiMsg>, label: str, face: ui.Font, width: f32) -> str {
+    if width <= 0.0 { return "" }
+    if v.measure_text(label, face) <= width { return label.clone() }
+    let room = width - v.measure_text("…", face)
+    let lo: u64 = 0
+    let hi = label.len()
+    while lo + 1 < hi {
+        let mid = (lo + hi) / 2
+        if v.measure_text(label[0..label.floor_char_boundary(mid)], face) <= room {
+            lo = mid
+        } else { hi = mid }
+    }
+    let result = label[0..label.floor_char_boundary(lo)].clone()
+    result.push("…")
+    result
+}
+
+pub fn draw_text(mut v: ui.View<UiMsg>, key: str, x: f32, y: f32, w: f32, h: f32,
+    label: str, pt: f32, bold: bool, color: ui.Color, align: ui.TextAlign) {
+    if w <= 0.0 || h <= 0.0 { return }
+    let style = v.style(ui.Style {
+        font: font(pt, bold), text_align: .Some(align), color: .Some(color),
+        skip_text_measure: true, text_trim: .Cap
+    })
+    v.stack(key, point_box(x, y, w, h)) { mut v =>
+        v.text_box("text", label, .Fixed(w), .Fixed(h), style)
+    }
+}
+
+priv fn caption(mut v: ui.View<UiMsg>, key: str, x: f32, y: f32, w: f32, h: f32,
+    label: str, pt: f32, bold: bool, color: u32, align: ui.TextAlign) {
+    let fitted = fit_text(mut v, label, font(pt, bold), w)
+    draw_text(mut v, key, x, y, w, h, fitted, pt, bold, ui_rgb(color), align)
+}
+
+priv fn box_at(mut v: ui.View<UiMsg>, key: str, x: f32, y: f32, w: f32, h: f32, style: ui.StyleId) {
+    v.stack(key, point_box(x, y, w, h)) { mut v =>
+        v.rect("fill", ui.Box { style, h: .Fill })
+    }
+}
+
+priv fn mark(mut v: ui.View<UiMsg>, x: f32, y: f32, w: f32, h: f32, color: u32, radius: f32) {
+    let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x, y, w, h }, fill: ui_rgb(color), radius })
+}
+
+priv fn control(mut v: ui.View<UiMsg>, key: str, label: str, width: f32, height: f32, bg: u32, color: u32, action: UiMsg) {
+    let style = v.style(ui.Style {
+        bg: .Some(ui_rgb(bg)), color: .Some(ui_rgb(color)), radius: 6.0,
+        hover_bg: .Some(if bg == CARD || bg == PANEL { ui_rgb(OVER) } else { ui_rgb(bg).mix_srgb(ui_rgb(0xffffff), 0.1) }),
+        hover_color: .Some(ui_rgb(0xffffff)), font: font(13.0, true), pad: ui.Insets.zero(),
+        text_trim: .Cap, text_align: .Some(.Center), border_w: if bg == CARD { 1.0 } else { 0.0 }, border: .Some(ui_rgb(LINE))
+    })
+    v.button_box(key, label, .Fixed(width), .Fixed(height), style, action)
+}
+
+priv fn button_at(mut v: ui.View<UiMsg>, key: str, x: f32, y: f32, w: f32, label: str, color: u32, action: UiMsg) {
+    v.stack(key, point_box(x, y, w, 28.0)) { mut v =>
+        control(mut v, "button", label, w, 28.0, color, if color == CARD { TEXT } else { 0xffffff }, action)
+    }
+}
+
+priv fn meter(mut v: ui.View<UiMsg>, x: f32, y: f32, w: f32, fraction: f32) {
+    mark(mut v, x, y, w, 6.0, BACK, 3.0)
+    mark(mut v, x, y, w * std.num.clamp(fraction, 0.0, 1.0), 6.0, if fraction > 0.9 { RED } else { BLUE }, 3.0)
+}
+
+
+// While scanning, keep the changing filename visible at the end of the path.
+priv fn fit_path(mut v: ui.View<UiMsg>, path: str, width: f32) -> str {
+    let face = font(12.0, false)
+    if v.measure_text(path, face) <= width { return path.clone() }
+    let budget = width - v.measure_text("…", face)
+    let lo: u64 = 0
+    let hi = path.len()
+    while lo + 1 < hi {
+        let mid = (lo + hi) / 2
+        let suffix = path[path.floor_char_boundary(mid)..path.len()]
+        if v.measure_text(suffix, face) <= budget { hi = mid } else { lo = mid }
+    }
+    "…${path[path.floor_char_boundary(hi)..path.len()]}"
+}

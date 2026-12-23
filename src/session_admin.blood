@@ -1,0 +1,106 @@
+namespace petal
+
+pub fn Session.read_as_admin(mut s: Session) {
+    if s.trashing || s.admin_reading || s.deleting_snapshots || s.scanning { return }
+    if s.tree.unreadable.is_empty() {
+        s.notice = "Petal could already read every folder here."
+        return
+    }
+    s.admin_reading = true
+    s.admin_due = true
+}
+
+pub fn Session.delete_snapshots(mut s: Session) needs { DialogServices } {
+    if s.trashing || s.admin_reading || s.deleting_snapshots || s.root != "/" { return }
+    let count: u64 = 0
+    for item in s.tree.snapshots { if item.is_time_machine() { count += 1 } }
+    if count == 0 { return }
+    let detail = "This removes the local copies of earlier versions of your files. It can’t be undone. Your Time Machine backups on other disks won’t change."
+    if confirm_action("Delete Time Machine’s local snapshots?", detail, "Delete Snapshots") {
+        s.deleting_snapshots = true
+        s.admin_due = true
+    }
+}
+
+pub fn Session.send_admin(mut s: Session, w: Worker) needs { Platform } {
+    s.admin_due = false
+    if s.deleting_snapshots {
+        let .Some(layout) = startup_layout(startup_disk_name()) else {
+            s.deleting_snapshots = false
+            s.notice = "Couldn’t locate the startup disk."
+            return
+        }
+        let names: Vec<str> = []
+        for snapshot in s.tree.snapshots {
+            if snapshot.is_time_machine() { names.push(snapshot.name.clone()) }
+        }
+        let job = AdminJob { device: layout.data_device.clone(), names }
+        w.submit(s.generation, .Admin { job, startup: true })
+        return
+    }
+    s.asked.clear()
+    for folder in s.tree.unreadable {
+        if s.tree.find(folder.path) is .Some(ix) && s.tree.nodes[ix].kind == .Dir {
+            s.asked.push(s.tree.stale(ix, folder.whole))
+        }
+    }
+    if s.asked.is_empty() {
+        s.admin_reading = false
+        s.notice = "No protected folders remain in this scan."
+        return
+    }
+    let job = AdminJob { root: s.tree.root_path.clone(), stale: s.asked.clone(), hardlinks: s.tree.hardlinks.clone() }
+    w.submit(s.generation, .Admin { job, startup: s.root == "/" })
+}
+
+priv fn counted_space(tree: Tree) -> u64 {
+    let total = tree.nodes[0].size
+    for ix in tree.nodes[0].children {
+        if tree.nodes[ix].kind == .Other { total = total.saturating_sub(tree.nodes[ix].size) }
+    }
+    total
+}
+
+pub fn Session.admin_result(mut s: Session, move reply: AdminReply, current: Option<StartupVolumes>, now: u64)
+    needs { Platform } {
+    let deleting = s.deleting_snapshots
+    s.admin_reading = false
+    s.deleting_snapshots = false
+    if reply.cancelled { return }
+    if deleting {
+        let before = s.tree.nodes[0].size
+        if current is .Some(volumes) {
+            refresh_volume_slices(mut s.tree, volumes)
+            s.revision += 1
+        }
+        let freed = before.saturating_sub(s.tree.nodes[0].size)
+        s.notice = if !reply.error.is_empty() { "Couldn’t delete all snapshots: ${reply.error}" }
+            else if freed > 0 { "Deleted the snapshots, freeing ${format_size(freed)} so far." }
+            else { "Deleted the snapshots. APFS frees their space over the next minute or so." }
+        s.reload_at = [now + 40000, now + 10000]
+        return
+    }
+    if !reply.error.is_empty() { s.notice = "Couldn’t read as administrator: ${reply.error}"; return }
+    let before = counted_space(s.tree)
+    let sent: Set<str> = Set.new()
+    for request in s.asked {
+        let _ = sent.insert(request.path.clone())
+        s.admin_paths.push(request.path.clone())
+    }
+    let remaining: Vec<Unreadable> = []
+    let unreadable = std.mem.take(mut s.tree.unreadable)
+    for issue in move unreadable {
+        if sent.contains(issue.path) { s.tree.errors = s.tree.errors.saturating_sub(issue.errors) }
+        else { remaining.push(move issue) }
+    }
+    s.tree.unreadable = move remaining
+    s.asked.clear()
+    s.admin_done = true
+    s.splice(move reply.read, current)
+    if s.tree.unreadable.is_empty() { s.tree.hardlinks.clear() }
+    let extra = format_size(counted_space(s.tree).saturating_sub(before))
+    s.notice = "Read protected folders. $extra more accounted for."
+    if !s.tree.unreadable.is_empty() {
+        s.notice.push(" macOS still protects ${format_count(s.tree.unreadable.len())} folders.")
+    }
+}

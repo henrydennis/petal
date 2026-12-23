@@ -1,0 +1,187 @@
+namespace petal
+
+priv struct Piece {
+    key: str
+    sector: Sector
+    tint: Tint
+    category: Option<FileKind>
+    pending: bool
+    group: u64
+    pose: SpringFrame
+    target: Frame
+}
+
+priv struct ChartMark {
+    hit: Option<ChartHit>
+    at: Frame
+    tint: Tint
+    category: Option<FileKind>
+}
+
+@derive(Copy, Eq)
+priv enum Transition { Still, Reveal, Fold, Zoom, Reflow }
+
+pub struct Chart {
+    mode: ChartType = .Sunburst
+    by: ColorBy = .Folder
+    w: f32 = 0.0
+    h: f32 = 0.0
+    focus: u64 = 0
+    generation: u64 = 0
+    revision: u64 = 0
+    scanning: bool = false
+    moving: bool = false
+    tick: u64 = 0
+    since: u64 = 0
+    phase: Transition = .Still
+    edges: Vec<f32> = []
+    parts: Vec<Piece> = []
+    retiring: Vec<Piece> = []
+    folding: Vec<FoldGroup> = []
+    marks: Vec<ChartMark> = []
+    swatches: Map<u64, u32> = Map.new()
+    categories: Map<u64, FileKind> = Map.new()
+    visible: Set<FileKind> = Set.new()
+}
+
+pub fn Chart.swatch(c: Chart, ix: u64) -> u32 { c.swatches.lookup(ix) ?? 0x616161 }
+pub fn Chart.kind_of(c: Chart, ix: u64) -> FileKind { c.categories.lookup(ix) ?? .Mixed }
+pub fn Chart.has_kind(c: Chart, kind: FileKind) -> bool { c.visible.contains(kind) }
+pub fn Chart.center_radius(c: Chart) -> f32 { if c.edges.is_empty() { 0.0 } else { c.edges[0] } }
+
+pub fn Chart.focus_bar(c: Chart) -> Frame {
+    Frame { x0: 16.0, x1: c.w - 16.0, y0: 52.0, y1: if c.mode == .Treemap { 74.0 } else { c.center_radius() } }
+}
+
+pub fn Chart.hit(c: Chart, x: f32, y: f32) -> Option<ChartHit> {
+    if c.edges.is_empty() { return .None }
+    let u = x
+    let v = y
+    if c.mode == .Sunburst {
+        let dx = x - c.w * 0.5
+        let dy = y - c.h * 0.5
+        v = (dx * dx + dy * dy).sqrt()
+        if v < c.center_radius() { return .Some(.Center) }
+        if v > c.edges[RING_COUNT] { return .None }
+        u = dx.atan2(-dy) / motion.TAU
+        if u < 0.0 { u += 1.0 }
+    } else if c.focus_bar().contains(x, y) { return .Some(.Center) }
+    // Reverse paint order also covers a click while zooming. Departing
+    // pieces have no target, as their IDs may belong to the previous tree.
+    let i = c.marks.len()
+    while i > 0 {
+        i -= 1
+        let mark = c.marks[i]
+        if mark.hit.is_some() && mark.at.contains(u, v) { return mark.hit }
+    }
+    .None
+}
+
+priv fn scanned_share(s: Session) -> f32 {
+    if !s.scanning || s.tree.nodes.is_empty() { return 1.0 }
+    let .Some(total) = s.expected else { return 1.0 }
+    if total == 0 { return 1.0 }
+    for ix in s.tree.nodes[0].children {
+        if s.tree.nodes[ix].kind == .Other && s.tree.nodes[ix].name == NOT_SCANNED { return 1.0 }
+    }
+    unit_interval((s.bytes.to_f64() / total.to_f64()).to_f32())
+}
+
+priv fn Chart.layout(mut c: Chart, s: Session) -> Vec<Piece> {
+    c.swatches.clear()
+    c.categories.clear()
+    c.visible.clear()
+    let tiled = c.mode == .Treemap
+    let share = scanned_share(s)
+    let sectors = partition(s.tree, s.focus, if tiled { 1 } else { RING_COUNT })
+    let area = tile_area(c.w, c.h)
+    area.x1 = area.x0 + (area.x1 - area.x0) * share
+    let tiles = if tiled { squarify(sectors, area) } else { [] }
+    let parts: Vec<Piece> = []
+    let group: u64 = 0
+    for i in 0..sectors.len() {
+        let seg = sectors[i]
+        if seg.depth == 0 && i > 0 { group += 1 }
+        let path = s.tree.path_of(seg.first)
+        let category: Option<FileKind> = .None
+        if !s.scanning && c.by == .Kind && seg.hit is .Node(ix) {
+            let kind = if seg.kind == .Other { FileKind.System } else { classify(path, seg.kind == .File) }
+            c.categories.insert(ix, kind)
+            let _ = c.visible.insert(kind)
+            category = .Some(kind)
+        }
+        let tint = color_for(s, seg, c.by, category)
+        if seg.depth == 0 && seg.hit is .Node(ix) { c.swatches.insert(ix, tint.rgb()) }
+        let target = if tiled { tiles[i] } else {
+            Frame { x0: seg.start * share, x1: seg.end * share, y0: seg.depth.to_f32(), y1: seg.depth.to_f32() + 1.0 }
+        }
+        let pending = s.scanning && seg.kind == .Other && s.tree.nodes[seg.first].name == NOT_SCANNED
+        let key = if seg.hit is .Small { "small:$path" } else { move path }
+        parts.push(Piece { key, sector: seg, tint, category, pending, group, pose: stationary(target), target })
+    }
+    parts
+}
+
+priv fn Chart.retarget(mut c: Chart, s: Session, mode: ChartType, by: ColorBy, w: f32, h: f32, now: u64) {
+    let reset = c.generation != s.generation || mode != c.mode || c.edges.is_empty()
+    let finish = !reset && c.scanning && !s.scanning && !c.parts.is_empty()
+    let zoom = !reset && !finish && s.focus != c.focus && c.revision == s.revision
+    let resized = c.w != w || c.h != h
+    let from = c.focus
+    c.focus = s.focus
+    c.generation = s.generation
+    c.revision = s.revision
+    c.mode = mode
+    c.by = by
+    c.scanning = s.scanning
+    c.edges = ring_edges(mode, w, h)
+    c.w = w
+    c.h = h
+    let next = c.layout(s)
+    if reset || (c.parts.is_empty() && !next.is_empty()) {
+        c.retiring.clear()
+        c.folding.clear()
+        c.phase = if next.is_empty() { .Still } else { .Reveal }
+        c.since = now
+    } else if finish {
+        c.retiring = std.mem.take(mut c.parts)
+        c.folding.clear()
+        for part in c.retiring {
+            if part.sector.depth == 0 {
+                let at = part.pose.position()
+                c.folding.push(FoldGroup { start: at.x0, width: std.num.max(0.0, at.x1 - at.x0) })
+            }
+        }
+        schedule_fold(mut c.folding)
+        c.phase = .Fold
+        c.since = now
+    } else if zoom {
+        c.retiring = std.mem.take(mut c.parts)
+        zoom_between(s.tree, from, s.focus, mode, tile_area(w, h), mut c.retiring, mut next)
+        c.phase = .Zoom
+        c.since = now
+    } else if resized || c.phase == .Fold {
+        if resized && mode == .Treemap { c.retiring.clear() }
+    } else {
+        let leaving = reflow(c.parts, mut next, mode)
+        if c.phase != .Reveal && (!leaving.is_empty() || c.phase == .Still) {
+            c.retiring = move leaving
+            c.phase = .Reflow
+            c.since = now
+        }
+    }
+    c.parts = move next
+    c.tick = now
+}
+
+pub fn Chart.update(mut c: Chart, s: Session, mode: ChartType, by: ColorBy, w: f32, h: f32, now: u64) -> bool {
+    let dirty = c.edges.is_empty() || c.generation != s.generation || c.revision != s.revision
+        || c.focus != s.focus || c.mode != mode || c.by != by || c.w != w || c.h != h || c.scanning != s.scanning
+    if !dirty && !c.moving { return false }
+    if dirty { c.retarget(s, mode, by, w, h, now) }
+    let dt = now.saturating_sub(c.tick).to_f32() / 1000.0
+    c.tick = now
+    let seconds = now.saturating_sub(c.since).to_f32() / 1000.0
+    c.moving = c.animate(s, seconds, dt)
+    true
+}

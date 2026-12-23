@@ -1,0 +1,249 @@
+namespace petal
+
+priv fn fixture_file(root: str, relative: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = std.path.join(root, relative)
+    std.sys.Fs.make_dir_all(std.path.parent(path) ?? root.clone())?
+    std.sys.write_text(path, "fixture")?
+}
+
+// TempDir is hidden, and hidden folders are intentionally excluded from project
+// detection. Create a visible sibling exclusively, then clean up only our fixture.
+priv fn project_fixture(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let parent = std.path.parent(path) ?? ""
+    let visible = std.path.join(parent, "visible-${display_name(path)}")
+    std.sys.Fs.create_dir_os(std.path.OsPath.from_str(visible))?
+    visible
+}
+
+priv fn close_fixture(path: str) needs { std.sys.Fs } {
+    let _ = try std.sys.Fs.remove_tree(path)
+}
+
+test "only owned and reinstallable project folders qualify" {
+    provide { RealTime, Darwin, UserHome(""), std.sys.Host, std.os.Libc, ScanSys, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("petal-projects")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = project_fixture(tmp.path())?
+        defer close_fixture(root)
+        let dirs: Vec<str> = [
+            "code/site", "code/monorepo/web", "code/site/node_modules/nested", "code/site/target/nested",
+            "Applications/Cursor.app/Contents/Resources", "code/release/Editor.app/Contents",
+            "code/tool/Helper.framework/Resources", ".vscode/extensions/someone", "Library/Tool",
+            ".nvm/versions/node", ".rustup/toolchains/stable", ".cargo/git/checkouts"
+        ]
+        for dir in dirs {
+            fixture_file(root, "$dir/package.json")?
+            fixture_file(root, "$dir/yarn.lock")?
+            fixture_file(root, "$dir/node_modules/lib.js")?
+            fixture_file(root, "$dir/Cargo.toml")?
+            fixture_file(root, "$dir/target/bin")?
+        }
+        fixture_file(root, "unlocked/package.json")?
+        fixture_file(root, "unlocked/node_modules/a")?
+        fixture_file(root, "missing/target/a")?
+        fixture_file(root, "missing/Cargo.toml.orig")?
+        fixture_file(root, "missing/node_modules/a")?
+        fixture_file(root, "wrong/Cargo.toml/file")?
+        fixture_file(root, "wrong/target/a")?
+        fixture_file(root, "wrong/target/project/Cargo.toml")?
+        fixture_file(root, "wrong/target/project/target/bin")?
+        let tree = scan(root)
+        let found = from_tree_min(tree, Bases {}, 0)
+        assert found.len() == 2
+        for f in found {
+            assert f.collectable() && f.pending && f.safety == .Safe
+            let paths: Vec<str> = []
+            for ix in f.nodes { paths.push(tree.path_of(ix)) }
+            paths.sort()
+            if f.title == "node_modules" {
+                assert paths.len() == 2
+                assert paths[0] == "$root/code/monorepo/web/node_modules"
+                assert paths[1] == "$root/code/site/node_modules"
+            } else {
+                assert f.title == "Cargo build files" && paths.len() == 3
+                assert paths[2] == "$root/wrong/target/project/target"
+                assert f.blurb == "In 3 Rust projects; `cargo build` rebuilds them, or run `cargo clean`"
+            }
+        }
+        assert from_tree(tree, Bases {}).is_empty()
+    }
+}
+
+test "symlinks into libraries and app bundles cannot expose internal projects" {
+    provide { RealTime, Darwin, UserHome(""), std.sys.Host, std.os.Libc, ScanSys, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("petal-protection")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = project_fixture(tmp.path())?
+        defer close_fixture(root)
+        let home = "$root/home"
+        let cases: Vec<str> = ["Library/Application Support/Tool", "Editor.app/Contents/Resources", "code/app"]
+        for i in 0..cases.len() {
+            let project = std.path.join(home, cases[i])
+            fixture_file(project, "package.json")?
+            fixture_file(project, "bun.lockb")?
+            fixture_file(project, "node_modules/lib.js")?
+            fixture_file(project, "Cargo.toml")?
+            fixture_file(project, "target/app")?
+            let link = "$root/alias$i"
+            std.sys.Fs.symlink(project, link)?
+            let tree = scan(link)
+            assert tree.errors == 0 && tree.nodes.len() > 4
+            let found = from_tree_min(tree, bases_with_home(link, home), 0)
+            if i == 2 { assert found.len() == 2 } else { assert found.is_empty() }
+        }
+        let tree = scan(home)
+        let app = tree.find("$home/Editor.app") ?? 0
+        let inner = tree.find("$home/Editor.app/Contents/Resources") ?? 0
+        assert app != 0 && !is_inside_bundle(tree, app)
+        assert is_inside_bundle(tree, inner)
+        assert !project_root_allowed(scan("$home/Library"), Bases {})
+    }
+}
+
+test "bundles and managed items stay outside the Collector" {
+    for c in catalog() {
+        assert !(c.fix is .GitGc)
+        if c.safety == .ManageInApp { assert !(c.fix is .Trash) }
+        for part in c.path.split("/") { assert !is_bundle(part) }
+    }
+    assert is_bundle("T3 Code.app") && is_bundle("Sparkle.framework") && is_bundle("Helper.XPC")
+    assert !is_bundle("node_modules") && !is_bundle("config.app.md") && !is_bundle(".app")
+    assert sample_finding("Safe", .Safe, 1, .Trash).collectable()
+    assert sample_finding("Review", .Review, 1, .Trash).collectable()
+    assert !sample_finding("Backup", .ManageInApp, 1, .Trash).collectable()
+    assert !sample_finding("Packages", .Safe, 1, .Command("brew cleanup")).collectable()
+    assert !sample_finding("Git", .Review, 1, .GitGc).collectable()
+    assert !sample_finding("History", .ManageInApp, 1, .InApp).collectable()
+}
+
+test "catalog scopes model stores and history without settings or tokens" {
+    provide { RealTime, Darwin, UserHome(""), std.sys.Host, std.os.Libc, ScanSys, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("petal-catalog")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let home = tmp.path()
+        let files: Vec<str> = [
+            ".ollama/models/blob", ".ollama/history", ".lmstudio/models/model.gguf",
+            ".cache/lm-studio/models/old.gguf", ".cache/huggingface/hub/blob", ".cache/huggingface/token",
+            ".claude/projects/log", ".claude/settings.json", ".codex/sessions/chat", ".codex/config.toml",
+            "Library/Caches/Homebrew/downloads/archive", "Library/Caches/example/blob",
+            "Library/Containers/com.docker.docker/Data/vms/0/data/Docker.raw",
+            "Downloads/install.dmg", ".Trash/old"
+        ]
+        for file in files { fixture_file(home, file)? }
+        let image = "$home/Library/Containers/com.docker.docker/Data/vms/0/data/Docker.raw"
+        {
+            let fd = std.sys.Fs.open(image, .ReadWrite)?
+            defer std.sys.Fs.close_quiet(move fd)
+            std.sys.Fs.truncate(fd, 4 << 30)?
+        }
+        let tree = scan(home)
+        let found = from_tree_min(tree, Bases { home: .Some(home.clone()) }, 0)
+        assert found.len() == 11
+        let models: u64 = 0
+        let histories: u64 = 0
+        let total: u64 = 0
+        let previous = std.u64.MAX
+        for f in found {
+            assert f.nodes.len() == 1 && f.pending && f.size == tree.nodes[f.nodes[0]].size
+            assert f.size <= previous
+            previous = f.size
+            let path = f.path ?? ""
+            if f.title.ends_with("models") {
+                assert f.safety == .Review && f.blurb.contains("download again")
+                assert path.ends_with("/models") || path.ends_with("/hub")
+                models += 1
+            }
+            if f.title.ends_with("history") {
+                assert f.fix is .InApp && !f.collectable()
+                assert path.ends_with("/projects") || path.ends_with("/sessions")
+                histories += 1
+            }
+            if f.title == "Docker disk image" {
+                assert f.safety == .ManageInApp && !f.collectable()
+                assert f.fix == .Command("docker system prune")
+                assert f.size < 1 << 20
+                assert frees_of([path.clone()]) == f.size
+            }
+            if f.title == "Homebrew downloads" {
+                assert f.fix == .Command("brew cleanup --prune=all") && !f.collectable()
+            }
+            if f.title == "App caches" || f.title == "Trash" { total += f.size }
+        }
+        assert models == 4 && histories == 2
+        assert total == safe_total(found)
+    }
+}
+
+test "pnpm store starts pending and only frees files without outside links" {
+    provide { RealTime, Darwin, UserHome(""), std.sys.Host, std.os.Libc, ScanSys, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("petal-pnpm")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+        let store = "$root/Library/pnpm/store"
+        let modules = "$root/code/app/node_modules"
+        std.sys.Fs.make_dir_all(modules)?
+        fixture_file(store, "unused")?
+        let bytes: Vec<u8> = []
+        bytes.resize_u8(262144, 1)
+        std.sys.Fs.write("$store/linked", bytes)?
+        std.sys.Fs.link_os(std.path.OsPath.from_str("$store/linked"), std.path.OsPath.from_str("$modules/package"))?
+        let tree = scan(root)
+        let found = from_tree_min(tree, Bases { home: .Some(root.clone()) }, 0)
+        assert found.len() == 1 && found[0].title == "pnpm store"
+        assert !found[0].collectable() && found[0].pending && found[0].fix == .Command("pnpm store prune")
+        let alone = frees_of([store.clone()])
+        assert alone > 0 && alone < 262144
+        assert frees_of([store.clone(), modules.clone()]) >= alone + 262144
+        let early = early_findings([
+            Early { category: 15, path: store.clone(), size: MIN_SIZE, at_ms: 1 },
+            Early { category: 0, path: "$root/.Trash", size: MIN_SIZE + 1, at_ms: 2 },
+            Early { category: 1, path: "$root/Downloads", size: MIN_SIZE - 1, at_ms: 3 }
+        ])
+        assert early.len() == 2 && !early[0].pending && early[1].pending
+        assert early[1].fix == .Command("pnpm store prune")
+    }
+}
+
+test "git packing counts loose objects and excludes packs, ordering repositories by size" {
+    provide { RealTime, Darwin, UserHome(""), std.sys.Host, std.os.Libc, ScanSys, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("petal-git")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = project_fixture(tmp.path())?
+        defer close_fixture(root)
+        fixture_file(root, "big/.git/objects/00/a")?
+        fixture_file(root, "big/.git/objects/fF/b")?
+        fixture_file(root, "big/.git/objects/pack/abc.pack")?
+        fixture_file(root, "small/.git/objects/ab/c")?
+        fixture_file(root, "packed/.git/objects/pack/def.pack")?
+        let tree = scan(root)
+        let found = from_tree_min(tree, Bases {}, 0)
+        assert found.len() == 1 && found[0].fix is .GitGc
+        let git = found[0]
+        assert git.nodes.len() == 2 && tree.path_of(git.nodes[0]) == "$root/big/.git"
+        assert git.size == loose_objects_size(tree, git.nodes[0]) + loose_objects_size(tree, git.nodes[1])
+        assert loose_objects_size(tree, git.nodes[0]) < tree.nodes[git.nodes[0]].size
+    }
+}
+
+test "nested safe findings count only once at component boundaries" {
+    let c = catalog()
+    let findings: Vec<Finding> = [
+        location_finding(c[12], "/h/Library/Caches", 100, []),
+        location_finding(c[13], "/h/Library/Caches/Homebrew", 40, []),
+        location_finding(c[12], "/h/Library/CachesOld", 7, []),
+        location_finding(c[0], "/h/.Trash", 10, []),
+        location_finding(c[1], "/h/Downloads", 1000, []),
+        location_finding(c[12], "/h/Downloads/big", 5, [])
+    ]
+    assert safe_total(findings) == 122
+}
+
+test "startup Data volume is treated as the root for project protection" {
+    provide { RealTime, Darwin, UserHome(""), std.sys.Host, std.os.Libc } {
+        assert visible_root("/System/Volumes/Data") == "/"
+        assert !off_limits(Bases.for_root("/System/Volumes/Data"), "/System/Volumes/Data")
+        let root = "/System/Volumes/Data/Library/Caches"
+        assert off_limits(Bases.for_root(root), root)
+        assert off_limits(Bases.for_root("/Applications"), "/Applications")
+    }
+}

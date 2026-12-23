@@ -1,0 +1,212 @@
+namespace petal
+
+priv fn tile_toward(t: Tree, parts: Vec<Piece>, focus: u64) -> Option<Frame> {
+    for p in parts {
+        if p.sector.hit is .Node(ix) && t.is_ancestor_or_self(ix, focus) {
+            return .Some(p.pose.position())
+        }
+    }
+    .None
+}
+
+priv fn zoom_between(t: Tree, from: u64, to: u64, mode: ChartType, area: Frame,
+                     mut previous: Vec<Piece>, mut next: Vec<Piece>) {
+    if mode == .Treemap {
+        let inner = tile_toward(t, previous, to)
+        let outer = tile_toward(t, next, from)
+        if inner.is_none() && outer.is_none() { return }
+        let start = inner ?? area
+        let end = outer ?? area
+        for p in mut previous { p.pose.aim(p.pose.position().into_tile(start, end)) }
+        for p in mut next {
+            p.pose = stationary(p.target.into_tile(end, start))
+            p.pose.aim(p.target)
+        }
+        return
+    }
+    let .Some(cam) = camera(t, from, to) else { return }
+    let back = cam.inverse()
+    let known: Map<str, u64> = Map.new()
+    for i in 0..previous.len() { known.insert(previous[i].key.clone(), i) }
+    let matched = Vec.filled(previous.len(), false)
+    for p in mut next {
+        if known.lookup(p.key) is .Some(i) {
+            p.pose = previous[i].pose
+            matched[i] = true
+        } else {
+            p.pose = stationary(back.map(p.target))
+        }
+        p.pose.aim(p.target)
+    }
+    let keep: Vec<Piece> = []
+    let i: u64 = 0
+    for p in move std.mem.take(mut previous) {
+        if !matched[i] {
+            p.pose.aim(cam.map(p.pose.position()))
+            keep.push(move p)
+        }
+        i += 1
+    }
+    previous = move keep
+}
+
+priv fn reflow(old: Vec<Piece>, mut next: Vec<Piece>, mode: ChartType) -> Vec<Piece> {
+    let index: Map<str, u64> = Map.new()
+    for i in 0..old.len() { index.insert(old[i].key.clone(), i) }
+    let ids: Vec<Option<u64>> = []
+    for p in next { ids.push(index.lookup(p.key)) }
+    let stable = stable_order(ids)
+    let paired: Vec<Option<u64>> = Vec.filled(old.len(), .None)
+    let seams: Vec<motion.Value> = Vec.filled(RING_COUNT + 1, motion.rest(0.0))
+    for i in 0..next.len() {
+        let p = next[i]
+        let depth = p.sector.depth
+        let start = stationary(p.target)
+        if ids[i] is .Some(j) && (stable[i] || mode == .Treemap) {
+            start = old[j].pose
+            paired[j] = .Some(i)
+        } else if mode == .Treemap {
+            start = stationary(p.target.scale(0.0))
+        } else {
+            start.left = seams[depth]
+            start.right = seams[depth]
+        }
+        seams[depth] = start.right
+        seams[depth + 1] = start.left
+        start.aim(p.target)
+        next[i].pose = start
+    }
+    let closing: Vec<Piece> = []
+    let borders: Vec<f32> = Vec.filled(RING_COUNT + 1, 0.0)
+    for i in 0..old.len() {
+        let depth = old[i].sector.depth
+        if paired[i] is .Some(j) {
+            borders[depth] = next[j].target.x1
+            borders[depth + 1] = next[j].target.x0
+        } else {
+            let p = old[i].clone()
+            let at = p.pose.position()
+            if mode == .Treemap {
+                p.pose.aim(at.scale(0.0))
+            } else {
+                at.x0 = borders[depth]
+                at.x1 = borders[depth]
+                borders[depth + 1] = borders[depth]
+                p.pose.aim(at)
+            }
+            closing.push(move p)
+        }
+    }
+    closing
+}
+
+priv fn folded_bounds(f: Frame, original: FoldGroup, drawn: FoldGroup) -> Frame {
+    if original.width <= 0.0 { return Frame {} }
+    let k = drawn.width / original.width
+    Frame { x0: drawn.start + (f.x0 - original.start) * k, x1: drawn.start + (f.x1 - original.start) * k,
+        y0: f.y0, y1: f.y1 }
+}
+
+priv fn project_frame(f: Frame, mode: ChartType, w: f32, h: f32, edges: Vec<f32>) -> Frame {
+    if mode == .Treemap {
+        return Frame { x0: std.num.max(16.0, f.x0 + 1.0), x1: std.num.min(w - 16.0, f.x1 - 1.0),
+            y0: std.num.max(77.0, f.y0 + 1.0), y1: std.num.min(h - 16.0, f.y1 - 1.0) }
+    }
+    let at = Frame { x0: unit_interval(f.x0), x1: unit_interval(f.x1),
+        y0: edge_at(edges, f.y0), y1: edge_at(edges, f.y1) }
+    if mode == .Icicle {
+        at.x0 = 16.0 + (w - 32.0) * at.x0
+        at.x1 = 16.0 + (w - 32.0) * at.x1
+    }
+    at
+}
+
+priv fn live_tint(p: Piece, s: Session, now: u64, mut tint: Tint) -> bool {
+    if p.pending {
+        tint.lightness = 0.22 + 0.04 * (now.saturating_sub(s.started).to_f32() * 0.003).sin()
+        return true
+    }
+    if p.sector.kind != .Dir { return false }
+    let ix = p.sector.first
+    let k: f32 = 0.0
+    if ix < s.done.len() && s.done[ix] {
+        k = 1.0
+        if ix < s.settled.len() && s.settled[ix] is .Some(when) {
+            k = smooth_step(now.saturating_sub(when).to_f32() / 300.0)
+        }
+    }
+    tint.saturation *= 0.8 + 0.2 * k
+    tint.lightness *= 0.82 + 0.18 * k
+    k > 0.0 && k < 1.0
+}
+
+priv fn reveal_tile(mut f: Frame, seconds: f32, start: f32) -> f32 {
+    let k = smooth_step((seconds - start * 0.3) / 0.45)
+    f = f.scale(0.6 + 0.4 * k)
+    k
+}
+
+pub fn Chart.animate(mut c: Chart, s: Session, seconds: f32, dt: f32) -> bool {
+    c.marks.clear()
+    let tiled = c.mode == .Treemap
+    let eps: f32 = if tiled { 0.12 } else { 0.0001 }
+    let (closed, reach): (Vec<FoldGroup>, f32) = if c.phase == .Fold && !tiled { fold_positions(c.folding, seconds) } else { ([], 1.0) }
+    let moving = false
+    let activity = false
+    let revealing = c.phase == .Reveal || (c.phase == .Fold && tiled)
+    if c.phase == .Fold { moving = seconds < (if tiled { 0.75 } else { 1.0 }) }
+    if c.phase == .Reveal { moving = seconds < (if tiled { 0.75 } else { 0.90 }) }
+    let z = smooth_step(seconds / 0.48)
+    for p in mut c.retiring {
+        let shade = p.tint
+        let f = p.pose.position()
+        if c.phase == .Fold {
+            if tiled { shade.alpha *= 1.0 - smooth_step(seconds / 0.35) }
+            else { f = folded_bounds(f, c.folding[p.group], closed[p.group]) }
+        } else {
+            if p.pose.advance(dt, eps) { moving = true }
+            f = p.pose.position()
+            if tiled && c.phase == .Zoom { shade.alpha *= 1.0 - smooth_step((z - 0.9) * 10.0) }
+            else { shade.alpha *= 1.0 - z }
+        }
+        let at = project_frame(f, c.mode, c.w, c.h, c.edges)
+        if at.usable() && shade.alpha > 0.001 {
+            c.marks.push(ChartMark { hit: .None, at, tint: shade, category: .None })
+        }
+    }
+    let group = FoldGroup { start: 0.0, width: 0.0 }
+    for p in mut c.parts {
+        if p.pose.advance(dt, eps) { moving = true }
+        let f = p.pose.position()
+        let tint = p.tint
+        if tiled {
+            if revealing { tint.alpha *= reveal_tile(mut f, seconds, p.sector.start) }
+            if c.phase == .Zoom { tint.alpha *= z }
+        } else {
+            if c.phase == .Fold {
+                if p.sector.depth == 0 { group = FoldGroup { start: f.x0, width: f.x1 - f.x0 } }
+                let opened = group
+                opened.width = std.num.clamp(reach - group.start, 0.0, group.width)
+                f = folded_bounds(f, group, opened)
+            }
+            if c.by == .Folder || c.scanning { tint.hue = (f.x0 + f.x1) * 0.5 }
+        }
+        if c.scanning && live_tint(p, s, c.tick, mut tint) { activity = true }
+        let at = project_frame(f, c.mode, c.w, c.h, c.edges)
+        if !tiled && revealing {
+            let edge = c.edges[0] + (c.edges[RING_COUNT] - c.edges[0] + 28.0) * smooth_step(seconds / 0.9)
+            at.y1 = std.num.min(at.y1, edge)
+            tint.alpha *= unit_interval((edge - at.y0) / 28.0)
+        }
+        if at.usable() && tint.alpha > 0.001 {
+            c.marks.push(ChartMark { hit: .Some(p.sector.hit), at, tint, category: p.category })
+        }
+    }
+    if c.phase == .Zoom && seconds < 0.48 { moving = true }
+    if !moving {
+        c.retiring.clear()
+        c.folding.clear()
+        c.phase = .Still
+    }
+    moving || activity
+}

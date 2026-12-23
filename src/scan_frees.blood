@@ -1,0 +1,123 @@
+namespace petal
+
+// Allocation and reclaimable space differ for hard links and APFS clones.
+// Sum an inode only after seeing every link, and count a pure clone family
+// only after seeing every distinct inode sharing its data stream.
+@derive(Copy)
+priv struct Family {
+    found: u64 = 0, total: u64, size: u64,
+}
+
+priv struct Shares { links: Map<Inode, Family> = Map.new(), clones: Map<Inode, Family> = Map.new() }
+
+priv fn complete_family(mut families: Map<Inode, Family>, id: Inode, total: u64, size: u64) -> bool {
+    let family = families.lookup(id) ?? Family { total, size }
+    family.found += 1
+    family.size = std.num.max(family.size, size)
+    families.insert(id, family)
+    family.found == family.total
+}
+
+priv fn reclaim_file(entry: ScanEntry, parent: str, shares: std.sync.Mutex<Shares>) -> u64 needs { ScanSys } {
+    if entry.nlink > 1 {
+        let complete = shares.with { mut s => complete_family(mut s.links, entry.id, entry.nlink, entry.size) }
+        if !complete { return 0 }
+    }
+    if !entry.shared { return entry.size }
+    if entry.refs > 1 {
+        let id = Inode { dev: entry.id.dev, ino: entry.clone_id }
+        return shares.with { mut s =>
+            if complete_family(mut s.clones, id, entry.refs, entry.size) {
+                let family = s.clones.lookup(id) ?? Family { total: entry.refs, size: entry.size }
+                family.size
+            } else { 0 }
+        }
+    }
+    let private_bytes = allocation(std.path.join(parent, entry.name), true) ?? entry.size
+    std.num.min(private_bytes, entry.size)
+}
+
+priv fn reclaim_dir(path: str, device: u64, depth: u64, shares: std.sync.Mutex<Shares>,
+                    token: std.sync.Atomic<u64>, expected: u64, mut data: std.bytes.Bytes) -> u64
+    needs { ScanSys, std.os.Libc, std.tasks.Tasks } {
+    if token.load(.Relaxed) != expected { return 0 }
+    let dir = std.os.DirFd.open_dir_nofollow(path) ?? return 0
+    let listing = list_directory(dir, true, mut data) catch {
+        std.os.Errno { .. } => { std.os.DirFd.close_quiet(move dir); return 0 },
+    }
+    std.os.DirFd.close_quiet(move dir)
+    let folders: Vec<str> = []
+    let freed: u64 = 0
+    for entry in listing.entries {
+        if !entry.is_dir {
+            freed += reclaim_file(entry, path, shares)
+        } else if entry.id.dev == device {
+            freed += entry.size
+            if !entry.dataless { folders.push(std.path.join(path, entry.name)) }
+        }
+    }
+    if depth < 3 && folders.len() > 1 {
+        let totals = std.tasks.par_map_dynamic<str, u64>(folders, 1) { child =>
+            reclaim_branch(child, device, depth + 1, shares, token, expected)
+        }
+        for size in totals { freed += size }
+    } else {
+        for child in folders { freed += reclaim_dir(child, device, depth, shares, token, expected, mut data) }
+    }
+    freed
+}
+
+priv fn reclaim_path(path: str, shares: std.sync.Mutex<Shares>, token: std.sync.Atomic<u64>, expected: u64) -> u64
+    needs { ScanSys, std.os.Libc, std.tasks.Tasks } {
+    if token.load(.Relaxed) != expected { return 0 }
+    let .Some(meta) = metadata(path) else { return 0 }
+    if meta.is_dir {
+        let own = allocation(path, false) ?? meta.size
+        if meta.dataless { return own }
+        let data = std.bytes.Bytes.new()
+        return own + reclaim_dir(path, meta.id.dev, 0, shares, token, expected, mut data)
+    }
+    let parent = std.path.parent(path) ?? "."
+    if read_listing(parent, true) is .Some(listing) {
+        for entry in listing.entries {
+            if entry.name == meta.name { return reclaim_file(entry, parent, shares) }
+        }
+    }
+    reclaim_file(meta, parent, shares)
+}
+
+pub fn frees_of(paths: Vec<str>) -> u64 needs { ScanSys, std.os.Libc, std.tasks.Tasks } {
+    let token = std.sync.Atomic.new(0u64)
+    frees_while_current(paths, token, 0)
+}
+
+// A later selection or a new scan invalidates a running estimate. Stop at
+// directory boundaries rather than making the next request wait for the walk.
+priv fn frees_while_current(paths: Vec<str>, token: std.sync.Atomic<u64>, expected: u64) -> u64
+    needs { ScanSys, std.os.Libc, std.tasks.Tasks } {
+    if token.load(.Acquire) != expected { return 0 }
+    disable_cloud_downloads()
+    let roots: Vec<str> = []
+    for path in paths {
+        let covered = for existing in roots {
+            if within_scan(existing, path) { break true }
+        } else { false }
+        if !covered {
+            roots.retain { existing => !within_scan(path, existing) }
+            roots.push(path.clone())
+        }
+    }
+    let shares = std.sync.Mutex.new(Shares {})
+    let totals = std.tasks.par_map_dynamic<str, u64>(roots, 1) { path => reclaim_path(path, shares, token, expected) }
+    let _ = std.sync.Mutex.into_inner(move shares)
+    let freed: u64 = 0
+    for size in totals { freed += size }
+    freed
+}
+
+priv fn reclaim_branch(path: str, device: u64, depth: u64, shares: std.sync.Mutex<Shares>,
+                       token: std.sync.Atomic<u64>, expected: u64) -> u64
+    needs { ScanSys, std.os.Libc, std.tasks.Tasks } {
+    let buffer = std.bytes.Bytes.new()
+    reclaim_dir(path, device, depth, shares, token, expected, mut buffer)
+}

@@ -7,13 +7,13 @@
 <p align="center">
   <b>Petal tells you what's safe to delete on your Mac, why, and exactly what you'll get back.</b><br>
   A fast disk-space explorer for macOS that understands APFS clones, hard links, snapshots and purgeable space.<br>
-  Free and open source, works offline, written in Rust with a GPU-rendered native UI.
+  Free and open source, works offline, written in <a href="https://github.com/anomalyco/blood">Blood</a> with a native Metal interface.
 </p>
 
 <p align="center">
   <a href="https://github.com/henrydennis/petal/actions/workflows/ci.yml"><img src="https://github.com/henrydennis/petal/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
-  <img src="https://img.shields.io/badge/macOS-13%2B-black?logo=apple" alt="macOS 13+">
-  <img src="https://img.shields.io/badge/Rust-1.95%2B-orange?logo=rust" alt="Rust 1.95+">
+  <img src="https://img.shields.io/badge/macOS-15%2B-black?logo=apple" alt="macOS 15+ on Apple silicon">
+  <a href="package.blood"><img src="https://img.shields.io/badge/Blood-0.0.19-b3273b" alt="Blood 0.0.19"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue" alt="MIT license"></a>
 </p>
 
@@ -47,8 +47,8 @@ For findings you can delete, the size is what deleting them *really* frees, whic
 always the folder's size. Say you have a 1 GB video and a copy of it made with Finder's
 **Duplicate**. That copy is a clone: the two files share the same blocks on disk. Delete just one
 and you get almost nothing back; delete both and you get 1 GB, once. Petal works this out for those
-findings and for whatever you put in the Collector, counting clones and hard links once. A test
-that deletes real files on a throwaway APFS volume checks this against the space actually freed. The
+findings and for whatever you put in the Collector, counting clones and hard links once. The tests
+exercise real hard links, APFS clones and partly edited clones in temporary folders. The
 chart's sizes count hard links once too; like Finder, they show each clone at its full allocated
 size.
 
@@ -60,9 +60,9 @@ size.
 - **Three ways to see it.** A sunburst; an icicle, the sunburst unrolled into rows that fall from the
   folder you're in, one per level, with room for names; or a treemap, the folder's contents as boxes
   sized by the space they take. Switch with the **Chart** toggle in the toolbar or ⌘1, ⌘2, ⌘3.
-- **Fast.** A whole Mac (about 6 million files) in roughly 25 seconds; a typical home folder in a few
-  seconds; a 90,000-item folder in under a second. Directory listings use `getattrlistbulk` and
-  `openat` across all cores. The [performance notes](docs/PERFORMANCE.md) have the measurements.
+- **Parallel scanning.** Petal reads directory entries in batches with `getattrlistbulk` and
+  opens subfolders with `openat`. The [performance notes](docs/PERFORMANCE.md) include measured
+  times and file counts for several scan roots.
 - **Exact.** Sizes are allocated blocks, so they match Finder's "on disk", and hard links count once.
   For the startup disk, every other APFS volume (macOS itself, Preboot, VM, Recovery…) gets an exact
   slice, so the chart adds up to the disk's used space. The exception is APFS clones: like Finder,
@@ -109,8 +109,10 @@ size.
 
 ### Download
 
-**[Download Petal 0.5.1 (DMG, 5.5 MB)](https://github.com/henrydennis/petal/releases/latest/download/Petal-0.5.1.dmg)** for Macs
-with Apple silicon (M1 or later) running macOS 13 or later.
+**[Download Petal 0.5.1 (DMG)](https://github.com/henrydennis/petal/releases/latest/download/Petal-0.5.1.dmg)** for Apple silicon Macs.
+
+The published 0.5.1 release supports macOS 13 and later. The Blood version on `main`
+requires macOS 15 or later. To try it before the next release, [build from source](#build-from-source).
 
 1. Open the DMG and drag **Petal** into **Applications**.
 2. Open Petal. This build isn't notarized by Apple yet, so macOS says it can't verify the app. Click
@@ -133,26 +135,29 @@ notarized. Update with `brew upgrade --cask petal`.
 
 ### Build from source
 
-It takes a couple of minutes. **You need:** macOS 13 or later, the Xcode Command Line Tools (`xcode-select --install`), and
-[Rust](https://rustup.rs). The repository pins the toolchain in `rust-toolchain.toml`, so `rustup`
-fetches the right version automatically.
+Use an Apple silicon Mac with macOS 15 or later, the Xcode Command Line Tools
+(`xcode-select --install`) and [Blood](https://github.com/anomalyco/blood#get-started).
+The compiler version is pinned in [package.blood](package.blood). The exact official packages
+are recorded in [package.lock](package.lock).
 
 ```bash
 git clone https://github.com/henrydennis/petal.git
+cd petal
+blood pkg fetch
+scripts/bundle.sh
 ```
 
-```bash
-cd petal && scripts/bundle.sh
-```
+Open `dist/Petal.app` or drag it into **Applications**. The script signs the app ad hoc
+for use on the Mac that built it. Add `--dmg` to create a disk image as well.
 
-That builds `dist/Petal.app` (signed ad hoc, so it runs on the Mac that built it). Drag it into
-**Applications** and open it.
-`scripts/bundle.sh --dmg` also makes a disk image.
-
-Or run it straight from the source tree:
+To launch the app directly or build a standalone command-line executable, specify
+the `petal.main` entry point. The project also has separate entry points for the
+classifier trainer and APFS integration check.
 
 ```bash
-cargo run --release
+blood run --release petal.main -- ~/Downloads
+blood build --release petal.main -o petal
+./petal scan ~/Downloads --json
 ```
 
 ### Full Disk Access
@@ -162,7 +167,7 @@ Disk Access. Petal works without it, but shows how much it couldn't read, and of
 that opens **System Settings › Privacy & Security › Full Disk Access**. Turn Petal on there; the card
 in Petal notices within a couple of seconds and offers to rescan.
 
-When you run Petal from a terminal (`cargo run`), macOS asks about the terminal app instead of Petal.
+When you run Petal from a terminal, macOS asks about the terminal app instead of Petal.
 
 ### Folders that belong to macOS or other users
 
@@ -196,7 +201,7 @@ on the **Disks** screen, with your volumes, **Scan Home Folder** and **Choose Fo
   the icicle or treemap), or use the breadcrumbs, to go back up. In the treemap, a folder that holds
   little but one other folder (an app's `Contents`, say) opens straight through to what's inside.
 - **Chart** in the toolbar draws the same folders as a sunburst, icicle or treemap; **Colour** colours
-  them by folder or by kind.
+  them by folder, kind or safety.
 - **Colour: Safety** colours what the findings cover: green if safe to delete, amber if worth a
   review first, purple if it's for its app to manage. Everything else is grey, which means no
   finding covers it, not that it's safe.
@@ -314,72 +319,86 @@ Each finding has:
 
 ## How it works
 
-```
-src/
-├── main.rs        app setup, menus, key bindings, command-line flags
-├── app.rs         the GPUI view: disks, scanning and results screens, sidebar, findings, collector
-├── scan.rs        parallel walk (outline → hotspots → depth-first), the flat Tree, volumes, frees_of
-├── dirlist.rs     getattrlistbulk/openat directory listing, with a portable fallback
-├── live.rs        live per-folder totals during a scan, snapshots, and the live-chart benchmark
-├── disk.rs        the startup disk's APFS container: exact slices for the other volumes, snapshots, purgeable space
-├── admin.rs       reading protected folders and deleting snapshots, through a one-off administrator helper
-├── findings.rs    the catalog of known space hogs and how to recognise them
-├── sunburst.rs    layout in angle space; sunburst and icicle painting, hit-testing and labels; colours
-├── treemap.rs     a folder's contents as squarified boxes, with their own motion and labels
-├── motion.rs      easing segments between live snapshots
-├── eta.rs         progress (items vs. the volume's object count) and "about N s left"
-├── onboarding.rs  first run and Full Disk Access detection
-├── clock.rs       the UI clock (lets the recorder pause time)
-└── snapshot.rs    dev tool: scripted input, screenshots and video recording
-```
+The app, CLI, administrator helper and [path classifier trainer](tools/path-classifier/README.md)
+are written in Blood. The desktop app uses the official `ui`, `ui.desktop` and `objc` packages
+for Metal rendering, AppKit menus, the folder picker and native confirmation dialogs.
+The sunburst and icicle share a partition of the current folder. The treemap lays out the
+same top-level entries as rectangles. The `motion` package animates changes to their boundaries.
 
-1. **Outline.** The first two levels are listed by name in ~10 ms, so the chart has a shape at once.
-2. **Hotspots.** Known space hogs from the findings catalog are read next, in parallel, so findings
-   and the biggest slices are exact within a couple of seconds even on a full disk.
-3. **Main walk.** Everything else, depth-first across all cores, reusing the hotspot results. Every
-   folder in the top four levels has an atomic running total, and the UI snapshots those ten times a
-   second. A folder is marked final as soon as the walk leaves it.
-4. **Results.** The finished tree is a flat array of nodes. Findings resolve their exact savings in
-   the background (`scan::frees_of`), and results never wait for them.
+1. **Outline.** Petal starts watching the selected folder with `watch` before reading it.
+   It lists the first two levels and builds the first live view.
+2. **Hotspots.** Recognised folders from the findings catalog are scanned in parallel.
+   The rest of the walk reuses those results.
+3. **Main walk.** The scanner uses the Darwin record decoder from `walk` and Blood's
+   task pool. It keeps a live summary of the top four levels and marks finished folders
+   as their totals become final.
+4. **Results.** The UI receives a flat tree sorted by size. Background tasks calculate
+   savings, and filesystem events trigger fresh listings of affected directories.
+   The path classifier supplies colours. Separate findings rules determine cleanup guidance.
 
-The UI is built with [GPUI](https://github.com/gpui-ce/gpui-ce) (the community edition of the
-framework behind the Zed editor), which renders everything on the GPU with Metal. The chart is painted
-with `PathBuilder` inside a `canvas`, and the folder list is a virtualised `uniform_list`.
+| Source | Responsibility |
+|---|---|
+| [main.blood](src/main.blood), [cli.blood](src/cli.blood) | Launch modes, CLI arguments and output |
+| [app.blood](src/app.blood), [ui_loop.blood](src/ui_loop.blood), [view_window.blood](src/view_window.blood) | Window, input, navigation and controls |
+| [worker.blood](src/worker.blood), [session.blood](src/session.blood) | Worker queues, cancellation, scan state and refresh |
+| [scan_passes.blood](src/scan_passes.blood), [scan_walk.blood](src/scan_walk.blood), [dirlist.blood](src/dirlist.blood) | Directory traversal and metadata |
+| [disk.blood](src/disk.blood), [scan_frees.blood](src/scan_frees.blood) | APFS volumes, snapshots, hard links and clone accounting |
+| [findings.blood](src/findings.blood), [safety.blood](src/safety.blood), [collector.blood](src/collector.blood) | Cleanup guidance, selection and Trash |
+| [admin.blood](src/admin.blood), [admin_auth.blood](src/admin_auth.blood) | Administrator requests and metadata replies |
+| [chart.blood](src/chart.blood), [sunburst.blood](src/sunburst.blood), [treemap.blood](src/treemap.blood), [motion.blood](src/motion.blood) | Layout, animation and hit testing |
 
 ## Development
 
+Run the project checks from the repository root. The clone tests require an APFS temporary folder.
+
 ```bash
-cargo test                          # unit tests
-cargo test -- --ignored             # plus the APFS clone-accounting test (creates and deletes a small disk image)
-cargo run --release -- --bench-scan ~/Library 6   # headless scan benchmark (median of 6)
-cargo run --release -- --bench-live ~/Library 3   # how soon the live chart looks right
-cargo run --release -- --check-access             # does this process have Full Disk Access?
+blood check src tools
+blood lint src tools
+blood test --release
+blood run --release petal.trainer.main -- eval
+blood build --release petal.main -o petal
+./petal --bench-scan ~/Library 6
+./petal --bench-live ~/Library 3
+./petal --check-access
 ```
 
-`bench/ab.sh` runs two builds alternately and compares their medians, and refuses to report a result
-if the two scans disagree. See [docs/PERFORMANCE.md](docs/PERFORMANCE.md) for the method and the
-history of what was tried.
+The explicit paths check all Petal sources, including the trainer. Blood 0.0.19's
+unscoped check also visits unused class registration functions in the upstream `objc`
+package and rejects their raw-memory requirements.
+
+For an independent check of deletion estimates, run
+`blood run --release petal.apfs_check.main`. It creates a temporary 300 MiB sparse
+disk image, mounts it without opening Finder, compares the predicted savings with
+the space released by removing test files, then detaches and removes the image.
+
+`bench/ab.sh` runs two builds alternately and compares their medians. It checks the file,
+node and byte counts before reporting a result. See [docs/PERFORMANCE.md](docs/PERFORMANCE.md)
+for the method and measurements. Node.js and npm are only used for
+[release notes and version management](.changeset/README.md).
 
 ### Screenshots and video without Screen Recording permission
 
-With `--features snapshot`, Petal can drive its own window from a script and save PNGs, or record a
-video (needs `ffmpeg`). While recording, the app's clock and the scan pause during each frame's
-capture, so the video plays at the app's real speed and a smooth 30 fps no matter how long each
-capture takes. `slow-motion N` records the following steps N times slower, still at 30 fps.
+Petal can render a scripted session to PNGs or record a 30 fps video with `ffmpeg`.
+The recorder pauses the app's clock while it captures each frame. The demo generator
+allocates about 8 GB of real files. Use a fresh temporary directory for each run.
 
 ```bash
-scripts/make-demo-home.py /tmp/demo
-```
+demo=$(mktemp -d)
+scripts/make-demo-home.py "$demo"
+HOME="$demo/alex" PETAL_STATE_DIR="$demo/state" PETAL_HIDE_ACCESS=1 \
+PETAL_SNAPSHOT="$demo/petal" PETAL_SCRIPT="until-done 10; wait 1.2; shot results; quit" \
+./petal "$demo/alex"
 
-```bash
-HOME=/tmp/demo/alex PETAL_HIDE_ACCESS=1 PETAL_VIDEO=/tmp/petal.mp4 \
+HOME="$demo/alex" PETAL_STATE_DIR="$demo/state" PETAL_HIDE_ACCESS=1 \
+PETAL_VIDEO="$demo/petal.mp4" \
 PETAL_SCRIPT="hide-pointer; until-done 10; wait 1; show-pointer; move 1100 700; glide 904 363 1; click; wait 2; quit" \
-cargo run --release --features snapshot -- /tmp/demo/alex
+./petal "$demo/alex"
 ```
 
-Script steps: `wait S`, `glide X Y S`, `move X Y`, `click`, `until-done MAX`, `slow-motion N`,
-`hide-pointer`, `show-pointer`, `quit` (coordinates are in points within the window). For PNGs, set
-`PETAL_SNAPSHOT=/tmp/petal` instead and use `shot NAME` and `burst NAME COUNT MS`.
+Both modes accept `wait S`, `move X Y`, `click`, `until-done MAX` and `quit`.
+Coordinates are in points within the window. For PNGs, use `shot NAME` or
+`burst NAME COUNT MS`. Video adds `glide X Y S`, `slow-motion N`, `hide-pointer` and
+`show-pointer`.
 
 ### Packaging for other Macs
 
@@ -401,8 +420,8 @@ across updates.
 - The "smaller objects" segment, which shows a folder's too-small files together instead of
   leaving them out, comes from Taras Brizitsky's
   [Sunburst — An interactive guide](https://tbrizitsky.github.io/Sunburst-article/) (code CC0).
-- Built on [GPUI CE](https://github.com/gpui-ce/gpui-ce), [rayon](https://github.com/rayon-rs/rayon),
-  [palette](https://github.com/Ogeon/palette) and [trash](https://github.com/Byron/trash-rs).
+- Built with [Blood](https://github.com/anomalyco/blood) and its
+  [official packages](https://github.com/anomalyco/blood/tree/v0.0.19/pkg).
 - The promo video was edited in Tesseract with motion graphics made in
   [Remotion](https://www.remotion.dev), and narration and music from [ElevenLabs](https://elevenlabs.io).
 

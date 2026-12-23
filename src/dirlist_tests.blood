@@ -1,0 +1,31 @@
+namespace petal
+
+test "bulk directory reader agrees with lstat" {
+    provide { ScanSys, std.os.Libc, std.sys.Host } {
+        disable_cloud_downloads()
+        let paths: Vec<str> = ["/usr/bin", "/private/etc", "/"]
+        for path in paths {
+            let .Some(listing) = read_listing(path, true) else { assert false; return }
+            let names: Set<str> = Set.new()
+            for e in std.sys.Fs.list(path)? { let _ = names.insert(e.name.clone()) }
+            let .Some(parent) = metadata(path) else { assert false; return }
+            for entry in listing.entries {
+                assert names.remove(entry.name)
+                let p = std.path.join(path, entry.name)
+                let .Some(meta) = metadata(p) else { assert false; return }
+                assert meta.is_dir == entry.is_dir
+                assert meta.dataless == entry.dataless
+                if entry.is_dir {
+                    if parent.id.dev == entry.id.dev && !entry.dataless {
+                        assert (allocation(p, false) ?? entry.size) == entry.size
+                    }
+                } else {
+                    assert meta.id == entry.id
+                    assert meta.size == entry.size
+                    assert meta.nlink == entry.nlink
+                }
+            }
+            assert names.is_empty()
+        }
+    }
+}

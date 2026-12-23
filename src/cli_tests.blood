@@ -1,0 +1,137 @@
+namespace petal
+
+test "scan options support inline values and a literal dash" {
+    let .Ok(o) = parse_cli(["scan", "--depth", "4", "--top=5", "--json", "--", "-odd"]) else { assert false; return }
+    assert o.depth == 4 && o.top == 5 && o.path == .Some("-odd") && o.json
+    assert parse_cli(["scan"]).is_err()
+    assert parse_cli(["scan", "a", "b"]).is_err()
+    assert parse_cli(["scan", "a", "--depth"]).is_err()
+    assert parse_cli(["scan", "a", "--depth", "two"]).is_err()
+    assert parse_cli(["scan", "a", "--top", "0"]).is_err()
+    assert parse_cli(["scan", "a", "--jsonx"]).is_err()
+    assert parse_cli(["scan", "a", "--json=yes"]).is_err()
+    assert parse_cli(["findings", "--depth", "3"]).is_err()
+    assert parse_cli(["findings", "--json"]) is .Ok(f) && f.json && f.path.is_none()
+}
+
+test "scan and findings commands validate paths and emit versioned JSON" {
+    provide { RealTime, Darwin, UserHome(""), std.sys.Host, std.os.Libc, ScanSys, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("petal-cli")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+        fixture_file(root, "nested/file")?
+        assert absolute_folder("$root/missing").is_err()
+        assert absolute_folder("$root/nested/file") is .Err(e) && e.ends_with("not a folder")
+        assert absolute_folder("$root/./") == .Ok(root.clone())
+        let .Ok(json) = cli_output(CliOptions { path: .Some(root.clone()), scan: true, json: true }) else { assert false; return }
+        assert json.starts_with("{\n  \"schema_version\": 1,")
+        assert json.contains("\"purgeable_bytes\": null")
+        assert json.contains("\"folders\": 1")
+        let .Ok(findings) = cli_output(CliOptions { path: .Some(root.clone()), scan: false, json: true }) else { assert false; return }
+        assert findings.contains("\"findings\": []")
+        assert cli_output(CliOptions { scan: false }).is_err()
+    }
+}
+
+test "scan JSON reports the top entries plus a remainder and preserves allocation" {
+    let tree = Tree {
+        root_path: "/data",
+        nodes: [
+            Node { name: "data", size: 25450, items: 7, kind: .Dir, children: [1, 6, 9, 7, 8] },
+            Node { name: "big", size: 17050, items: 4, kind: .Dir, parent: .Some(0), children: [2,3,4,5] },
+            Node { name: "a.bin", size: 9000, items: 1, kind: .File, parent: .Some(1) },
+            Node { name: "b.bin", size: 4000, items: 1, kind: .File, parent: .Some(1) },
+            Node { name: "c.bin", size: 3000, items: 1, kind: .File, parent: .Some(1) },
+            Node { name: "d.bin", size: 1000, items: 1, kind: .File, parent: .Some(1) },
+            Node { name: "one.txt", size: 5000, items: 1, kind: .File, parent: .Some(0) },
+            Node { name: "two.txt", size: 700, items: 1, kind: .File, parent: .Some(0) },
+            Node { name: "three.txt", size: 600, items: 1, kind: .File, parent: .Some(0) },
+            Node { name: "macOS", size: 2000, kind: .Other, parent: .Some(0) }
+        ],
+        unreadable: [Unreadable { path: "/hidden", whole: true, errors: 1 }],
+        snapshots: [Snapshot { name: "old", created: -1 }],
+        errors: 1, cloud_only: 2, purgeable: .Some(42)
+    }
+    let text = scan_json(tree, 2, 2)
+    let doc = std.json.Cursor.new(text)
+    assert doc.field("schema_version")?.as_u64()? == 1
+    assert doc.field("files")?.as_u64()? == 7
+    assert doc.field("folders")?.as_u64()? == 1
+    assert doc.field("size_bytes")?.as_u64()? == 25450
+    assert doc.field("purgeable_bytes")?.as_u64()? == 42
+    assert doc.field("snapshots")?.index(0)?.field("created")?.as_u64()? == 0
+    assert doc.field("unreadable")?.index(0)?.field("whole")?.as_bool()?
+    let root = doc.field("tree")?
+    assert root.field("own_bytes")?.as_u64()? == 100
+    let children = root.field("children")?
+    let big = children.index(0)?
+    assert big.field("path")?.as_str()? == "/data/big"
+    assert big.field("own_bytes")?.as_u64()? == 50
+    assert big.field("children")?.index(2)?.field("size_bytes")?.as_u64()? == 4000
+    let other = children.index(2)?
+    assert other.field("count")?.as_u64()? == 3
+    assert other.field("size_bytes")?.as_u64()? == 3300
+    assert other.field("files")?.as_u64()? == 2
+    assert other.field("name")?.as_str()? == "3 smaller items"
+    other.field("path")?.as_null()?
+    let shallow = scan_json(tree, 1, 20)
+    let entries = std.json.Cursor.new(shallow).field("tree")?.field("children")?
+    assert entries.index(0)?.get_field("children")?.is_none()
+    assert entries.index(2)?.field("kind")?.as_str()? == "slice"
+    entries.index(2)?.field("path")?.as_null()?
+    assert !scan_json(tree, 0, 20).contains("\"children\"")
+}
+
+test "catalog ids and JSON actions are stable and savings are only reported for collectable items" {
+    let expected: Vec<str> = [
+        "trash", "downloads", "xcode_build_files", "xcode_archives", "ios_device_support",
+        "ios_simulators", "iphone_ipad_backups", "docker_disk_image", "ollama_models", "lm_studio_models",
+        "lm_studio_models", "hugging_face_models", "app_caches", "homebrew_downloads", "npm_cache",
+        "pnpm_store", "pnpm_store", "pnpm_store", "cargo_registry", "gradle_caches", "movies",
+        "chrome_update_leftovers", "mail", "claude_code_history", "codex_history"
+    ]
+    let rows: Vec<Resolved> = []
+    for c in catalog() {
+        assert finding_id(c.title) == expected[rows.len()]
+        rows.push(Resolved { finding: location_finding(c, c.path, 100, []), paths: [c.path.clone()], frees: .Some(80) })
+    }
+    assert rows.len() == expected.len()
+    let git = Finding { title: "Unpacked Git data", blurb: "", safety: .Review, fix: .GitGc, allocated: 50, size: 50 }
+    rows.push(Resolved { finding: git, paths: ["/a/repo/.git", "/b/it's here/.git"], frees: .None })
+    let json = findings_json("/home/me", rows)
+    let result = std.json.decode<CliFindings>(json)?
+    assert result.min_size_bytes == MIN_SIZE && result.command == "findings"
+    let list = result.findings
+    assert list[7].safety == "manage_in_app" && list[7].commands[0] == "docker system prune"
+    assert list[13].action == "command" && list[13].commands[0] == "brew cleanup --prune=all"
+    assert list[15].safety == "review" && list[15].commands[0] == "pnpm store prune"
+    assert list[24].action == "in_app" && list[24].commands.is_empty()
+    assert list[25].id == "unpacked_git_data" && list[25].action == "git_gc"
+    assert list[25].commands[1] == "git -C '/b/it'\\''s here' gc"
+    for row in list {
+        assert row.collectable == (row.action == "trash")
+        assert row.collectable == row.frees_bytes.is_some()
+    }
+    assert finding_id("Cargo build files") == "cargo_build_files"
+    assert finding_id("node_modules") == "node_modules"
+}
+
+test "JSON escapes control characters, quotes and slashes and preserves Unicode" {
+    let name = "Café 🌸 / \"x\" \\ \n\t\r\u{0}\u{1}\u{8}\u{c}\u{1f}\u{7f}"
+    let json = render_cli_json(std.json.encode(name))
+    assert json.contains(r"\u007f")
+    assert json.contains(r"\u0001")
+    assert std.json.decode<str>(json)? == name
+    assert render_cli_json(std.json.encode(std.u64.MAX)) == "18446744073709551615\n"
+}
+
+test "extreme depth is bounded by the scanned nodes" {
+    let tree = Tree { root_path: "/data", nodes: [Node { name: "data", size: 0, kind: .Dir }] }
+    for i in 0..300 {
+        tree.nodes[i].children.push(i + 1)
+        tree.nodes.push(Node { name: "d", size: 0, kind: .Dir, parent: .Some(i) })
+    }
+    let text = scan_json(tree, std.u64.MAX, 1)
+    assert text.split("\"own_bytes\"").len() == 302
+    assert text.ends_with("}\n")
+}

@@ -1,0 +1,221 @@
+namespace petal
+
+// The order here is the model's class axis. Labels and colours are for display
+// only. Whether something belongs in the Trash depends solely on findings.
+@derive(Copy, Eq, Hash, Ord, Show)
+pub enum FileKind { Apps, Downloads, Developer, Caches, Media, Documents, AppData, System, Mixed }
+
+pub fn file_kinds() -> Vec<FileKind> {
+    [.Apps, .Downloads, .Developer, .Caches, .Media, .Documents, .AppData, .System, .Mixed]
+}
+
+pub fn kind_label(kind: FileKind) -> str {
+    match kind {
+        .Apps => "Apps",
+        .Downloads => "Downloads & Trash",
+        .Developer => "Developer files",
+        .Caches => "Caches & logs",
+        .Media => "Photos, video & music",
+        .Documents => "Documents",
+        .AppData => "App data & backups",
+        .System => "System",
+        .Mixed => "Mixed folders",
+    }
+}
+
+pub fn kind_color(kind: FileKind) -> u32 {
+    match kind {
+        .Apps => 0xd95926,
+        .Downloads => 0x3987e5,
+        .Developer => 0x008300,
+        .Caches => 0x199e70,
+        .Media => 0xd55181,
+        .Documents => 0xc98500,
+        .AppData => 0x9085e9,
+        .System => 0x5b5e66,
+        .Mixed => 0x454850,
+    }
+}
+
+pub fn FileKind.ix(kind: FileKind) -> u64 {
+    match kind {
+        .Apps => 0,
+        .Downloads => 1,
+        .Developer => 2,
+        .Caches => 3,
+        .Media => 4,
+        .Documents => 5,
+        .AppData => 6,
+        .System => 7,
+        .Mixed => 8,
+    }
+}
+
+/// PCL2, version 1, 16-bit indices, 9 categories. Every feature row
+/// begins on a Base64 block boundary so inference reads only the rows it uses.
+priv const MODEL_HEADER: str = "UENMMgEAEA"
+priv const MODEL_BUCKETS: u64 = 65536
+
+@overflow(wrap)
+priv fn feature_hash(s: str) -> u32 {
+    let h: u32 = 0x811c9dc5
+    for i in 0..s.len() { h = (h ^ s.byte(i).to_u32()) * 0x01000193 }
+    h
+}
+
+priv fn feature(mut out: Vec<u64>, s: str) {
+    out.push(feature_hash(s).to_u64() % MODEL_BUCKETS)
+}
+
+priv fn path_components(path: str) -> Vec<str> {
+    let parts = std.text.lower(path).split("/").filter { p => !p.is_empty() }
+    let i: u64 = 0
+    if parts.len() >= 3 && parts[0] == "system" && parts[1] == "volumes" && parts[2] == "data" { i = 3 }
+    let out: Vec<str> = []
+    if i < parts.len() && parts[i] == "~" {
+        out.push("~")
+        i += 1
+    } else if i + 1 < parts.len() && parts[i] == "users" {
+        out.push("~")
+        i += 2
+    } else {
+        out.push("/")
+    }
+    for j in i..parts.len() { out.push(parts[j].clone()) }
+    out
+}
+
+priv fn component_shape(s: str) -> str {
+    let n: u64 = 0
+    let digits: u64 = 0
+    let hex = true
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if !std.text.is_ascii_alnum(b) { continue }
+        n += 1
+        if std.text.is_ascii_digit(b) { digits += 1 }
+        if !std.text.is_ascii_hexdigit(b) { hex = false }
+    }
+    if s.len() >= 32 && digits * 4 >= n && hex { return "uuid" }
+    if s.starts_with("com.") || s.starts_with("org.") || s.starts_with("io.") ||
+        s.starts_with("net.") || s.starts_with("group.") { return "bundleid" }
+    if n > 0 && digits * 2 >= n { return "num" }
+    if (try std.text.rfind(s, "-")).ok() is .Some(i) && s.len() > i + 20 {
+        for j in i + 1..s.len() { if !std.text.is_ascii_lower(s.byte(j)) { return "word" } }
+        return "derived"
+    }
+    "word"
+}
+
+priv fn component_key(s: str) -> str {
+    let shape = component_shape(s)
+    if shape == "word" { s.clone() } else { "<$shape>" }
+}
+
+priv fn feature_words(mut out: Vec<u64>, role: str, s: str) {
+    let start: u64 = 0
+    let i: u64 = 0
+    while i <= s.len() {
+        let len: u64 = 1
+        if i < s.len() {
+            let d = std.text.decode_char(s, i)
+            len = d.len
+            if std.text.is_alphabetic(d.c) {
+                i += len
+                continue
+            }
+        }
+        if i >= start + 2 {
+            let word = s[start..i]
+            feature(mut out, "${role}w:$word")
+            feature(mut out, "w:$word")
+        }
+        i += len
+        start = i
+    }
+}
+
+priv fn path_features(path: str, is_file: bool) -> Vec<u64> {
+    let out = Vec.with_capacity<u64>(96)
+    feature(mut out, "bias")
+    feature(mut out, if is_file { "kind:file" } else { "kind:folder" })
+    let parts = path_components(path)
+    let n = parts.len()
+    let prefix = ""
+    for i in 0..n {
+        let part = parts[i]
+        if i < 4 {
+            if i > 0 { prefix.push("/") }
+            prefix.push(part)
+            feature(mut out, "pre${i + 1}:$prefix")
+        }
+        let role = if i + 1 == n { "last" } else if i + 2 == n { "parent" } else { "anc" }
+        let shape = component_shape(part)
+        feature(mut out, "$role:$shape")
+        if shape == "word" {
+            feature(mut out, "$role:$part")
+            feature(mut out, "any:$part")
+        }
+        feature_words(mut out, role, part)
+        if i + 1 < n {
+            feature(mut out, "bi:${component_key(part)}/${component_key(parts[i + 1])}")
+        }
+    }
+    // Slide over Unicode scalars, keeping byte offsets for valid UTF-8 slices.
+    let last = parts[n - 1]
+    let padded = "^${last}"
+    padded.push(r"$")
+    let a: u64 = 0
+    let b: u64 = 1
+    let c = b + std.text.decode_char(padded, b).len
+    while c < padded.len() {
+        let d = c + std.text.decode_char(padded, c).len
+        feature(mut out, "tri:${padded[a..d]}")
+        a = b
+        b = c
+        c = d
+    }
+    if (try std.text.rfind(last, ".")).ok() is .Some(dot) {
+        let ext = last[dot + 1..last.len()]
+        if is_file && ext.len() > 0 && ext.len() <= 8 { feature(mut out, "ext:$ext") }
+        match ext {
+            "app" | "photoslibrary" | "pvm" | "utm" | "vmwarevm" | "mbox" |
+            "xcarchive" | "musiclibrary" | "fcpbundle" => feature(mut out, "bundle:$ext"),
+            _ => (),
+        }
+    }
+    if n >= 3 {
+        match parts[1] {
+            "code" | "src" | "dev" | "projects" | "repos" | "work" | "git" | "github" | "developer" => {
+                feature(mut out, "in:projects")
+                feature(mut out, "proj:${component_key(last)}")
+                if n >= 4 { feature(mut out, "projparent:${component_key(parts[n - 2])}") }
+            },
+            _ => (),
+        }
+    }
+    out
+}
+
+priv fn best_kind(scores: [f32; 9]) -> FileKind {
+    let best: u64 = 0
+    for k in 1..9 { if scores[k] >= scores[best] { best = k } }
+    file_kinds()[best]
+}
+
+priv fn signed_weight(b: u8) -> f32 {
+    if b < 128 { b.to_f32() } else { b.to_f32() - 256.0 }
+}
+
+pub fn classify(path: str, is_file: bool) -> FileKind {
+    // A common positive scale and softmax preserve the rank of the scores.
+    let scores: [f32; 9] = [0.0; 9]
+    let row: [u8; 9] = [0; 9]
+    for index in path_features(path, is_file) {
+        let offset = 16 + index * 12
+        let n = std.enc.base64_decode_into(PATH_MODEL[offset..offset + 12], .Standard, mut row) ?? 0
+        if n != 9 { return .Mixed }
+        for k in 0..9 { scores[k] += signed_weight(row[k]) }
+    }
+    best_kind(scores)
+}

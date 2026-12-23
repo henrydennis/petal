@@ -1,0 +1,174 @@
+namespace petal
+
+priv fn scan_file(path: str, count: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(std.path.parent(path) ?? "/")?
+    let bytes = Vec.zeroed_u8(count)
+    for i in 0..count { bytes[i] = (i % 251).to_u8() }
+    std.sys.Fs.write(path, bytes)?
+}
+
+priv fn fingerprint(tree: Tree) -> Vec<str> {
+    let entries: Vec<str> = []
+    for ix in 0..tree.nodes.len() {
+        if !tree.is_attached(ix) { continue }
+        let kind = match tree.nodes[ix].kind { .Dir => "dir", .File => "file", .Other => "other" }
+        entries.push("${tree.path_of(ix)} $kind ${tree.nodes[ix].size} ${tree.nodes[ix].items}")
+        let last = std.u64.MAX
+        for c in tree.nodes[ix].children {
+            assert tree.nodes[c].size <= last
+            last = tree.nodes[c].size
+        }
+    }
+    entries.sort()
+    entries
+}
+
+test "bulk scan skips symlink loops, counts links once, removes nested subtrees" {
+    provide { RealTime, Darwin, UserHome("/tmp"), std.sys.Host, std.os.Libc, ScanSys, std.tasks.PoolTasks } {
+        let temp = std.r#test.TempDir.with_prefix("petal-size")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = temp.path()
+        scan_file("$root/big/a.bin", 1 << 20)?
+        scan_file("$root/big/nested/b.bin", 1 << 19)?
+        scan_file("$root/small.txt", 10)?
+        std.os.link_bytes("$root/big/a.bin", "$root/link.bin")?
+        std.os.symlink(root, "$root/big/loop")?
+        let tree = scan(root)
+        assert tree.nodes[0].items == 5
+        assert tree.nodes[0].size < (2 << 20)
+        assert tree.nodes[0].size >= (1 << 20) + (1 << 19)
+        let big = tree.find("$root/big") ?? 0
+        assert tree.path_of(big) == "$root/big"
+        let nested = tree.find("$root/big/nested") ?? 0
+        let expected = tree.nodes[0].size - tree.nodes[nested].size
+        tree.remove(nested)
+        assert tree.nodes[0].size == expected
+        assert tree.nodes[0].items == 4
+        assert !tree.nodes[big].children.contains(nested)
+    }
+}
+
+test "hotspots splice without double counting, live totals agree" {
+    provide { RealTime, Darwin, UserHome("/tmp"), std.sys.Host, std.os.Libc, ScanSys, std.tasks.PoolTasks } {
+        let temp = std.r#test.TempDir.with_prefix("petal-hotspots")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = temp.path()
+        let home = "$root/Users/someone"
+        scan_file("$home/Downloads/movie.mov", 4096)?
+        scan_file("$home/Downloads/nested/deeper/a.zip", 8192)?
+        scan_file("$home/.Trash/old.dmg", 4096)?
+        scan_file("$home/Library/Caches/com.app/blob", 2048)?
+        scan_file("$home/Library/Prefs/p.plist", 100)?
+        scan_file("$home/Documents/notes.txt", 5000)?
+        scan_file("$root/Applications/App.app/bin", 1024)?
+        let cancelled = std.sync.Atomic.new(false)
+        let first = std.sync.Mutex.new(Progress {})
+        let plain = scan_with_bases(root, Bases {}, first, cancelled)
+        let _ = std.sync.Mutex.into_inner(move first)
+        let second = std.sync.Mutex.new(Progress {})
+        let tree = scan_with_bases(root, Bases { home: .Some(home.clone()) }, second, cancelled)
+        let progress = std.sync.Mutex.into_inner(move second)
+        assert fingerprint(plain) == fingerprint(tree)
+        assert tree.nodes[0].items == 7
+        assert progress.early_findings.len() >= 2
+        let snap = live_snapshot(mut progress, root)
+        assert snap.tree.nodes[0].size == tree.nodes[0].size
+        assert snap.tree.nodes[0].items == 7
+        for early in progress.early_findings {
+            let ix = tree.find(early.path) ?? 0
+            assert early.size == tree.nodes[ix].size
+        }
+        let stop = std.sync.Mutex.new(Progress {})
+        cancelled.store(true, .Relaxed)
+        let partial = scan_with_bases(root, Bases {}, stop, cancelled)
+        let _ = std.sync.Mutex.into_inner(move stop)
+        assert partial.nodes.len() == 1
+    }
+}
+
+test "incremental listings, subtree replacements and removals agree with fresh scans" {
+    provide { RealTime, Darwin, UserHome("/tmp"), std.sys.Host, std.os.Libc, ScanSys, std.tasks.PoolTasks } {
+        let temp = std.r#test.TempDir.with_prefix("petal-patch")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = temp.path()
+        scan_file("$root/a/grows.bin", 10000)?
+        scan_file("$root/a/old-name/inside.bin", 30000)?
+        scan_file("$root/b/goes.bin", 50000)?
+        scan_file("$root/b/sub/deep/x.bin", 70000)?
+        scan_file("$root/b/stays.bin", 5000)?
+        scan_file("$root/whole/one/two/three.bin", 90000)?
+        let tree = scan(root)
+        scan_file("$root/a/new.bin", 20000)?
+        scan_file("$root/a/grows.bin", 400000)?
+        std.sys.Fs.rename("$root/a/old-name", "$root/a/new-name")?
+        std.sys.Fs.remove("$root/b/goes.bin")?
+        std.sys.Fs.remove_tree("$root/b/sub")?
+        scan_file("$root/c/d/e/f.bin", 60000)?
+        scan_file("$root/whole/one/two/four.bin", 80000)?
+        std.sys.Fs.remove("$root/whole/one/two/three.bin")?
+        let stale: Vec<Stale> = [
+            tree.stale(tree.find("$root/a") ?? 0, false),
+            tree.stale(tree.find("$root/b") ?? 0, false),
+            tree.stale(0, false),
+            tree.stale(tree.find("$root/whole") ?? 0, true)
+        ]
+        let folders = read_changes(root, stale)
+        let decoded = std.json.decode<FoldersRead>(std.json.encode(folders))?
+        let changes = apply_changes(mut tree, move decoded.fresh)
+        assert changes == 4
+        assert fingerprint(tree) == fingerprint(scan(root))
+        std.sys.Fs.remove_tree("$root/c")?
+        let gone = read_changes(root, [tree.stale(tree.find("$root/c/d") ?? 0, false), tree.stale(0, false)])
+        let _ = apply_changes(mut tree, move gone.fresh)
+        assert fingerprint(tree) == fingerprint(scan(root))
+    }
+}
+
+test "cloud-only children deeper than the live chart never settle their ancestor" {
+    let progress = std.sync.Mutex.new(Progress {})
+    progress.with { mut p => let _ = live_node(mut p, "/Data", .None) }
+    let job = ScanJob { path: "/Data/cloud", name: "cloud", own: 4096, depth: LIVE_DEPTH + 1, live: 0, dataless: true }
+    mark_cloud(progress, job)
+    let p = std.sync.Mutex.into_inner(move progress)
+    assert p.cloud_only == 1
+    assert p.live[0].size == 4096
+    assert !p.done[0]
+}
+
+test "a deep single-child chain still visits every parallel branch" {
+    provide { RealTime, Darwin, UserHome("/tmp"), std.sys.Host, std.os.Libc, ScanSys, std.tasks.PoolTasks } {
+        let temp = std.r#test.TempDir.with_prefix("petal-deep")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = temp.path()
+        for i in 0..16 { scan_file("$root/a/b/c/d/e/f/g/$i/file", 1024)? }
+        let progress = std.sync.Mutex.new(Progress {})
+        let cancel = std.sync.Atomic.new(false)
+        let tree = scan_with_bases(root, Bases {}, progress, cancel)
+        let p = std.sync.Mutex.into_inner(move progress)
+        let snap = live_snapshot(mut p, root)
+        assert tree.nodes[0].items == 16
+        assert snap.tree.nodes.len() == 5
+        assert snap.done[4]
+        assert snap.tree.nodes[0].size == tree.nodes[0].size
+        assert snap.tree.nodes[4].size == tree.nodes[tree.find("$root/a/b/c/d") ?? 0].size
+    }
+}
+
+test "root symlink watches retain the selected spelling after refresh" {
+    provide { RealTime, Darwin, UserHome("/tmp"), std.sys.Host, std.os.Libc, ScanSys, std.tasks.PoolTasks } {
+        let temp = std.r#test.TempDir.with_prefix("petal-root-link")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let base = temp.path()
+        let root = "$base/link"
+        scan_file("$base/target/a", 10)?
+        std.os.symlink("$base/target", root)?
+        let tree = scan(root)
+        assert tree.nodes[0].items == 1
+        scan_file("$base/target/b", 10000)?
+        let read = read_changes(root, [tree.stale(0, false)])
+        let count = apply_changes(mut tree, move read.fresh)
+        assert count == 1
+        assert tree.nodes[0].items == 2
+        assert fingerprint(tree) == fingerprint(scan(root))
+    }
+}

@@ -2,7 +2,7 @@
   "name": "petal",
   "version": "0.5.1",
   "private": true,
-  "description": "Release notes and version bumps for Petal (a Rust app) with changesets; Cargo.toml follows this version.",
+  "description": "Release notes and version management for the Petal macOS app.",
   "scripts": {
     "changeset": "changeset",
     "version": "changeset version && node scripts/sync-version.mjs"

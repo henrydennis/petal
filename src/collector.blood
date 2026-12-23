@@ -1,0 +1,150 @@
+namespace petal
+
+pub fn Session.can_collect(s: Session, ix: u64) -> bool {
+    if s.scanning || s.trashing || ix == 0 || !s.tree.is_attached(ix) { return false }
+    if s.root_in_bundle || s.tree.nodes[ix].kind == .Other || is_inside_bundle(s.tree, ix) { return false }
+    // A lossy name must never address a different, valid UTF-8 sibling.
+    let at = ix
+    while at != 0 {
+        let name = s.tree.nodes[at].name
+        if name == "." || name == ".." || name.is_empty() || name.contains("/") || name.contains("�") {
+            return false
+        }
+        at = s.tree.nodes[at].parent ?? return false
+    }
+    // Findings managed by their own app or cleanup command cannot enter the
+    // Trash through a back door in the list or chart.
+    for finding in s.findings {
+        if finding.collectable() { continue }
+        for root in finding.nodes {
+            if s.tree.is_ancestor_or_self(root, ix) { return false }
+        }
+    }
+    true
+}
+
+pub fn Session.is_collected(s: Session, ix: u64) -> bool {
+    for member in s.collector {
+        if s.tree.is_ancestor_or_self(member, ix) { return true }
+    }
+    false
+}
+
+pub fn Session.selection_changed(mut s: Session) {
+    s.collector_version += 1
+    s.collector_frees = .None
+    s.estimate_due = !s.collector.is_empty()
+}
+
+pub fn Session.collect(mut s: Session, ix: u64) {
+    if !s.can_collect(ix) || s.is_collected(ix) { return }
+    s.collector.retain { member => !s.tree.is_ancestor_or_self(ix, member) }
+    s.collector.push(ix)
+    s.selection_changed()
+}
+
+pub fn Session.collect_finding(mut s: Session, ix: u64) {
+    if ix >= s.findings.len() || !s.findings[ix].collectable() { return }
+    let nodes = s.findings[ix].nodes.clone()
+    for node in nodes { s.collect(node) }
+}
+
+pub fn Session.uncollect(mut s: Session, ix: u64) {
+    if s.trashing || !s.collector.contains(ix) { return }
+    s.collector.retain { member => member != ix }
+    s.selection_changed()
+}
+
+pub fn Session.empty_collector(mut s: Session) {
+    if s.trashing { return }
+    s.collector.clear()
+    s.selection_changed()
+}
+
+pub fn Session.collected_size(s: Session) -> u64 {
+    let total: u64 = 0
+    for ix in s.collector { total += s.tree.nodes[ix].size }
+    total
+}
+
+pub fn Session.selection_paths(s: Session) -> Vec<str> {
+    let paths: Vec<str> = []
+    for ix in s.collector { paths.push(s.tree.path_of(ix)) }
+    paths
+}
+
+// The scan root can be an alias. Pin its destination at scan time, then
+// reject a redirected root or parent before calling either Trash API.
+pub fn Session.trash_path(s: Session, ix: u64) -> Option<str> needs { Platform } {
+    if s.resolved_root.is_empty() || s.root_in_bundle { return .None }
+    let parent = s.tree.nodes[ix].parent?
+    let path = s.tree.path_of(parent)
+    let expected = if s.root == "/" { path.clone() } else {
+        let tail = path[s.tree.root_path.len()..path.len()]
+        if tail.is_empty() { s.resolved_root.clone() }
+        else { std.path.join(s.resolved_root, tail[1..tail.len()].clone()) }
+    }
+    if canonical_path(path)? != expected || path_in_bundle(expected) { return .None }
+    .Some(std.path.join(expected, s.tree.nodes[ix].name))
+}
+
+pub fn Session.trash_paths(s: Session) -> Option<Vec<str>> needs { Platform } {
+    let paths: Vec<str> = []
+    for ix in s.collector { paths.push(s.trash_path(ix)?) }
+    .Some(paths)
+}
+
+pub fn Session.trash_collector(mut s: Session) needs { Platform, DialogServices } {
+    if s.trashing || s.collector.is_empty() || s.admin_reading || s.deleting_snapshots { return }
+    if s.refreshing { s.notice = "The folder is changing. Review the selection again."; return }
+    for ix in s.collector {
+        if !s.can_collect(ix) || s.trash_path(ix).is_none() {
+            s.notice = "The selection has changed. Review it again."
+            return
+        }
+    }
+    let what = if s.collector.len() == 1 { "“${s.tree.nodes[s.collector[0]].name}”" }
+        else { "${format_count(s.collector.len())} items" }
+    let amount = if s.collector_frees is .Some(n) { format_size(n) }
+        else { "up to ${format_size(s.collected_size())} (still checking shared blocks)" }
+    let detail = "Emptying the Trash will free $amount. You can put items back in Finder before then."
+    if confirm_action("Move $what to the Trash?", detail, "Move to Trash") {
+        s.trashing = true
+        s.trash_due = true
+    }
+}
+
+priv fn trash_remaining(path: str, finder_error: str) -> str needs { std.sys.Fs, DialogServices } {
+    match still_there(path) {
+        .Ok(false) => ""
+        .Ok(true) => if trash_via_manager(path) { "" } else { "Finder and macOS couldn’t move $path. $finder_error" }
+        .Err(error) => error.clone()
+    }
+}
+
+pub fn Session.trash_result(mut s: Session, finder_error: str) needs { Platform, DialogServices } {
+    let failed: Vec<u64> = []
+    let reason = ""
+    for ix in s.collector {
+        if !finder_error.is_empty() {
+            let error = if s.trash_path(ix) is .Some(path) { trash_remaining(path, finder_error) }
+                else { "The folder changed. Rescan before trying again." }
+            if !error.is_empty() {
+                failed.push(ix)
+                reason = move error
+                continue
+            }
+        }
+        if s.tree.is_ancestor_or_self(ix, s.focus) { s.focus = s.tree.nodes[ix].parent ?? 0 }
+        s.tree.remove(ix)
+    }
+    let moved = s.collector.len() - failed.len()
+    s.collector = move failed
+    s.trashing = false
+    s.selection_changed()
+    s.rebuild_findings()
+    s.revision += 1
+    s.notice = if !reason.is_empty() { "Couldn’t move to Trash: $reason" }
+        else if moved == 1 { "Moved 1 item to the Trash." }
+        else { "Moved $moved items to the Trash." }
+}

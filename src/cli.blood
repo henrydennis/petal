@@ -1,0 +1,220 @@
+namespace petal
+
+// Keep these names and units compatible with the schema in the README.
+pub const SCHEMA_VERSION: u64 = 1
+pub const DEFAULT_DEPTH: u64 = 2
+pub const DEFAULT_TOP: u64 = 20
+
+pub const CLI_USAGE: str = """
+Usage:
+  petal                     open the app
+  petal PATH                open the app and scan PATH
+  petal scan PATH [--json] [--depth N] [--top N]
+  petal findings [PATH] [--json]
+
+  scan        how much space PATH and the folders in it take
+  findings    well-known space hogs under PATH (default: your home folder), whether
+              they're safe to delete, and exactly what deleting them frees
+  --json      print JSON instead of a summary (the README describes the schema)
+  --depth N   levels of folders to list below PATH (default 2)
+  --top N     largest items to list in each folder; the rest are added up into one
+              "other" entry (default 20)
+
+"""
+
+priv struct CliOptions {
+    scan: bool
+    path: Option<str> = .None
+    json: bool = false
+    help: bool = false
+    depth: u64 = DEFAULT_DEPTH
+    top: u64 = DEFAULT_TOP
+}
+
+priv fn parse_cli(args: Vec<str>) -> Result<CliOptions, str> {
+    let command = args.get_cloned(0) ?? "--help"
+    let opts = CliOptions { scan: command == "scan" }
+    if command == "--help" || command == "-h" || command == "help" {
+        opts.help = true
+        return .Ok(opts)
+    }
+    if !opts.scan && command != "findings" { return .Err("unknown command $command") }
+    let operands = false
+    let count: u64 = 0
+    let i: u64 = 1
+    while i < args.len() {
+        let arg = args[i].clone()
+        i += 1
+        if operands || !arg.starts_with("-") || arg == "-" {
+            opts.path = .Some(arg)
+            count += 1
+            continue
+        }
+        let end = arg.find("=") ?? arg.len()
+        let flag = arg[0..end].clone()
+        match flag {
+            "--" => { operands = true },
+            "-h" | "--help" => {
+                opts.help = true
+                return .Ok(opts)
+            },
+            "--json" if end == arg.len() => { opts.json = true },
+            "--depth" | "--top" if opts.scan => {
+                let value = if end < arg.len() {
+                    arg[end + 1..arg.len()].clone()
+                } else {
+                    if i == args.len() { return .Err("$flag needs a number") }
+                    i += 1
+                    args[i - 1].clone()
+                }
+                let digits = if value.starts_with("+") { value[1..value.len()].clone() } else { value.clone() }
+                let n = std.num.parse_u64(digits) ?? return .Err("$flag needs a whole number, not ${std.json.encode(value)}")
+                if flag == "--depth" {
+                    opts.depth = n
+                } else if n == 0 {
+                    return .Err("--top needs a number of at least 1")
+                } else {
+                    opts.top = n
+                }
+            },
+            _ => return .Err("unknown option ${std.json.encode(arg)} for `petal $command`"),
+        }
+    }
+    if count > 1 { return .Err("`petal $command` takes one folder, not $count") }
+    if opts.scan && count == 0 { return .Err("`petal scan` needs a folder to scan") }
+    .Ok(opts)
+}
+
+priv fn folder_error(kind: std.sys.IoKind) -> str {
+    let message = kind.message()
+    let code: i32 = match kind {
+        .NotFound => std.os.ENOENT,
+        .Denied => std.os.EACCES,
+        .NotDir => std.os.ENOTDIR,
+        .Other(c) => c,
+        _ => return message,
+    }
+    "$message (os error $code)"
+}
+
+/// Preserve symlinks and .. in the displayed path. Only resolve the working
+/// directory, then follow links for the metadata and readability checks.
+pub fn absolute_folder(path: str) -> Result<str, str> needs { Platform } {
+    if path.is_empty() { return .Err("cannot make an empty path absolute") }
+    let absolute = if path.starts_with("/") { "/" } else {
+        std.sys.Fs.resolve(".") catch { std.sys.IoError { kind, .. } => return .Err("$path: ${folder_error(kind)}") }
+    }
+    for part in path.split("/") {
+        if part.is_empty() || part == "." { continue }
+        if !absolute.ends_with("/") { absolute.push("/") }
+        absolute.push(part)
+    }
+    let stat = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(absolute)) catch {
+        std.sys.IoError { kind, .. } => return .Err("$absolute: ${folder_error(kind)}"),
+    }
+    if stat.kind != .Dir { return .Err("$absolute: not a folder") }
+    let fd = std.sys.Fs.open(absolute, .ReadNonBlock) catch {
+        std.sys.IoError { kind, .. } => return .Err("couldn't read $absolute: ${folder_error(kind)}"),
+    }
+    std.sys.Fs.close_quiet(move fd)
+    .Ok(absolute)
+}
+
+priv fn smaller_items(n: u64) -> str {
+    if n == 1 { "1 smaller item" } else { "${format_count(n)} smaller items" }
+}
+
+priv fn size_column(bytes: u64) -> str {
+    let text = format_size(bytes)
+    let padded = ""
+    for _ in text.len()..10 { padded.push(" ") }
+    padded.push(text)
+    padded
+}
+
+priv fn scan_summary(tree: Tree, top: u64) -> str {
+    let root = tree.nodes[0]
+    let out = "${tree.root_path}: ${format_size(root.size)} in ${format_count(root.items)} files (allocated size)\n"
+    let shown = std.num.min(top, root.children.len())
+    for i in 0..shown {
+        let node = tree.nodes[root.children[i]]
+        let slash = if node.kind == .Dir { "/" } else { "" }
+        out.push("  ${size_column(node.size)}  ${node.name}$slash\n")
+    }
+    if shown < root.children.len() {
+        let size: u64 = 0
+        for i in shown..root.children.len() { size += tree.nodes[root.children[i]].size }
+        out.push("  ${size_column(size)}  ${smaller_items(root.children.len() - shown)}\n")
+    }
+    let n = tree.unreadable.len()
+    if n > 0 {
+        let noun = if n == 1 { "folder" } else { "folders" }
+        out.push("${format_count(n)} $noun couldn't be read\n")
+    }
+    out
+}
+
+priv struct Resolved {
+    finding: Finding
+    paths: Vec<str>
+    frees: Option<u64>
+}
+
+priv fn resolve_findings(tree: Tree) -> Vec<Resolved> needs { Platform, ScanSys, std.tasks.Tasks } {
+    let found = from_tree(tree, Bases.for_root(tree.root_path))
+    let resolved: Vec<Resolved> = []
+    for f in move found {
+        let paths: Vec<str> = []
+        for ix in f.nodes { paths.push(tree.path_of(ix)) }
+        let frees: Option<u64> = if f.fix is .GitGc { .None } else { .Some(frees_of(paths)) }
+        resolved.push(Resolved { finding: f, paths, frees })
+    }
+    resolved.sort_by { a, b => (b.frees ?? b.finding.size).cmp(a.frees ?? a.finding.size) }
+    resolved
+}
+
+priv fn findings_summary(root: str, found: Vec<Resolved>) -> str {
+    if found.is_empty() { return "No findings over ${format_size(MIN_SIZE)} in $root\n" }
+    let out = "Findings in $root (what deleting each frees):\n"
+    for r in found {
+        let label = match r.finding.safety { .Safe => "Safe  ", .Review => "Review", .ManageInApp => "Manage" }
+        let size = size_column(r.frees ?? r.finding.size)
+        out.push("  $label  $size  ${r.finding.title}: ${r.finding.blurb}\n")
+    }
+    out
+}
+
+priv fn cli_output(opts: CliOptions) -> Result<str, str> needs { Platform, ScanSys, std.tasks.Tasks } {
+    if opts.help { return .Ok(CLI_USAGE) }
+    let path = opts.path ?? home_path()
+    if path.is_empty() && opts.path.is_none() { return .Err("HOME isn't set; name a folder: `petal findings PATH`") }
+    disable_cloud_downloads()
+    let root = match absolute_folder(path) { .Ok(p) => p, .Err(e) => return .Err(e) }
+    let tree = scan(root)
+    if tree.nodes.is_empty() { return .Err("couldn't read $root") }
+    if opts.scan {
+        return .Ok(if opts.json { scan_json(tree, opts.depth, opts.top) } else { scan_summary(tree, opts.top) })
+    }
+    let found = resolve_findings(tree)
+    .Ok(if opts.json { findings_json(tree.root_path, found) } else { findings_summary(tree.root_path, found) })
+}
+
+pub fn cli(args: Vec<str>) -> u8 needs { Platform, ScanSys, std.tasks.Tasks, std.sys.Stdio } {
+    let opts = match parse_cli(args) {
+        .Ok(o) => o,
+        .Err(message) => {
+            std.sys.Stdio.eprintln("petal: $message\n\n$CLI_USAGE")
+            return 2
+        },
+    }
+    match cli_output(opts) {
+        .Ok(text) => {
+            let _ = std.sys.Stdio.write_out_or_broken_pipe(text) ?? false
+            0
+        },
+        .Err(message) => {
+            std.sys.Stdio.eprintln("petal: $message")
+            1
+        },
+    }
+}

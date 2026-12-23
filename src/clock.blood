@@ -1,0 +1,75 @@
+namespace petal
+
+// Every frame, animation, and scan observes the same clock. Normal runs pay
+// no lock cost. Only the video recorder provides a pausable timeline.
+pub shareable service TimeControl {
+    fn time(real_ms: u64) -> u64
+    fn pause(real_ms: u64)
+    fn resume(real_ms: u64)
+    fn stopped() -> bool
+}
+
+pub layer RealTime: TimeControl {
+    fn time(real_ms: u64) -> u64 { real_ms }
+    fn pause(_real_ms: u64) {}
+    fn resume(_real_ms: u64) {}
+    fn stopped() -> bool { false }
+}
+
+@derive(Copy)
+pub struct CaptureTime {
+    stopped_at: Option<u64> = .None
+    excluded: u64 = 0
+}
+
+priv fn finish_clock(move state: std.sync.Mutex<CaptureTime>) { let _ = std.sync.Mutex.into_inner(move state) }
+
+pub layer RecordingTime(move state: std.sync.Mutex<CaptureTime>): TimeControl {
+    defer finish_clock(move state)
+
+    fn time(real_ms: u64) -> u64 {
+        state.with { mut s => (s.stopped_at ?? real_ms).saturating_sub(s.excluded) }
+    }
+    fn pause(real_ms: u64) {
+        state.with { mut s => if s.stopped_at.is_none() { s.stopped_at = .Some(real_ms) } }
+    }
+    fn resume(real_ms: u64) {
+        state.with { mut s =>
+            if s.stopped_at is .Some(at) {
+                s.excluded += real_ms.saturating_sub(at)
+                s.stopped_at = .None
+            }
+        }
+    }
+    fn stopped() -> bool { state.with { mut s => s.stopped_at.is_some() } }
+}
+
+pub fn now_ms() -> u64 needs { TimeControl, std.sys.Clock } {
+    TimeControl.time(std.sys.Clock.now() / 1_000_000)
+}
+
+pub fn stop_clock() needs { TimeControl, std.sys.Clock } {
+    TimeControl.pause(std.sys.Clock.now() / 1_000_000)
+}
+
+pub fn start_clock() needs { TimeControl, std.sys.Clock } {
+    TimeControl.resume(std.sys.Clock.now() / 1_000_000)
+}
+
+pub fn gate() needs { TimeControl, std.sys.Clock } {
+    while TimeControl.stopped() { std.sys.Clock.sleep(std.time.millis(1)) }
+}
+
+test "frame capture excludes stalled time and tolerates repeated pause" {
+    let state = std.sync.Mutex.new(CaptureTime {})
+    provide { RecordingTime(move state) } {
+        TimeControl.pause(10)
+        TimeControl.pause(20)
+        assert TimeControl.time(21) == 10
+        assert TimeControl.stopped()
+        TimeControl.resume(25)
+        assert !TimeControl.stopped()
+        TimeControl.resume(50)
+        assert TimeControl.time(100) == 85
+    }
+}

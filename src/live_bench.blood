@@ -1,0 +1,200 @@
+namespace petal
+
+priv struct LiveSample {
+    time: f64, items: u64, covered: u64, final_bytes: u64,
+    shares: Map<str, f64>, top: Vec<str>,
+}
+
+priv struct LiveReport {
+    samples: Vec<LiveSample> = [],
+    snapshot_ns: u64 = 0, slowest_ns: u64 = 0,
+    // Save the first settled size, keyed by stable live ID. Holding one
+    // full tree per sample would grow memory linearly with scan duration.
+    settled: Map<u64, u64> = Map.new(),
+}
+
+priv fn sample_live(snap: LiveSnapshot, time: f64, items: u64, mut report: LiveReport) {
+    let covered = snap.tree.nodes[0].size.saturating_sub(other_bytes(snap.tree))
+    let total = std.num.max(covered, 1).to_f64()
+    let shares: Map<str, f64> = Map.new()
+    let folders: Vec<u64> = []
+    let own = covered
+    for c in snap.tree.nodes[0].children {
+        if snap.tree.nodes[c].kind != Kind.Dir { continue }
+        let size = snap.tree.nodes[c].size
+        own = own.saturating_sub(size)
+        shares.insert(snap.tree.nodes[c].name.clone(), size.to_f64() / total)
+        folders.push(c)
+    }
+    shares.insert("", own.to_f64() / total)
+    folders.sort_by { a, b => snap.tree.nodes[b].size.cmp(snap.tree.nodes[a].size) }
+    let top: Vec<str> = []
+    for i in 0..std.num.min(folders.len(), 3) { top.push(snap.tree.nodes[folders[i]].name.clone()) }
+    let final_bytes: u64 = if snap.done[0] { covered } else { 0 }
+    for c in 1..snap.done.len() {
+        if !snap.done[c] || snap.tree.nodes[c].kind != Kind.Dir { continue }
+        let size = snap.tree.nodes[c].size
+        if !report.settled.contains(c) { report.settled.insert(c, size) }
+        if snap.tree.nodes[c].parent is .Some(parent) {
+            if !snap.done[parent] { final_bytes += size }
+        }
+    }
+    report.samples.push(LiveSample { time, items, covered, final_bytes, shares, top })
+}
+
+priv fn variation(a: Map<str, f64>, b: Map<str, f64>) -> f64 {
+    let sum = 0.0
+    for key in a.keys_view() {
+        sum += ((a.lookup(key) ?? 0.0) - (b.lookup(key) ?? 0.0)).abs()
+    }
+    for key in b.keys_view() {
+        if !a.contains(key) { sum += b.lookup(key) ?? 0.0 }
+    }
+    sum / 2.0
+}
+
+priv fn bar_report(samples: Vec<LiveSample>, expected: u64, total: f64) -> str {
+    let eta = Eta {}
+    let errors: Vec<str> = ["NaN", "NaN", "NaN"]
+    let percent: u64 = 0
+    let last = 0.0
+    let stall = 0.0
+    for sample in samples {
+        eta.update(sample.time, sample.items)
+        let pct = (fraction(sample.items, expected) * 100.0).to_u64()
+        if pct != percent {
+            if sample.time - last > stall { stall = sample.time - last }
+            percent = pct
+            last = sample.time
+        }
+        for i in 0..3 {
+            if errors[i] == "NaN" && sample.time >= (i + 1).to_f64() * total / 4.0 {
+                if eta.remaining(sample.time, sample.items, expected) is .Some(left) {
+                    let delta = left - (total - sample.time)
+                    let sign = if delta >= 0.0 { "+" } else { "" }
+                    errors[i] = "$sign${scan_decimal(delta, 1)}"
+                }
+            }
+        }
+    }
+    if total - last > stall { stall = total - last }
+    "  bar ends at $percent%  longest stall ${scan_decimal(stall, 1)}s  eta error @25/50/75% ${std.text.join(errors, "/")}s"
+}
+
+priv fn findings_report(tree: Tree, early: Vec<Early>) -> str {
+    let shown: u64 = 0
+    let first = std.u64.MAX
+    let last: u64 = 0
+    let wrong: u64 = 0
+    for e in early {
+        if e.size >= MIN_SIZE {
+            shown += 1
+            first = std.num.min(first, e.at_ms)
+            last = std.num.max(last, e.at_ms)
+        }
+        if tree.find(e.path) is .Some(ix) {
+            if tree.nodes[ix].size != e.size { wrong += 1 }
+        } else { wrong += 1 }
+    }
+    let a = if shown == 0 { "NaN" } else { scan_decimal(first.to_f64() / 1000.0, 2) }
+    let b = if shown == 0 { "NaN" } else { scan_decimal(last.to_f64() / 1000.0, 2) }
+    "findings $shown (first ${a}s, last ${b}s, wrong $wrong)"
+}
+
+priv fn live_times(samples: Vec<LiveSample>, total: f64) -> Vec<f64> {
+    let end = samples.len() - 1
+    let bytes = std.num.max(samples[end].covered, 1).to_f64()
+    let times: Vec<f64> = [total, total, total, total, total, total, total]
+    let rank = true
+    let useful = true
+    let i = end
+    while i > 0 {
+        i -= 1
+        let time = samples[i].time
+        if samples[i].covered.to_f64() >= 0.5 * bytes { times[1] = time }
+        if samples[i].covered.to_f64() >= 0.9 * bytes { times[2] = time }
+        if samples[i].final_bytes.to_f64() >= 0.5 * bytes { times[3] = time }
+        if samples[i].final_bytes.to_f64() >= 0.9 * bytes { times[4] = time }
+        if samples[i].top != samples[end].top { rank = false }
+        if rank { times[5] = time }
+        if variation(samples[i].shares, samples[end].shares) > 0.05 { useful = false }
+        if useful { times[6] = time }
+    }
+    times
+}
+
+priv fn format_times(times: Vec<f64>) -> str {
+    let labels: Vec<str> = ["total", "cover50", "cover90", "final50", "final90", "top3", "useful@5%"]
+    let out: Vec<str> = []
+    for i in 0..times.len() { out.push("${labels[i]} ${scan_decimal(times[i], 2)}s") }
+    std.text.join(out, "  ")
+}
+
+priv fn measured_scan(root: str, start: u64, progress: std.sync.Mutex<Progress>,
+                      cancelled: std.sync.Atomic<bool>, done: std.sync.WaitFlag) -> (Tree, f64)
+    needs { ScanSys, Platform, std.tasks.Tasks } {
+    let tree = scan_progress(root, progress, cancelled)
+    let elapsed = seconds_since(start)
+    done.notify_all()
+    (move tree, elapsed)
+}
+
+priv fn sample_scan(root: str, start: u64, progress: std.sync.Mutex<Progress>,
+                    cancelled: std.sync.Atomic<bool>, mut report: LiveReport) -> (Tree, f64)
+    needs { ScanSys, Platform, std.tasks.Tasks } {
+    let done = std.sync.WaitFlag.new()
+    defer std.sync.WaitFlag.close(move done)
+    scope {
+        let task = fork { measured_scan(root, start, progress, cancelled, done) }
+        while !done.wait_timeout(100_000_000) {
+            let time = seconds_since(start)
+            let before = std.sys.Clock.now()
+            let (snap, items) = progress.with { mut p => (live_snapshot(mut p, root), p.files + p.dirs) }
+            let cost = std.sys.Clock.now().saturating_sub(before)
+            report.snapshot_ns += cost
+            report.slowest_ns = std.num.max(report.slowest_ns, cost)
+            sample_live(snap, time, items, mut report)
+        }
+        std.tasks.Task.join_ok(move task)
+    }
+}
+
+pub fn bench_live(root: str, runs: u64) needs { ScanSys, Platform, std.tasks.Tasks, std.sys.Stdio, std.sys.Env } {
+    let results: Vec<Vec<f64>> = []
+    for run in 0..std.num.max(runs, 1) {
+        let progress = std.sync.Mutex.new(Progress {})
+        let cancelled = std.sync.Atomic.new(false)
+        let report = LiveReport {}
+        let (tree, total) = sample_scan(root, std.sys.Clock.now(), progress, cancelled, mut report)
+        let p = std.sync.Mutex.into_inner(move progress)
+        let snap = live_snapshot(mut p, root)
+        let gate = if snap.tree.nodes[0].size == tree.nodes[0].size { "ok" } else { "MISMATCH" }
+        let premature: u64 = 0
+        for ix in report.settled.keys_view() {
+            let initial = report.settled.lookup(ix) ?? 0
+            if initial != snap.tree.nodes[ix].size {
+                if premature < 8 && std.sys.Env.var("PETAL_DEBUG_PREMATURE").is_some() {
+                    std.sys.Stdio.eprintln("  premature: ${snap.tree.path_of(ix)} marked final at $initial but ends ${snap.tree.nodes[ix].size}")
+                }
+                premature += 1
+            }
+        }
+        let avg = report.snapshot_ns.to_f64() / 1_000_000.0 / std.num.max(report.samples.len(), 1).to_f64()
+        let max_ms = report.slowest_ns.to_f64() / 1_000_000.0
+        sample_live(snap, total, p.files + p.dirs, mut report)
+        let bar = if p.expected_items is .Some(expected) { bar_report(report.samples, expected, total) } else { "" }
+        let times = live_times(report.samples, total)
+        let out = "run $run: outline ${scan_decimal(p.outline_done_ms.to_f64() / 1000.0, 2)}s  hotspots ${scan_decimal(p.hotspots_done_ms.to_f64() / 1000.0, 2)}s  ${format_times(times)}"
+        out.push("  snapshot avg ${scan_decimal(avg, 2)}ms max ${scan_decimal(max_ms, 2)}ms nodes ${snap.tree.nodes.len()}  gate $gate  premature-final $premature  ${findings_report(tree, p.early_findings)}$bar")
+        std.sys.Stdio.eprintln(out)
+        results.push(move times)
+    }
+    let medians: Vec<f64> = []
+    for i in 0..7 {
+        let column: Vec<f64> = []
+        for row in results { column.push(row[i]) }
+        column.sort_by { a, b => if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+        medians.push(column[column.len() / 2])
+    }
+    scan_output("median ${format_times(medians)}")
+}

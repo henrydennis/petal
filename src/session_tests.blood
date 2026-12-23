@@ -1,0 +1,201 @@
+namespace petal
+
+test "collector keeps disjoint roots and rejects protected paths" {
+    let s = chart_example()
+    assert !s.can_collect(0) && !s.can_collect(999)
+    s.collect(7)
+    s.collect(4)
+    s.collect(1)
+    s.collect(5)
+    assert s.collector == [1] && s.is_collected(7) && s.collected_size() == 500
+    s.collect(3)
+    assert s.selection_paths() == ["/chart/Music", "/chart/file.txt"]
+    assert s.estimate_due && s.collected_size() == 700
+    let before = s.collector_version
+    s.uncollect(1)
+    assert s.collector == [3] && s.collector_version > before && s.collector_frees.is_none()
+    s.empty_collector()
+    assert s.collector.is_empty() && !s.estimate_due
+    assert s.can_collect(6) && !s.can_collect(8) && !s.can_collect(9)
+    s.tree.nodes[1].name = "bad�"
+    assert !s.can_collect(4)
+    s.tree.nodes[1].name = ".."
+    assert !s.can_collect(1)
+    s.tree.nodes[3].kind = .Other
+    assert !s.can_collect(3)
+    s.scanning = true
+    assert !s.can_collect(2)
+}
+
+test "app-managed and command-only data stay out of the collector" {
+    let s = chart_example()
+    s.findings = [
+        Finding { title: "Managed", blurb: "", safety: .ManageInApp, size: 500, allocated: 500, nodes: [1], fix: .InApp },
+        Finding { title: "Packed", blurb: "", safety: .Review, size: 300, allocated: 300, nodes: [2], fix: .GitGc },
+        Finding { title: "Local", blurb: "", safety: .Review, size: 200, allocated: 200, nodes: [3], fix: .Trash }
+    ]
+    s.collect_finding(0)
+    s.collect_finding(1)
+    s.collect(4)
+    s.collect(7)
+    s.collect(6)
+    assert s.collector.is_empty()
+    s.collect_finding(2)
+    assert s.collector == [3]
+    s.trashing = true
+    s.empty_collector()
+    s.uncollect(3)
+    assert s.collector == [3]
+}
+
+test "late worker replies cannot replace a newer tree or estimate" {
+    provide { RealTime, Darwin, UserHome("/fixture"), std.sys.Host, std.os.Libc,
+              Dialog, objc.Runtime, objc.ArcRuntime, objc.TryRuntime, objc.DarwinArc, objc.DarwinAutoreleasePool } {
+        let w = Worker.new()
+        defer Worker.release(move w)
+        defer w.shutdown()
+        let s = chart_example()
+        s.collect(1)
+        let stale = s.collector_version
+        s.collect(3)
+        w.send_update(0, .Complete { tree: Tree {}, findings: [] })
+        w.send_update(0, .Events { folders: ["/stale"], lost: true })
+        w.send_update(s.generation, .Estimate { version: stale, bytes: 1 })
+        let _ = s.poll(w)
+        assert s.tree.nodes.len() == 10 && s.collector_frees.is_none()
+        assert s.changes.is_empty() && !s.out_of_date
+        w.send_update(s.generation, .Estimate { version: s.collector_version, bytes: 440 })
+        assert s.poll(w) && s.collector_frees == .Some(440)
+        let id = s.generation
+        s.stop()
+        w.send_update(id, .Estimate { version: 0, bytes: 938 })
+        let _ = s.poll(w)
+        assert s.collector_frees.is_none() && w.cancelled.load(.Acquire)
+        assert s.root.is_empty() && s.tree.nodes.is_empty()
+    }
+}
+
+test "a stale survey cannot overwrite a resized finding" {
+    provide { RealTime, Darwin, UserHome("/fixture"), std.sys.Host, std.os.Libc,
+              Dialog, objc.Runtime, objc.ArcRuntime, objc.TryRuntime, objc.DarwinArc, objc.DarwinAutoreleasePool } {
+        let w = Worker.new()
+        defer Worker.release(move w)
+        defer w.shutdown()
+        let s = chart_example()
+        s.findings.push(Finding { title: "Data", blurb: "", safety: .Review, size: 500,
+            allocated: 500, nodes: [1], fix: .Trash, pending: true })
+        s.receive(w, .Survey { title: "Data", nodes: [1], allocated: 250, bytes: 200 }, 1000)
+        assert s.findings[0].pending
+        s.receive(w, .Survey { title: "Data", nodes: [2], allocated: 500, bytes: 400 }, 1001)
+        assert s.findings[0].pending
+        s.receive(w, .Survey { title: "Data", nodes: [1], allocated: 500, bytes: 320 }, 1002)
+        assert !s.findings[0].pending && s.findings[0].size == 320
+    }
+}
+
+test "watch events coalesce by directory and leave privileged results untouched" {
+    let w = Worker.new()
+    defer Worker.release(move w)
+    defer w.shutdown()
+    let s = chart_example()
+    s.admin_paths.push("/chart/Music")
+    let _ = s.changes.insert("/chart/Music/Albums")
+    let _ = s.changes.insert("/chart/Downloads")
+    let _ = s.changes.insert("/chart/Downloads/new.txt")
+    let _ = s.changes.insert("/outside")
+    s.refresh(w, 2450)
+    assert s.out_of_date && s.refreshing && s.changes.is_empty() && s.last_refresh == 2450
+    let .Ok(request) = w.requests.try_recv() else { assert false; return }
+    let .Refresh { stale, .. } = request.action else { assert false; return }
+    assert stale.len() == 1 && stale[0].ix == 2 && stale[0].known_dirs == ["App.app"]
+}
+
+test "administrator cancel or error leaves protected results and retry available" {
+    provide { RealTime, Darwin, UserHome("/fixture"), std.sys.Host, std.os.Libc } {
+        let s = chart_example()
+        s.tree.unreadable.push(Unreadable { path: "/chart/Music", whole: true, errors: 2 })
+        s.tree.errors = 2
+        s.read_as_admin()
+        assert s.admin_reading && s.admin_due
+        s.admin_result(AdminReply { cancelled: true }, .None, 100)
+        assert !s.admin_reading && !s.admin_done && s.notice.is_empty()
+        s.read_as_admin()
+        s.admin_result(AdminReply { error: "denied" }, .None, 200)
+        assert s.notice.contains("denied") && !s.admin_done && !s.admin_reading
+        assert s.tree.unreadable.len() == 1 && s.tree.errors == 2
+    }
+}
+
+test "successful protected metadata is spliced without losing unrelated errors" {
+    provide { RealTime, Darwin, UserHome("/fixture"), std.sys.Host, std.os.Libc } {
+        let s = chart_example()
+        s.tree.errors = 3
+        s.tree.unreadable = [
+            Unreadable { path: "/chart/Music", whole: true, errors: 2 },
+            Unreadable { path: "/chart/Downloads", whole: false, errors: 1 }
+        ]
+        s.asked = [s.tree.stale(1, true)]
+        s.admin_reading = true
+        let changes = FoldersRead { fresh: [Fresh { ix: 1, recursive: true, nodes: [
+            Node { name: "Music", size: 550, kind: .Dir, children: [1] },
+            Node { name: "full", size: 550, kind: .File, parent: .Some(0), items: 1 }
+        ] }] }
+        s.admin_result(AdminReply { read: changes }, .None, 300)
+        assert !s.admin_reading && s.admin_done && s.asked.is_empty()
+        assert s.tree.errors == 1 && s.tree.unreadable.len() == 1 && s.tree.nodes[0].size == 1050
+        assert s.tree.find("/chart/Music/full").is_some() && s.admin_paths == ["/chart/Music"]
+    }
+}
+
+test "trash completion detaches selections and moves focus to the surviving parent" {
+    // Supply the successful reply directly. The test never invokes Finder,
+    // NSFileManager or a confirmation dialog.
+    provide { RealTime, Darwin, UserHome("/fixture"), std.sys.Host, std.os.Libc,
+              Dialog, objc.Runtime, objc.ArcRuntime, objc.TryRuntime, objc.DarwinArc, objc.DarwinAutoreleasePool } {
+        let s = chart_example()
+        s.focus = 4
+        s.collect(1)
+        s.collect(3)
+        s.trashing = true
+        s.trash_result("")
+        assert s.focus == 0 && s.tree.nodes[0].size == 300
+        assert s.collector.is_empty() && !s.trashing && !s.tree.is_attached(7)
+        assert s.notice.contains("Moved 2")
+    }
+}
+
+test "startup paths presented to the user hide the Data mount prefix" {
+    let s = chart_example()
+    s.root = "/"
+    s.tree.root_path = "/System/Volumes/Data"
+    assert s.shown_path(0) == "/" && s.shown_path(4) == "/Music/Albums"
+    s.root = "/System/Volumes/Data"
+    assert s.shown_path(4) == "/System/Volumes/Data/Music/Albums"
+}
+
+test "a linked scan root cannot expose bundle contents or redirect a Trash request" {
+    provide { RealTime, Darwin, UserHome(""), std.sys.Host, std.os.Libc, ScanSys, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("petal-trash-links")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+        let link = "$root/alias"
+        scan_file("$root/ordinary/data/file", 4096)?
+        scan_file("$root/Editor.app/Contents/data/file", 4096)?
+        std.sys.Fs.symlink("$root/ordinary", link)?
+        let s = Session {}
+        s.start(link)
+        s.finish(scan(link), [], 0)
+        let ix = s.tree.find("$link/data/file") ?? 0
+        assert s.can_collect(ix)
+        s.collect(ix)
+        assert s.trash_path(ix) == canonical_path("$root/ordinary/data/file")
+        std.sys.Fs.remove(link)?
+        std.sys.Fs.symlink("$root/Editor.app/Contents", link)?
+        assert s.trash_paths().is_none()
+        s.start(link)
+        s.finish(scan(link), [], 0)
+        let protected = s.tree.find("$link/data/file") ?? 0
+        assert protected != 0 && !s.can_collect(protected)
+        assert s.trash_path(protected).is_none()
+    }
+}

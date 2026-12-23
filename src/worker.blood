@@ -1,0 +1,191 @@
+namespace petal
+
+// A session owns the only writable copy of the finished tree, on the main
+// thread. Workers receive just the paths or directory descriptions they need.
+// A generation on every message rejects late replies after Cancel or Rescan.
+priv struct WatchRoot { id: u64, path: str }
+priv struct Work { id: u64, action: Operation }
+priv enum Operation {
+    Scan { path: str }
+    Estimate { version: u64, paths: Vec<str> }
+    Survey { title: str, nodes: Vec<u64>, allocated: u64, paths: Vec<str> }
+    Refresh { root: str, stale: Vec<Stale>, startup: bool }
+    Admin { job: AdminJob, startup: bool }
+    Trash { paths: Vec<str> }
+    Volumes
+}
+
+priv struct Reply { id: u64, result: Update }
+priv enum Update {
+    Watching { active: bool }
+    Events { folders: Vec<str>, lost: bool }
+    Complete { tree: Tree, findings: Vec<Finding> }
+    Estimate { version: u64, bytes: u64 }
+    Survey { title: str, nodes: Vec<u64>, allocated: u64, bytes: u64 }
+    Refreshed { changes: FoldersRead, volumes: Option<StartupVolumes> }
+    Admin { reply: AdminReply, volumes: Option<StartupVolumes> }
+    Trashed { error: str }
+    Volumes { current: Option<StartupVolumes> }
+}
+
+pub struct Worker {
+    roots: std.sync.Channel<WatchRoot>
+    requests: std.sync.Channel<Work>
+    surveys: std.sync.Channel<Work>
+    updates: std.sync.Channel<Reply>
+    selection: std.sync.Atomic<u64>
+    progress: std.sync.Mutex<Progress>
+    cancelled: std.sync.Atomic<bool>
+    generation: std.sync.Atomic<u64>
+    active: std.sync.Atomic<u64>
+}
+
+pub fn Worker.new() -> Worker {
+    Worker {
+        roots: std.sync.Channel.new(0),
+        requests: std.sync.Channel.new(0),
+        surveys: std.sync.Channel.new(0),
+        updates: std.sync.Channel.new(0),
+        selection: std.sync.Atomic.new(0),
+        progress: std.sync.Mutex.new(Progress {}),
+        cancelled: std.sync.Atomic.new(false),
+        generation: std.sync.Atomic.new(0),
+        active: std.sync.Atomic.new(0)
+    }
+}
+
+pub fn Worker.shutdown(w: Worker) {
+    w.generation.store(std.u64.MAX, .Release)
+    w.cancelled.store(true, .Release)
+    w.roots.close()
+    w.selection.store(std.u64.MAX, .Release)
+    w.surveys.close()
+    w.requests.close()
+    w.updates.close()
+}
+
+pub fn Worker.release(move w: Worker) {
+    let Worker { roots, requests, surveys, updates, progress, selection: _, cancelled: _, generation: _, active: _ } = move w
+    std.sync.Channel.release(move roots)
+    std.sync.Channel.release(move requests)
+    std.sync.Channel.release(move surveys)
+    std.sync.Channel.release(move updates)
+    let _ = std.sync.Mutex.into_inner(move progress)
+}
+
+pub fn Worker.submit(w: Worker, id: u64, move action: Operation) {
+    // Automatic finding surveys never stand between a user action and the
+    // scanner, in particular while counting large clone families.
+    if action is .Survey {
+        let _ = w.surveys.send(Work { id, action })
+    } else {
+        let _ = w.requests.send(Work { id, action })
+    }
+}
+
+pub fn Worker.send_update(w: Worker, id: u64, move result: Update) {
+    let _ = w.updates.send(Reply { id, result })
+}
+
+pub fn Worker.perform(w: Worker, id: u64, move action: Operation) -> Update needs { AdminServices } {
+    match move action {
+        .Scan(path) => {
+            w.progress.with { mut p => p = Progress {} }
+            w.cancelled.store(false, .Release)
+            // A new generation may have cancelled us between dequeue and reset.
+            if w.generation.load(.Acquire) != id { return .Complete { tree: Tree {}, findings: [] } }
+            w.active.store(id, .Release)
+            let tree = scan_progress(path, w.progress, w.cancelled)
+            w.active.store(0, .Release)
+            w.progress.with { mut p => p = Progress {} }
+            let findings = if w.cancelled.load(.Acquire) || tree.nodes.is_empty() { [] }
+                else { from_tree(tree, Bases.for_root(tree.root_path)) }
+            .Complete { tree, findings }
+        }
+        .Estimate { version, paths } => .Estimate { version, bytes: frees_while_current(paths, w.selection, version) }
+        .Survey { title, nodes, allocated, paths } => .Survey { title, nodes, allocated, bytes: frees_while_current(paths, w.generation, id) }
+        .Refresh { root, stale, startup } => {
+            let changes = read_changes(root, stale)
+            .Refreshed { changes, volumes: if startup { startup_volumes() } else { .None } }
+        }
+        .Admin { job, startup } => {
+            let result = run_admin(job)
+            let volumes: Option<StartupVolumes> = if startup && !result.cancelled { startup_volumes() } else { .None }
+            .Admin { reply: result, volumes }
+        }
+        .Trash(paths) => .Trashed(via_finder(paths))
+        .Volumes => .Volumes(startup_volumes())
+    }
+}
+
+priv fn process_requests(w: Worker, background: bool) needs { AdminServices } {
+    loop {
+        let work = if background { w.surveys.recv() ?? break } else { w.requests.recv() ?? break }
+        if work.id != w.generation.load(.Acquire) { continue }
+        let id = work.id
+        let result = w.perform(id, move work.action)
+        w.send_update(id, move result)
+    }
+}
+
+// Start FSEvents before the first directory is read, so changes during a
+// long scan are already waiting when its immutable result reaches the UI.
+priv fn follow_root(w: Worker, root: WatchRoot) needs { Platform } {
+    let cfg = watch.Config.new()
+    cfg.coalesce_ms = 150
+    let stream = watch.Watch.open(move cfg) catch {
+        std.sys.IoError { .. } => { w.send_update(root.id, .Watching(false)); return }
+    }
+    defer watch.Watch.close(move stream)
+    let canonical = canonical_path(root.path) ?? root.path.clone()
+    let started = stream.attach(canonical).is_some()
+    w.send_update(root.id, .Watching(started))
+    if !started { return }
+    while root.id == w.generation.load(.Acquire) {
+        let events: Vec<watch.Event> = []
+        let errors: Vec<watch.Overflow> = []
+        let _ = stream.next_batch(mut events, 150) catch {
+            std.sys.IoError { .. } => { w.send_update(root.id, .Events { folders: [], lost: true }); return }
+        }
+        let lost = stream.take_overflow(mut errors) > 0
+        if !lost && events.is_empty() { continue }
+        let folders: Set<str> = Set.new()
+        let paths: Vec<str> = []
+        for event in events {
+            let folder = std.path.parent(event.path) ?? continue
+            // A /tmp or symlink root must retain its spelling in the tree.
+            let path = if canonical != root.path && within_scan(canonical, folder) {
+                let tail = folder[canonical.len()..folder.len()]
+                "${root.path}$tail"
+            } else { folder.clone() }
+            if folders.insert(path.clone()) { paths.push(move path) }
+        }
+        w.send_update(root.id, .Events { folders: paths, lost })
+        if stream.count() == 0 { return }
+    }
+}
+
+priv fn watch_roots(w: Worker) needs { Platform } {
+    loop {
+        let root = w.roots.recv() ?? break
+        if root.id == w.generation.load(.Acquire) { follow_root(w, root) }
+    }
+}
+
+pub fn run_app(initial: Option<str>) -> u8 needs { UiServices, AdminServices } {
+    let w = Worker.new()
+    let status = scope {
+        let scanner = fork { process_requests(w, false) }
+        let surveys = fork { process_requests(w, true) }
+        let events = fork { watch_roots(w) }
+        let code = run_app_loop(initial, w)
+        start_clock()
+        w.shutdown()
+        std.tasks.Task.join_ok(move events)
+        std.tasks.Task.join_ok(move surveys)
+        std.tasks.Task.join_ok(move scanner)
+        code
+    }
+    Worker.release(move w)
+    status
+}

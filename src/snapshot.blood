@@ -1,0 +1,237 @@
+namespace petal
+
+// Replays use the same renderer and input routing as the live window. A
+// headless Metal surface avoids screen-recording permission and occlusion.
+@derive(Copy)
+priv struct CursorOverlay {
+    video: bool = false
+    visible: bool = true
+    x: f32 = -50.0
+    y: f32 = -50.0
+    click: Option<(u64, f32, f32)> = .None
+}
+
+priv fn decorate_frame(mut v: ui.View<UiMsg>, cursor: CursorOverlay, now: u64) {
+    if !cursor.video { return }
+    v.stack("frame", ui.Box.fill()) { mut v =>
+        mark(mut v, 16.0, 16.0, 12.0, 12.0, 0xff5f57, 6.0)
+        mark(mut v, 36.0, 16.0, 12.0, 12.0, 0xfebc2e, 6.0)
+        mark(mut v, 56.0, 16.0, 12.0, 12.0, 0x28c840, 6.0)
+        if cursor.click is .Some(click) {
+            let (at, x, y) = click
+            let t = now.saturating_sub(at).to_f32() / 350.0
+            if t < 1.0 {
+                let radius = 10.0 + 16.0 * t
+                let _ = v.paint_rect(ui.PaintRect {
+                    at: ui.Rect{ x: x - radius, y: y - radius, w: radius * 2.0, h: radius * 2.0 }, radius,
+                    fill: ui.Color.clear(), border_w: 2.5, border_color: ui.Color.from_rgb(0xffffff, 0.59 * (1.0 - t))
+                })
+            }
+        }
+        if cursor.visible && cursor.x >= 0.0 && cursor.y >= 0.0 {
+            v.stack("pointer", point_box(std.num.max(cursor.x - 5.0, 0.0), std.num.max(cursor.y - 3.0, 0.0), 24.0, 24.0)) { mut v =>
+                v.system_symbol("rim", "cursorarrow", 24.0, 19.0, 7, .Color(ui_rgb(0xffffff)))
+                v.system_symbol("arrow", "cursorarrow", 24.0, 17.0, 3, .Color(ui_rgb(0x101014)))
+            }
+        }
+    }
+}
+
+priv fn script_words(command: str) -> Vec<str> {
+    let words: Vec<str> = []
+    for word in command.trim().replace("\t", " ").split(" ") {
+        if !word.is_empty() { words.push(word.clone()) }
+    }
+    words
+}
+
+priv fn number(parts: Vec<str>, i: u64) -> f32 {
+    if i >= parts.len() { return 0.0 }
+    let n = std.num.parse_f64(parts[i]) ?? 0.0
+    if !std.f64.is_finite(n) { return 0.0 }
+    std.num.clamp(n, -86400.0, 86400.0).to_f32()
+}
+
+priv fn frame_suffix(n: u64) -> str {
+    if n < 10 { "00$n" } else if n < 100 { "0$n" } else { "$n" }
+}
+
+priv fn capture_png(sh: ui.Window, path: str) -> bool needs { UiServices } {
+    stop_clock()
+    defer start_clock()
+    let ok = sh.screenshot(path)
+    if !ok { std.sys.Stdio.eprintln("snapshot: couldn’t save $path") }
+    ok
+}
+
+priv fn draw_capture(mut a: Petal, worker: Worker, mut sh: ui.Window, mut scene: ui.Scene<UiMsg>) needs { UiServices } {
+    scene.input(mut a, .Tick { now_ns: now_ms() * 1000000 })
+    let _ = a.tick(worker, sh)
+    scene.invalidate()
+    stop_clock()
+    defer start_clock()
+    let frame = scene.step_host(a, mut sh)
+    let _ = sh.present_offscreen(mut scene, frame, false)
+}
+
+priv fn move_cursor(mut a: Petal, mut scene: ui.Scene<UiMsg>, x: f32, y: f32) {
+    a.cursor.x = x
+    a.cursor.y = y
+    scene.input(mut a, .Move { x, y })
+}
+
+priv fn click_cursor(mut a: Petal, mut scene: ui.Scene<UiMsg>) {
+    let x = a.cursor.x
+    let y = a.cursor.y
+    scene.input(mut a, .Down { x, y })
+    scene.input(mut a, .Up { x, y })
+    a.cursor.click = .Some((a.now, x, y))
+}
+
+priv fn snapshots_script(mut a: Petal, worker: Worker, mut sh: ui.Window, mut scene: ui.Scene<UiMsg>, prefix: str, script: str) -> u8 needs { UiServices } {
+    draw_capture(mut a, worker, mut sh, mut scene)
+    for cmd in script.split(";") {
+        let parts = script_words(cmd)
+        if parts.is_empty() { continue }
+        let step = parts[0]
+        let name = if parts.len() >= 2 { parts[1].clone() } else { step.clone() }
+        let delay: u64 = 150
+        if step == "quit" { break }
+        if step == "move" || step == "hover" || step == "click" {
+            if parts.len() >= 3 { move_cursor(mut a, mut scene, number(parts, 1), number(parts, 2)) }
+            if step == "click" { click_cursor(mut a, mut scene) }
+        } else if step == "wait" || step == "until-done" {
+            delay = std.num.max(number(parts, 1) * 1000.0, 0.0).to_u64()
+        } else if step == "shot" {
+            let path = "$prefix-$name.png"
+            if !capture_png(sh, path) { return 2 }
+            std.sys.Stdio.eprintln("snapshot: wrote $path")
+        } else if step == "burst" {
+            let count = std.num.max(number(parts, 2), 0.0).to_u64()
+            let gap = std.num.max(number(parts, 3), 0.0).to_u64()
+            let times = ""
+            let start = now_ms()
+            for i in 0..count {
+                if i > 0 { std.sys.Clock.sleep(std.time.millis(gap.to_i64())) }
+                draw_capture(mut a, worker, mut sh, mut scene)
+                let at = now_ms().saturating_sub(start)
+                times.push("${at / 1000}.${frame_suffix(at % 1000)}0\n")
+                if !capture_png(sh, "$prefix-$name-${frame_suffix(i)}.png") { return 2 }
+            }
+            std.sys.write_text("$prefix-$name-times.txt", times) catch { std.sys.IoError { .. } => return 2 }
+        }
+        let until = now_ms() + delay
+        loop {
+            draw_capture(mut a, worker, mut sh, mut scene)
+            let remaining = until.saturating_sub(now_ms())
+            if remaining == 0 || (step == "until-done" && a.results()) { break }
+            std.sys.Clock.sleep(std.time.millis(std.num.min(remaining, 16).to_i64()))
+        }
+    }
+    0
+}
+
+// Each iteration captures exactly one rendered pose. Repeating it for missed
+// 30 Hz ticks preserves elapsed app time even on a slow scan or encoder.
+priv fn movie_frames(mut a: Petal, worker: Worker, mut sh: ui.Window, mut scene: ui.Scene<UiMsg>, script: str,
+    mut pipe: std.sys.PipeChild, mut bytes: Vec<u8>) -> u64 needs { UiServices } {
+    let written: u64 = 0
+    let interval: f64 = 1000.0 / 30.0
+    let next = now_ms().to_f64()
+    for cmd in script.split(";") {
+        let parts = script_words(cmd)
+        if parts.is_empty() { continue }
+        let step = parts[0]
+        let x = number(parts, 1)
+        let y = number(parts, 2)
+        if step == "quit" { break }
+        if step == "show-pointer" || step == "hide-pointer" {
+            a.cursor.visible = step == "show-pointer"
+            continue
+        }
+        if step == "slow-motion" {
+            interval = 1000.0 / (30.0 * std.num.clamp(x.to_f64(), 1.0, 100.0))
+            continue
+        }
+        if step == "move" || step == "click" {
+            if parts.len() >= 3 { move_cursor(mut a, mut scene, x, y) }
+            if step == "click" { click_cursor(mut a, mut scene) }
+            continue
+        }
+        if step != "wait" && step != "until-done" && step != "glide" {
+            std.sys.Stdio.eprintln("video: unknown step $step")
+            continue
+        }
+        let start = now_ms()
+        let duration = std.num.max(if step == "glide" { number(parts, 3) } else { x }, 0.0) * 1000.0
+        let from_x = a.cursor.x
+        let from_y = a.cursor.y
+        loop {
+            if step == "until-done" && a.results() { break }
+            let now = now_ms()
+            if next > now.to_f64() {
+                std.sys.Clock.sleep(std.time.millis((next - now.to_f64()).ceil().to_i64()))
+            }
+            let elapsed = now_ms().saturating_sub(start).to_f32()
+            if step == "glide" {
+                let t = std.num.min(elapsed / std.num.max(duration, 1.0), 1.0)
+                let e = t * t * (3.0 - 2.0 * t)
+                move_cursor(mut a, mut scene, from_x + (x - from_x) * e, from_y + (y - from_y) * e)
+            }
+            draw_capture(mut a, worker, mut sh, mut scene)
+            stop_clock()
+            let size = bytes.len()
+            let n = sh.read_pixels(mut bytes.items.slice_mut(0, size))
+            if n != size {
+                start_clock()
+                return 0
+            }
+            let at = now_ms().to_f64()
+            while next <= at {
+                pipe.write_all(bytes.view_of()) catch { std.sys.IoError { .. } => {
+                    start_clock()
+                    return 0
+                } }
+                written += 1
+                next += interval
+            }
+            start_clock()
+            if elapsed >= duration { break }
+        }
+    }
+    written
+}
+
+priv fn replay(mut a: Petal, worker: Worker, mut sh: ui.Window, mut scene: ui.Scene<UiMsg>, prefix: str, video: str, script: str) -> u8 needs { UiServices } {
+    if video.is_empty() { return snapshots_script(mut a, worker, mut sh, mut scene, prefix, script) }
+    a.cursor.video = true
+    draw_capture(mut a, worker, mut sh, mut scene)
+    let size = sh.pixel_size()
+    let bytes: Vec<u8> = Vec.filled(size.w.to_u64() * size.h.to_u64() * 4, 0)
+    let cmd = std.sys.command("ffmpeg")
+    cmd.args = ["-y", "-loglevel", "error", "-f", "rawvideo", "-pix_fmt", "bgra", "-s", "${size.w}x${size.h}",
+        "-framerate", "30", "-i", "-", "-c:v", "libx264", "-preset", "slow", "-crf", "12", "-pix_fmt", "yuv420p", "-movflags", "+faststart", video.clone()]
+    cmd.stderr = .Inherit
+    let pipe = std.sys.spawn_stdin(cmd) catch { std.sys.IoError { .. } => {
+        std.sys.Stdio.eprintln("video: couldn’t start ffmpeg")
+        return 2
+    } }
+    let count = movie_frames(mut a, worker, mut sh, mut scene, script, mut pipe, mut bytes)
+    let exit = std.sys.PipeChild.close_exit(move pipe) catch { std.sys.IoError { .. } => return 2 }
+    if count == 0 || (exit != .Code { code: 0 }) {
+        std.sys.Stdio.eprintln("video: recording failed")
+        return 2
+    }
+    std.sys.Stdio.eprintln("video: wrote $video ($count frames)")
+    0
+}
+
+test "capture script accepts whitespace, durations and burst frame suffixes" {
+    let words = script_words("  glide  120  90\t0.5  ")
+    assert words.len() == 4
+    assert number(words, 3) == 0.5
+    assert number(words, 8) == 0.0
+    assert frame_suffix(4) == "004"
+    assert frame_suffix(32) == "032"
+    assert frame_suffix(1000) == "1000"
+}

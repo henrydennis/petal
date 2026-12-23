@@ -1,0 +1,63 @@
+namespace petal
+
+// No window, AppKit initialization, or first-run writes for CLI or helper jobs.
+priv fn dispatch(args: Vec<str>) -> u8 needs { UiServices, AdminServices } {
+    let first = args.get_cloned(0) ?? ""
+    match first {
+        "scan" | "findings" | "--help" | "-h" | "help" => return cli(args)
+        "--version" => {
+            std.sys.Stdio.write_out("petal $PETAL_VERSION\n") ?? return 1
+            return 0
+        }
+        "--check-access" => {
+            let state = if has_full_disk_access() { "yes" } else { "no" }
+            std.sys.Stdio.write_out("full disk access: $state\n") ?? return 1
+            return 0
+        }
+        "--admin" => {
+            if args.len() != 2 { return 2 }
+            return helper_main(args[1])
+        }
+        "--bench-live" | "--bench-scan" => {
+            if args.len() < 2 || args.len() > 3 {
+                std.sys.Stdio.eprintln("usage: petal $first PATH [runs]")
+                return 2
+            }
+            let live = first == "--bench-live"
+            let runs: u64 = if args.len() == 3 { std.num.parse_u64(args[2]) ?? 0 }
+                else if live { 3 } else { 5 }
+            if runs == 0 { std.sys.Stdio.eprintln("petal: runs must be a positive integer"); return 2 }
+            match absolute_folder(args[1]) {
+                .Ok(root) => if live { bench_live(root, runs) } else { bench_scan(root, runs) }
+                .Err(why) => { std.sys.Stdio.eprintln("petal: $why"); return 1 }
+            }
+            return 0
+        }
+        _ => {}
+    }
+    let initial: Option<str> = if !first.is_empty() { .Some(first) }
+        else if is_first_run() { .Some("/") } else { .None }
+    run_app(initial)
+}
+
+pub fn main() -> u8 {
+    provide {
+        std.sys.Host, std.os.Libc, std.tasks.PoolTasks, Darwin, ScanSys, AdminSys,
+        ui.WindowHost, ui.desktop.DesktopSys, ui.desktop.Host.Live, PetalMenu, Dialog,
+        objc.Runtime, objc.ArcRuntime, objc.TryRuntime, objc.DarwinArc, objc.DarwinAutoreleasePool
+    } {
+        let home = std.sys.Env.var("HOME") ?? ""
+        let args = std.os.args()
+        // Folder validation opens the selected directory before a scan starts.
+        // Apply the no-materialization policy before that first open as well.
+        disable_cloud_downloads()
+        provide { UserHome(move home) } {
+            if std.sys.Env.var("PETAL_VIDEO").is_some() || std.sys.Env.var("PETAL_SNAPSHOT").is_some() {
+                let clock = std.sync.Mutex.new(CaptureTime {})
+                provide { RecordingTime(move clock) } { dispatch(args) }
+            } else {
+                provide { RealTime } { dispatch(args) }
+            }
+        }
+    }
+}

@@ -1,0 +1,149 @@
+namespace petal
+
+priv fn outline(path: str, parent: u64, rules: Rules, progress: std.sync.Mutex<Progress>,
+                cancelled: std.sync.Atomic<bool>) -> Vec<(str, u64)> needs { ScanSys, Platform } {
+    if cancelled.load(.Relaxed) { return [] }
+    gate()
+    let .Some(listing) = read_listing(path, false) else { return [] }
+    let jobs: Vec<(str, u64)> = []
+    for entry in listing.entries {
+        if !entry.is_dir || entry.dataless { continue }
+        let child = std.path.join(path, entry.name)
+        if !admits(rules, child, entry.id.dev) { continue }
+        let live = progress.with { mut p => live_node(mut p, child, .Some(parent)) }
+        jobs.push((move child, live))
+    }
+    jobs
+}
+
+/// Check every path component. A shortcut into a symlink, another mount
+/// or an evicted folder would evade the main walk's normal protections.
+priv fn hotspot(root: str, path: str, category: u64, rules: Rules,
+                progress: std.sync.Mutex<Progress>) -> Option<ScanJob> needs { ScanSys, std.os.Libc } {
+    if root == path || !within_scan(root, path) { return .None }
+    let components = path[root.len()..path.len()].clone().split("/")
+    let at = root.clone()
+    let depth: u64 = 0
+    let live: u64 = 0
+    for part in components {
+        if part.is_empty() { continue }
+        if part == "." || part == ".." { return .None }
+        at = std.path.join(at, part)
+        let .Some(st) = metadata(at) else { return .None }
+        if !st.is_dir || st.dataless || !admits(rules, at, st.id.dev) { return .None }
+        depth += 1
+        if depth <= LIVE_DEPTH {
+            live = progress.with { mut p => live_node(mut p, at, .Some(live)) }
+        }
+    }
+    let own = allocation(path, false) ?? 0
+    .Some(ScanJob { path: path.clone(), name: display_name(path), own, depth, live, category: .Some(category) })
+}
+
+priv fn hotspots(root: str, bases: Bases, rules: Rules, progress: std.sync.Mutex<Progress>) -> Vec<ScanJob>
+    needs { ScanSys, std.os.Libc } {
+    let jobs: Vec<ScanJob> = []
+    let entries = catalog()
+    for category in 0..entries.len() {
+        let .Some(path) = bases.locate(entries[category]) else { continue }
+        let nested = for job in jobs {
+            if within_scan(path, job.path) || within_scan(job.path, path) { break true }
+        } else { false }
+        if nested { continue }
+        if hotspot(root, path, category, rules, progress) is .Some(job) { jobs.push(move job) }
+    }
+    jobs
+}
+
+priv fn prescan(job: ScanJob, started: u64, rules: Rules, state: std.sync.Mutex<WalkState>,
+                progress: std.sync.Mutex<Progress>, cancelled: std.sync.Atomic<bool>) -> Vec<Node>
+    needs { ScanSys, Platform, std.tasks.Tasks } {
+    let nodes = walk_batch(job, rules, state, progress, cancelled)
+    if !cancelled.load(.Relaxed) {
+        let at_ms = now_ms().saturating_sub(started)
+        progress.with { mut p =>
+            p.early_findings.push(Early { category: job.category ?? 0, path: job.path.clone(), size: nodes[0].size, at_ms })
+        }
+    }
+    nodes
+}
+
+pub fn scan_with_bases(root: str, bases: Bases, progress: std.sync.Mutex<Progress>,
+                       cancelled: std.sync.Atomic<bool>) -> Tree
+    needs { ScanSys, Platform, std.tasks.Tasks } {
+    disable_cloud_downloads()
+    let started = now_ms()
+    let rules = scan_rules(root)
+    let state = std.sync.Mutex.new(WalkState {})
+    progress.with { mut p =>
+        if p.live.is_empty() { let _ = live_node(mut p, root, .None) }
+    }
+    let job = ScanJob { path: root.clone(), name: display_name(root), own: 0, live: 0, depth: 0 }
+    if metadata(root) is .Some(st) { job.own = st.size; job.dataless = st.dataless }
+    if !job.dataless && !cancelled.load(.Relaxed) {
+        let top = outline(root, 0, rules, progress, cancelled)
+        std.tasks.par_for<(str, u64)>(top) { sub =>
+            let _ = outline(sub.0, sub.1, rules, progress, cancelled)
+        }
+        let outline_ms = std.num.max(now_ms().saturating_sub(started), 1)
+        progress.with { mut p => p.outline_done_ms = outline_ms }
+        let jobs = hotspots(root, bases, rules, progress)
+        let results = std.tasks.par_map_dynamic<ScanJob, Vec<Node>>(jobs, 1) { sub =>
+            prescan(sub, started, rules, state, progress, cancelled)
+        }
+        let saved: Map<str, Vec<Node>> = Map.new()
+        let i: u64 = 0
+        for nodes in move results {
+            let _ = rules.hotspots.insert(jobs[i].path.clone())
+            saved.insert(jobs[i].path.clone(), move nodes)
+            i += 1
+        }
+        state.with { mut s => s.prescanned = std.mem.take(mut saved) }
+        let hot_ms = std.num.max(now_ms().saturating_sub(started), 1)
+        progress.with { mut p => p.hotspots_done_ms = hot_ms }
+    }
+    let nodes = walk_batch(job, rules, state, progress, cancelled)
+    let (errors, cloud_only, unreadable) = progress.with { mut p =>
+        (p.errors, p.cloud_only, std.mem.take(mut p.unreadable))
+    }
+    let result = std.sync.Mutex.into_inner(move state)
+    let hardlinks: Vec<Inode> = []
+    if !unreadable.is_empty() {
+        for id in result.hardlinks.items_view() { hardlinks.push(id) }
+    }
+    Tree { root_path: root.clone(), nodes, errors, cloud_only, unreadable, hardlinks }
+}
+
+pub fn scan_progress(root: str, progress: std.sync.Mutex<Progress>, cancelled: std.sync.Atomic<bool>) -> Tree
+    needs { ScanSys, Platform, std.tasks.Tasks } {
+    disable_cloud_downloads()
+    if root == "/" {
+        if startup_layout(startup_disk_name()) is .Some(layout) {
+            let expected = volume_items(layout.data_root)
+            progress.with { mut p =>
+                p.layout = .Some(layout.clone())
+                p.expected_items = expected
+            }
+            let tree = scan_with_bases(layout.data_root, Bases.for_root(layout.data_root), progress, cancelled)
+            add_volume_slices(mut tree, layout)
+            tree.purgeable = purgeable(root)
+            return tree
+        }
+    }
+    let whole = volume_used(root).is_some()
+    if whole {
+        let expected = volume_items(root)
+        progress.with { mut p => p.expected_items = expected }
+    }
+    let tree = scan_with_bases(root, Bases.for_root(root), progress, cancelled)
+    if whole { tree.purgeable = purgeable(root) }
+    tree
+}
+
+pub fn scan(root: str) -> Tree needs { ScanSys, Platform, std.tasks.Tasks } {
+    let p = std.sync.Mutex.new(Progress {})
+    let cancelled = std.sync.Atomic.new(false)
+    let tree = scan_progress(root, p, cancelled)
+    let _ = std.sync.Mutex.into_inner(move p)
+    tree
+}

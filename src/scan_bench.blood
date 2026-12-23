@@ -1,0 +1,64 @@
+namespace petal
+
+priv fn scan_decimal(value: f64, places: u64) -> str {
+    std.text.fmt_f64_fixed_ties_even(value, places)
+}
+
+priv fn seconds_since(start: u64) -> f64 needs { std.sys.Clock } {
+    std.sys.Clock.now().saturating_sub(start).to_f64() / 1_000_000_000.0
+}
+
+priv fn scan_output(text: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.write_out("$text\n") catch { std.sys.IoError { .. } => return }
+}
+
+priv fn other_bytes(tree: Tree) -> u64 {
+    let total: u64 = 0
+    for ix in tree.nodes[0].children {
+        if tree.nodes[ix].kind == Kind.Other { total += tree.nodes[ix].size }
+    }
+    total
+}
+
+priv fn bench_findings(tree: Tree) needs { ScanSys, Platform, std.tasks.Tasks, std.sys.Stdio } {
+    let start = std.sys.Clock.now()
+    let found = from_tree(tree, Bases.for_root(tree.root_path))
+    let instant = seconds_since(start)
+    let summary: Vec<str> = []
+    for f in found {
+        let paths: Vec<str> = []
+        for ix in f.nodes { paths.push(tree.path_of(ix)) }
+        let t = std.sys.Clock.now()
+        let frees = frees_of(paths)
+        std.sys.Stdio.eprintln("  ${f.title}: allocated ${format_size(f.size)}, frees ${format_size(frees)} (worked out in ${scan_decimal(seconds_since(t), 2)}s)")
+        summary.push("${f.title} ${format_size(frees)}")
+    }
+    std.sys.Stdio.eprintln("  findings ${scan_decimal(instant, 2)}s: ${std.text.join(summary, ", ")}")
+}
+
+/// Keep the first columns stable for bench/ab.sh's fingerprint check.
+pub fn bench_scan(root: str, runs: u64) needs { ScanSys, Platform, std.tasks.Tasks, std.sys.Stdio, std.sys.Env } {
+    let times: Vec<f64> = []
+    for run in 0..std.num.max(runs, 1) {
+        let progress = std.sync.Mutex.new(Progress {})
+        let cancelled = std.sync.Atomic.new(false)
+        let start = std.sys.Clock.now()
+        let tree = scan_progress(root, progress, cancelled)
+        let elapsed = seconds_since(start)
+        let p = std.sync.Mutex.into_inner(move progress)
+        times.push(elapsed)
+        if std.sys.Env.var("PETAL_PHASES").is_some() {
+            std.sys.Stdio.eprintln("  outline ${p.outline_done_ms}ms  hotspots ${p.hotspots_done_ms}ms  walk ${scan_decimal(elapsed, 3)}s")
+            bench_findings(tree)
+        }
+        let size = tree.nodes[0].size
+        if p.layout is .Some(layout) {
+            let other = other_bytes(tree)
+            let gate = if size == layout.container_used { "matches disk" } else { "MISMATCH" }
+            std.sys.Stdio.eprintln("  disk used ${layout.container_used}  data scanned ${size - other}  other volumes + not readable $other  chart total $size ($gate)")
+        }
+        std.sys.Stdio.eprintln("run $run: ${scan_decimal(elapsed, 3)}s  files=${tree.nodes[0].items} bytes=$size nodes=${tree.nodes.len()} errors=${tree.errors} cloud_only=${tree.cloud_only}")
+    }
+    times.sort_by { a, b => if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+    scan_output("median ${scan_decimal(times[times.len() / 2], 3)}s  min ${scan_decimal(times[0], 3)}s  max ${scan_decimal(times[times.len() - 1], 3)}s")
+}

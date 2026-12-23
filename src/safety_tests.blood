@@ -1,0 +1,54 @@
+namespace petal
+
+priv fn sample_finding(title: str, safety: Safety, ix: u64, move fix: Fix) -> Finding {
+    Finding { title: title.clone(), safety, nodes: [ix], fix, size: 1, allocated: 1, blurb: "" }
+}
+
+test "only covered nodes inherit colours and the closest verdict wins" {
+    let tree = Tree { nodes: [
+        Node { name: "/", kind: .Dir, size: 6, children: [1, 4, 5, 6] },
+        Node { name: "Downloads", kind: .Dir, size: 1, parent: .Some(0), children: [2] },
+        Node { name: "node_modules", kind: .Dir, size: 1, parent: .Some(1), children: [3] },
+        Node { name: "app.js", kind: .File, size: 1, parent: .Some(2) },
+        Node { name: ".git", kind: .Dir, size: 1, parent: .Some(0) },
+        Node { name: "Docker.raw", kind: .File, size: 1, parent: .Some(0) },
+        Node { name: "sessions", kind: .Dir, size: 1, parent: .Some(0), children: [7] },
+        Node { name: "chat", kind: .File, size: 1, parent: .Some(6) }
+    ] }
+    let labels = Labels.new([
+        sample_finding("Downloads", .Review, 1, .Trash),
+        sample_finding("Modules", .Safe, 2, .Trash),
+        sample_finding("Git", .Review, 4, .GitGc),
+        sample_finding("Docker", .ManageInApp, 5, .Command("docker system prune")),
+        sample_finding("History", .ManageInApp, 6, .InApp)
+    ])
+    assert labels.of(tree, 0).is_none()
+    assert labels.of(tree, 1) is .Some(d) && d.safety == .Review
+    assert labels.of(tree, 2) is .Some(m) && m.safety == .Safe
+    assert labels.of(tree, 3) is .Some(child) && child.title == "Modules"
+    assert labels.of(tree, 4).is_none()
+    assert labels.of(tree, 5) is .Some(docker) && docker.safety == .ManageInApp
+    assert labels.of(tree, 7) is .Some(chat) && chat.title == "History"
+    assert Labels.new([]).of(tree, 7).is_none()
+}
+
+test "overlapping verdicts choose the more careful one regardless of order" {
+    let tree = Tree { nodes: [Node { name: "home", kind: .Dir, size: 1 }] }
+    let safe = sample_finding("Safe", .Safe, 0, .Trash)
+    let review = sample_finding("Review", .Review, 0, .Trash)
+    let app = sample_finding("App", .ManageInApp, 0, .InApp)
+    assert Labels.new([safe.clone(), review.clone()]).of(tree, 0) is .Some(a) && a.safety == .Review
+    assert Labels.new([review.clone(), safe.clone()]).of(tree, 0) is .Some(b) && b.safety == .Review
+    assert Labels.new([app.clone(), review.clone(), safe.clone()]).of(tree, 0) is .Some(c) && c.safety == .ManageInApp
+    assert Labels.new([safe, review, app]).of(tree, 0) is .Some(d) && d.safety == .ManageInApp
+}
+
+test "safety legend explains four distinct colours" {
+    let colours: Set<u32> = []
+    for verdict in safety_legend() {
+        assert colours.insert(safety_color(verdict))
+        if verdict is .Some(s) { assert !safety_label(s).is_empty() }
+    }
+    assert colours.len() == 4
+    assert safety_color(.None) == 0x5c5f66
+}

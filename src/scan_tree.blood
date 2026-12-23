@@ -1,0 +1,173 @@
+namespace petal
+
+@derive(Copy, Eq, std.Json)
+pub enum Kind { Dir, File, Other }
+
+@derive(std.Json)
+pub struct Node {
+    name: str, size: u64, kind: Kind, parent: Option<u64> = .None,
+    children: Vec<u64> = [], items: u64 = 0,
+}
+
+@derive(std.Json, Eq)
+pub struct Unreadable { path: str, whole: bool, errors: u64 }
+
+pub struct Tree {
+    root_path: str = "", nodes: Vec<Node> = [], errors: u64 = 0,
+    cloud_only: u64 = 0, unreadable: Vec<Unreadable> = [],
+    hardlinks: Vec<Inode> = [], snapshots: Vec<Snapshot> = [],
+    purgeable: Option<u64> = .None,
+}
+
+pub fn Tree.ancestry(tree: Tree, ix: u64) -> Vec<u64> {
+    let chain: Vec<u64> = []
+    let at = ix
+    loop {
+        chain.push(at)
+        let .Some(parent) = tree.nodes[at].parent else { break }
+        at = parent
+    }
+    chain.reverse()
+    chain
+}
+
+pub fn Tree.path_of(tree: Tree, ix: u64) -> str {
+    let path = tree.root_path.clone()
+    let chain = tree.ancestry(ix)
+    for i in 1..chain.len() {
+        if !path.ends_with("/") && !path.is_empty() { path.push("/") }
+        path.push(tree.nodes[chain[i]].name)
+    }
+    path
+}
+
+priv fn within_scan(root: str, path: str) -> bool {
+    path == root || (path.starts_with(root) && (root.ends_with("/") || path.byte(root.len()) == '/'))
+}
+
+pub fn Tree.find(tree: Tree, path: str) -> Option<u64> {
+    if tree.nodes.is_empty() || !within_scan(tree.root_path, path) { return .None }
+    let at: u64 = 0
+    for name in path[tree.root_path.len()..path.len()].clone().split("/") {
+        if name.is_empty() || name == "." { continue }
+        let next: Option<u64> = .None
+        for child in tree.nodes[at].children {
+            if tree.nodes[child].name == name { next = .Some(child); break }
+        }
+        let .Some(ix) = next else { return .None }
+        at = ix
+    }
+    .Some(at)
+}
+
+pub fn Tree.is_ancestor_or_self(tree: Tree, ancestor: u64, ix: u64) -> bool {
+    let at = ix
+    while at < tree.nodes.len() {
+        if at == ancestor { return true }
+        let .Some(parent) = tree.nodes[at].parent else { return false }
+        at = parent
+    }
+    false
+}
+
+pub fn Tree.is_attached(tree: Tree, ix: u64) -> bool { tree.is_ancestor_or_self(0, ix) }
+
+/// FSEvents reports /Users even when the tree lives on the Data volume.
+pub fn Tree.changed_folder(tree: Tree, path: str) -> Option<u64> {
+    let mapped = if within_scan(tree.root_path, path) { path.clone() }
+        else if tree.root_path == "/System/Volumes/Data" && path.starts_with("/") {
+            "${tree.root_path}$path"
+        } else { return .None }
+    if tree.find(mapped) is .Some(ix) {
+        if tree.nodes[ix].kind == Kind.Dir { return .Some(ix) }
+    }
+    let parent = std.path.parent(mapped) catch { NotFound { .. } => return .None }
+    if tree.find(parent) is .Some(ix) {
+        if tree.nodes[ix].kind == Kind.Dir { return .Some(ix) }
+    }
+    .None
+}
+
+priv fn child_order(nodes: Vec<Node>, a: u64, b: u64) -> Ordering {
+    let tail_a = nodes[a].kind == Kind.Other && is_remainder(nodes[a].name)
+    let tail_b = nodes[b].kind == Kind.Other && is_remainder(nodes[b].name)
+    if tail_a != tail_b { return if tail_a { .Greater } else { .Less } }
+    nodes[b].size.cmp(nodes[a].size)
+}
+
+pub fn sort_children(mut nodes: Vec<Node>, ix: u64) {
+    if nodes[ix].children.len() < 2 { return }
+    let children = std.mem.take(mut nodes[ix].children)
+    children.sort_by { a, b => child_order(nodes, a, b) }
+    nodes[ix].children = move children
+}
+
+priv fn adjust_parents(mut nodes: Vec<Node>, parent: Option<u64>, old_size: u64, old_items: u64, size: u64, items: u64) {
+    let at = parent
+    while at is .Some(p) {
+        nodes[p].size = nodes[p].size.saturating_sub(old_size) + size
+        nodes[p].items = nodes[p].items.saturating_sub(old_items) + items
+        sort_children(mut nodes, p)
+        at = nodes[p].parent
+    }
+}
+
+pub fn Tree.remove(mut tree: Tree, ix: u64) {
+    let .Some(parent) = tree.nodes[ix].parent else { return }
+    let kept = std.mem.take(mut tree.nodes[parent].children)
+    kept.retain { c => c != ix }
+    tree.nodes[parent].children = move kept
+    tree.nodes[ix].parent = .None
+    let size = tree.nodes[ix].size
+    let items = tree.nodes[ix].items
+    adjust_parents(mut tree.nodes, .Some(parent), size, items, 0, 0)
+}
+
+pub struct StartupVolumes { layout: DiskLayout, purgeable: Option<u64> }
+
+pub fn startup_volumes() -> Option<StartupVolumes> needs { Platform } {
+    let .Some(layout) = startup_layout(startup_disk_name()) else { return .None }
+    .Some(StartupVolumes { layout, purgeable: purgeable("/") })
+}
+
+pub fn refresh_volume_slices(mut tree: Tree, volumes: StartupVolumes) {
+    if tree.root_path != volumes.layout.data_root { return }
+    add_volume_slices(mut tree, volumes.layout)
+    tree.purgeable = volumes.purgeable
+}
+
+/// Reuse existing slice IDs for chart selection. Drop vanished volumes and
+/// replace the remainder when snapshots change its label.
+pub fn add_volume_slices(mut tree: Tree, layout: DiskLayout) {
+    let scanned = tree.nodes[0].size
+    let existing: Vec<u64> = []
+    let children = std.mem.take(mut tree.nodes[0].children)
+    for c in children {
+        if tree.nodes[c].kind == Kind.Other {
+            scanned = scanned.saturating_sub(tree.nodes[c].size)
+            tree.nodes[c].parent = .None
+            existing.push(c)
+        } else { tree.nodes[0].children.push(c) }
+    }
+    let extras = layout.extras.clone()
+    extras.push(Extra { name: remainder_label(layout.snapshots), size: layout.data_used.saturating_sub(scanned) })
+    let total = scanned
+    for extra in extras {
+        if extra.size == 0 { continue }
+        let ix = tree.nodes.len()
+        for c in existing {
+            if tree.nodes[c].name == extra.name || (is_remainder(tree.nodes[c].name) && is_remainder(extra.name)) {
+                ix = c
+                break
+            }
+        }
+        let node = Node { name: extra.name.clone(), size: extra.size, kind: .Other, parent: .Some(0) }
+        if ix == tree.nodes.len() { tree.nodes.push(move node) } else { tree.nodes[ix] = move node }
+        tree.nodes[0].children.push(ix)
+        total += extra.size
+    }
+    tree.nodes[0].name = layout.name.clone()
+    tree.nodes[0].size = total
+    tree.snapshots = layout.snapshots.clone()
+    sort_children(mut tree.nodes, 0)
+}
