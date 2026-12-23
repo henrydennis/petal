@@ -6,7 +6,7 @@ A useful scan reports the same files and allocated bytes each time on a stable t
 
 On the demo home, computing findings and cleanup estimates took 46% less time than Petal 0.5.1 and 38% less than the first Blood tuning pass. Avoiding a second listing helped most in shallow trees. The smallest differences on deep, file-heavy trees were within the variation between runs.
 
-These are medians from an Apple M5 Pro with 18 logical CPUs, 48 GiB of RAM, macOS 26.5.1 and internal APFS storage. We compared the released Rust 0.5.1 executable with ad hoc release bundles built using Blood 0.0.19. The previous Blood build was commit `73bde37` (#32). The 48-round comparison used `b1722a5` for the new build, before the final change to scheduling for very wide folders described below. Both local Blood builds report 0.6.0 and include work after the public 0.6.0 release.
+These are medians from an Apple M5 Pro with 18 logical CPUs, 48 GiB of RAM, macOS 26.5.1 and internal APFS storage. We compared the released Rust 0.5.1 executable with ad hoc release bundles built using Blood 0.0.19. The previous Blood build was commit `73bde37` (#32). The 48-round comparison used `b1722a5` for the new build, before the worker limit for very wide folders and the CLI freshness fix described below. Both local Blood builds report 0.6.0 and include work after the public 0.6.0 release.
 
 | Workload | Rust ms | Previous Blood ms | New Blood ms | Peak RSS in MiB, in the same order |
 | --- | ---: | ---: | ---: | ---: |
@@ -37,6 +37,8 @@ A separate stress test generated ten groups of 100 folders, each holding 1,000 f
 The final change limits the number of extra workers for these very wide listings. In six new rounds covering every process order, median scan time was 1,547.0 ms for the final package, 1,753.0 ms for #32 and 1,731.5 ms for Rust. Median peak memory was 107.3, 111.6 and 223.5 MiB respectively. Every run reported 1,000,000 files, 1,001,011 nodes, 40,960,000 allocated bytes and zero errors.
 
 ### CLI output and interface work
+
+The early findings speedup in the table used ownership information gathered during the scan. A hard link created later could change what deletion would free. The final CLI measures savings after the scan, so the earlier findings timing does not describe the final command. The live app retains the optimization and watches for changes.
 
 Eight JSON reports matched the previous Blood build byte for byte. In 12 alternating runs per case, the complete 100,000-file export went from 184.5 to 177.3 ms and from 81.9 to 53.5 MiB. The same tree with `--depth 2 --top 20` went from 149.6 to 149.7 ms and from 27.2 to 13.9 MiB. The full demo-home export took longer (283.4 to 293.8 ms) and used less memory (98.0 to 68.1 MiB). Each timed command wrote its output to the null device.
 
@@ -98,7 +100,7 @@ The complete release executable was also checked against the reference on the 7.
 - **Reports.** The desktop keeps a complete tree. The CLI folds files below the requested depth into their folder totals and counts each hard-linked inode once. The findings command keeps the file names used by the catalog, project detectors and Git accounting. The JSON writer reuses one path buffer and an explicit stack. When a result exceeds the pretty printer's depth or size limit, it emits compact JSON.
 - **Volume accounting.** A startup scan walks the Data volume. Other APFS volumes and the unreadable remainder appear as separate slices. The progress bar uses the volume’s item count when available. The ETA smooths throughput over three seconds and waits for at least 1.5 seconds and 1% of the items.
 - **Updates.** The official `watch` package reports changes. A burst of events builds a temporary name index for wide folders visited more than once. `src/scan_changes.blood` rereads changed listings, walks new folders and carries size and file-count deltas up to the root. A batch restores sibling order once per affected parent. Tests compare the attached paths, kinds, sizes and file counts against a fresh scan.
-- **Reclaimable space.** During priority scans the scanner requests sharing flags. A complete, unshared catalog folder can reuse its allocated size as the estimate. A hard link, shared extent, missing attribute, skipped branch or read error invalidates this shortcut. Grouped selections and changed folders still get a separate survey. Single files use a direct metadata query with a listing fallback for incomplete results. A hard-linked file counts after every link is selected. A pure clone family counts once when every member is selected. An edited clone contributes its private allocation.
+- **Reclaimable space.** During live priority scans the scanner requests sharing flags. A complete, unshared catalog folder can reuse its allocated size as the estimate. A hard link, shared extent, missing attribute, skipped branch or read error invalidates this shortcut. Grouped selections and changed folders still get a separate survey. Single files use a direct metadata query with a listing fallback for incomplete results. A hard-linked file counts after every link is selected. A pure clone family counts once when every member is selected. An edited clone contributes its private allocation.
 
 ## Reproducing the checks
 

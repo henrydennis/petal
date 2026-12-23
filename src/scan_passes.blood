@@ -35,7 +35,7 @@ priv fn hotspot(root: str, path: str, category: u64, rules: Rules,
     let bytes = allocation(path, false)
     .Some(ScanJob {
         path: path.clone(), name: display_name(path), own: bytes ?? 0, depth, live,
-        category: .Some(category), verify: (rules.mode == .Live || rules.mode == .Findings) &&
+        category: .Some(category), verify: rules.mode == .Live &&
             rules.device == rules.data_device && bytes.is_some()
     })
 }
@@ -58,7 +58,7 @@ priv fn hotspots(root: str, bases: Bases, rules: Rules, progress: std.sync.Mutex
 priv fn prescan(job: ScanJob, started: u64, rules: Rules, state: std.sync.Mutex<WalkState>,
                 progress: std.sync.Mutex<Progress>, cancelled: std.sync.Atomic<bool>) -> Vec<Node>
     needs { ScanSys, Platform, std.tasks.Tasks } {
-    // The UI and CLI can reuse a verified estimate. Workers in a hotspot can
+    // The live session can reuse a verified estimate. Workers in a hotspot can
     // invalidate it, after which ordinary scan attributes suffice again.
     let exclusive = std.sync.Atomic.new(job.verify)
     let nodes = walk_batch(job, rules, state, progress, cancelled, Bases {}, 0, exclusive)

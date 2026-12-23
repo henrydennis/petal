@@ -136,7 +136,7 @@ test "extreme depth is bounded by the scanned nodes" {
     assert text.ends_with("}\n")
 }
 
-test "CLI prescans prove exclusivity only for complete unshared hotspots" {
+test "live prescans prove exclusivity only for complete unshared hotspots" {
     provide { RealTime, Darwin, std.sys.Host, std.os.Libc, ScanSys, std.tasks.PoolTasks } {
         let tmp = std.r#test.TempDir.with_prefix("petal-prescan")?
         defer std.r#test.TempDir.close_quiet(move tmp)
@@ -149,7 +149,10 @@ test "CLI prescans prove exclusivity only for complete unshared hotspots" {
         cp.args = ["-c", "$root/.Trash/deep/original", "$root/clone"]
         let _ = std.sys.Process.run(cp)?
         provide { UserHome(root.clone()) } {
-            let (tree, early) = scan_for_findings(root)
+            let progress = std.sync.Mutex.new(Progress {})
+            let tree = scan_progress(root, progress, std.sync.Atomic.new(false))
+            let state = std.sync.Mutex.into_inner(move progress)
+            let early = state.early_findings
             let found = from_tree_min(tree, Bases.for_root(root), 1)
             assert found.len() == 3
             for f in found {
@@ -214,4 +217,23 @@ test "the report writer restores sibling paths and escapes filenames at every de
     children.index(2)?.field("path")?.as_null()?
     assert text.contains(r"\u007f") && !text.contains("\u{7f}")
     assert text == render_cli_json(text.clone())
+}
+
+test "CLI savings notice an external hard link created after scanning Downloads" {
+    provide { RealTime, Darwin, std.sys.Host, std.os.Libc, ScanSys, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("petal-late-link")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+        provide { UserHome(root.clone()) } {
+            scan_file("$root/Downloads/archive", 65536)?
+            let tree = scan_tree(root, .Findings)
+            let found = from_tree_min(tree, Bases.for_root(root), 1)
+            assert found.len() == 1 && found[0].allocated >= 65536
+            found[0].pending = false
+            std.os.link_bytes("$root/Downloads/archive", "$root/outside")?
+            let resolved = resolve_findings(tree, move found)
+            assert resolved[0].frees == .Some(frees_of(["$root/Downloads"]))
+            assert (resolved[0].frees ?? std.u64.MAX) < resolved[0].finding.allocated
+        }
+    }
 }

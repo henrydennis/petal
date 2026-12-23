@@ -293,9 +293,9 @@ Each entry has:
 
 ### `petal findings [PATH] --json`
 
-`PATH` defaults to your home folder, as in the app. When a scan verifies that every file in a
-catalog folder has its own allocation, Petal can report `frees_bytes` right away. It checks
-the relevant paths again for shared files, incomplete metadata and groups of projects.
+`PATH` defaults to your home folder, as in the app. The CLI calculates `frees_bytes`
+after the scan finishes so that it can account for links created during the scan.
+The live app can use a verified early estimate and refresh it as files change.
 
 | Field | Type | Meaning |
 |---|---|---|

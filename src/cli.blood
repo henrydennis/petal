@@ -160,8 +160,10 @@ priv struct Resolved {
     frees: Option<u64>
 }
 
-priv fn resolve_findings(tree: Tree, early: Vec<Early>) -> Vec<Resolved> needs { Platform, ScanSys, std.tasks.Tasks } {
-    let found = findings_after_scan(tree, early)
+priv fn resolve_findings(tree: Tree, move found: Vec<Finding>) -> Vec<Resolved> needs { Platform, ScanSys, std.tasks.Tasks } {
+    // Unlike the desktop session, this process has no event stream to
+    // invalidate estimates when another link appears during the scan.
+    // Survey the completed selection even if it was exclusive earlier.
     disable_cloud_downloads()
     let spare = scan_slots()
     let group = scan_group(spare, found.len())
@@ -171,7 +173,6 @@ priv fn resolve_findings(tree: Tree, early: Vec<Early>) -> Vec<Resolved> needs {
         let paths: Vec<str> = []
         for ix in found[i].nodes { paths.push(tree.path_of(ix)) }
         let frees: Option<u64> = if found[i].fix is .GitGc { .None }
-            else if !found[i].pending { .Some(found[i].size) }
             else { .Some(estimate_paths(paths, token, 0, spare)) }
         (move paths, frees)
     }
@@ -195,29 +196,21 @@ priv fn findings_summary(root: str, found: Vec<Resolved>) -> str {
     out
 }
 
-priv fn scan_for_findings(root: str) -> (Tree, Vec<Early>) needs { Platform, ScanSys, std.tasks.Tasks } {
-    let progress = std.sync.Mutex.new(Progress {})
-    let cancelled = std.sync.Atomic.new(false)
-    let tree = scan_progress(root, progress, cancelled, .Findings)
-    let state = std.sync.Mutex.into_inner(move progress)
-    (move tree, move state.early_findings)
-}
-
 priv fn cli_output(opts: CliOptions) -> Result<str, str> needs { Platform, ScanSys, std.tasks.Tasks } {
     if opts.help { return .Ok(CLI_USAGE) }
     let path = opts.path ?? home_path()
     if path.is_empty() && opts.path.is_none() { return .Err("HOME isn't set; name a folder: `petal findings PATH`") }
     disable_cloud_downloads()
     let root = match absolute_folder(path) { .Ok(p) => p, .Err(e) => return .Err(e) }
-    let (tree, early) = if opts.scan {
+    let tree = if opts.scan {
         let depth = if opts.json { opts.depth } else { 1 }
-        (scan_tree(root, .Report(depth)), Vec.new<Early>())
-    } else { scan_for_findings(root) }
+        scan_tree(root, .Report(depth))
+    } else { scan_tree(root, .Findings) }
     if tree.nodes.is_empty() { return .Err("couldn't read $root") }
     if opts.scan {
         return .Ok(if opts.json { scan_json(tree, opts.depth, opts.top) } else { scan_summary(tree, opts.top) })
     }
-    let found = resolve_findings(tree, early)
+    let found = resolve_findings(tree, from_tree(tree, Bases.for_root(tree.root_path)))
     .Ok(if opts.json { findings_json(tree.root_path, found) } else { findings_summary(tree.root_path, found) })
 }
 

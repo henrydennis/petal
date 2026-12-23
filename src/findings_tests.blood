@@ -267,7 +267,7 @@ test "the compact findings scan preserves every detector and all allocation tota
         std.os.link_bytes("$root/Downloads/one", "$root/Downloads/two")?
         provide { UserHome(root.clone()) } {
             let full = scan(root)
-            let (small, _) = scan_for_findings(root)
+            let small = scan_tree(root, .Findings)
             assert small.nodes.len() < full.nodes.len()
             assert small.find("$root/work/random.txt").is_none()
             assert small.find("$root/work/.git/objects/01").is_some()
