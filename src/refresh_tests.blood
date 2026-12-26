@@ -182,3 +182,518 @@ test "verified savings skip the initial survey and expire on a same-size refresh
         assert w.surveys.try_recv().is_ok()
     }
 }
+
+test "targeted file refresh matches fresh scan across create, grow, shrink, delete, rename and symlink" {
+    provide { RealTime, Darwin, UserHome("/tmp"), std.sys.Host, std.os.Libc, ScanSys, std.tasks.PoolTasks } {
+        let temp = std.r#test.TempDir.with_prefix("petal-targeted")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = temp.path()
+        for i in 0..80 { scan_file("$root/wide/f_$i.bin", 4096)? }
+        scan_file("$root/wide/sub/keep.bin", 12288)?
+        let tree = scan(root)
+        let wide = tree.find("$root/wide") ?? 0
+        let f10 = tree.find("$root/wide/f_10.bin") ?? 0
+        assert wide != 0 && f10 != 0
+
+        // Modify (grow) 1 file: keeps node ID, updates ancestors, stays sorted.
+        scan_file("$root/wide/f_10.bin", 65536)?
+        let r1 = read_changes(root, [tree.stale_files(wide, ["f_10.bin"])])
+        assert r1.fresh.len() == 1 && r1.fresh[0].targeted
+        let d1 = std.json.decode<FoldersRead>(std.json.encode(r1))?
+        assert apply_changes(mut tree, move d1.fresh) == 1
+        assert tree.find("$root/wide/f_10.bin") == .Some(f10)
+        assert fingerprint(tree) == fingerprint(scan(root))
+
+        // Shrink the same file.
+        scan_file("$root/wide/f_10.bin", 512)?
+        let r2 = read_changes(root, [tree.stale_files(wide, ["f_10.bin"])])
+        assert r2.fresh.len() == 1 && r2.fresh[0].targeted
+        assert apply_changes(mut tree, move r2.fresh) == 1
+        assert tree.find("$root/wide/f_10.bin") == .Some(f10)
+        assert fingerprint(tree) == fingerprint(scan(root))
+
+        // Create a new file + a symlink to a directory, delete one file, rename one file.
+        scan_file("$root/wide/added.bin", 32768)?
+        std.os.symlink("$root/wide/sub", "$root/wide/link_to_sub")?
+        std.sys.Fs.remove("$root/wide/f_20.bin")?
+        std.sys.Fs.rename("$root/wide/f_30.bin", "$root/wide/f_30_renamed.bin")?
+        let r3 = read_changes(root, [tree.stale_files(wide, [
+            "added.bin", "link_to_sub", "f_20.bin", "f_30.bin", "f_30_renamed.bin", "never_existed.bin"
+        ])])
+        assert r3.fresh.len() == 1 && r3.fresh[0].targeted
+        assert apply_changes(mut tree, move r3.fresh) == 1
+        assert fingerprint(tree) == fingerprint(scan(root))
+    }
+}
+
+test "targeted refresh falls back cleanly for dirs, bursts, hardlinks, case renames and missing parents" {
+    provide { RealTime, Darwin, UserHome("/tmp"), std.sys.Host, std.os.Libc, ScanSys, std.tasks.PoolTasks } {
+        let temp = std.r#test.TempDir.with_prefix("petal-fallback")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = temp.path()
+        for i in 0..24 { scan_file("$root/dir/f_$i.bin", 4096)? }
+        scan_file("$root/dir/sub/inner.bin", 8192)?
+        scan_file("$root/dir/replace_me", 4096)?
+        scan_file("$root/dir/CaseFile.txt", 4096)?
+        let tree = scan(root)
+        let dir = tree.find("$root/dir") ?? 0
+
+        // 1. File replaced by directory -> fallback to full listing.
+        std.sys.Fs.remove("$root/dir/replace_me")?
+        scan_file("$root/dir/replace_me/inside.bin", 16384)?
+        let r_dir = read_changes(root, [tree.stale_files(dir, ["replace_me"])])
+        assert r_dir.fresh.len() == 1 && !r_dir.fresh[0].targeted
+        assert apply_changes(mut tree, move r_dir.fresh) == 1
+        assert fingerprint(tree) == fingerprint(scan(root))
+
+        // 2. Directory replaced by file via Session.refresh -> full listing.
+        std.sys.Fs.remove_tree("$root/dir/sub")?
+        scan_file("$root/dir/sub", 12288)?
+        let w = Worker.new()
+        defer Worker.release(move w)
+        defer w.shutdown()
+        let s = Session { root: root.clone(), tree: move tree }
+        let _ = s.file_changes.insert("$root/dir/sub")
+        s.refresh(w, 2000)
+        let .Ok(req_sub) = w.requests.try_recv() else { assert false; return }
+        let .Refresh { stale: stale_sub, .. } = req_sub.action else { assert false; return }
+        assert stale_sub.len() == 1 && stale_sub[0].files.is_empty()
+        let r_sub = read_changes(root, stale_sub)
+        assert apply_changes(mut s.tree, move r_sub.fresh) == 1
+        assert fingerprint(s.tree) == fingerprint(scan(root))
+
+        // 3. >16 events burst -> Session.refresh and read_changes both fall back.
+        let burst: Vec<str> = []
+        for i in 0..20 {
+            scan_file("$root/dir/f_$i.bin", 8192)?
+            let _ = s.file_changes.insert("$root/dir/f_$i.bin")
+            burst.push("f_$i.bin")
+        }
+        s.refreshing = false
+        s.refresh(w, 4000)
+        let .Ok(req_burst) = w.requests.try_recv() else { assert false; return }
+        let .Refresh { stale: stale_burst, .. } = req_burst.action else { assert false; return }
+        assert stale_burst.len() == 1 && stale_burst[0].files.is_empty()
+        let r_burst = read_changes(root, [s.tree.stale_files(dir, move burst)])
+        assert r_burst.fresh.len() == 1 && !r_burst.fresh[0].targeted
+        assert apply_changes(mut s.tree, move r_burst.fresh) == 1
+        assert fingerprint(s.tree) == fingerprint(scan(root))
+
+        // 4. Hardlink created -> read_targeted sees nlink > 1, falls back, records hardlink_dirs;
+        //    then deleting the counted link triggers Session.refresh fallback so sibling gets counted.
+        std.os.link_bytes("$root/dir/f_0.bin", "$root/dir/f_0_link.bin")?
+        let r_hl = read_changes(root, [s.tree.stale_files(dir, ["f_0_link.bin"])])
+        assert r_hl.fresh.len() == 1 && !r_hl.fresh[0].targeted
+        assert apply_changes(mut s.tree, move r_hl.fresh) == 1
+        assert s.tree.hardlink_dirs.contains(dir)
+        assert fingerprint(s.tree) == fingerprint(scan(root))
+
+        std.sys.Fs.remove("$root/dir/f_0.bin")?
+        s.refreshing = false
+        let _ = s.file_changes.insert("$root/dir/f_0.bin")
+        s.refresh(w, 6000)
+        let .Ok(req_hl_del) = w.requests.try_recv() else { assert false; return }
+        let .Refresh { stale: stale_hl_del, .. } = req_hl_del.action else { assert false; return }
+        assert stale_hl_del.len() == 1 && stale_hl_del[0].files.is_empty()
+        let r_hl_del = read_changes(root, stale_hl_del)
+        assert apply_changes(mut s.tree, move r_hl_del.fresh) == 1
+        assert !s.tree.hardlink_dirs.contains(dir)
+        assert fingerprint(s.tree) == fingerprint(scan(root))
+
+        // 5. Case-only rename on case-insensitive APFS falls back cleanly.
+        std.sys.Fs.rename("$root/dir/CaseFile.txt", "$root/dir/casefile.txt")?
+        let r_case = read_changes(root, [s.tree.stale_files(dir, ["CaseFile.txt", "casefile.txt"])])
+        assert r_case.fresh.len() == 1 && !r_case.fresh[0].targeted
+        assert apply_changes(mut s.tree, move r_case.fresh) == 1
+        assert fingerprint(s.tree) == fingerprint(scan(root))
+
+        // 6. Disappeared parent dir -> gone: true.
+        std.sys.Fs.remove_tree("$root/dir")?
+        let r_gone = read_changes(root, [s.tree.stale_files(dir, ["f_1.bin"])])
+        assert r_gone.fresh.len() == 1 && r_gone.fresh[0].gone
+        assert apply_changes(mut s.tree, move r_gone.fresh) == 1
+        assert fingerprint(s.tree) == fingerprint(scan(root))
+    }
+}
+
+test "repeated subtree replacements recycle node slots without stale UI ID aliasing" {
+    provide { RealTime, Darwin, UserHome(REFRESH_HOME.clone()), std.sys.Host, std.os.Libc } {
+        let tree = Tree { root_path: REFRESH_HOME.clone(), nodes: [
+            Node { name: "petal-refresh-fixture", kind: .Dir, size: 120 * 4096, children: [1, 2], items: 120 },
+            Node { name: "Downloads", kind: .Dir, size: 60 * 4096, parent: .Some(0), items: 60 },
+            Node { name: "Documents", kind: .Dir, size: 60 * 4096, parent: .Some(0), items: 60 },
+        ] }
+        for i in 0..60 {
+            let ix = tree.nodes.len()
+            tree.nodes[1].children.push(ix)
+            tree.nodes.push(Node { name: "dl_$i.bin", kind: .File, size: 4096, parent: .Some(1), items: 1 })
+        }
+        for i in 0..60 {
+            let ix = tree.nodes.len()
+            tree.nodes[2].children.push(ix)
+            tree.nodes.push(Node { name: "doc_$i.bin", kind: .File, size: 4096, parent: .Some(2), items: 1 })
+        }
+        let app = Petal { session: Session { root: REFRESH_HOME.clone(), tree }, capture: true }
+        app.show_layout(.Split)
+        let first_dl = app.session.tree.find("$REFRESH_HOME/Downloads/dl_0.bin") ?? 0
+        app.session.focus = 1
+        app.session.collect(first_dl)
+        let _ = app.nav.expanded.insert(1)
+        app.nav.back.push(Location { focus: 1, selected: first_dl, scroll: 0.0, scope: 1, finding: .Some(1) })
+        app.nav.finding = .Some(first_dl)
+
+        let template: Vec<Node> = [Node { name: "Downloads", kind: .Dir, size: 60 * 4096, items: 60 }]
+        for i in 0..60 {
+            template[0].children.push(i + 1)
+            template.push(Node { name: "dl_$i.bin", kind: .File, size: 4096, parent: .Some(0), items: 1 })
+        }
+        for iter in 0..100 {
+            let read = FoldersRead { fresh: [Fresh { ix: 1, recursive: true, nodes: template.clone() }] }
+            app.session.splice(move read, .None)
+            app.sync_selection()
+            if iter == 0 {
+                // Detached file must be purged from collector and nav before its slot is ever reused.
+                assert !app.session.collector.contains(first_dl)
+                assert app.nav.finding.is_none()
+            }
+        }
+
+        // Bounded node table: 123 live nodes + at most 120 quarantined/free slots (never ~6,123).
+        assert app.session.tree.nodes.len() <= 260
+        let live: u64 = 0
+        for i in 0..app.session.tree.nodes.len() {
+            if app.session.tree.is_attached(i) { live += 1 }
+            else {
+                // Every dead slot must have cleared name and children.
+                assert app.session.tree.nodes[i].name.is_empty()
+                assert app.session.tree.nodes[i].children.is_empty()
+            }
+        }
+        assert live == 123
+
+        // Search finds only live attached matches and skips cleared slots.
+        let q = Search {}
+        q.start(app.session, "dl_0.bin")
+        while q.advance(app.session) {}
+        assert q.hits.len() == 1
+        let .Item(hit) = q.hits[0] else { assert false; return }
+        assert app.session.tree.is_attached(hit)
+        assert app.session.tree.path_of(hit) == "$REFRESH_HOME/Downloads/dl_0.bin"
+    }
+}
+
+test "in-flight surveys and UI state cannot alias recycled node slots across refresh cycles" {
+    provide { RealTime, Darwin, UserHome(REFRESH_HOME.clone()), std.sys.Host, std.os.Libc,
+              AppKit, objc.Runtime, objc.ArcRuntime, objc.TryRuntime, objc.DarwinArc, objc.DarwinAutoreleasePool } {
+        let w = Worker.new()
+        defer Worker.release(move w)
+        defer w.shutdown()
+        let app = Petal { session: refresh_session(MIN_SIZE), capture: true }
+        app.show_layout(.Split)
+        app.session.rebuild_findings()
+        app.session.queue_surveys(w)
+        let .Ok(first_work) = w.surveys.try_recv() else { assert false; return }
+        let .Survey { seq: old_seq, title: old_title, nodes: old_nodes, allocated: old_alloc, .. } = first_work.action else { assert false; return }
+        assert old_seq == 1 && old_nodes == [1]
+
+        // Populate every UI node-ID holder pointing at node 1 / node 2 before replacement.
+        app.session.focus = 1
+        app.session.collect(2)
+        app.nav.selected = 2
+        app.nav.scope = 1
+        app.nav.panel = .Details(2)
+        let _ = app.nav.expanded.insert(1)
+        app.nav.back.push(Location { focus: 1, selected: 2, scroll: 0.0, scope: 1, finding: .Some(1) })
+        app.nav.forward.push(Location { focus: 1, selected: 2, scroll: 0.0, scope: 1, finding: .Some(1) })
+        app.hover = .Some(.Small { parent: 1, count: 1, size: MIN_SIZE })
+
+        // Run 4 recursive replacements so original slot 1 is quarantined, moved to free_list, and reused.
+        let template: Vec<Node> = [
+            Node { name: "petal-refresh-fixture", kind: .Dir, size: MIN_SIZE, children: [1], items: 1 },
+            Node { name: "Downloads", kind: .Dir, size: MIN_SIZE, parent: .Some(0), children: [2], items: 1 },
+            Node { name: "archive.zip", kind: .File, size: MIN_SIZE, parent: .Some(1), items: 1 },
+        ]
+        let saw_reuse = false
+        for _ in 0..4 {
+            let rev = app.session.revision
+            let read = FoldersRead { fresh: [Fresh { ix: 0, recursive: true, nodes: template.clone() }] }
+            app.session.splice(move read, .None)
+            assert app.session.revision != rev
+            // Simulate Petal.tick UI cleanup on revision change.
+            match app.hover {
+                .Some(.Node(ix)) if !app.session.tree.is_attached(ix) => app.hover = .None
+                .Some(.Small { .. }) => app.hover = .None
+                _ => {}
+            }
+            app.sync_selection()
+            let dl_ix = app.session.tree.find("$REFRESH_HOME/Downloads") ?? 0
+            if dl_ix == 1 || dl_ix == 2 { saw_reuse = true }
+        }
+        assert saw_reuse
+        assert app.session.tree.nodes.len() <= 7
+        assert app.hover.is_none()
+        assert app.nav.panel == .Closed
+        assert app.nav.back.is_empty() && app.nav.forward.is_empty()
+        assert app.session.collector.is_empty()
+
+        // Queue fresh survey for the recycled node 1, then deliver the stale old_seq reply first.
+        let current = app.session.tree.find("$REFRESH_HOME/Downloads") ?? 0
+        assert current != 0
+        app.session.queue_surveys(w)
+        let .Ok(new_work) = w.surveys.try_recv() else { assert false; return }
+        let .Survey { seq: new_seq, nodes: new_nodes, .. } = new_work.action else { assert false; return }
+        assert new_seq > old_seq && new_nodes == [current]
+
+        // Late reply from old_seq (even with matching node ID and allocated bytes!) must be discarded.
+        app.session.receive(w, .Survey {
+            seq: old_seq, title: old_title.clone(), nodes: [current], allocated: old_alloc, bytes: 123
+        }, 2000)
+        assert app.session.findings.len() == 1 && app.session.findings[0].pending
+
+        // Current reply with new_seq applies cleanly.
+        app.session.receive(w, .Survey {
+            seq: new_seq, title: old_title, nodes: [current], allocated: old_alloc, bytes: MIN_SIZE
+        }, 2100)
+        assert !app.session.findings[0].pending && app.session.findings[0].size == MIN_SIZE
+    }
+}
+
+priv fn lcg_next(mut seed: u64) -> u64 {
+    seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+    seed
+}
+
+priv fn remove_any_path(path: str) needs { std.sys.Fs, std.os.Libc } {
+    if (try std.os.lstat(path)) is .Ok(st) {
+        if (std.sys.stat_mode(st) & 0xf000) == 0x4000 {
+            let _ = try std.sys.Fs.remove_tree(path)
+        } else {
+            let _ = try std.sys.Fs.remove(path)
+        }
+    }
+}
+
+priv fn assert_tree_matches_scan(got: Tree, want: Tree) needs { std.os.Libc } {
+    assert got.errors == want.errors
+    assert got.cloud_only == want.cloud_only
+    let got_dirs: Vec<str> = []
+    let want_dirs: Vec<str> = []
+    let got_files: Map<str, u64> = Map.new()
+    let want_files: Map<str, u64> = Map.new()
+    for ix in 0..got.nodes.len() {
+        if !got.is_attached(ix) { continue }
+        let node = got.nodes[ix]
+        let last = std.u64.MAX
+        for c in node.children {
+            assert got.nodes[c].size <= last
+            last = got.nodes[c].size
+        }
+        let path = got.path_of(ix)
+        if node.kind == .Dir { got_dirs.push("$path ${node.size} ${node.items}") }
+        else if node.kind == .File { got_files.insert(move path, node.size) }
+    }
+    for ix in 0..want.nodes.len() {
+        if !want.is_attached(ix) { continue }
+        let node = want.nodes[ix]
+        let path = want.path_of(ix)
+        if node.kind == .Dir { want_dirs.push("$path ${node.size} ${node.items}") }
+        else if node.kind == .File { want_files.insert(move path, node.size) }
+    }
+    got_dirs.sort()
+    want_dirs.sort()
+    assert got_dirs == want_dirs
+    assert got_files.len() == want_files.len()
+    let got_inodes: Map<Inode, u64> = Map.new()
+    let want_inodes: Map<Inode, u64> = Map.new()
+    for path in want_files.keys_view() {
+        let .Some(g_sz) = got_files.lookup(path) else { assert false; return }
+        let w_sz = want_files.lookup(path) ?? 0
+        if (try std.os.lstat(path)) is .Ok(st) && std.sys.stat_nlink(st) > 1 {
+            let id = Inode { dev: std.sys.stat_dev(st), ino: std.sys.stat_ino(st) }
+            got_inodes.insert(id, (got_inodes.lookup(id) ?? 0) + g_sz)
+            want_inodes.insert(id, (want_inodes.lookup(id) ?? 0) + w_sz)
+        } else {
+            assert g_sz == w_sz
+        }
+    }
+    for id in want_inodes.keys_view() {
+        assert got_inodes.lookup(id) == want_inodes.lookup(id)
+    }
+}
+
+test "chaos fuzz of 120 random filesystem mutations agrees exactly with fresh scan" {
+    provide { RealTime, Darwin, UserHome("/tmp"), std.sys.Host, std.os.Libc, ScanSys, std.tasks.PoolTasks } {
+        let temp = std.r#test.TempDir.with_prefix("petal-chaos")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = temp.path()
+        let sub_a = "$root/alpha"
+        let sub_b = "$root/beta"
+        std.sys.Fs.make_dir_all(sub_a)?
+        std.sys.Fs.make_dir_all(sub_b)?
+        for i in 0..24 {
+            scan_file("$sub_a/f_$i.dat", (i + 1) * 512)?
+            scan_file("$sub_b/g_$i.dat", (i + 1) * 256)?
+        }
+        scan_file("$sub_a/CaseTarget.txt", 4096)?
+        scan_file("$sub_a/café.txt", 4096)?
+
+        let w = Worker.new()
+        defer Worker.release(move w)
+        defer w.shutdown()
+        let s = Session { root: root.clone(), tree: scan(root) }
+        let seed: u64 = 0x5EED_1048_CAFE_BABE
+        let total_ops: u64 = 0
+        let targeted_hits: u64 = 0
+        let fallback_hits: u64 = 0
+
+        for batch in 0..30 {
+            let ops_in_batch = 1 + (lcg_next(mut seed) % 6)
+            // Occasionally inject a >16 event burst to exercise burst fallback too.
+            if batch == 10 || batch == 22 { ops_in_batch = 18 }
+            for _ in 0..ops_in_batch {
+                total_ops += 1
+                let dir = if (lcg_next(mut seed) % 2) == 0 { sub_a } else { sub_b }
+                let slot = lcg_next(mut seed) % 28
+                let name = if slot == 24 { "CaseTarget.txt" }
+                    else if slot == 25 { "casetarget.txt" }
+                    else if slot == 26 { "café.txt" }
+                    else if slot == 27 { "CAFÉ.txt" }
+                    else { "f_$slot.dat" }
+                let path = "$dir/$name"
+                let action = lcg_next(mut seed) % 10
+                if action <= 2 {
+                    // Create or overwrite regular file with new size (including 0-byte truncate).
+                    let sz = if action == 0 { 0 } else { (1 + (lcg_next(mut seed) % 16)) * 1024 }
+                    remove_any_path(path)
+                    scan_file(path, sz)?
+                    let _ = s.file_changes.insert(path)
+                } else if action == 3 {
+                    // Delete entry.
+                    remove_any_path(path)
+                    let _ = s.file_changes.insert(path)
+                } else if action == 4 {
+                    // Rename to a fresh slot (including case-only single-event rename).
+                    let dst_slot = lcg_next(mut seed) % 28
+                    let dst_name = if dst_slot == 25 { "casetarget.txt" } else { "f_$dst_slot.dat" }
+                    let dst = "$dir/$dst_name"
+                    if path != dst && (try std.os.lstat(path)).is_ok() {
+                        remove_any_path(dst)
+                        let _ = try std.sys.Fs.rename(path, dst)
+                        // Deliberately test single-event delivery on case renames too!
+                        if !(slot == 24 && dst_slot == 25) { let _ = s.file_changes.insert(path) }
+                        let _ = s.file_changes.insert(dst)
+                    }
+                } else if action == 5 {
+                    // File <-> symlink to file/dir transition.
+                    remove_any_path(path)
+                    let target = if (lcg_next(mut seed) % 2) == 0 { sub_b } else { "$sub_a/f_0.dat" }
+                    let _ = try std.os.symlink(target, path)
+                    let _ = s.file_changes.insert(path)
+                } else if action == 6 {
+                    // File <-> directory with nested file transition.
+                    remove_any_path(path)
+                    scan_file("$path/nested.bin", 4096)?
+                    let _ = s.file_changes.insert(path)
+                } else if action == 7 {
+                    // Hardlink creation (nlink 1 -> 2) inside dir.
+                    let src = "$dir/f_0.dat"
+                    if src != path && (try std.os.lstat(src)) is .Ok(st) && (std.sys.stat_mode(st) & 0xf000) == 0x8000 {
+                        remove_any_path(path)
+                        let _ = try std.os.link_bytes(src, path)
+                        let _ = s.file_changes.insert(path)
+                    }
+                } else if action == 8 {
+                    // Delete hardlink source (nlink 2 -> 1).
+                    let src = "$dir/f_0.dat"
+                    remove_any_path(src)
+                    let _ = s.file_changes.insert(src)
+                } else {
+                    // Replace directory with regular file.
+                    remove_any_path(path)
+                    scan_file(path, 8192)?
+                    let _ = s.file_changes.insert(path)
+                }
+            }
+            s.refreshing = false
+            s.refresh(w, (batch + 1) * 2000)
+            while w.requests.try_recv() is .Ok(req) {
+                let .Refresh { root: r, stale, .. } = req.action else { continue }
+                let read = read_changes(r, stale)
+                for f in read.fresh {
+                    if f.targeted { targeted_hits += 1 } else { fallback_hits += 1 }
+                }
+                s.splice(move read, .None)
+            }
+            let expected = scan(root)
+            assert_tree_matches_scan(s.tree, expected)
+        }
+        assert total_ops >= 120
+        assert targeted_hits > 0 && fallback_hits > 0
+    }
+}
+
+test "hardlink refresh preserves counted allocation across reversed batch order and handles 0-byte truncation" {
+    provide { RealTime, Darwin, UserHome("/tmp"), std.sys.Host, std.os.Libc, ScanSys, std.tasks.Tasks = std.tasks.Tasks.Deterministic } {
+        let temp = std.r#test.TempDir.with_prefix("petal-hl-order")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = temp.path()
+        scan_file("$root/dir_a/a.bin", 16384)?
+        std.sys.Fs.make_dir_all("$root/dir_b")?
+        std.os.link_bytes("$root/dir_a/a.bin", "$root/dir_b/b.bin")?
+
+        let tree = scan(root)
+        let dir_a = tree.find("$root/dir_a") ?? 0
+        let dir_b = tree.find("$root/dir_b") ?? 0
+        let a_ix = tree.find("$root/dir_a/a.bin") ?? 0
+        let b_ix = tree.find("$root/dir_b/b.bin") ?? 0
+        assert dir_a != 0 && dir_b != 0 && a_ix != 0 && b_ix != 0
+        let alloc = tree.nodes[0].size
+        assert alloc >= 16384
+        assert tree.nodes[a_ix].size + tree.nodes[b_ix].size == alloc
+
+        // Put whichever directory currently holds the 0-sized link FIRST in the batch
+        // so read_folders encounters it before the previously-counted link.
+        let (zero_dir, counted_dir, zero_ix) = if tree.nodes[a_ix].size == 0 {
+            (dir_a, dir_b, a_ix)
+        } else {
+            (dir_b, dir_a, b_ix)
+        }
+
+        // 1. Refreshing ONLY zero_dir must NOT double-count the cross-folder hardlink.
+        let r_single = read_changes(root, [tree.stale(zero_dir, false)])
+        assert apply_changes(mut tree, move r_single.fresh) == 1
+        assert tree.nodes[zero_ix].size == 0
+        assert tree.nodes[0].size == alloc
+
+        // 2. Refreshing [zero_dir, counted_dir] in reversed order must NOT drop both links to 0!
+        let r_both = read_changes(root, [tree.stale(zero_dir, false), tree.stale(counted_dir, false)])
+        assert apply_changes(mut tree, move r_both.fresh) == 2
+        assert tree.nodes[a_ix].size + tree.nodes[b_ix].size == alloc
+        assert tree.nodes[0].size == alloc
+
+        // 3. Genuine in-place truncation of the hardlinked file to 0 bytes (preserving nlink == 2)
+        //    must reduce the tree's total allocation to 0!
+        let f = std.sys.Fs.open("$root/dir_a/a.bin", .Truncate)?
+        std.sys.Fs.close_quiet(move f)
+        let .Some(st_a) = metadata("$root/dir_a/a.bin") else { assert false; return }
+        assert st_a.nlink == 2 && st_a.size == 0
+        let r_trunc = read_changes(root, [tree.stale(zero_dir, false), tree.stale(counted_dir, false)])
+        assert apply_changes(mut tree, move r_trunc.fresh) == 2
+        assert tree.nodes[a_ix].size == 0 && tree.nodes[b_ix].size == 0
+        assert tree.nodes[0].size == 0
+
+        // 4. Regrowing the truncated hardlinked file in place (preserving nlink == 2)
+        //    and refreshing both folders restores the allocation exactly once.
+        let rw = std.sys.Fs.open("$root/dir_a/a.bin", .ReadWrite)?
+        defer std.sys.Fs.close_quiet(move rw)
+        let payload = Vec.zeroed_u8(8192)
+        for i in 0..8192 { payload[i] = (i % 251).to_u8() }
+        std.sys.Fs.write_all(rw, payload)?
+        let .Some(st_grow) = metadata("$root/dir_a/a.bin") else { assert false; return }
+        assert st_grow.nlink == 2 && st_grow.size >= 8192
+        let r_grow = read_changes(root, [tree.stale(zero_dir, false), tree.stale(counted_dir, false)])
+        assert apply_changes(mut tree, move r_grow.fresh) == 2
+        assert tree.nodes[a_ix].size + tree.nodes[b_ix].size == st_grow.size
+        assert tree.nodes[0].size == st_grow.size
+    }
+}

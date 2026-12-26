@@ -77,3 +77,169 @@ test "obsolete estimates skip their walks before opening the selected root" {
         assert frees_while_current([root.clone()], token, 4) >= 65536
     }
 }
+
+test "cancelled refresh aborts immediately without blocking a new scan" {
+    provide { RealTime, Darwin, std.sys.Host, std.os.Libc, ScanSys, AdminSys, std.tasks.PoolTasks,
+              AppKit, objc.Runtime, objc.ArcRuntime, objc.TryRuntime, objc.DarwinArc, objc.DarwinAutoreleasePool } {
+        let temp = std.r#test.TempDir.with_prefix("petal-cancel-refresh")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = temp.path()
+        let big = "$root/big"
+        let small = "$root/small"
+        for i in 0..400 { scan_file("$big/f_$i.dat", 64)? }
+        scan_file("$small/one.txt", 4096)?
+
+        let env = std.sys.EnvMap.from([("PETAL_STATE_DIR", "$root/state")])?
+        provide { UserHome(root.clone()), std.sys.Env.Fixed(move env) } {
+            // Direct unit check: pre-cancelled read_changes returns immediately with empty result.
+            let pre_cancel = std.sync.Atomic.new(true)
+            let empty = read_changes(big, [Stale { ix: 0, path: big.clone(), recursive: false }], pre_cancel)
+            assert empty.fresh.is_empty()
+
+            // Integration check: switching to small while a heavy Refresh is queued/in-flight completes quickly.
+            let w = Worker.new()
+            defer Worker.release(move w)
+            let elapsed_ms = scope {
+                let scan_t = fork { process_requests(w, false) }
+                let surveys_t = fork { process_requests(w, true) }
+                let events_t = fork { watch_roots(w) }
+                let s = Session {}
+                s.start(small)
+                let _ = s.poll(w)
+                let deadline = now_ms() + 8000
+                while s.scanning && now_ms() < deadline {
+                    std.sys.Clock.sleep(std.time.millis(2))
+                    let _ = s.poll(w)
+                }
+                assert !s.scanning && s.files == 1
+                let stale: Vec<Stale> = []
+                for _ in 0..40 { stale.push(Stale { ix: 0, path: big.clone(), recursive: false }) }
+                w.submit(s.generation, .Refresh { root: big.clone(), stale, startup: false })
+                std.sys.Clock.sleep(std.time.millis(5))
+                let t0 = now_ms()
+                s.start(small)
+                let _ = s.poll(w)
+                while s.scanning && now_ms() < deadline {
+                    std.sys.Clock.sleep(std.time.millis(2))
+                    let _ = s.poll(w)
+                }
+                let ms = now_ms().saturating_sub(t0)
+                assert !s.scanning && s.files == 1
+                w.shutdown()
+                std.tasks.Task.join_ok(move events_t)
+                std.tasks.Task.join_ok(move surveys_t)
+                std.tasks.Task.join_ok(move scan_t)
+                ms
+            }
+            assert elapsed_ms < 2000
+        }
+    }
+}
+
+test "switching roots does not stall behind the watch batch timeout" {
+    provide { RealTime, Darwin, std.sys.Host, std.os.Libc, ScanSys, AdminSys, std.tasks.PoolTasks,
+              AppKit, objc.Runtime, objc.ArcRuntime, objc.TryRuntime, objc.DarwinArc, objc.DarwinAutoreleasePool } {
+        let temp = std.r#test.TempDir.with_prefix("petal-rescan-fast")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = temp.path()
+        let first = "$root/first"
+        let second = "$root/second"
+        scan_file("$first/a.txt", 4096)?
+        scan_file("$second/b.txt", 8192)?
+        let env = std.sys.EnvMap.from([("PETAL_STATE_DIR", "$root/state")])?
+        provide { UserHome(root.clone()), std.sys.Env.Fixed(move env) } {
+            let w = Worker.new()
+            defer Worker.release(move w)
+            let total_ms = scope {
+                let scan_t = fork { process_requests(w, false) }
+                let surveys_t = fork { process_requests(w, true) }
+                let events_t = fork { watch_roots(w) }
+                let s = Session {}
+                s.start(first)
+                let _ = s.poll(w)
+                let deadline = now_ms() + 8000
+                while s.scanning && now_ms() < deadline {
+                    std.sys.Clock.sleep(std.time.millis(2))
+                    let _ = s.poll(w)
+                }
+                assert !s.scanning && s.files == 1
+                // Let the active watch lane park inside next_batch.
+                std.sys.Clock.sleep(std.time.millis(20))
+                let sum: u64 = 0
+                for run in 0..5 {
+                    let target = if run % 2 == 0 { second } else { first }
+                    let t0 = now_ms()
+                    s.start(target)
+                    let _ = s.poll(w)
+                    while s.scanning && now_ms() < deadline {
+                        std.sys.Clock.sleep(std.time.millis(2))
+                        let _ = s.poll(w)
+                    }
+                    assert !s.scanning && s.files == 1
+                    sum += now_ms().saturating_sub(t0)
+                    std.sys.Clock.sleep(std.time.millis(20))
+                }
+                w.shutdown()
+                std.tasks.Task.join_ok(move events_t)
+                std.tasks.Task.join_ok(move surveys_t)
+                std.tasks.Task.join_ok(move scan_t)
+                sum
+            }
+            // Previously 5 switches stalled ~600+ ms behind next_batch(150).
+            assert total_ms < 300
+        }
+    }
+}
+
+test "rapid root switches and concurrent refreshes converge cleanly without leaking watchers" {
+    provide { RealTime, Darwin, std.sys.Host, std.os.Libc, ScanSys, AdminSys, std.tasks.PoolTasks,
+              AppKit, objc.Runtime, objc.ArcRuntime, objc.TryRuntime, objc.DarwinArc, objc.DarwinAutoreleasePool } {
+        let temp = std.r#test.TempDir.with_prefix("petal-rapid-switch")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = temp.path()
+        let dirs: Vec<str> = []
+        for i in 0..4 {
+            let d = "$root/dir_$i"
+            for j in 0..(i + 1) { scan_file("$d/file_$j.bin", 4096)? }
+            dirs.push(move d)
+        }
+        let env = std.sys.EnvMap.from([("PETAL_STATE_DIR", "$root/state")])?
+        provide { UserHome(root.clone()), std.sys.Env.Fixed(move env) } {
+            let w = Worker.new()
+            defer Worker.release(move w)
+            let ok = scope {
+                let scan_t = fork { process_requests(w, false) }
+                let surveys_t = fork { process_requests(w, true) }
+                let events_t = fork { watch_roots(w) }
+                let s = Session {}
+                // Fire 12 rapid root switches back-to-back with queued refreshes in between.
+                for i in 0..12 {
+                    let target = dirs[i % dirs.len()]
+                    s.start(target)
+                    let _ = s.poll(w)
+                    w.submit(s.generation, .Refresh {
+                        root: target.clone(),
+                        stale: [Stale { ix: 0, path: target.clone(), recursive: false }],
+                        startup: false,
+                    })
+                    if i % 3 == 0 { std.sys.Clock.sleep(std.time.millis(3)) }
+                }
+                let final_dir = dirs[3]
+                s.start(final_dir)
+                let _ = s.poll(w)
+                let deadline = now_ms() + 8000
+                while s.scanning && now_ms() < deadline {
+                    std.sys.Clock.sleep(std.time.millis(2))
+                    let _ = s.poll(w)
+                }
+                let converged = !s.scanning && s.root == final_dir && s.files == 4
+                w.shutdown()
+                std.tasks.Task.join_ok(move events_t)
+                std.tasks.Task.join_ok(move surveys_t)
+                std.tasks.Task.join_ok(move scan_t)
+                converged
+            }
+            assert ok
+        }
+    }
+}

@@ -124,6 +124,9 @@ priv fn validate_job(job: AdminJob) -> str {
         for part in st.path.split("/") {
             if part == ".." { return "folder outside the scan" }
         }
+        for name in st.files {
+            if !valid_entry_name(name) { return "folder outside the scan" }
+        }
     }
     ""
 }

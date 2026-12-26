@@ -48,6 +48,40 @@ priv struct Listing {
     uncertain: bool = false, direct: u64 = 0, omitted: u64 = 0,
 }
 
+priv enum EntryProbe { Missing, Found(ScanEntry), Error }
+
+priv fn entry_at(fd: std.os.DirFd, name: str) -> EntryProbe needs { std.os.Libc } {
+    let st = fd.fstatat(name, std.os.AT_SYMLINK_NOFOLLOW) catch {
+        std.os.Errno { code } => return if code == std.os.ENOENT { .Missing } else { .Error },
+    }
+    .Found(ScanEntry {
+        name: name.clone(),
+        is_dir: (std.sys.stat_mode(st) & 0xf000) == 0x4000,
+        id: Inode { dev: std.sys.stat_dev(st), ino: std.sys.stat_ino(st) },
+        nlink: std.sys.stat_nlink(st),
+        size: std.num.max(std.sys.stat_blocks(st), 0).to_u64() * 512,
+        dataless: (std.sys.stat_flags(st) & 0x40000000) != 0,
+    })
+}
+
+priv fn exact_entry_name(fd: i32, name: str) -> Option<str> needs { ScanSys } {
+    provide { std.mem.Arena } {
+        let c_name = std.ffi.CStr.from_str(name) catch { std.Malformed { .. } => return .None }
+        let attrs = ScanAttrs { common: 1 }
+        let buf: [u8; 1040] = [0; 1040]
+        if ScanSys.at(fd, c_name, mut attrs, mut buf, 1) != 0 { return .None }
+        let total = std.bytes.load_u32_le(buf, 0).to_u64()
+        if total < 12 || total > 1040 { return .None }
+        let rel = std.bytes.load_u32_le(buf, 4).to_u64()
+        let len = std.bytes.load_u32_le(buf, 8).to_u64()
+        if len < 1 || 4 + rel + len > total { return .None }
+        let start = 4 + rel
+        let end = start + len - 1
+        let text = std.text.from_utf8(std.slice.to_vec(buf[start..end])) ?? return .None
+        .Some(move text)
+    }
+}
+
 priv fn metadata(path: str) -> Option<ScanEntry> needs { std.os.Libc } {
     let st = std.os.lstat(path) catch { std.os.Errno { .. } => return .None }
     .Some(ScanEntry {
@@ -205,7 +239,8 @@ priv fn decode_chunk(fd: std.os.DirFd, raw: [u8], count: u64, mode: ListingMode,
 priv enum ListingMode { Outline, Scan, Totals, Sharing, Verify, Reclaim }
 
 priv fn list_directory(fd: std.os.DirFd, mode: ListingMode, mut data: std.bytes.Bytes,
-                       finding_names: Set<str> = Set.new()) -> Listing
+                       finding_names: Set<str> = Set.new(),
+                       cancelled: std.sync.Atomic<bool> = std.sync.Atomic.new(false)) -> Listing
     needs { std.os.Libc, ScanSys } fails { std.os.Errno } {
     let listing = Listing {}
     // The outline only needs directory names, devices, mount status and
@@ -218,6 +253,7 @@ priv fn list_directory(fd: std.os.DirFd, mode: ListingMode, mut data: std.bytes.
     let flags: u64 = if attrs.extended != 0 { 0x20 } else { 0 }
     if data.len() < 32768 { data = std.bytes.Bytes.zeroed(32768) }
     loop {
+        if cancelled.load(.Relaxed) { break }
         let buf = data.slice_mut(0, 32768)
         let n = ScanSys.bulk(fd.raw_fd(), mut attrs, mut buf, flags) catch {
             std.os.Errno { code } => if code == std.os.EINTR { continue } else { fail std.os.Errno { code } },
@@ -228,10 +264,12 @@ priv fn list_directory(fd: std.os.DirFd, mode: ListingMode, mut data: std.bytes.
     listing
 }
 
-priv fn read_listing(path: str, mode: ListingMode) -> Option<Listing> needs { std.os.Libc, ScanSys } {
+priv fn read_listing(path: str, mode: ListingMode,
+                     cancelled: std.sync.Atomic<bool> = std.sync.Atomic.new(false)) -> Option<Listing> needs { std.os.Libc, ScanSys } {
+    if cancelled.load(.Relaxed) { return .None }
     let dir = std.os.DirFd.open_dir_nofollow(path) catch { std.os.Errno { .. } => return .None }
     defer std.os.DirFd.close_quiet(move dir)
     let data = std.bytes.Bytes.new()
-    let listing = list_directory(dir, mode, mut data) catch { std.os.Errno { .. } => return .None }
+    let listing = list_directory(dir, mode, mut data, Set.new(), cancelled) catch { std.os.Errno { .. } => return .None }
     .Some(move listing)
 }

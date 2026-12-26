@@ -170,6 +170,24 @@ pub fn Petal.reveal_row(mut a: Petal) {
 
 pub fn Petal.sync_selection(mut a: Petal) {
     if !a.results() { return }
+    if !a.nav.expanded.is_empty() {
+        let dead: Vec<u64> = []
+        for ix in a.nav.expanded.items_view() {
+            if !a.session.valid(ix) { dead.push(ix) }
+        }
+        for ix in dead { let _ = a.nav.expanded.remove(ix) }
+    }
+    a.nav.back.retain { loc => a.session.valid(loc.focus) && a.session.valid(loc.scope) }
+    for loc in mut a.nav.back {
+        if !a.session.valid(loc.selected) { loc.selected = loc.focus }
+        if loc.finding is .Some(f) && !a.session.valid(f) { loc.finding = .None }
+    }
+    a.nav.forward.retain { loc => a.session.valid(loc.focus) && a.session.valid(loc.scope) }
+    for loc in mut a.nav.forward {
+        if !a.session.valid(loc.selected) { loc.selected = loc.focus }
+        if loc.finding is .Some(f) && !a.session.valid(f) { loc.finding = .None }
+    }
+    if a.nav.finding is .Some(f) && !a.session.valid(f) { a.nav.finding = .None }
     if !a.session.contains(a.nav.selected) || a.nav.selected == a.session.focus {
         a.nav.selected = a.session.first_child()
     }
