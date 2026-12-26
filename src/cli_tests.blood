@@ -1,6 +1,6 @@
 namespace petal
 
-priv struct CapturedStdio {
+priv struct CliCaptureState {
     out: std.bytes.Bytes = std.bytes.Bytes.new(),
     chunks: u64 = 0,
     max_chunk: u64 = 0,
@@ -8,12 +8,12 @@ priv struct CapturedStdio {
     fail_kind: std.sys.IoKind = .BrokenPipe,
 }
 
-priv fn drop_captured(move buf: std.sync.Shared<std.sync.Mutex<CapturedStdio>>) {
+priv fn drop_cli_capture(move buf: std.sync.Shared<std.sync.Mutex<CliCaptureState>>) {
     std.sync.Shared.release_mutex(move buf)
 }
 
-priv layer CaptureStdio(move buf: std.sync.Shared<std.sync.Mutex<CapturedStdio>>): std.sys.Stdio {
-    defer drop_captured(move buf)
+priv layer CliCaptureStdio(move buf: std.sync.Shared<std.sync.Mutex<CliCaptureState>>): std.sys.Stdio {
+    defer drop_cli_capture(move buf)
     fn read_in(mut _into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } { 0 }
     fn write_out(bytes: [u8]) fails { std.sys.IoError } {
         let err: Option<std.sys.IoKind> = buf.with_mutex { mut c =>
@@ -35,9 +35,9 @@ priv layer CaptureStdio(move buf: std.sync.Shared<std.sync.Mutex<CapturedStdio>>
 }
 
 priv fn cli_output(opts: CliOptions) -> Result<str, str> needs { Platform, ScanSys, std.tasks.Tasks } {
-    let cap = std.sync.Shared.new(std.sync.Mutex.new(CapturedStdio {}))
+    let cap = std.sync.Shared.new(std.sync.Mutex.new(CliCaptureState {}))
     defer std.sync.Shared.release_mutex(move cap)
-    let res = provide { CaptureStdio(std.sync.Shared.share(cap)) } { cli_run(opts) }
+    let res = provide { CliCaptureStdio(std.sync.Shared.share(cap)) } { cli_run(opts) }
     let text = cap.with_mutex { mut c => std.bytes.Bytes.into_str_lossy(std.mem.take(mut c.out)) }
     match res {
         .Ok(()) => .Ok(text),
@@ -45,10 +45,10 @@ priv fn cli_output(opts: CliOptions) -> Result<str, str> needs { Platform, ScanS
     }
 }
 
-priv fn stream_scan_json(tree: Tree, depth: u64, top: u64) -> (Result<(), str>, str, u64, u64) {
-    let cap = std.sync.Shared.new(std.sync.Mutex.new(CapturedStdio {}))
+priv fn cli_stream_scan_json(tree: Tree, depth: u64, top: u64) -> (Result<(), str>, str, u64, u64) {
+    let cap = std.sync.Shared.new(std.sync.Mutex.new(CliCaptureState {}))
     defer std.sync.Shared.release_mutex(move cap)
-    let res = provide { CaptureStdio(std.sync.Shared.share(cap)) } { write_scan_json(tree, depth, top) }
+    let res = provide { CliCaptureStdio(std.sync.Shared.share(cap)) } { write_scan_json(tree, depth, top) }
     let (text, chunks, max_chunk) = cap.with_mutex { mut c =>
         (std.bytes.Bytes.into_str_lossy(std.mem.take(mut c.out)), c.chunks, c.max_chunk)
     }
@@ -314,7 +314,7 @@ test "streaming JSON matches in-memory JSON byte-for-byte across escapes, multi-
         errors: 1, cloud_only: 1, purgeable: .Some(99),
     }
     let mem = scan_json(tree, 4, 4)
-    let (res, streamed, chunks, _) = stream_scan_json(tree, 4, 4)
+    let (res, streamed, chunks, _) = cli_stream_scan_json(tree, 4, 4)
     assert res.is_ok() && chunks == 1
     assert streamed == mem
     assert mem.contains(r"\u007f") && !mem.contains("\u{7f}")
@@ -330,7 +330,7 @@ test "streaming JSON matches in-memory JSON byte-for-byte across escapes, multi-
         wide.nodes.push(Node { name: "item-number-$i-with-a-moderately-long-name.dat", size: 1000, items: 1, kind: .File, parent: .Some(0) })
     }
     let wide_mem = scan_json(wide, 2, 1000)
-    let (wide_res, wide_stream, wide_chunks, max_chunk) = stream_scan_json(wide, 2, 1000)
+    let (wide_res, wide_stream, wide_chunks, max_chunk) = cli_stream_scan_json(wide, 2, 1000)
     assert wide_res.is_ok()
     assert wide_stream == wide_mem
     assert wide_chunks >= 2 && max_chunk < JSON_FLUSH_BYTES + 4096
@@ -344,19 +344,19 @@ test "streaming JSON matches in-memory JSON byte-for-byte across escapes, multi-
         deep.nodes.push(Node { name: "d$i", size: 0, kind: .Dir, parent: .Some(i) })
     }
     let deep_mem = scan_json(deep, 500, 10)
-    let (deep_res, deep_stream, _, _) = stream_scan_json(deep, 500, 10)
+    let (deep_res, deep_stream, _, _) = cli_stream_scan_json(deep, 500, 10)
     assert deep_res.is_ok() && deep_stream == deep_mem
     assert !deep_mem.contains("\n  ") && deep_mem.ends_with("}\n")
 
     // 4. Broken pipe stops streaming cleanly with Ok(()); real I/O errors propagate as Err(_).
-    let pipe_cap = std.sync.Shared.new(std.sync.Mutex.new(CapturedStdio { fail_after: .Some(1), fail_kind: .BrokenPipe }))
+    let pipe_cap = std.sync.Shared.new(std.sync.Mutex.new(CliCaptureState { fail_after: .Some(1), fail_kind: .BrokenPipe }))
     defer std.sync.Shared.release_mutex(move pipe_cap)
-    let pipe_res = provide { CaptureStdio(std.sync.Shared.share(pipe_cap)) } { write_scan_json(wide, 2, 1000) }
+    let pipe_res = provide { CliCaptureStdio(std.sync.Shared.share(pipe_cap)) } { write_scan_json(wide, 2, 1000) }
     let pipe_chunks = pipe_cap.with_mutex { mut c => c.chunks }
     assert pipe_res.is_ok() && pipe_chunks == 1
 
-    let err_cap = std.sync.Shared.new(std.sync.Mutex.new(CapturedStdio { fail_after: .Some(1), fail_kind: .Other(28) }))
+    let err_cap = std.sync.Shared.new(std.sync.Mutex.new(CliCaptureState { fail_after: .Some(1), fail_kind: .Other(28) }))
     defer std.sync.Shared.release_mutex(move err_cap)
-    let err_res = provide { CaptureStdio(std.sync.Shared.share(err_cap)) } { write_scan_json(wide, 2, 1000) }
+    let err_res = provide { CliCaptureStdio(std.sync.Shared.share(err_cap)) } { write_scan_json(wide, 2, 1000) }
     assert err_res.is_err()
 }
