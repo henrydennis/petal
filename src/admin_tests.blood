@@ -87,7 +87,7 @@ test "administrator metadata patches retain earlier hard-link accounting" {
         let .Some(framed) = encode_admin_reply_full(100, 99, reply) else { assert false; return }
         let decoded = parse_admin_reply_bytes(framed.view_of())
         assert decoded.error.is_empty()
-        let n = apply_changes(mut tree, move decoded.read.fresh)
+        let n = apply_changes_detailed(mut tree, move decoded.read.fresh).changed
         assert n == 1
         let full = scan(root)
         assert tree.nodes[0].size == full.nodes[0].size
@@ -994,8 +994,8 @@ test "helper_main over real OS stream matches in-process read_admin bit-for-bit 
         // Patched trees must match bit-for-bit on size, items, errors, unreadable, cloud_only, and hardlink sizes
         tree_ipc.errors += ipc_reply.read.errors
         tree_direct.errors += direct.read.errors
-        let _ = apply_changes(mut tree_ipc, move ipc_reply.read.fresh)
-        let _ = apply_changes(mut tree_direct, move direct.read.fresh)
+        let _ = apply_changes_detailed(mut tree_ipc, move ipc_reply.read.fresh).changed
+        let _ = apply_changes_detailed(mut tree_direct, move direct.read.fresh).changed
         assert tree_ipc.nodes[0].size == tree_direct.nodes[0].size
         assert tree_ipc.nodes[0].items == tree_direct.nodes[0].items
         assert tree_ipc.errors == tree_direct.errors
@@ -1093,8 +1093,8 @@ test "subprocess pipe IPC matches in-process read_admin across unicode, hardlink
         let actual = parse_admin_reply_bytes(raw_main.view_of())
         assert_reply_parity(actual, expected)
 
-        let _ = apply_changes(mut tree_sub, move actual.read.fresh)
-        let _ = apply_changes(mut tree_ref, move expected.read.fresh)
+        let _ = apply_changes_detailed(mut tree_sub, move actual.read.fresh).changed
+        let _ = apply_changes_detailed(mut tree_ref, move expected.read.fresh).changed
         assert tree_sub.nodes[0].size == tree_ref.nodes[0].size
         assert tree_sub.nodes[0].items == tree_ref.nodes[0].items
         assert tree_sub.cloud_only == tree_ref.cloud_only

@@ -91,6 +91,9 @@ priv fn interactive(mut a: Petal, worker: Worker, mut sh: ui.Window, mut scene: 
                 if tag == 0 { break }
                 a.messages.push(menu_message(tag))
             }
+            if a.tip is .Some(t) && a.now < a.tip_at && scene.eph.pointer_x >= 0.0 && scene.eph.pointer_y >= 0.0 {
+                a.tip = .Some((t.0, scene.eph.pointer_x, scene.eph.pointer_y))
+            }
             let changed = a.tick(worker, sh)
             if dark != a.nav.dark || collapsed != a.nav.collapsed || old_layout != a.nav.layout { a.save_preferences() }
             if old_mode != a.mode || old_layout != a.nav.layout { check_menu(a.nav.layout, a.mode) }
@@ -104,11 +107,14 @@ priv fn interactive(mut a: Petal, worker: Worker, mut sh: ui.Window, mut scene: 
             else if a.hover is .Some(.Node(ix)) { a.results() && a.session.valid(ix) }
             else { a.hover.is_some() && (a.hover != .Some(.Center) || a.up().is_some() || (a.nav.layout == .Split && a.mode == .Sunburst)) }
         let _ = sh.set_cursor(if clickable { .Pointer } else { .Default })
-        let active = scene.wants_frame()
+        let active = scene.wants_frame() || a.needs_frame()
         if !(frame is .Idle) || sh.has_pending_submit() || sh.needs_active_disarm(active) {
             let _ = sh.present(mut scene, frame, active)
         }
         wait = if a.searching() { 0 } else if changed || active { 12 } else if a.session.scanning { 30 } else { 120 }
+        if a.tip.is_some() && a.now < a.tip_at {
+            wait = std.num.min(wait, std.num.max(1, a.tip_at - a.now))
+        }
     }
 }
 
@@ -136,15 +142,18 @@ pub fn run_app_loop(initial: Option<str>, worker: Worker) -> u8 needs { UiServic
     let launch_timing: Option<u64> = if std.sys.Env.var("PETAL_TIMING").is_some() { .Some(launched) } else { .None }
     a.access = access
     a.launch_timing = launch_timing
-    if initial.is_some() { a.disks = volumes() }
-    a.begin(initial ?? "")
+    if initial.is_some() { a.disks = volumes(false) }
+    a.begin(worker, initial ?? "")
     let scene = ui.Scene.open<UiMsg>(2048, a.width, a.height)
     if capture {
         let default_script = if video.is_empty() { "wait 3; shot main; quit" } else { "until-done 30; wait 2; quit" }
         let script = std.sys.Env.var("PETAL_SCRIPT") ?? default_script
-        return replay(mut a, worker, mut sh, mut scene, prefix, video, script)
+        let code = replay(mut a, worker, mut sh, mut scene, prefix, video, script)
+        a.session.stop_with(worker)
+        return code
     }
     interactive(mut a, worker, mut sh, mut scene)
+    a.session.stop_with(worker)
     0
 }
 

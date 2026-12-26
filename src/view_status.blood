@@ -1,6 +1,6 @@
 namespace petal
 
-priv fn disk_card(mut v: ui.View<UiMsg>, disk: Volume, i: u64, w: f32, p: Palette) {
+priv fn disk_card(mut v: ui.View<UiMsg>, disk: Volume, i: u64, w: f32, p: Palette) needs { TipQuery } {
     let used = disk.total.saturating_sub(disk.free)
     let share = used.to_f32() / std.num.max(disk.total, 1).to_f32()
     let style = v.style(ui.Style { bg: .Some(ui_rgb(p.panel)), radius: 14.0, border_w: 1.0, border: .Some(ui_rgb(p.line)) })
@@ -21,7 +21,7 @@ priv fn start_pad(count: u64, h: f32, show_tip: bool) -> f32 {
     std.num.max(30.0, (h - content) * 0.43)
 }
 
-pub fn Petal.start_page(a: Petal, mut v: ui.View<UiMsg>) {
+pub fn Petal.start_page(a: Petal, mut v: ui.View<UiMsg>) needs { TipQuery } {
     let p = a.ink()
     let show_tip = a.access == .Missing
     let area = a.content_width()
@@ -49,7 +49,7 @@ pub fn Petal.start_page(a: Petal, mut v: ui.View<UiMsg>) {
     }
 }
 
-pub fn Petal.scanning(a: Petal, mut v: ui.View<UiMsg>) {
+pub fn Petal.scanning(a: Petal, mut v: ui.View<UiMsg>) needs { TipQuery } {
     let s = a.session
     let p = a.ink()
     let w = a.content_width()

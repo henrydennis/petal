@@ -174,7 +174,7 @@ priv fn reclaim_entry(entry: ScanEntry, fd: i32, accs: ActiveSet,
         let id = accs.get(i).id
         if entry.nlink > 1 {
             let complete = buckets.with { mut b => complete_family(mut b[id].shares.links, entry.id, entry.nlink, entry.size) }
-            if !complete { continue }
+            if complete.is_none() { continue }
         }
         if !entry.shared {
             local_freed[i] += entry.size
@@ -183,10 +183,7 @@ priv fn reclaim_entry(entry: ScanEntry, fd: i32, accs: ActiveSet,
         if entry.refs > 1 {
             let clone_key = Inode { dev: entry.id.dev, ino: entry.clone_id }
             let size = buckets.with { mut b =>
-                if complete_family(mut b[id].shares.clones, clone_key, entry.refs, entry.size) {
-                    let family = b[id].shares.clones.lookup(clone_key) ?? Family { total: entry.refs, size: entry.size }
-                    family.size
-                } else { 0 }
+                complete_family(mut b[id].shares.clones, clone_key, entry.refs, entry.size) ?? 0
             }
             local_freed[i] += size
             continue
@@ -246,7 +243,7 @@ priv fn walk_finding_dir(dir: std.os.DirFd, path: str, accs: ActiveSet, nested: 
     let mode = if git_track is .ObjectsDir { .. } { ListingMode.Sharing }
         else if discover { ListingMode.ReclaimMarkers }
         else { ListingMode.Reclaim }
-    let listing = list_directory(dir, mode, mut buffer) ?? return
+    let listing = list_directory(dir, mode, mut buffer, Set.new(), path) ?? return
     let n_accs = accs.len.to_u64()
     let local_alloc: [u64; 3] = [0, 0, 0]
     let local_freed: [u64; 3] = [0, 0, 0]
@@ -551,7 +548,7 @@ priv fn discover_projects_dir(dir: std.os.DirFd, path: str, depth: u64, bases: B
                               pool: std.sync.Mutex<Vec<std.bytes.Bytes>>, ctx: ProjectContext,
                               mut buffer: std.bytes.Bytes)
     needs { ScanSys, Platform, std.tasks.Tasks } {
-    let listing = list_directory(dir, .ProjectScan, mut buffer) ?? return
+    let listing = list_directory(dir, .ProjectScan, mut buffer, Set.new(), path) ?? return
     if !listing.hardlink_inodes.is_empty() {
         hardlinks.with { mut set =>
             for id in listing.hardlink_inodes { let _ = set.insert(id) }

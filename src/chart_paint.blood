@@ -37,15 +37,10 @@ priv fn ring_segment_count(r_out: f32, sweep: f32, full: bool) -> u64 {
     std.num.min(segs, RING_MAX_SEGS)
 }
 
-priv fn append_ring_wedge(mut out: Vec<ui.engine.TriInst>, cx: f32, cy: f32,
-                          r_in: f32, r_out: f32, start: f32, end: f32, full: bool, ink: ui.Color) {
-    if !std.f32.is_finite(r_in) || !std.f32.is_finite(r_out)
-        || !std.f32.is_finite(start) || !std.f32.is_finite(end) { return }
-    let sweep = end - start
-    if !(r_out > r_in && r_in >= 0.0 && sweep > 0.0 && ink.a > 0.0) { return }
-    let segs = ring_segment_count(r_out, sweep, full)
+priv fn append_ring_wedge_segs(mut out: Vec<ui.engine.TriInst>, cx: f32, cy: f32,
+                               r_in: f32, r_out: f32, start: f32, end: f32, full: bool, segs: u64, ink: ui.Color) {
     let base = ui.engine.tri_solid(0.0, 0.0, 0.0, 0.0, 0.0, 0.0, ink, 1.0, ui.engine.NO_CLIP, 0u32)
-    let da = sweep / segs.to_f32()
+    let da = (end - start) / segs.to_f32()
     let c0 = start.cos()
     let s0 = start.sin()
     let in_first = std.simd.f32x2.from_array([cx + r_in * c0, cy + r_in * s0])
@@ -87,36 +82,152 @@ priv fn append_ring_wedge(mut out: Vec<ui.engine.TriInst>, cx: f32, cy: f32,
     }
 }
 
-priv fn ring_mesh(c: Chart, colors: Vec<Tint>) -> Vec<ui.engine.TriInst> {
-    let tris = Vec.with_capacity<ui.engine.TriInst>(c.marks.len() * 4)
+priv fn append_ring_wedge(mut out: Vec<ui.engine.TriInst>, cx: f32, cy: f32,
+                          r_in: f32, r_out: f32, start: f32, end: f32, full: bool, ink: ui.Color) {
+    if !std.f32.is_finite(r_in) || !std.f32.is_finite(r_out)
+        || !std.f32.is_finite(start) || !std.f32.is_finite(end) { return }
+    let sweep = end - start
+    if !(r_out > r_in && r_in >= 0.0 && sweep > 0.0 && ink.a > 0.0) { return }
+    let segs = ring_segment_count(r_out, sweep, full)
+    append_ring_wedge_segs(mut out, cx, cy, r_in, r_out, start, end, full, segs, ink)
+}
+
+@derive(Copy)
+priv struct RingWedgeGeom {
+    r_in: f32
+    r_out: f32
+    start: f32
+    end: f32
+    full: bool
+}
+
+priv fn ring_wedge_geom(f: Frame, gap_px: f32, alpha: f32) -> Option<RingWedgeGeom> {
+    if !(alpha > 0.0) { return .None }
+    let radius = 0.5 * (f.y0 + f.y1)
+    let width = f.y1 - f.y0 - gap_px
+    if width <= 0.0 || radius <= 0.0 { return .None }
+    let full = f.x1 - f.x0 >= 0.99999
+    let gap = if full { 0.0 } else { gap_px * 0.5 / radius }
+    let start = ring_angle(f.x0) + gap
+    let end = if full { start + motion.TAU } else { ring_angle(f.x1) - gap }
+    if end <= start { return .None }
+    let r_in = std.num.max(0.0, radius - 0.5 * width)
+    let r_out = radius + 0.5 * width
+    if !std.f32.is_finite(r_in) || !std.f32.is_finite(r_out)
+        || !std.f32.is_finite(start) || !std.f32.is_finite(end) { return .None }
+    if !(r_out > r_in && r_in >= 0.0 && end > start) { return .None }
+    .Some(RingWedgeGeom { r_in, r_out, start, end, full })
+}
+
+priv fn rebuild_ring_mesh(mut c: Chart) {
+    c.ring_mesh.tris.clear()
+    c.ring_mesh.counts.clear()
+    if c.mode != .Sunburst || c.marks.is_empty() { return }
     let cx = c.w * 0.5
     let cy = c.h * 0.5
     let gap_px: f32 = if c.w < 300.0 { 1.0 } else { 1.9 }
+    c.ring_mesh.counts.reserve(c.marks.len())
+    let total_tris: u64 = 0
+    for m in c.marks {
+        let count: u64 = if ring_wedge_geom(m.at, gap_px, m.tint.alpha) is .Some(g) {
+            let segs = ring_segment_count(g.r_out, g.end - g.start, g.full)
+            if g.r_in > 0.0 { segs * 2 } else { segs }
+        } else { 0 }
+        c.ring_mesh.counts.push(count)
+        total_tris += count
+    }
+    c.ring_mesh.tris.reserve(total_tris)
     for i in 0..c.marks.len() {
-        let f = c.marks[i].at
-        let radius = 0.5 * (f.y0 + f.y1)
-        let width = f.y1 - f.y0 - gap_px
-        if width <= 0.0 || radius <= 0.0 { continue }
-        let full = f.x1 - f.x0 >= 0.99999
-        let gap = if full { 0.0 } else { gap_px * 0.5 / radius }
-        let start = ring_angle(f.x0) + gap
-        let end = if full { start + motion.TAU } else { ring_angle(f.x1) - gap }
-        if end <= start { continue }
-        let r_in = std.num.max(0.0, radius - 0.5 * width)
-        let r_out = radius + 0.5 * width
-        let ink = ui.Color.from_rgb(colors[i].rgb(), colors[i].alpha)
-        append_ring_wedge(mut tris, cx, cy, r_in, r_out, start, end, full, ink)
+        let count = c.ring_mesh.counts[i]
+        if count == 0 { continue }
+        let m = c.marks[i]
+        if ring_wedge_geom(m.at, gap_px, m.tint.alpha) is .Some(g) {
+            let segs = if g.r_in > 0.0 { count / 2 } else { count }
+            let ink = ui.Color.from_rgb(m.tint.rgb(), m.tint.alpha)
+            append_ring_wedge_segs(mut c.ring_mesh.tris, cx, cy, g.r_in, g.r_out, g.start, g.end, g.full, segs, ink)
+        }
+    }
+}
+
+priv fn ring_mesh(c: Chart, colors: Vec<Tint>) -> Vec<ui.engine.TriInst> {
+    let cx = c.w * 0.5
+    let cy = c.h * 0.5
+    let gap_px: f32 = if c.w < 300.0 { 1.0 } else { 1.9 }
+    let total_tris: u64 = 0
+    for i in 0..c.marks.len() {
+        if ring_wedge_geom(c.marks[i].at, gap_px, colors[i].alpha) is .Some(g) {
+            let segs = ring_segment_count(g.r_out, g.end - g.start, g.full)
+            total_tris += if g.r_in > 0.0 { segs * 2 } else { segs }
+        }
+    }
+    let tris = Vec.with_capacity<ui.engine.TriInst>(total_tris)
+    for i in 0..c.marks.len() {
+        if ring_wedge_geom(c.marks[i].at, gap_px, colors[i].alpha) is .Some(g) {
+            let segs = ring_segment_count(g.r_out, g.end - g.start, g.full)
+            let ink = ui.Color.from_rgb(colors[i].rgb(), colors[i].alpha)
+            append_ring_wedge_segs(mut tris, cx, cy, g.r_in, g.r_out, g.start, g.end, g.full, segs, ink)
+        }
     }
     tris
 }
 
-priv fn paint_rings(mut v: ui.View<UiMsg>, c: Chart, colors: Vec<Tint>, hub: u32) {
+priv fn paint_rings(mut v: ui.View<UiMsg>, c: Chart, s: Session, hover: Option<ChartHit>, legend: Option<FileKind>, hub: u32) {
     let cx = c.w * 0.5
     let cy = c.h * 0.5
     let inner = c.center_radius() - 0.6
     mark(mut v, cx - inner, cy - inner, inner * 2.0, inner * 2.0, hub, inner)
-    let tris = ring_mesh(c, colors)
-    if !tris.is_empty() { v.tris(tris.view_of()) }
+    if c.ring_mesh.counts.len() != c.marks.len() {
+        let cover_all = if hover is .Some(.Node(parent)) { s.tree.is_ancestor_or_self(parent, c.focus) } else { false }
+        let colors = Vec.with_capacity<Tint>(c.marks.len())
+        for m in c.marks { colors.push(display_tint(m, s.tree, c.focus, c.by, hover, legend, cover_all)) }
+        let tris = ring_mesh(c, colors)
+        if !tris.is_empty() { v.tris(tris.view_of()) }
+        return
+    }
+    if c.ring_mesh.tris.is_empty() { return }
+    let recolor = (legend.is_some() && c.by == .Kind) || (hover is .Some(target) && target != .Center)
+    if !recolor {
+        v.tris(c.ring_mesh.tris.view_of())
+        return
+    }
+    let cover_all = if hover is .Some(.Node(parent)) { s.tree.is_ancestor_or_self(parent, c.focus) } else { false }
+    let batch: [ui.engine.TriInst; 128] = [ui.engine.tri_zero(); 128]
+    let used: u64 = 0
+    let offset: u64 = 0
+    let src_tris = c.ring_mesh.tris.view_of()
+    for i in 0..c.marks.len() {
+        let count = c.ring_mesh.counts[i]
+        if count == 0 { continue }
+        let m = c.marks[i]
+        if m.hit.is_none() {
+            for j in offset..(offset + count) {
+                batch[used] = src_tris[j]
+                used += 1
+                if used == 128 {
+                    v.tris(batch[0..128])
+                    used = 0
+                }
+            }
+            offset += count
+            continue
+        }
+        let tint = display_tint(m, s.tree, c.focus, c.by, hover, legend, cover_all)
+        let ink = ui.Color.from_rgb(tint.rgb(), tint.alpha)
+        if ink.a > 0.0 {
+            let packed = ui.engine.tri_solid(0.0, 0.0, 0.0, 0.0, 0.0, 0.0, ink, 1.0, ui.engine.NO_CLIP, 0u32).ink_a
+            for j in offset..(offset + count) {
+                let t = src_tris[j]
+                batch[used] = ui.engine.TriInst { ink_a: packed, ink_b: packed, ink_c: packed, ..t }
+                used += 1
+                if used == 128 {
+                    v.tris(batch[0..128])
+                    used = 0
+                }
+            }
+        }
+        offset += count
+    }
+    if used > 0 { v.tris(batch[0..used]) }
 }
 
 priv fn has_line_control(label: str) -> bool {
@@ -193,12 +304,15 @@ priv fn paint_boxes(mut v: ui.View<UiMsg>, c: Chart, s: Session, colors: Vec<Tin
 
 pub fn paint_chart(mut v: ui.View<UiMsg>, c: Chart, s: Session, hover: Option<ChartHit>, legend: Option<FileKind>, p: Palette, bg: u32) {
     if c.edges.is_empty() { return }
+    let hub = if hover == .Some(.Center) { p.hover } else if c.mode == .Sunburst { bg } else { p.control }
+    if c.mode == .Sunburst {
+        paint_rings(mut v, c, s, hover, legend, hub)
+        return
+    }
     let cover_all = if hover is .Some(.Node(parent)) { s.tree.is_ancestor_or_self(parent, c.focus) } else { false }
     let colors = Vec.with_capacity<Tint>(c.marks.len())
     for m in c.marks { colors.push(display_tint(m, s.tree, c.focus, c.by, hover, legend, cover_all)) }
-    let hub = if hover == .Some(.Center) { p.hover } else if c.mode == .Sunburst { bg } else { p.control }
-    if c.mode == .Sunburst { paint_rings(mut v, c, colors, hub) }
-    else { paint_boxes(mut v, c, s, colors, hub, p) }
+    paint_boxes(mut v, c, s, colors, hub, p)
 }
 
 test "chart_line control-byte fast path matches replace parity" {

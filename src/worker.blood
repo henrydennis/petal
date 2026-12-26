@@ -3,36 +3,45 @@ namespace petal
 // A session owns the only writable copy of the finished tree, on the main
 // thread. Workers receive just the paths or directory descriptions they need.
 // A generation on every message rejects late replies after Cancel or Rescan.
-priv struct WatchRoot { id: u64, path: str }
+priv struct WatchRoot { id: u64, path: str, detailed: bool = false }
 priv struct Work { id: u64, action: Operation }
 priv enum Operation {
     Scan { path: str }
-    Estimate { version: u64, paths: Vec<str> }
-    Survey { title: str, nodes: Vec<u64>, allocated: u64, paths: Vec<str> }
-    Refresh { root: str, stale: Vec<Stale>, startup: bool }
+    Estimate { version: u64, plan: ReclaimPlan }
+    Survey { seq: u64 = 0, title: str, nodes: Vec<u64>, allocated: u64, plan: ReclaimPlan }
+    Refresh { root: str, stale: Vec<Stale>, startup: bool, refresh_purgeable: bool = false }
     Admin { job: AdminJob, startup: bool }
-    Trash { paths: Vec<str> }
+    Trash { items: Vec<TrashItem> }
     Volumes
+    DiskPurgeable { paths: Vec<str> }
 }
 
 priv struct Reply { id: u64, result: Update }
 priv enum Update {
     Watching { active: bool }
-    Events { folders: Vec<str>, lost: bool }
-    Complete { tree: Tree, findings: Vec<Finding> }
+    Events { folders: Vec<str>, files: Vec<str> = [], lost: bool }
+    Complete { tree: Tree, findings: Vec<Finding>, index: FindingsIndex = FindingsIndex {} }
     Estimate { version: u64, bytes: u64 }
-    Survey { title: str, nodes: Vec<u64>, allocated: u64, bytes: u64 }
+    Survey { seq: u64 = 0, title: str, nodes: Vec<u64>, allocated: u64, bytes: u64 }
     Refreshed { changes: FoldersRead, volumes: Option<StartupVolumes> }
     Admin { reply: AdminReply, volumes: Option<StartupVolumes> }
-    Trashed { error: str }
+    Trashed { reply: TrashReply }
     Volumes { current: Option<StartupVolumes> }
+    DiskPurgeable { entries: Vec<(str, Option<u64>)> }
 }
+
+priv const DISPOSE_THRESHOLD: u64 = 4096
+
+@derive(Copy, Eq)
+priv enum Lane { Requests, Estimates }
 
 pub struct Worker {
     roots: std.sync.Channel<WatchRoot>
     requests: std.sync.Channel<Work>
+    estimates: std.sync.Channel<Work>
     surveys: std.sync.Channel<Work>
     updates: std.sync.Channel<Reply>
+    disposals: std.sync.Channel<Tree>
     selection: std.sync.Atomic<u64>
     progress: std.sync.Mutex<Progress>
     cancelled: std.sync.Atomic<bool>
@@ -44,8 +53,10 @@ pub fn Worker.new() -> Worker {
     Worker {
         roots: std.sync.Channel.new(0),
         requests: std.sync.Channel.new(0),
+        estimates: std.sync.Channel.new(0),
         surveys: std.sync.Channel.new(0),
         updates: std.sync.Channel.new(0),
+        disposals: std.sync.Channel.new(0),
         selection: std.sync.Atomic.new(0),
         progress: std.sync.Mutex.new(Progress {}),
         cancelled: std.sync.Atomic.new(false),
@@ -56,28 +67,41 @@ pub fn Worker.new() -> Worker {
 
 pub fn Worker.shutdown(w: Worker) {
     w.generation.store(std.u64.MAX, .Release)
-    w.cancelled.store(true, .Release)
+    w.cancelled.store(true, .SeqCst)
     w.roots.close()
     w.selection.store(std.u64.MAX, .Release)
     w.surveys.close()
+    w.estimates.close()
     w.requests.close()
     w.updates.close()
+    w.disposals.close()
 }
 
 pub fn Worker.release(move w: Worker) {
-    let Worker { roots, requests, surveys, updates, progress, selection: _, cancelled: _, generation: _, active: _ } = move w
+    let Worker { roots, requests, estimates, surveys, updates, disposals, progress, selection: _, cancelled: _, generation: _, active: _ } = move w
     std.sync.Channel.release(move roots)
     std.sync.Channel.release(move requests)
+    std.sync.Channel.release(move estimates)
     std.sync.Channel.release(move surveys)
     std.sync.Channel.release(move updates)
+    std.sync.Channel.release(move disposals)
     let _ = std.sync.Mutex.into_inner(move progress)
 }
 
+// Offload dropping multi-thousand-node trees so freeing millions of node names
+// and child vectors never stalls the UI thread or the active scan lane.
+pub fn Worker.dispose(w: Worker, move tree: Tree) {
+    if tree.nodes.len() < DISPOSE_THRESHOLD { return }
+    let _ = w.disposals.send(move tree)
+}
+
 pub fn Worker.submit(w: Worker, id: u64, move action: Operation) {
-    // Automatic finding surveys never stand between a user action and the
-    // scanner, in particular while counting large clone families.
-    if action is .Survey {
+    // Automatic finding surveys and disk purgeable queries never stand
+    // between a user action and the scanner.
+    if action is .Survey || action is .DiskPurgeable {
         let _ = w.surveys.send(Work { id, action })
+    } else if action is .Estimate {
+        let _ = w.estimates.send(Work { id, action })
     } else {
         let _ = w.requests.send(Work { id, action })
     }
@@ -87,13 +111,16 @@ pub fn Worker.send_update(w: Worker, id: u64, move result: Update) {
     let _ = w.updates.send(Reply { id, result })
 }
 
-pub fn Worker.perform(w: Worker, id: u64, move action: Operation) -> Update needs { AdminServices } {
+pub fn Worker.perform(w: Worker, id: u64, move action: Operation) -> Update needs { AdminServices, TrashSys } {
     match move action {
         .Scan(path) => {
             w.progress.with { mut p => p = Progress {} }
-            w.cancelled.store(false, .Release)
+            w.cancelled.store(false, .SeqCst)
             // A new generation may have cancelled us between dequeue and reset.
-            if w.generation.load(.Acquire) != id { return .Complete { tree: Tree {}, findings: [] } }
+            if w.generation.load(.SeqCst) != id {
+                w.cancelled.store(true, .SeqCst)
+                return .Complete { tree: Tree {}, findings: [] }
+            }
             w.active.store(id, .Release)
             let tree = scan_progress(path, w.progress, w.cancelled)
             w.active.store(0, .Release)
@@ -102,34 +129,158 @@ pub fn Worker.perform(w: Worker, id: u64, move action: Operation) -> Update need
                 p = Progress {}
                 move entries
             }
-            let findings = if w.cancelled.load(.Acquire) || tree.nodes.is_empty() { [] }
-                else { findings_after_scan(tree, early) }
-            .Complete { tree, findings }
+            let (findings, index): (Vec<Finding>, FindingsIndex) = if w.cancelled.load(.Acquire) || tree.nodes.is_empty() {
+                ([], FindingsIndex {})
+            } else { findings_and_index_after_scan(tree, early) }
+            .Complete { tree, findings, index }
         }
-        .Estimate { version, paths } => .Estimate { version, bytes: frees_while_current(paths, w.selection, version) }
-        .Survey { title, nodes, allocated, paths } => .Survey { title, nodes, allocated, bytes: frees_while_current(paths, w.generation, id) }
-        .Refresh { root, stale, startup } => {
-            let changes = read_changes(root, stale)
-            .Refreshed { changes, volumes: if startup { startup_volumes() } else { .None } }
+        .Estimate { version, plan } => .Estimate { version, bytes: frees_with_plan(plan, w.selection, version) }
+        .Survey { seq, title, nodes, allocated, plan } => .Survey { seq, title, nodes, allocated, bytes: frees_with_plan(plan, w.generation, id) }
+        .Refresh { root, stale, startup, refresh_purgeable } => {
+            if w.generation.load(.SeqCst) != id {
+                return .Refreshed { changes: FoldersRead {}, volumes: .None }
+            }
+            w.cancelled.store(false, .SeqCst)
+            if w.generation.load(.SeqCst) != id {
+                w.cancelled.store(true, .SeqCst)
+                return .Refreshed { changes: FoldersRead {}, volumes: .None }
+            }
+            let changes = read_changes(root, stale, w.cancelled)
+            if w.cancelled.load(.SeqCst) || w.generation.load(.SeqCst) != id {
+                return .Refreshed { changes: FoldersRead {}, volumes: .None }
+            }
+            let volumes: Option<StartupVolumes> = if !startup { .None }
+                else if refresh_purgeable { startup_volumes() }
+                else { startup_volumes_fast() }
+            .Refreshed { changes, volumes }
         }
         .Admin { job, startup } => {
             let result = run_admin_current(job, w.generation, id)
             let volumes: Option<StartupVolumes> = if startup && !result.cancelled { startup_volumes() } else { .None }
             .Admin { reply: result, volumes }
         }
-        .Trash(paths) => .Trashed(via_finder(paths))
+        .Trash(items) => .Trashed(trash_batch(items))
         .Volumes => .Volumes(startup_volumes())
+        .DiskPurgeable { paths } => {
+            let entries: Vec<(str, Option<u64>)> = []
+            for path in paths {
+                if w.generation.load(.Acquire) != id { break }
+                entries.push((path.clone(), purgeable(path)))
+            }
+            .DiskPurgeable { entries }
+        }
     }
 }
 
-priv fn process_requests(w: Worker, background: bool) needs { AdminServices } {
+priv const SURVEY_WORKERS: u64 = 4
+
+priv shareable service SurveyHook {
+    fn before(title: str)
+    fn on_dir()
+    fn after(title: str)
+}
+
+priv layer NoSurveyHook: SurveyHook {
+    fn before(_title: str) {}
+    fn on_dir() {}
+    fn after(_title: str) {}
+}
+
+priv fn survey_worker_count() -> u64 needs { std.tasks.Tasks } {
+    std.num.min(SURVEY_WORKERS, std.num.max(2, std.tasks.Tasks.width()))
+}
+
+priv fn process_requests(w: Worker, lane: Lane = .Requests) needs { AdminServices, TrashSys } {
     loop {
-        let work = if background { w.surveys.recv() ?? break } else { w.requests.recv() ?? break }
+        let work = match lane {
+            .Requests => w.requests.recv() ?? break
+            .Estimates => w.estimates.recv() ?? break
+        }
         if work.id != w.generation.load(.Acquire) { continue }
+        if work.action is .Estimate { version, .. } && version != w.selection.load(.Acquire) { continue }
         let id = work.id
         let result = w.perform(id, move work.action)
+        if id != w.generation.load(.Acquire) {
+            match move result {
+                .Complete { tree, .. } => w.dispose(move tree)
+                _ => {}
+            }
+            continue
+        }
+        if result is .Estimate { version, .. } && version != w.selection.load(.Acquire) { continue }
         w.send_update(id, move result)
     }
+}
+
+priv fn drop_tree(move _tree: Tree) {}
+
+priv fn dispose_trees(w: Worker) {
+    loop {
+        let tree = w.disposals.recv() ?? break
+        drop_tree(move tree)
+    }
+}
+
+priv fn run_survey_item(w: Worker, id: u64, move action: Operation, spare: std.sync.Atomic<u64>)
+    needs { AdminServices, TrashSys, SurveyHook } {
+    match move action {
+        .Survey { seq, title, nodes, allocated, plan } => {
+            {
+                defer { let _ = spare.fetch_add(1, .Relaxed) }
+                SurveyHook.before(title)
+                let bytes = frees_plan_hooked(plan, w.generation, id, spare)
+                if w.generation.load(.Acquire) == id {
+                    w.send_update(id, .Survey { seq, title: title.clone(), nodes, allocated, bytes })
+                }
+            }
+            SurveyHook.after(title)
+        }
+        other => {
+            defer { let _ = spare.fetch_add(1, .Relaxed) }
+            let result = w.perform(id, move other)
+            if w.generation.load(.Acquire) == id { w.send_update(id, move result) }
+        }
+    }
+}
+
+priv fn survey_worker(w: Worker, spare: std.sync.Atomic<u64>) needs { AdminServices, TrashSys, SurveyHook } {
+    loop {
+        let work = w.surveys.recv() ?? break
+        if work.id != w.generation.load(.Acquire) { continue }
+        let id = work.id
+        if !acquire_slot(spare, w.generation, id) { continue }
+        run_survey_item(w, id, move work.action, spare)
+    }
+}
+
+priv fn run_survey_workers(w: Worker, spare: std.sync.Atomic<u64>, workers: u64)
+    needs { AdminServices, TrashSys, SurveyHook } {
+    if workers <= 1 {
+        survey_worker(w, spare)
+        return
+    }
+    scope {
+        let extra = fork { survey_worker(w, spare) }
+        run_survey_workers(w, spare, workers - 1)
+        std.tasks.Task.join_ok(move extra)
+    }
+}
+
+// Drain finding surveys concurrently across a small worker pool that shares
+// one bounded APFS I/O budget. Each active survey acquires one slot on demand
+// and returns it on completion, so idle workers lend their slots to a solo
+// large walk while total outer + nested walkers stay <= survey_budget().
+priv fn run_survey_pool(w: Worker, spare: std.sync.Atomic<u64>) needs { AdminServices, TrashSys, SurveyHook } {
+    run_survey_workers(w, spare, survey_worker_count())
+}
+
+priv fn process_surveys_hooked(w: Worker) needs { AdminServices, TrashSys, SurveyHook } {
+    let spare = std.sync.Atomic.new(survey_budget())
+    run_survey_pool(w, spare)
+}
+
+priv fn process_surveys(w: Worker) needs { AdminServices, TrashSys } {
+    provide { NoSurveyHook } { process_surveys_hooked(w) }
 }
 
 // Start directory-level FSEvents before the first directory is read, so
@@ -142,26 +293,41 @@ priv fn watch_roots(w: Worker) needs { Platform } {
     loop {
         let root = w.roots.recv() ?? break
         while w.roots.try_recv() is .Ok(newer) { root = move newer }
-        dir_watch_stop(mut watcher)
         if root.id != w.generation.load(.Acquire) { continue }
+        if root.detailed {
+            // Keep the original stream until its replacement is live. Failed
+            // upgrades leave directory notifications working. No second scan.
+            let next = dir_watch_open(w)
+            if dir_watch_start(mut next, root) {
+                dir_watch_close(std.mem.replace(mut watcher, move next))
+            } else {
+                dir_watch_close(move next)
+            }
+            continue
+        }
+        dir_watch_stop(mut watcher)
         if root.path.is_empty() { continue }
         let started = dir_watch_start(mut watcher, root)
         w.send_update(root.id, .Watching(started))
     }
 }
 
-pub fn run_app(initial: Option<str>) -> u8 needs { UiServices, AdminServices } {
+pub fn run_app(initial: Option<str>) -> u8 needs { UiServices, AdminServices, TrashSys } {
     let w = Worker.new()
     let status = scope {
-        let scanner = fork { process_requests(w, false) }
-        let surveys = fork { process_requests(w, true) }
+        let scanner = fork { process_requests(w, .Requests) }
+        let estimates = fork { process_requests(w, .Estimates) }
+        let surveys = fork { process_surveys(w) }
         let events = fork { watch_roots(w) }
+        let disposer = fork { dispose_trees(w) }
         let code = run_app_loop(initial, w)
         start_clock()
         w.shutdown()
         std.tasks.Task.join_ok(move events)
         std.tasks.Task.join_ok(move surveys)
+        std.tasks.Task.join_ok(move estimates)
         std.tasks.Task.join_ok(move scanner)
+        std.tasks.Task.join_ok(move disposer)
         code
     }
     Worker.release(move w)
