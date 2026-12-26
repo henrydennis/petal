@@ -18,6 +18,11 @@ priv struct ChartMark {
     category: Option<FileKind>
 }
 
+priv struct RingMesh {
+    tris: Vec<ui.engine.TriInst> = []
+    counts: Vec<u64> = []
+}
+
 @derive(Copy, Eq)
 priv enum Transition { Still, Reveal, Fold, Zoom, Reflow }
 
@@ -40,6 +45,7 @@ pub struct Chart {
     retiring: Vec<Piece> = []
     folding: Vec<FoldGroup> = []
     marks: Vec<ChartMark> = []
+    ring_mesh: RingMesh = RingMesh {}
     swatches: Map<u64, u32> = Map.new()
     category_parts: Map<u64, u64> = Map.new()
     visible: Set<FileKind> = Set.new()
