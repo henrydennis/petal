@@ -240,11 +240,16 @@ priv fn excluded_area(name: str) -> bool {
     name.starts_with(".") || name == "Library" || name == "Applications" || is_bundle(name)
 }
 
-priv fn project_root_allowed(tree: Tree, bases: Bases) -> bool needs { Platform } {
-    if tree.nodes.is_empty() || off_limits(bases, tree.root_path) { return false }
-    let root = canonical_path(tree.root_path) ?? tree.root_path.clone()
+priv fn project_root_allowed_path(root_path: str, bases: Bases) -> bool needs { Platform } {
+    if off_limits(bases, root_path) { return false }
+    let root = canonical_path(root_path) ?? root_path.clone()
     for part in root.split("/") { if excluded_area(part) { return false } }
     true
+}
+
+priv fn project_root_allowed(tree: Tree, bases: Bases) -> bool needs { Platform } {
+    if tree.nodes.is_empty() { return false }
+    project_root_allowed_path(tree.root_path, bases)
 }
 
 // Keep the CLI findings scan in step with the names used for detection.
@@ -329,17 +334,25 @@ pub fn git_gc_commands(paths: Vec<str>) -> str {
 @derive(Copy)
 priv struct GitRepo { ix: u64, loose: u64 }
 
-priv fn project_finding(tree: Tree, move nodes: Vec<u64>, cargo: bool, min_size: u64, mut found: Vec<Finding>) {
-    let size: u64 = 0
-    for ix in nodes { size += tree.nodes[ix].size }
-    if nodes.is_empty() || size < min_size { return }
-    let count = nodes.len()
+priv fn project_blurb(count: u64, cargo: bool) -> str {
     let noun = if count == 1 { "project" } else { "projects" }
-    let blurb = if cargo {
+    if cargo {
         "In $count Rust $noun; `cargo build` rebuilds them, or run `cargo clean`"
     } else {
         "In $count projects; reinstall with your package manager"
     }
+}
+
+priv fn git_blurb(count: u64) -> str {
+    let noun = if count == 1 { "repo" } else { "repos" }
+    "In $count $noun; `git gc` packs it"
+}
+
+priv fn project_finding(tree: Tree, move nodes: Vec<u64>, cargo: bool, min_size: u64, mut found: Vec<Finding>) {
+    let size: u64 = 0
+    for ix in nodes { size += tree.nodes[ix].size }
+    if nodes.is_empty() || size < min_size { return }
+    let blurb = project_blurb(nodes.len(), cargo)
     found.push(Finding {
         title: if cargo { "Cargo build files" } else { "node_modules" }, blurb, safety: .Safe,
         size, allocated: size, nodes, pending: true, fix: .Trash
@@ -418,10 +431,8 @@ priv fn from_tree_min(tree: Tree, bases: Bases, min_size: u64) -> Vec<Finding> n
         nodes.push(repo.ix)
     }
     if !nodes.is_empty() && size >= min_size {
-        let count = nodes.len()
-        let noun = if count == 1 { "repo" } else { "repos" }
         found.push(Finding {
-            title: "Unpacked Git data", blurb: "In $count $noun; `git gc` packs it",
+            title: "Unpacked Git data", blurb: git_blurb(nodes.len()),
             safety: .Review, size, allocated: size, path: .Some(tree.path_of(nodes[0])), nodes, fix: .GitGc
         })
     }

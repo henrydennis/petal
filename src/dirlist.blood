@@ -79,6 +79,8 @@ priv struct ScanEntry {
 priv struct Listing {
     entries: Vec<ScanEntry> = [], errors: u64 = 0,
     uncertain: bool = false, direct: u64 = 0, omitted: u64 = 0,
+    has_cargo: bool = false, has_package: bool = false, has_lock: bool = false,
+    hardlink_inodes: Vec<Inode> = [],
 }
 
 priv fn metadata(path: str) -> Option<ScanEntry> needs { std.os.Libc } {
@@ -194,10 +196,36 @@ priv fn sharing_flags(raw: [u8], start: u64, end: u64, common: u32, file: u32) -
     .Some(std.bytes.load_u64_le(raw, at))
 }
 
+priv fn raw_eq(raw: [u8], start: u64, len: u64, text: str) -> bool {
+    if len != text.len() { return false }
+    for i in 0..len {
+        if raw[start + i] != text.byte(i) { return false }
+    }
+    true
+}
+
+priv fn mark_project_file(raw: [u8], noff: u64, raw_len: u64, mut out: Listing) {
+    match raw_len {
+        8 => { if raw_eq(raw, noff, raw_len, "bun.lock") { out.has_lock = true } },
+        9 => {
+            if raw_eq(raw, noff, raw_len, "yarn.lock") || raw_eq(raw, noff, raw_len, "bun.lockb") {
+                out.has_lock = true
+            }
+        },
+        10 => { if raw_eq(raw, noff, raw_len, "Cargo.toml") { out.has_cargo = true } },
+        12 => { if raw_eq(raw, noff, raw_len, "package.json") { out.has_package = true } },
+        14 => { if raw_eq(raw, noff, raw_len, "pnpm-lock.yaml") { out.has_lock = true } },
+        17 => { if raw_eq(raw, noff, raw_len, "package-lock.json") { out.has_lock = true } },
+        19 => { if raw_eq(raw, noff, raw_len, "npm-shrinkwrap.json") { out.has_lock = true } },
+        _ => (),
+    }
+}
+
 priv fn decode_chunk(fd: std.os.DirFd, raw: [u8], count: u64, mode: ListingMode, mut out: Listing,
                      finding_names: Set<str>)
     needs { std.os.Libc, ScanSys } fails { std.os.Errno } {
     if (mode == .Scan || mode == .Verify || mode == .Sharing) && out.entries.is_empty() { out.entries.reserve(count) }
+    let reclaim = mode == .Reclaim || mode == .ReclaimMarkers
     let pos: u64 = 0
     for _ in 0..count {
         match walk.bulk_decode_rec(raw, pos, 0) {
@@ -211,6 +239,18 @@ priv fn decode_chunk(fd: std.os.DirFd, raw: [u8], count: u64, mode: ListingMode,
                 if entry_err != 0 { out.errors += 1; continue }
                 let dir = objtype == 2
                 if mode == .Outline && !dir { continue }
+                if mode == .ProjectScan {
+                    if !dir {
+                        mark_project_file(raw, noff, raw_len, mut out)
+                        if nlink > 1 { out.hardlink_inodes.push(Inode { dev, ino }) }
+                        continue
+                    }
+                    if raw_len > 0 && raw[noff] == '.' && !raw_eq(raw, noff, raw_len, ".git") { continue }
+                    if raw_eq(raw, noff, raw_len, "Library") || raw_eq(raw, noff, raw_len, "Applications") { continue }
+                }
+                if mode == .ReclaimMarkers && !dir {
+                    mark_project_file(raw, noff, raw_len, mut out)
+                }
                 // Files beyond the report depth contribute their bytes and
                 // count, without allocating names or nodes. Hard links still
                 // pass through the scan-wide inode set.
@@ -220,7 +260,7 @@ priv fn decode_chunk(fd: std.os.DirFd, raw: [u8], count: u64, mode: ListingMode,
                     continue
                 }
                 let dataless = (st_fl & 0x40000000) != 0
-                if (mode == .Reclaim && !dir) || (mode == .Verify && !out.uncertain) {
+                if (reclaim && !dir) || (mode == .Verify && !out.uncertain) {
                     // The walk decoder defaults an absent link count to one.
                     // Require the actual attributes before trusting that value.
                     let known = (ret_cmn & 0x204000b) == 0x204000b && !dataless
@@ -238,6 +278,7 @@ priv fn decode_chunk(fd: std.os.DirFd, raw: [u8], count: u64, mode: ListingMode,
                     }
                 }
                 let name = if mode == .Totals && !dir { "" } else { std.text.from_utf8_lossy(raw[noff..noff + raw_len]) }
+                if mode == .ProjectScan && is_bundle(name) { continue }
                 // Check sharing above for every file, including ones the
                 // findings command can fold directly into the folder total.
                 if !dir && nlink == 1 && !finding_names.is_empty() && !keep_finding_file(finding_names, name) {
@@ -254,7 +295,7 @@ priv fn decode_chunk(fd: std.os.DirFd, raw: [u8], count: u64, mode: ListingMode,
                 }
                 let entry = ScanEntry { name: "", is_dir: dir, id: Inode { dev: device, ino },
                     nlink: nlink.to_u64(), size: dsize, dataless }
-                if (mode == .Sharing || mode == .Reclaim) && !dir {
+                if (mode == .Sharing || reclaim) && !dir {
                     let flags = sharing_flags(raw, start, pos, ret_cmn, ret_file) ?? 0
                     set_sharing(fd.raw_fd(), name, flags, mut entry)
                 }
@@ -266,7 +307,7 @@ priv fn decode_chunk(fd: std.os.DirFd, raw: [u8], count: u64, mode: ListingMode,
 }
 
 @derive(Copy, Eq)
-priv enum ListingMode { Outline, Scan, Totals, Sharing, Verify, Reclaim }
+priv enum ListingMode { Outline, ProjectScan, Scan, Totals, Sharing, Verify, Reclaim, ReclaimMarkers }
 
 priv fn list_directory(fd: std.os.DirFd, mode: ListingMode, mut data: std.bytes.Bytes,
                        finding_names: Set<str> = Set.new()) -> Listing
@@ -276,8 +317,9 @@ priv fn list_directory(fd: std.os.DirFd, mode: ListingMode, mut data: std.bytes.
     // dataless flags. Do not fetch allocation or inode data for this pass.
     let attrs = match mode {
         .Outline => ScanAttrs { common: 0xa004000b, directory: 4 },
+        .ProjectScan => ScanAttrs { common: 0xa204000b, directory: 4, file: 1 },
         .Scan | .Totals => ScanAttrs { common: 0xa204000b, directory: 12, file: 5 },
-        .Sharing | .Verify | .Reclaim => ScanAttrs { common: 0xa204000b, directory: 12, file: 5, extended: 0x200 },
+        .Sharing | .Verify | .Reclaim | .ReclaimMarkers => ScanAttrs { common: 0xa204000b, directory: 12, file: 5, extended: 0x200 },
     }
     let flags: u64 = if attrs.extended != 0 { 0x20 } else { 0 }
     if data.len() < BULK_BUF_SIZE { data = std.bytes.Bytes.zeroed(BULK_BUF_SIZE) }
