@@ -11,6 +11,7 @@ pub struct Progress {
     early_findings: Vec<Early> = [], unreadable: Vec<Unreadable> = [],
     live: Vec<Node> = [], done: Vec<bool> = [], settled: Vec<Option<u64>> = [],
     index: Map<str, u64> = Map.new(), visible_children: Vec<u64> = [],
+    pending_parts: Vec<u64> = [],
 }
 
 pub struct LiveSnapshot {
@@ -25,8 +26,19 @@ priv fn live_node(mut p: Progress, path: str, parent: Option<u64>) -> u64 {
     p.done.push(false)
     p.settled.push(.None)
     p.visible_children.push(0)
+    p.pending_parts.push(1)
     if parent is .Some(at) { p.live[at].children.push(ix) }
     ix
+}
+
+priv fn settle_live(mut p: Progress, ix: u64) {
+    if ix >= p.done.len() { return }
+    if p.pending_parts[ix] > 1 {
+        p.pending_parts[ix] -= 1
+    } else {
+        p.pending_parts[ix] = 0
+        p.done[ix] = true
+    }
 }
 
 priv fn live_volume(mut snap: LiveSnapshot, name: str, size: u64, exact: bool) {

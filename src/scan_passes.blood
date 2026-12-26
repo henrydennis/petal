@@ -1,26 +1,25 @@
 namespace petal
 
-priv fn outline(path: str, listing: Listing, parent: u64, rules: Rules, progress: std.sync.Mutex<Progress>) -> Vec<(str, u64)> {
-    let jobs: Vec<(str, u64)> = []
+priv fn outline(path: str, listing: Listing, parent: u64, rules: Rules, progress: std.sync.Mutex<Progress>) {
     for entry in listing.entries {
         if !entry.is_dir || entry.dataless { continue }
         let child = std.path.join(path, entry.name)
         if !admits(rules, child, entry.id.dev) { continue }
-        let live = progress.with { mut p => live_node(mut p, child, .Some(parent)) }
-        if parent == 0 { jobs.push((move child, live)) }
+        let _ = progress.with { mut p => live_node(mut p, child, .Some(parent)) }
     }
-    jobs
 }
 
 /// Check every path component. A shortcut into a symlink, another mount
 /// or an evicted folder would evade the main walk's normal protections.
-priv fn hotspot(root: str, path: str, category: u64, rules: Rules,
-                progress: std.sync.Mutex<Progress>) -> Option<ScanJob> needs { ScanSys, std.os.Libc } {
+priv fn hotspot(root: str, path: str, category: u64, shared: bool, rules: Rules,
+                progress: std.sync.Mutex<Progress>, mut ancestor_paths: Set<str>) -> Option<ScanJob> needs { ScanSys, std.os.Libc } {
     if root == path || !within_scan(root, path) { return .None }
     let components = path[root.len()..path.len()].clone().split("/")
     let at = root.clone()
     let depth: u64 = 0
     let live: u64 = if rules.mode == .Live { 0 } else { NO_LIVE }
+    let live_ancestors: Vec<u64> = []
+    let paths: Vec<str> = []
     for part in components {
         if part.is_empty() { continue }
         if part == "." || part == ".." { return .None }
@@ -28,21 +27,40 @@ priv fn hotspot(root: str, path: str, category: u64, rules: Rules,
         let .Some(st) = metadata(at) else { return .None }
         if !st.is_dir || st.dataless || !admits(rules, at, st.id.dev) { return .None }
         depth += 1
+        paths.push(at.clone())
         if depth <= LIVE_DEPTH && live != NO_LIVE {
             live = progress.with { mut p => live_node(mut p, at, .Some(live)) }
+            live_ancestors.push(live)
+        }
+    }
+    // Record strict ancestor paths so immediate grafting knows which ancestors
+    // have already finalized their totals.
+    if paths.len() > 1 {
+        for i in 0..paths.len() - 1 { let _ = ancestor_paths.insert(paths[i].clone()) }
+    }
+    // If depth <= LIVE_DEPTH, the last entry is the hotspot's own live node
+    // (settled by its own walk_open). Every strict ancestor waits for both its
+    // own walk and this hotspot; if depth > LIVE_DEPTH, the shared LIVE_DEPTH
+    // ancestor waits as well.
+    if depth <= LIVE_DEPTH && !live_ancestors.is_empty() { let _ = (try live_ancestors.pop()).ok() }
+    if !live_ancestors.is_empty() {
+        progress.with { mut p =>
+            for anc in live_ancestors { p.pending_parts[anc] += 1 }
         }
     }
     let bytes = allocation(path, false)
     .Some(ScanJob {
         path: path.clone(), name: display_name(path), own: bytes ?? 0, depth, live,
-        category: .Some(category), verify: rules.mode == .Live &&
-            rules.device == rules.data_device && bytes.is_some()
+        category: .Some(category), verify: rules.mode == .Live && !shared &&
+            rules.device == rules.data_device && bytes.is_some(),
+        priority: true, live_ancestors
     })
 }
 
-priv fn hotspots(root: str, bases: Bases, rules: Rules, progress: std.sync.Mutex<Progress>) -> Vec<ScanJob>
+priv fn hotspots(root: str, bases: Bases, rules: Rules, progress: std.sync.Mutex<Progress>) -> (Vec<ScanJob>, Set<str>)
     needs { ScanSys, std.os.Libc } {
     let jobs: Vec<ScanJob> = []
+    let ancestor_paths: Set<str> = Set.new()
     let entries = catalog()
     for category in 0..entries.len() {
         let .Some(path) = bases.locate(entries[category]) else { continue }
@@ -50,74 +68,67 @@ priv fn hotspots(root: str, bases: Bases, rules: Rules, progress: std.sync.Mutex
             if within_scan(path, job.path) || within_scan(job.path, path) { break true }
         } else { false }
         if nested { continue }
-        if hotspot(root, path, category, rules, progress) is .Some(job) { jobs.push(move job) }
+        if hotspot(root, path, category, entries[category].shared, rules, progress, mut ancestor_paths) is .Some(job) {
+            jobs.push(move job)
+        }
     }
-    jobs
+    (move jobs, move ancestor_paths)
 }
 
-priv fn prescan(job: ScanJob, started: u64, rules: Rules, state: std.sync.Mutex<WalkState>,
-                progress: std.sync.Mutex<Progress>, cancelled: std.sync.Atomic<bool>) -> Vec<Node>
+priv fn finish_early_hotspot(job: ScanJob, size: u64, started: u64, exclusive: bool,
+                             rules: Rules, progress: std.sync.Mutex<Progress>)
+    needs { Platform } {
+    let at_ms = now_ms().saturating_sub(started)
+    let last = rules.active_hotspots.fetch_sub(1, .AcqRel) == 1
+    progress.with { mut p =>
+        p.early_findings.push(Early {
+            category: job.category ?? 0, path: job.path.clone(), size, at_ms, exclusive
+        })
+        for anc in job.live_ancestors { settle_live(mut p, anc) }
+        if last { p.hotspots_done_ms = std.num.max(at_ms, 1) }
+    }
+}
+
+priv fn prescan_hotspot(tree: std.sync.Mutex<ScanTree>, dir: std.os.DirFd, h_idx: u64, job: ScanJob,
+                        started: u64, rules: Rules, state: std.sync.Mutex<WalkState>,
+                        progress: std.sync.Mutex<Progress>, cancelled: std.sync.Atomic<bool>)
     needs { ScanSys, Platform, std.tasks.Tasks } {
     // The live session can reuse a verified estimate. Workers in a hotspot can
     // invalidate it, after which ordinary scan attributes suffice again.
     let exclusive = std.sync.Atomic.new(job.verify)
+    if job.ix != 0 {
+        // Depth-1 hotspot: write directly into its pre-allocated slot in `tree`
+        // with zero duplicate Vec<Node> allocation or post-scan grafting.
+        let data = std.bytes.Bytes.new()
+        walk_child(tree, mut data, dir, job, rules, exclusive, state, progress, cancelled)
+        if !cancelled.load(.Relaxed) {
+            let size = tree.with { b => b.nodes[job.ix].size }
+            finish_early_hotspot(job, size, started, exclusive.load(.Relaxed), rules, progress)
+        }
+        return
+    }
     let nodes = walk_batch(job, rules, state, progress, cancelled, Bases {}, 0, exclusive)
     if !cancelled.load(.Relaxed) {
-        let at_ms = now_ms().saturating_sub(started)
-        progress.with { mut p =>
-            p.early_findings.push(Early {
-                category: job.category ?? 0, path: job.path.clone(), size: nodes[0].size, at_ms,
-                exclusive: exclusive.load(.Relaxed)
-            })
-        }
+        let size = nodes[0].size
+        deliver_hotspot(tree, h_idx, move nodes)
+        finish_early_hotspot(job, size, started, exclusive.load(.Relaxed), rules, progress)
     }
-    nodes
 }
 
-priv fn early_passes(root: str, listing: Listing, bases: Bases, started: u64, rules: Rules,
-                     state: std.sync.Mutex<WalkState>, progress: std.sync.Mutex<Progress>, cancelled: std.sync.Atomic<bool>)
-    -> Map<str, Vec<Node>> needs { ScanSys, Platform, std.tasks.Tasks } {
-    let top = if rules.mode == .Live { outline(root, listing, 0, rules, progress) } else { [] }
-    let jobs = hotspots(root, bases, rules, progress)
-    // When there is no priority work, the main walk starts immediately and
-    // publishes level two itself. A separate pass would read every entry in
-    // a shallow tree twice before displaying the same folders.
-    if jobs.is_empty() {
-        let elapsed = std.num.max(now_ms().saturating_sub(started), 1)
-        progress.with { mut p => p.outline_done_ms = elapsed; p.hotspots_done_ms = elapsed }
-        return Map.new()
+priv fn prepare_live_passes(root: str, listing: Listing, bases: Bases, started: u64, rules: Rules,
+                            progress: std.sync.Mutex<Progress>) -> (Vec<ScanJob>, Set<str>)
+    needs { ScanSys, Platform } {
+    if rules.mode != .Live { return ([], Set.new()) }
+    // Publish top-level folders directly from the root listing already read,
+    // without opening every depth-1 directory a second time.
+    outline(root, listing, 0, rules, progress)
+    let (jobs, ancestor_paths) = hotspots(root, bases, rules, progress)
+    let elapsed = std.num.max(now_ms().saturating_sub(started), 1)
+    progress.with { mut p =>
+        p.outline_done_ms = elapsed
+        if jobs.is_empty() { p.hotspots_done_ms = elapsed }
     }
-    // A top-level hotspot publishes its own children as soon as its
-    // priority walk opens it. Do not enumerate a large Downloads twice.
-    let priority: Set<str> = Set.new()
-    for job in jobs {
-        if job.depth == 1 { let _ = priority.insert(job.path.clone()) }
-    }
-    if !priority.is_empty() { top.retain { branch => !priority.contains(branch.0) } }
-    std.tasks.for_n_unordered(top.len(), rules.spare.load(.Relaxed) + 1) { i =>
-        if !cancelled.load(.Relaxed) {
-            gate()
-            if read_listing(top[i].0, .Outline) is .Some(child) {
-                let _ = outline(top[i].0, child, top[i].1, rules, progress)
-            }
-        }
-    }
-    let outline_ms = std.num.max(now_ms().saturating_sub(started), 1)
-    progress.with { mut p => p.outline_done_ms = outline_ms }
-    let group = scan_group(rules.spare, jobs.len())
-    let results = std.tasks.for_n_bounded<Vec<Node>>(jobs.len(), group.workers) { i =>
-        defer finish_job(group, rules.spare)
-        prescan(jobs[i], started, rules, state, progress, cancelled)
-    }
-    let saved: Map<str, Vec<Node>> = Map.new()
-    let i: u64 = 0
-    for nodes in move results {
-        saved.insert(jobs[i].path.clone(), move nodes)
-        i += 1
-    }
-    let hot_ms = std.num.max(now_ms().saturating_sub(started), 1)
-    progress.with { mut p => p.hotspots_done_ms = hot_ms }
-    saved
+    (move jobs, move ancestor_paths)
 }
 
 pub fn scan_with_bases(root: str, bases: Bases, progress: std.sync.Mutex<Progress>,

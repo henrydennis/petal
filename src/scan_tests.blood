@@ -260,3 +260,78 @@ test "very wide walks lend a bounded set of slots and return them across density
         assert !other && sparse.workers == 1
     }
 }
+
+test "concurrent live hotspots and non-hotspots match fresh scan with zero premature finals" {
+    provide { RealTime, Darwin, std.sys.Host, std.os.Libc, ScanSys, std.tasks.PoolTasks } {
+        let temp = std.r#test.TempDir.with_prefix("petal-live-concurrent")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = temp.path()
+        let home = "$root/Users/alex"
+        provide { UserHome(home.clone()) } {
+            // Depth-1, depth-2, depth-4 (under home) and depth > LIVE_DEPTH (under root) hotspots.
+            for i in 0..40 { scan_file("$home/Downloads/d$i/item.bin", 4096)? }
+            for i in 0..30 { scan_file("$home/Library/Caches/app$i/cache.dat", 4096)? }
+            for i in 0..20 { scan_file("$home/Library/Developer/Xcode/DerivedData/p$i/out.o", 4096)? }
+            scan_file("$home/Library/Developer/Xcode/Other/note.txt", 2048)?
+            scan_file("$home/Library/pnpm/store/v3/pkg.tar", 8192)?
+            scan_file("$home/.Trash/old.zip", 16384)?
+            scan_file("$home/.cargo/registry/cache/crate.crate", 4096)?
+            // Non-hotspot sibling subtrees + empty folders + intra-folder hardlink
+            // (so fingerprint order is independent of which subtree visits the inode first).
+            for i in 0..50 { scan_file("$home/Projects/repo$i/src/main.blood", 4096)? }
+            for i in 0..30 { scan_file("$home/Documents/sub$i/doc.md", 2048)? }
+            std.sys.Fs.make_dir_all("$home/Documents/empty")?
+            std.os.link_bytes("$home/Projects/repo0/src/main.blood", "$home/Projects/repo0/src/link.blood")?
+
+            // 1. Scan home directly (hotspots at depths 1, 2, 3, 4).
+            let fresh_home = scan(home)
+            let p_home = std.sync.Mutex.new(Progress {})
+            let cancel = std.sync.Atomic.new(false)
+            let live_home = scan_with_bases(home, Bases { home: .Some(home.clone()) }, p_home, cancel, .Live)
+            let state_home = std.sync.Mutex.into_inner(move p_home)
+            assert fingerprint(fresh_home) == fingerprint(live_home)
+            assert live_home.errors == fresh_home.errors && live_home.cloud_only == fresh_home.cloud_only
+            let snap_home = live_snapshot(mut state_home, home)
+            assert snap_home.tree.nodes[0].size == live_home.nodes[0].size
+            assert snap_home.tree.nodes[0].items == live_home.nodes[0].items
+            for i in 0..snap_home.done.len() {
+                assert snap_home.done[i]
+                assert state_home.pending_parts[i] == 0
+            }
+            let saw_downloads = false
+            let saw_pnpm = false
+            for e in state_home.early_findings {
+                let .Some(ix) = live_home.find(e.path) else { assert false; return }
+                assert e.size == live_home.nodes[ix].size
+                if e.path == "$home/Downloads" {
+                    saw_downloads = true
+                    assert e.exclusive
+                }
+                if e.path == "$home/Library/pnpm/store" {
+                    saw_pnpm = true
+                    assert !e.exclusive
+                }
+            }
+            assert saw_downloads && saw_pnpm
+
+            // 2. Scan outer root (hotspots at depths 3..6, testing depth > LIVE_DEPTH ancestor settling!).
+            let fresh_root = scan(root)
+            let p_root = std.sync.Mutex.new(Progress {})
+            let report = LiveReport {}
+            let (live_root, _) = sample_scan(root, std.sys.Clock.now(), p_root, cancel, mut report)
+            let state_root = std.sync.Mutex.into_inner(move p_root)
+            assert fingerprint(fresh_root) == fingerprint(live_root)
+            let snap_root = live_snapshot(mut state_root, root)
+            assert snap_root.tree.nodes[0].size == live_root.nodes[0].size
+            assert snap_root.tree.nodes[0].items == live_root.nodes[0].items
+            for i in 0..snap_root.done.len() {
+                assert snap_root.done[i]
+                assert state_root.pending_parts[i] == 0
+            }
+            for ix in report.settled.keys_view() {
+                let initial = report.settled.lookup(ix) ?? 0
+                assert initial == snap_root.tree.nodes[ix].size
+            }
+        }
+    }
+}
