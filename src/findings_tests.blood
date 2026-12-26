@@ -470,6 +470,128 @@ test "external hardlink outside project matches full-tree allocation and thresho
     }
 }
 
+test "zero-alloc is_bundle matches every macOS bundle extension case-insensitively and rejects non-bundles" {
+    let positives: Vec<str> = [
+        "Safari.app", "Safari.APP", "Share.AppEx", "Sparkle.Framework", "Core.BUNDLE",
+        "Audio.Plugin", "Helper.XPC", "Net.KEXT", "Filter.SystemExtension", "USB.Dext",
+        "Preview.QLGenerator", "Index.MDImporter", "Mouse.PrefPane", "Drift.Saver",
+        "Synth.Component", "Eq.VST", "Comp.VST3", "Verb.AAXPlugin", "Cam.Driver",
+        "Build.XCArchive", "Pics.PhotosLibrary", "Tunes.MusicLibrary", "Edit.FCPBundle",
+        "Setup.PKG", "Suite.MPKG", "a..app", "Name.with.dots.App"
+    ]
+    for name in positives { assert is_bundle(name) }
+    let negatives: Vec<str> = [
+        "", ".", ".app", ".framework", "app", "foo.", "MyApp.xcodeproj", "MyApp.xcworkspace",
+        "config.app.md", "node_modules", "v1.2.3", "archive.tar.gz", "lib.dylib",
+        "almost.appx", "short.ap", "long.systemextensions", "fake.vst4", "dir.pkg2"
+    ]
+    for name in negatives { assert !is_bundle(name) }
+}
+
+test "dual JS and Rust project ownership deduplicates owner lookup and keeps exact findings" {
+    provide { RealTime, Darwin, UserHome(""), std.sys.Host, std.os.Libc, ScanSys, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("petal-dual")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = project_fixture(tmp.path())?
+        defer close_fixture(root)
+        fixture_file(root, "dual/package.json")?
+        fixture_file(root, "dual/pnpm-lock.yaml")?
+        fixture_file(root, "dual/node_modules/pkg.js")?
+        fixture_file(root, "dual/Cargo.toml")?
+        fixture_file(root, "dual/target/app.o")?
+        let tree = scan(root)
+        let cache: Map<u64, bool> = Map.new()
+        let index = FindingsIndex.build(tree, Bases {}, "", move cache)
+        assert index.owner_cache.len() == 1
+        assert index.modules.len() == 1 && index.targets.len() == 1
+        let found = index.findings(tree, 1)
+        let fresh = from_tree_min(tree, Bases {}, 1)
+        assert found.len() == 2 && fresh.len() == 2
+        for i in 0..found.len() {
+            assert found[i].title == fresh[i].title && found[i].nodes == fresh[i].nodes
+            assert found[i].allocated == fresh[i].allocated && found[i].size == fresh[i].size
+        }
+    }
+}
+
+priv fn survey_reuse_owner_tree(root: str, names: Vec<(str, Kind)>) -> Tree {
+    let nodes: Vec<Node> = [
+        Node { name: display_name(root), kind: .Dir, size: 1, children: [1] },
+        Node { name: "proj", kind: .Dir, size: 1, parent: .Some(0), children: [] },
+    ]
+    for entry in names {
+        let ix = nodes.len()
+        nodes.push(Node { name: entry.0.clone(), kind: entry.1, size: 1, parent: .Some(1) })
+        nodes[1].children.push(ix)
+    }
+    Tree { root_path: root.clone(), nodes }
+}
+
+priv fn indexed_owner(tree: Tree, ix: u64, cargo: bool) -> bool needs { Platform } {
+    let copy = tree.clone()
+    let child = copy.nodes.len()
+    copy.nodes.push(Node {
+        name: if cargo { "target" } else { "node_modules" }, kind: .Dir, size: 1, parent: .Some(ix),
+    })
+    copy.nodes[ix].children.push(child)
+    let index = FindingsIndex.build(copy, Bases.for_root(copy.root_path), "", Map.new())
+    if cargo { index.targets.contains(child) } else { index.modules.contains(child) }
+}
+
+test "indexed project detection preserves parity for JS and Cargo across marker positions" {
+    provide { RealTime, Darwin, UserHome(""), std.sys.Host, std.os.Libc } {
+        let tmp = std.r#test.TempDir.with_prefix("petal-owner-early")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = project_fixture(tmp.path())?
+        defer close_fixture(root)
+        std.sys.Fs.make_dir_all("$root/proj")?
+
+        // JS: package.json + every supported lockfile, both orders and with trailing siblings.
+        for lock in ["package-lock.json", "npm-shrinkwrap.json", "yarn.lock", "pnpm-lock.yaml", "bun.lock", "bun.lockb"] {
+            let t_front = survey_reuse_owner_tree(root, [
+                ("package.json", .File), (lock.clone(), .File), ("extra.txt", .File), ("Cargo.toml", .Dir)
+            ])
+            assert indexed_owner(t_front, 1, false)
+            assert !indexed_owner(t_front, 1, true)
+
+            let t_rev = survey_reuse_owner_tree(root, [
+                ("a.txt", .File), (lock.clone(), .File), ("b.txt", .File), ("package.json", .File), ("c.txt", .File)
+            ])
+            assert indexed_owner(t_rev, 1, false)
+            assert !indexed_owner(t_rev, 1, true)
+        }
+
+        // JS missing lockfile or missing package.json or directory-typed markers.
+        let t_no_lock = survey_reuse_owner_tree(root, [("package.json", .File), ("yarn.lock", .Dir)])
+        assert !indexed_owner(t_no_lock, 1, false)
+        let t_no_pkg = survey_reuse_owner_tree(root, [("package.json", .Dir), ("yarn.lock", .File)])
+        assert !indexed_owner(t_no_pkg, 1, false)
+
+        // Cargo: Cargo.toml without lockfile qualifies; directory Cargo.toml does not; trailing lockfile doesn't affect.
+        let t_cargo = survey_reuse_owner_tree(root, [
+            ("Cargo.toml", .File), ("a.rs", .File), ("b.rs", .File)
+        ])
+        assert indexed_owner(t_cargo, 1, true)
+        assert !indexed_owner(t_cargo, 1, false)
+
+        // Both JS and Cargo in same wide directory (markers at front + 2000 trailing siblings).
+        let wide_entries: Vec<(str, Kind)> = [("package.json", .File), ("Cargo.toml", .File), ("pnpm-lock.yaml", .File)]
+        for i in 0..2000 { wide_entries.push(("sib_$i.txt", .File)) }
+        let t_wide = survey_reuse_owner_tree(root, wide_entries)
+        assert indexed_owner(t_wide, 1, false)
+        assert indexed_owner(t_wide, 1, true)
+
+        // Root node (ix == 0) check with Cargo.toml directly in root.
+        let root_tree = Tree { root_path: root.clone(), nodes: [
+            Node { name: display_name(root), kind: .Dir, size: 1, children: [1, 2] },
+            Node { name: "Cargo.toml", kind: .File, size: 1, parent: .Some(0) },
+            Node { name: "other.txt", kind: .File, size: 1, parent: .Some(0) },
+        ] }
+        assert indexed_owner(root_tree, 0, true)
+        assert !indexed_owner(root_tree, 0, false)
+    }
+}
+
 priv fn cli_bulk_clone_cp(src: str, dst: str) needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
     let cp = std.sys.command("/bin/cp")
     cp.args = ["-c", src.clone(), dst.clone()]
