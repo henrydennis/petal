@@ -23,6 +23,7 @@ priv fn interactive(mut a: Petal, worker: Worker, mut sh: ui.Window, mut scene: 
             a.width = size.w
             a.height = size.h
             if a.nav.layout != .Orbit { a.scroll = std.num.min(a.scroll, a.scroll_max()) }
+            a.nav.findings_scroll = std.num.min(a.nav.findings_scroll, a.findings_max())
             a.nav.collector_scroll = std.num.min(a.nav.collector_scroll, a.collector_max())
         }
         let changed = objc.with_autorelease_pool() {

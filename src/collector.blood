@@ -1,33 +1,48 @@
 namespace petal
 
 pub fn Session.can_collect(s: Session, ix: u64) -> bool {
-    if s.scanning || s.trashing || ix == 0 || !s.tree.is_attached(ix) { return false }
-    if s.root_in_bundle || s.tree.nodes[ix].kind == .Other || is_inside_bundle(s.tree, ix) { return false }
-    // A lossy name must never address a different, valid UTF-8 sibling.
+    if s.scanning || s.trashing || ix == 0 || ix >= s.tree.nodes.len() { return false }
+    if s.root_in_bundle || s.tree.nodes[ix].kind == .Other { return false }
+    let has_nc = !s.non_collectable.is_empty()
+    // Walk ancestors once: confirm attachment, reject lossy names,
+    // bundle internals, and findings managed by their own app or command.
     let at = ix
     while at != 0 {
+        if at >= s.tree.nodes.len() { return false }
+        if has_nc && s.non_collectable.contains(at) { return false }
         let name = s.tree.nodes[at].name
         if name == "." || name == ".." || name.is_empty() || name.contains("/") || name.contains("�") {
             return false
         }
+        if at != ix && is_bundle(name) { return false }
         at = s.tree.nodes[at].parent ?? return false
     }
-    // Findings managed by their own app or cleanup command cannot enter the
-    // Trash through a back door in the list or chart.
-    for finding in s.findings {
-        if finding.collectable() { continue }
-        for root in finding.nodes {
-            if s.tree.is_ancestor_or_self(root, ix) { return false }
-        }
-    }
+    if has_nc && s.non_collectable.contains(0) { return false }
+    if is_bundle(s.tree.nodes[0].name) || (s.tree.root_path.contains(".") && path_in_bundle(std.path.parent(s.tree.root_path) ?? "")) { return false }
     true
 }
 
-pub fn Session.is_collected(s: Session, ix: u64) -> bool {
-    for member in s.collector {
-        if s.tree.is_ancestor_or_self(member, ix) { return true }
+priv fn Session.mark_collected_ancestors(mut s: Session, ix: u64) {
+    if ix >= s.tree.nodes.len() { return }
+    let at = s.tree.nodes[ix].parent
+    while at is .Some(p) && p < s.tree.nodes.len() {
+        if !s.collected_ancestors.insert(p) { break }
+        at = s.tree.nodes[p].parent
     }
-    false
+}
+
+pub fn Session.rebuild_collector_index(mut s: Session) {
+    s.collector_set.clear()
+    s.collected_ancestors.clear()
+    for member in s.collector {
+        let _ = s.collector_set.insert(member)
+        s.mark_collected_ancestors(member)
+    }
+}
+
+pub fn Session.is_collected(s: Session, ix: u64) -> bool {
+    if s.collector_set.is_empty() { return false }
+    covered_by_member(s.tree, s.collector_set, ix)
 }
 
 pub fn Session.selection_changed(mut s: Session) {
@@ -38,8 +53,17 @@ pub fn Session.selection_changed(mut s: Session) {
 
 pub fn Session.collect(mut s: Session, ix: u64) {
     if !s.can_collect(ix) || s.is_collected(ix) { return }
-    s.collector.retain { member => !s.tree.is_ancestor_or_self(ix, member) }
+    if s.collected_ancestors.contains(ix) {
+        s.collector.retain { member =>
+            if s.tree.is_ancestor_or_self(ix, member) {
+                let _ = s.collector_set.remove(member)
+                false
+            } else { true }
+        }
+    }
     s.collector.push(ix)
+    let _ = s.collector_set.insert(ix)
+    s.mark_collected_ancestors(ix)
     s.selection_changed()
 }
 
@@ -54,26 +78,11 @@ priv fn covered_by_member(tree: Tree, members: Set<u64>, ix: u64) -> bool {
     false
 }
 
-priv fn finding_collected(s: Session, i: u64) -> bool {
-    if !s.findings[i].collectable() || s.findings[i].nodes.is_empty() { return false }
+pub fn Session.finding_collected(s: Session, i: u64) -> bool {
+    if i >= s.findings.len() || !s.findings[i].collectable() || s.findings[i].nodes.is_empty() { return false }
+    if s.collector_set.is_empty() { return false }
     for ix in s.findings[i].nodes {
-        if !s.is_collected(ix) { return false }
-    }
-    true
-}
-
-// A project finding can add thousands of folders at once. Avoid searching
-// the whole Collector for each one on every redraw. For large selections,
-// index the Collector once per frame and check each folder and its ancestors.
-priv fn finding_selected(s: Session, i: u64, mut members: Set<u64>) -> bool {
-    let f = s.findings[i]
-    if f.nodes.len() < 32 || s.collector.len() < 32 { return finding_collected(s, i) }
-    if !f.collectable() { return false }
-    if members.is_empty() {
-        for ix in s.collector { let _ = members.insert(ix) }
-    }
-    for ix in f.nodes {
-        if !covered_by_member(s.tree, members, ix) { return false }
+        if !covered_by_member(s.tree, s.collector_set, ix) { return false }
     }
     true
 }
@@ -86,21 +95,27 @@ pub fn Session.collect_finding(mut s: Session, ix: u64) {
         s.collect(node)
         return
     }
-    let members = Set.with_capacity<u64>(s.collector.len() + nodes.len())
-    for member in s.collector { let _ = members.insert(member) }
     let additions: Vec<u64> = []
+    let supersede = false
     for node in nodes {
-        if !s.can_collect(node) || covered_by_member(s.tree, members, node) { continue }
-        let _ = members.insert(node)
+        if !s.can_collect(node) || covered_by_member(s.tree, s.collector_set, node) { continue }
+        if s.collected_ancestors.contains(node) { supersede = true }
+        let _ = s.collector_set.insert(node)
+        s.mark_collected_ancestors(node)
         additions.push(node)
     }
     if additions.is_empty() { return }
     s.collector.append_move(move additions)
     // A parent added later supersedes earlier descendants, just as it
     // would when collecting the same items individually.
-    s.collector.retain { member =>
-        let .Some(parent) = s.tree.nodes[member].parent else { return true }
-        !covered_by_member(s.tree, members, parent)
+    if supersede {
+        s.collector.retain { member =>
+            let .Some(parent) = s.tree.nodes[member].parent else { return true }
+            if covered_by_member(s.tree, s.collector_set, parent) {
+                let _ = s.collector_set.remove(member)
+                false
+            } else { true }
+        }
     }
     s.selection_changed()
 }
@@ -111,14 +126,16 @@ pub fn Session.uncollect_finding(mut s: Session, ix: u64) {
     for node in s.findings[ix].nodes { let _ = targets.insert(node) }
     let before = s.collector.len()
     s.collector.retain { member => !targets.contains(member) }
-    if before != s.collector.len() { s.selection_changed() }
+    if before != s.collector.len() {
+        for node in s.findings[ix].nodes { let _ = s.collector_set.remove(node) }
+        if s.collector.is_empty() { s.collected_ancestors.clear() }
+        s.selection_changed()
+    }
     // A folder selected via its parent remains selected. Keep the parent
     // and make that constraint visible to the user.
     if before - s.collector.len() < targets.len() {
-        let kept: Set<u64> = Set.new()
-        for member in s.collector { let _ = kept.insert(member) }
         for node in s.findings[ix].nodes {
-            if covered_by_member(s.tree, kept, node) {
+            if s.is_collected(node) {
                 s.notice = "This item is inside a collected folder. Remove the folder from the Collector first."
                 break
             }
@@ -127,14 +144,18 @@ pub fn Session.uncollect_finding(mut s: Session, ix: u64) {
 }
 
 pub fn Session.uncollect(mut s: Session, ix: u64) {
-    if s.trashing || !s.collector.contains(ix) { return }
+    if s.trashing || !s.collector_set.contains(ix) { return }
     s.collector.retain { member => member != ix }
+    let _ = s.collector_set.remove(ix)
+    if s.collector.is_empty() { s.collected_ancestors.clear() }
     s.selection_changed()
 }
 
 pub fn Session.empty_collector(mut s: Session) {
     if s.trashing { return }
     s.collector.clear()
+    s.collector_set.clear()
+    s.collected_ancestors.clear()
     s.selection_changed()
 }
 
@@ -219,6 +240,7 @@ pub fn Session.trash_result(mut s: Session, finder_error: str) needs { Platform,
     s.tree.remove_all(removed)
     let moved = removed.len()
     s.collector = move failed
+    s.rebuild_collector_index()
     s.trashing = false
     s.selection_changed()
     s.rebuild_findings()

@@ -43,11 +43,12 @@ pub struct Explorer {
     scope: u64 = 0
     filter: Option<Safety> = .None
     finding: Option<u64> = .None
+    findings_scroll: f32 = 0.0
     collector_scroll: f32 = 0.0
     undo: Option<CollectorUndo> = .None
     summary: SuggestionCache = SuggestionCache {}
-    members: Set<u64> = Set.new()
-    member_version: u64 = 0
+    detail_summary: SuggestionCache = SuggestionCache {}
+    finding_selection: FindingSelectionCache = FindingSelectionCache {}
     search: Search = Search {}
 }
 
@@ -84,7 +85,9 @@ pub fn Petal.restore(mut a: Petal, loc: Location) {
     a.nav.last_click = .None
     a.nav.selected = loc.selected
     a.scroll = loc.scroll
+    a.nav.findings_scroll = 0.0
     a.sync_selection()
+    if loc.page == .Findings && loc.finding.is_some() { a.reveal_finding() }
 }
 
 pub fn Petal.history(mut a: Petal, forward: bool) {
@@ -214,6 +217,7 @@ pub fn Petal.workspace(mut a: Petal, page: Workspace, scope: u64) {
     if page == .Findings {
         a.nav.filter = .None
         a.nav.finding = .None
+        a.nav.findings_scroll = 0.0
     }
 }
 
@@ -327,5 +331,6 @@ pub fn Petal.undo_collector(mut a: Petal) {
     if !a.results() || a.session.trashing || a.session.revision != undo.revision || a.now >= undo.until { return }
     for ix in undo.prior { if !a.session.can_collect(ix) { return } }
     a.session.collector = move undo.prior
+    a.session.rebuild_collector_index()
     a.session.selection_changed()
 }

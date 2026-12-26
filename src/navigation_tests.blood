@@ -240,3 +240,34 @@ test "details use the scan root when a collected item is outside the open folder
     assert a.shorten("/charts/other") == "/charts/other"
     assert elapsed_text(0) == "<1 ms" && elapsed_text(41) == "41 ms" && elapsed_text(1306) == "1.3 s"
 }
+
+test "opening Details from Collector caches folder summaries and invalidates on updates" {
+    let a = Petal { session: chart_example() }
+    a.session.findings.push(Finding {
+        title: "Temporary files", blurb: "", size: 400, allocated: 400,
+        nodes: [4], safety: .Safe, pending: true, fix: .Trash
+    })
+    a.session.sync_findings()
+    a.sync_selection()
+    a.refresh_workspace()
+    assert a.nav.summary.for_node == .Some(1)
+    a.session.collect(1)
+    a.show_page(.Collector)
+    a.nav.panel = .Details(1)
+    a.refresh_workspace()
+    assert a.summary_for(1).pending
+    // Open Details on a different node (2) while on Collector; detail_summary caches it without clobbering summary.
+    a.nav.panel = .Details(2)
+    a.refresh_workspace()
+    assert a.nav.detail_summary.for_node == .Some(2) && a.summary_for(2).indices.is_empty()
+    assert a.nav.summary.for_node == .Some(1)
+    // Survey completion invalidates detail_summary and finding_selection caches.
+    a.nav.panel = .Details(4)
+    a.refresh_workspace()
+    assert a.nav.detail_summary.for_node == .Some(4) && a.summary_for(4).pending
+    a.session.findings[0].pending = false
+    a.session.findings[0].size = 250
+    a.session.finding_order += 1
+    a.refresh_workspace()
+    assert !a.summary_for(4).pending && a.summary_for(4).safe == 250
+}

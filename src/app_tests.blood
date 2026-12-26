@@ -159,8 +159,10 @@ test "findings scroll to the last card without moving the folder listing" {
     let shell = ui.FakeShell {}
     let _ = scene.step(a, mut shell, ui.OutlineText {})
     scene.input(mut a, .Wheel { x: 380.0, y: 377.0, dy: 1000.0, precise: true })
+    assert a.messages.contains(.FindingsScroll(1000.0)) && !a.messages.contains(.Scroll(1000.0))
+    a.scroll_findings(1000.0)
+    scene.invalidate()
     let _ = scene.step(a, mut shell, ui.OutlineText {})
-    assert !a.messages.contains(.Scroll(1000.0))
     scene.input(mut a, .Down { x: 385.0, y: 745.0 })
     scene.input(mut a, .Up { x: 385.0, y: 745.0 })
     assert a.messages.contains(.Review(0, .None, .Some(11)))
@@ -391,10 +393,62 @@ test "the membership index tracks inherited collection and resets on a new scan"
     }
     a.session.collect(1)
     a.refresh_workspace()
-    assert covered_by_member(a.session.tree, a.nav.members, 3)
+    assert a.session.is_collected(3) && covered_by_member(a.session.tree, a.session.collector_set, 3)
     a.session.uncollect(1)
     a.refresh_workspace()
-    assert !covered_by_member(a.session.tree, a.nav.members, 3)
+    assert !a.session.is_collected(3) && !covered_by_member(a.session.tree, a.session.collector_set, 3)
+    a.session.stop()
     a.nav.reset()
-    assert a.nav.members.is_empty() && a.nav.summary.for_node.is_none()
+    assert a.session.collector_set.is_empty() && a.session.non_collectable.is_empty()
+    assert a.nav.summary.for_node.is_none() && a.nav.detail_summary.for_node.is_none()
+}
+
+test "virtualized findings page stays bounded for hundreds of findings and preserves scroll on click" {
+    let a = ui_fixture()
+    for i in 0..260 {
+        let ix = a.session.tree.nodes.len()
+        a.session.tree.nodes[0].children.push(ix)
+        a.session.tree.nodes.push(Node { name: "item-$i", kind: .Dir, size: 1000, parent: .Some(0), items: 1 })
+        a.session.findings.push(Finding {
+            title: "Cache $i", blurb: "Temporary files",
+            safety: if i % 4 == 0 { .Review } else { .Safe },
+            size: 100_000_000 + i, allocated: 100_000_000 + i, nodes: [ix], fix: .Trash
+        })
+    }
+    a.session.sync_findings()
+    a.show_page(.Findings)
+    a.refresh_workspace()
+    let scene = ui.Scene.open<UiMsg>(512, a.width, a.height)
+    let shell = ui.FakeShell {}
+    let _ = scene.step(a, mut shell, ui.OutlineText {})
+    assert scene.slab.v.node_count() < 512
+
+    // Scroll to the bottom and verify the last row is clickable without overflowing the slab.
+    let bottom = a.findings_max()
+    assert bottom > 0.0
+    a.scroll_findings(bottom)
+    scene.invalidate()
+    let _ = scene.step(a, mut shell, ui.OutlineText {})
+    assert scene.slab.v.node_count() < 512
+    a.messages.clear()
+    scene.input(mut a, .Down { x: 385.0, y: 745.0 })
+    scene.input(mut a, .Up { x: 385.0, y: 745.0 })
+    assert a.messages.contains(.Review(0, .None, .Some(259)))
+
+    // Selecting a row on the same Findings page preserves scroll position.
+    a.show_finding(0, .None, .Some(259))
+    assert a.nav.findings_scroll == bottom
+
+    // Switching back from Explore to a deep finding reveals it into view.
+    a.show_page(.Explore)
+    a.show_finding(0, .None, .Some(200))
+    assert a.nav.findings_scroll > 0.0 && a.nav.findings_scroll <= a.findings_max()
+
+    // Collecting updates cached finding selection immediately.
+    a.session.collect_finding(200)
+    a.refresh_workspace()
+    assert a.finding_is_collected(200) && !a.finding_is_collected(199)
+    a.session.uncollect_finding(200)
+    a.refresh_workspace()
+    assert !a.finding_is_collected(200)
 }
