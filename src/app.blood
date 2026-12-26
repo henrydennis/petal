@@ -15,7 +15,7 @@ pub enum UiMsg {
     Tip(Tooltip, f32, f32), LeaveTip,
     Layout(Layout), Page(Workspace), ToggleSidebar, Theme, Back, Forward, Panel(Panel),
     Toggle(u64), Sort(Sort), Move(Direction),
-    Review(u64, Option<Safety>, Option<u64>), Filter(Option<Safety>), CollectorScroll(f32),
+    Review(u64, Option<Safety>, Option<u64>), Filter(Option<Safety>), CollectorScroll(f32), PathScroll(f32),
     Query(str), Choose(u64), SearchStep(bool), Shortcut(u64)
 }
 
@@ -208,6 +208,7 @@ pub fn Petal.action(mut a: Petal, sh: ui.Window, msg: UiMsg) needs { UiServices 
         .Panel(panel) => {
             a.reset_hover()
             if panel == .Search { a.nav.search = Search {} }
+            if panel == .Path { a.nav.path_scroll = 0.0 }
             a.nav.panel = panel
         }
         .Toggle(ix) => a.toggle_branch(ix)
@@ -220,6 +221,7 @@ pub fn Petal.action(mut a: Petal, sh: ui.Window, msg: UiMsg) needs { UiServices 
         .Review(scope, filter, i) => a.show_finding(scope, filter, i)
         .Filter(filter) => { a.nav.filter = filter; a.nav.finding = .None }
         .CollectorScroll(dy) => a.nav.collector_scroll = std.num.clamp(a.nav.collector_scroll + dy, 0.0, a.collector_max())
+        .PathScroll(dy) => a.nav.path_scroll = std.num.clamp(a.nav.path_scroll + dy, 0.0, a.path_scroll_max())
         .Query(value) => { if a.nav.panel == .Search { a.nav.search.start(a.session, value) } }
         .Choose(i) => a.choose_hit(i)
         .SearchStep(down) => {

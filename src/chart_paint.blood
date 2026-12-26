@@ -42,11 +42,28 @@ priv fn paint_rings(mut v: ui.View<UiMsg>, c: Chart, colors: Vec<Tint>, hub: u32
     }
 }
 
+priv fn has_line_control(label: str) -> bool {
+    for i in 0..label.len() {
+        let b = label.byte(i)
+        if b == '\n' || b == '\r' || b == '\t' { return true }
+    }
+    false
+}
+
+priv fn sanitize_chart_label(label: str) -> str {
+    if !has_line_control(label) { return label.clone() }
+    label.replace("\n", " ").replace("\r", " ").replace("\t", " ")
+}
+
 priv fn chart_line(mut v: ui.View<UiMsg>, key: str, x: f32, y: f32, w: f32, h: f32,
                    label: str, pt: f32, bold: bool, ink: ui.Color) {
     if w < pt { return }
-    let clean = label.replace("\n", " ").replace("\r", " ").replace("\t", " ")
-    let fitted = fit_text(mut v, clean, font(pt, bold), w)
+    let fitted = if has_line_control(label) {
+        let clean = sanitize_chart_label(label)
+        fit_text(mut v, clean, font(pt, bold), w)
+    } else {
+        fit_text(mut v, label, font(pt, bold), w)
+    }
     draw_text(mut v, key, x, y, w, h, fitted, pt, bold, ink, .Left)
 }
 
@@ -104,4 +121,17 @@ pub fn paint_chart(mut v: ui.View<UiMsg>, c: Chart, s: Session, hover: Option<Ch
     let hub = if hover == .Some(.Center) { p.hover } else if c.mode == .Sunburst { bg } else { p.control }
     if c.mode == .Sunburst { paint_rings(mut v, c, colors, hub) }
     else { paint_boxes(mut v, c, s, colors, hub, p) }
+}
+
+test "chart_line control-byte fast path matches replace parity" {
+    assert !has_line_control("archive_snapshot.tar.gz")
+    assert !has_line_control("日本語_café_🚀.txt")
+    assert !has_line_control("")
+    assert has_line_control("line1\nline2")
+    assert has_line_control("line1\rline2")
+    assert has_line_control("col1\tcol2")
+    assert sanitize_chart_label("clean_ascii.bin") == "clean_ascii.bin"
+    assert sanitize_chart_label("日本語_café_🚀.txt") == "日本語_café_🚀.txt"
+    assert sanitize_chart_label("a\nb\rc\td") == "a b c d"
+    assert sanitize_chart_label("\n\r\t") == "   "
 }
