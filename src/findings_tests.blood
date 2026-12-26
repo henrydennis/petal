@@ -677,3 +677,56 @@ test "cli_findings matches full-tree frees_of across multi-subdir APFS clones, p
         }
     }
 }
+
+priv fn fast_tree_add_node(mut nodes: Vec<Node>, parent: u64, name: str, kind: Kind, size: u64) -> u64 {
+    let ix = nodes.len()
+    nodes[parent].children.push(ix)
+    nodes.push(Node { name: name.clone(), kind, size, parent: .Some(parent), items: if kind == .File { 1 } else { 0 } })
+    ix
+}
+
+test "FastTree FindingsIndex catalog_nodes matches fresh from_tree on wide dirs, Docker.raw and size updates" {
+    provide { RealTime, Darwin, UserHome("/fast-home"), std.sys.Host, std.os.Libc } {
+        // Build a wide home with 4200 files + Downloads + Docker.raw inside a wide data/ dir.
+        let nodes: Vec<Node> = [Node { name: "fast-home", kind: .Dir, size: 0 }]
+        let dl = fast_tree_add_node(mut nodes, 0, "Downloads", .Dir, MIN_SIZE - 1)
+        let lib = fast_tree_add_node(mut nodes, 0, "Library", .Dir, 0)
+        let containers = fast_tree_add_node(mut nodes, lib, "Containers", .Dir, 0)
+        let docker_dir = fast_tree_add_node(mut nodes, containers, "com.docker.docker", .Dir, 0)
+        let data_d = fast_tree_add_node(mut nodes, docker_dir, "Data", .Dir, 0)
+        let vms = fast_tree_add_node(mut nodes, data_d, "vms", .Dir, 0)
+        let v0 = fast_tree_add_node(mut nodes, vms, "0", .Dir, 0)
+        let ddata = fast_tree_add_node(mut nodes, v0, "data", .Dir, 0)
+        // Make both home and Docker's data/ directory exceed wide indexing threshold.
+        for i in 0..4200 {
+            let _ = fast_tree_add_node(mut nodes, 0, "home_file_$i", .File, 1024)
+            let _ = fast_tree_add_node(mut nodes, ddata, "aux_$i", .File, 1024)
+        }
+        let docker_raw = fast_tree_add_node(mut nodes, ddata, "Docker.raw", .File, MIN_SIZE + 8192)
+        let tree = Tree { root_path: "/fast-home", nodes }
+        let bases = Bases { home: .Some("/fast-home") }
+        let idx = FindingsIndex.build(tree, bases, "/fast-home", Map.new())
+
+        // Initial: only Docker.raw >= MIN_SIZE.
+        let got0 = idx.findings(tree, MIN_SIZE)
+        let want0 = from_tree_min(tree, bases, MIN_SIZE)
+        assert got0.len() == 1 && want0.len() == 1
+        assert got0[0].title == "Docker disk image" && got0[0].nodes == [docker_raw]
+        assert got0[0].size == want0[0].size
+
+        // Non-structural size bump on Downloads -> immediately picked up by cached catalog_nodes.
+        tree.nodes[dl].size = MIN_SIZE + 16384
+        let got1 = idx.findings(tree, MIN_SIZE)
+        let want1 = from_tree_min(tree, bases, MIN_SIZE)
+        assert got1.len() == 2 && want1.len() == 2
+        for i in 0..2 {
+            assert got1[i].title == want1[i].title && got1[i].nodes == want1[i].nodes && got1[i].size == want1[i].size
+        }
+
+        // Detaching a cached catalog node without rebuilding safely skips it.
+        tree.remove(docker_raw)
+        let got2 = idx.findings(tree, MIN_SIZE)
+        let want2 = from_tree_min(tree, bases, MIN_SIZE)
+        assert got2.len() == 1 && want2.len() == 1 && got2[0].nodes == [dl]
+    }
+}

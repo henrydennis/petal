@@ -29,22 +29,25 @@ pub struct FoldersRead {
     hardlink_dirs: Vec<str> = [],
 }
 
-pub fn Tree.stale(tree: Tree, ix: u64, recursive: bool) -> Stale {
+priv fn stale_with_path(tree: Tree, ix: u64, recursive: bool, move path: str) -> Stale {
     let known_dirs: Vec<str> = []
     if !recursive {
         for child in tree.nodes[ix].children {
             if tree.nodes[child].kind == Kind.Dir { known_dirs.push(tree.nodes[child].name.clone()) }
         }
     }
-    Stale { ix, path: tree.path_of(ix), recursive, known_dirs }
+    Stale { ix, path, recursive, known_dirs }
 }
 
-pub fn Tree.stale_files(tree: Tree, ix: u64, move files: Vec<str>) -> Stale {
-    let known_dirs: Vec<str> = []
-    for child in tree.nodes[ix].children {
-        if tree.nodes[child].kind == Kind.Dir { known_dirs.push(tree.nodes[child].name.clone()) }
-    }
-    Stale { ix, path: tree.path_of(ix), recursive: false, known_dirs, files }
+pub fn Tree.stale(tree: Tree, ix: u64, recursive: bool) -> Stale {
+    stale_with_path(tree, ix, recursive, tree.path_of(ix))
+}
+
+pub fn Tree.stale_files(tree: Tree, ix: u64, move files: Vec<str>, move path: str = "") -> Stale {
+    let dir = if path.is_empty() { tree.path_of(ix) } else { move path }
+    let entry = stale_with_path(tree, ix, false, move dir)
+    entry.files = move files
+    entry
 }
 
 priv fn valid_entry_name(name: str) -> bool {
@@ -368,15 +371,47 @@ priv fn reconcile_hardlinks(tree: Tree, fresh: Vec<Fresh>) -> Map<Inode, (u64, s
     owners
 }
 
+priv fn structural_file(name: str, catalog_names: Set<str>) -> bool {
+    project_marker(name) != .Other || name == "Docker.raw" || catalog_names.contains_str(name)
+}
+
+priv fn has_valid_subdir_children(in_nodes: Vec<Node>) -> bool {
+    let n = in_nodes.len()
+    if n <= 2 || in_nodes[0].children.is_empty() || in_nodes[0].children.len() + 1 == n { return false }
+    let sub_child_links: u64 = 0
+    let sub_child_refs: u64 = 0
+    for i in 1..n {
+        if in_nodes[i].parent is .Some(p) && p > 0 {
+            if p >= i || in_nodes[p].children.is_empty() { return false }
+            sub_child_links += 1
+        }
+        if in_nodes[i].kind == Kind.Dir && !in_nodes[i].children.is_empty() {
+            for c in in_nodes[i].children {
+                if c <= i || c >= n || in_nodes[c].parent != .Some(i) { return false }
+                sub_child_refs += 1
+            }
+        }
+    }
+    sub_child_links > 0 && sub_child_links == sub_child_refs
+}
+
 /// Rebase new nodes onto the existing folder. Files still present keep their
 /// selection and the original scan's decision about which hard link to count.
-priv fn patch(mut tree: Tree, move change: Fresh, owners: Map<Inode, (u64, str)>, mut newly_freed: Vec<u64>) -> bool {
+priv fn patch(mut tree: Tree, move change: Fresh, owners: Map<Inode, (u64, str)>, mut newly_freed: Vec<u64>,
+              catalog_names: Set<str>) -> bool {
     let structural = change.recursive
     let ix = change.ix
     let old = std.mem.take(mut tree.nodes[ix].children)
-    let files: Map<str, u64> = Map.new()
+    let preserve_subdirs = has_valid_subdir_children(change.nodes)
+    let want = if !change.nodes.is_empty() && !change.nodes[0].children.is_empty() {
+        change.nodes[0].children.len() + change.known_dirs.len()
+    } else if !change.recursive {
+        std.num.max(old.len(), change.nodes.len().saturating_sub(1))
+    } else { 0 }
+    if want > 0 { tree.nodes[ix].children.reserve(want) }
+    let files: Map<str, u64> = if !change.recursive && !old.is_empty() { Map.with_capacity(old.len()) } else { Map.new() }
     let maybe_dead: Vec<u64> = []
-    let known: Set<str> = Set.new()
+    let known: Set<str> = if change.known_dirs.is_empty() { Set.new() } else { Set.with_capacity(change.known_dirs.len()) }
     let linked: Map<str, LinkedFile> = Map.new()
     let has_linked = !change.link_details.is_empty() || !change.linked.is_empty()
     let named_links: Set<str> = Set.new()
@@ -400,7 +435,10 @@ priv fn patch(mut tree: Tree, move change: Fresh, owners: Map<Inode, (u64, str)>
     }
     // A scan appends parents before their children. Use a translation table
     // because retained files can make the new IDs noncontiguous.
-    let translated: Vec<u64> = []
+    let translated: Vec<u64> = Vec.with_capacity(change.nodes.len())
+    if change.recursive && change.nodes.len() > tree.free_list.len() + 1 {
+        tree.nodes.reserve(change.nodes.len() - tree.free_list.len() - 1)
+    }
     for node in move change.nodes {
         if translated.is_empty() { translated.push(ix); continue }
         let .Some(local) = node.parent else { continue }
@@ -432,19 +470,19 @@ priv fn patch(mut tree: Tree, move change: Fresh, owners: Map<Inode, (u64, str)>
                 continue
             }
         }
-        if node.kind == Kind.Dir || (parent == ix && node.kind == Kind.File && project_marker(node.name) != .Other) {
+        if node.kind == Kind.Dir || (parent == ix && node.kind == Kind.File && structural_file(node.name, catalog_names)) {
             structural = true
         }
         node.parent = .Some(parent)
         node.exclusive = false
-        node.children.clear()
+        if !(preserve_subdirs && node.kind == Kind.Dir) { node.children.clear() }
         let child = alloc_node(mut tree.nodes, mut tree.free_list, move node)
         translated.push(child)
-        tree.nodes[parent].children.push(child)
+        if local == 0 || !preserve_subdirs { tree.nodes[parent].children.push(child) }
     }
     for c in maybe_dead {
         if tree.nodes[c].parent.is_none() {
-            if project_marker(tree.nodes[c].name) != .Other { structural = true }
+            if structural_file(tree.nodes[c].name, catalog_names) { structural = true }
             reclaim_subtree(mut tree.nodes, c, mut newly_freed, mut tree.hardlink_dirs, mut tree.dir_own)
         }
     }
@@ -453,9 +491,19 @@ priv fn patch(mut tree: Tree, move change: Fresh, owners: Map<Inode, (u64, str)>
     for i in 1..translated.len() {
         let at = translated[i]
         if tree.nodes[at].kind == Kind.Dir {
-            sort_children(mut tree.nodes, at)
+            if preserve_subdirs {
+                for c in mut tree.nodes[at].children { c = translated[c] }
+            }
             let sum: u64 = 0
-            for c in tree.nodes[at].children { sum += tree.nodes[c].size }
+            let prev = std.u64.MAX
+            let ordered = true
+            for c in tree.nodes[at].children {
+                let size = tree.nodes[c].size
+                if size > prev { ordered = false }
+                prev = size
+                sum += size
+            }
+            if !ordered { sort_children(mut tree.nodes, at) }
             let own = tree.nodes[at].size.saturating_sub(sum)
             if own > 0 { tree.dir_own.insert(at, own) }
         }
@@ -478,7 +526,8 @@ pub fn record_hardlink_dirs(mut tree: Tree, paths: Vec<str>) {
 @derive(Copy)
 pub struct ChangeSummary { changed: u64 = 0, structural: bool = false }
 
-pub fn apply_changes_detailed(mut tree: Tree, move fresh: Vec<Fresh>) -> ChangeSummary {
+pub fn apply_changes_detailed(mut tree: Tree, move fresh: Vec<Fresh>,
+                              catalog_names: Set<str> = Set.new()) -> ChangeSummary {
     let summary = ChangeSummary {}
     let edits = TreeEdits {}
     let newly_freed: Vec<u64> = []
@@ -499,10 +548,10 @@ pub fn apply_changes_detailed(mut tree: Tree, move fresh: Vec<Fresh>) -> ChangeS
         let parent = tree.nodes[ix].parent
         if change.targeted {
             for file in change.files {
-                if project_marker(file.name) != .Other { summary.structural = true; break }
+                if structural_file(file.name, catalog_names) { summary.structural = true; break }
             }
             patch_targeted(mut tree, ix, move change.files, mut newly_freed)
-        } else if patch(mut tree, move change, owners, mut newly_freed) {
+        } else if patch(mut tree, move change, owners, mut newly_freed, catalog_names) {
             summary.structural = true
         }
         let size = tree.nodes[ix].size
