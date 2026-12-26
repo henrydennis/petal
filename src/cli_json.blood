@@ -33,7 +33,7 @@ priv fn folder_count(tree: Tree) -> u64 {
             }
         }
     }
-    count
+    count + tree.folded_folders
 }
 
 // Write the tree once, extending the parent path in place. Emit whitespace

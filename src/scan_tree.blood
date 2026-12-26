@@ -19,6 +19,7 @@ pub struct Tree {
     purgeable: Option<u64> = .None,
     sorted: bool = false,
     dir_own: Map<u64, u64> = Map.new(),
+    folded_folders: u64 = 0,
 }
 
 pub fn Tree.ancestry(tree: Tree, ix: u64) -> Vec<u64> {

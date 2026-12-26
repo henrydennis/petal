@@ -415,3 +415,109 @@ test "unreadable subdirectories record errors and only live scans publish early 
         }
     }
 }
+
+priv fn report_fold_sorted_unreadable(tree: Tree) -> Vec<str> {
+    let out: Vec<str> = []
+    for u in tree.unreadable {
+        out.push("${u.path}:${u.whole}:${u.errors}")
+    }
+    out.sort()
+    out
+}
+
+test "folded report scans deduplicate cross-subtree hardlinks and preserve exact totals" {
+    provide { RealTime, Darwin, UserHome("/tmp"), std.sys.Host, std.os.Libc, ScanSys } {
+        let temp = std.r#test.TempDir.with_prefix("petal-fold-hl")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = temp.path()
+        scan_file("$root/a/deep1/sub1/orig1.bin", 131072)?
+        scan_file("$root/a/deep1/sub2/orig2.bin", 65536)?
+        scan_file("$root/b/deep2/sub1/solo.bin", 16384)?
+        std.sys.Fs.make_dir_all("$root/b/deep2/sub2")?
+        std.sys.Fs.make_dir_all("$root/c/deep3/sub1/leaf")?
+        // Cross-subtree hardlinks across separate folded branches and within a branch.
+        std.os.link_bytes("$root/a/deep1/sub1/orig1.bin", "$root/b/deep2/sub2/link1.bin")?
+        std.os.link_bytes("$root/a/deep1/sub1/orig1.bin", "$root/c/deep3/sub1/leaf/link1b.bin")?
+        std.os.link_bytes("$root/a/deep1/sub2/orig2.bin", "$root/a/deep1/sub2/link2_same.bin")?
+        std.os.link_bytes("$root/a/deep1/sub2/orig2.bin", "$root/c/deep3/sub1/link2_cross.bin")?
+        let full = provide { std.tasks.PoolTasks } { scan(root) }
+        assert full.nodes[0].items == 7
+        for depth in 0..4 {
+            let par = provide { std.tasks.PoolTasks } { scan_tree(root, .Report(depth)) }
+            let ser = provide { std.tasks.Tasks = std.tasks.Tasks.Deterministic } { scan_tree(root, .Report(depth)) }
+            assert par.nodes[0].size == full.nodes[0].size
+            assert par.nodes[0].items == full.nodes[0].items
+            assert folder_count(par) == folder_count(full)
+            assert ser.nodes[0].size == full.nodes[0].size
+            assert ser.nodes[0].items == full.nodes[0].items
+            assert folder_count(ser) == folder_count(full)
+        }
+    }
+}
+
+test "folded report scans record unreadable directories inside folded subtrees identically" {
+    provide { RealTime, Darwin, UserHome("/tmp"), std.sys.Host, std.os.Libc, ScanSys, std.tasks.PoolTasks } {
+        let temp = std.r#test.TempDir.with_prefix("petal-fold-err")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = temp.path()
+        scan_file("$root/a/b/c/ok.bin", 8192)?
+        let locked1 = "$root/a/b/locked1"
+        let locked2 = "$root/x/y/z/locked2"
+        std.sys.Fs.make_dir_all(locked1)?
+        std.sys.Fs.make_dir_all(locked2)?
+        let fd1 = std.os.DirFd.open_dir_nofollow(locked1)?
+        defer std.os.DirFd.close_quiet(move fd1)
+        let fd2 = std.os.DirFd.open_dir_nofollow(locked2)?
+        defer std.os.DirFd.close_quiet(move fd2)
+        std.os.fchmod(fd1.raw_fd(), 0)?
+        defer { let _ = try std.os.fchmod(fd1.raw_fd(), 448) }
+        std.os.fchmod(fd2.raw_fd(), 0)?
+        defer { let _ = try std.os.fchmod(fd2.raw_fd(), 448) }
+        let full = scan(root)
+        assert full.errors == 2 && full.unreadable.len() == 2
+        let want_unreadable = report_fold_sorted_unreadable(full)
+        for depth in 0..4 {
+            let report = scan_tree(root, .Report(depth))
+            assert report.errors == full.errors
+            assert report.nodes[0].size == full.nodes[0].size
+            assert report.nodes[0].items == full.nodes[0].items
+            assert folder_count(report) == folder_count(full)
+            assert report_fold_sorted_unreadable(report) == want_unreadable
+        }
+    }
+}
+
+test "folded report scans bound node allocation to depth <= file_depth and keep exact folder counts" {
+    provide { RealTime, Darwin, UserHome("/tmp"), std.sys.Host, std.os.Libc, ScanSys, std.tasks.PoolTasks } {
+        let temp = std.r#test.TempDir.with_prefix("petal-fold-nodes")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = temp.path()
+        // 3 depth-1 dirs, each with 4 depth-2 dirs, each with 5 depth-3 dirs (3 + 12 + 60 = 75 dirs)
+        for i in 0..3 {
+            for j in 0..4 {
+                for k in 0..5 {
+                    scan_file("$root/d$i/m$j/l$k/f.bin", 4096)?
+                }
+            }
+        }
+        let full = scan(root)
+        assert folder_count(full) == 75
+        assert full.nodes[0].items == 60
+        let r0 = scan_tree(root, .Report(0))
+        assert r0.nodes.len() == 1 && r0.folded_folders == 75 && folder_count(r0) == 75
+        assert r0.nodes[0].size == full.nodes[0].size && r0.nodes[0].items == 60
+        let r1 = scan_tree(root, .Report(1))
+        assert r1.nodes.len() == 1 + 3 && r1.folded_folders == 72 && folder_count(r1) == 75
+        assert r1.nodes[0].size == full.nodes[0].size && r1.nodes[0].items == 60
+        let r2 = scan_tree(root, .Report(2))
+        assert r2.nodes.len() == 1 + 3 + 12 && r2.folded_folders == 60 && folder_count(r2) == 75
+        assert r2.nodes[0].size == full.nodes[0].size && r2.nodes[0].items == 60
+        let r3 = scan_tree(root, .Report(3))
+        assert r3.nodes.len() == 1 + 3 + 12 + 60 && r3.folded_folders == 0 && folder_count(r3) == 75
+        assert r3.nodes[0].size == full.nodes[0].size && r3.nodes[0].items == 60
+        for depth in 0..4 {
+            let report = scan_tree(root, .Report(depth))
+            assert scan_json(report, depth, 20) == scan_json(full, depth, 20)
+        }
+    }
+}

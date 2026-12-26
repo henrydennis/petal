@@ -192,8 +192,11 @@ test "bounded reports keep directory totals, hidden links and exact JSON at ever
                 assert report.nodes[0].size == full.nodes[0].size
                 assert report.nodes[0].items == full.nodes[0].items
                 assert folder_count(report) == folder_count(full)
-                if depth == 0 { assert report.nodes.len() == folder_count(full) + 1 }
-                if depth == 1 { assert scan_summary(report, 2) == scan_summary(full, 2) }
+                if depth == 0 { assert report.nodes.len() == 1 && report.folded_folders == folder_count(full) }
+                if depth == 1 {
+                    assert report.nodes.len() == 4
+                    assert scan_summary(report, 2) == scan_summary(full, 2)
+                }
                 for top in 1..5 { assert scan_json(report, depth, top) == scan_json(full, depth, top) }
             }
         }

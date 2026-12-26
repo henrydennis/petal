@@ -156,7 +156,10 @@ pub fn scan_with_bases(root: str, bases: Bases, progress: std.sync.Mutex<Progres
     if !unreadable.is_empty() {
         for id in result.hardlinks.items_view() { hardlinks.push(id) }
     }
-    Tree { root_path: root.clone(), nodes: batch.nodes, errors, cloud_only, unreadable, hardlinks, sorted: true, dir_own: batch.dir_own }
+    Tree {
+        root_path: root.clone(), nodes: batch.nodes, errors, cloud_only, unreadable, hardlinks,
+        sorted: true, dir_own: batch.dir_own, folded_folders: rules.folded_folders.load(.Relaxed),
+    }
 }
 
 pub fn scan_progress(root: str, progress: std.sync.Mutex<Progress>, cancelled: std.sync.Atomic<bool>,

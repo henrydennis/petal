@@ -16,7 +16,15 @@ priv struct Rules {
     files: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64),
     bytes: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64),
     dirs: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64),
+    folded_folders: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64),
     last_current_ns: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64),
+}
+
+@derive(Copy)
+priv struct TotalsResult {
+    bytes: u64 = 0,
+    files: u64 = 0,
+    folders: u64 = 0,
 }
 
 @derive(Copy)
@@ -81,6 +89,47 @@ priv fn admits(rules: Rules, path: str, dev: u64) -> bool {
     (dev == rules.device || dev == rules.data_device) &&
         path != "/dev" && path != "/Volumes" && path != "/System/Volumes" &&
         path != "/net" && path != "/home"
+}
+
+priv fn bytes_eq(buf: [u8], text: str) -> bool {
+    if buf.len != text.len() { return false }
+    for i in 0..buf.len {
+        if buf[i] != text.byte(i) { return false }
+    }
+    true
+}
+
+priv fn push_path_segment(mut path: std.bytes.Bytes, name: str) {
+    if path.len() > 0 && path.view_of()[path.len() - 1] != '/' { path.push_byte('/') }
+    path.push_str(name)
+}
+
+priv fn admits_bytes(rules: Rules, path: [u8], dev: u64) -> bool {
+    if dev != rules.device && dev != rules.data_device { return false }
+    if path.len > 15 { return true }
+    match path.len {
+        4 => !bytes_eq(path, "/dev") && !bytes_eq(path, "/net"),
+        5 => !bytes_eq(path, "/home"),
+        8 => !bytes_eq(path, "/Volumes"),
+        15 => !bytes_eq(path, "/System/Volumes"),
+        _ => true,
+    }
+}
+
+priv fn dir_path_for_mount_check(path: [u8]) -> str {
+    if path.len > 28 { return "" }
+    match path.len {
+        1 => if bytes_eq(path, "/") { "/" } else { "" },
+        4 => if bytes_eq(path, "/net") { "/net" } else { "" },
+        5 => if bytes_eq(path, "/home") { "/home" } else { "" },
+        7 => if bytes_eq(path, "/System") { "/System" } else { "" },
+        8 => if bytes_eq(path, "/Volumes") { "/Volumes" } else { "" },
+        20 => if bytes_eq(path, "/System/Volumes/Data") { "/System/Volumes/Data" } else { "" },
+        24 => if bytes_eq(path, "/System/Volumes/Data/net") { "/System/Volumes/Data/net" } else { "" },
+        25 => if bytes_eq(path, "/System/Volumes/Data/home") { "/System/Volumes/Data/home" } else { "" },
+        28 => if bytes_eq(path, "/System/Volumes/Data/Volumes") { "/System/Volumes/Data/Volumes" } else { "" },
+        _ => "",
+    }
 }
 
 priv struct WalkState {
@@ -236,12 +285,207 @@ priv fn scan_listing(dir: std.os.DirFd, job: ScanJob, rules: Rules, progress: st
     listing
 }
 
+priv fn fold_totals_child(mut buffer: std.bytes.Bytes, dir: std.os.DirFd,
+                          mut path_buf: std.bytes.Bytes, base_len: u64, entry: ScanEntry,
+                          rules: Rules, state: std.sync.Mutex<WalkState>,
+                          progress: std.sync.Mutex<Progress>, cancelled: std.sync.Atomic<bool>,
+                          buffers: BufferPool) -> TotalsResult
+    needs { ScanSys, Platform, std.tasks.Tasks } {
+    if cancelled.load(.Relaxed) { return TotalsResult {} }
+    if entry.dataless {
+        progress.with { mut p => p.cloud_only += 1 }
+        return TotalsResult { bytes: entry.size, folders: 1 }
+    }
+    push_path_segment(mut path_buf, entry.name)
+    defer path_buf.truncate(base_len)
+    let child = dir.open_dir_at_nofollow(entry.name) catch {
+        std.os.Errno { code } => {
+            let path = std.text.from_utf8_lossy(path_buf.view_of())
+            if code == std.os.EACCES || code == std.os.EPERM || code == std.os.ENOENT || code == std.os.ENOTDIR {
+                record_failed_path(rules, progress, path)
+                return TotalsResult { bytes: entry.size, folders: 1 }
+            }
+            std.os.DirFd.open_dir_nofollow(path) catch {
+                std.os.Errno { .. } => {
+                    record_failed_path(rules, progress, path)
+                    return TotalsResult { bytes: entry.size, folders: 1 }
+                },
+            }
+        },
+    }
+    defer std.os.DirFd.close_quiet(move child)
+    gate()
+    let mount_dir = dir_path_for_mount_check(path_buf.view_of())
+    let listing = list_directory(child, .Totals, mut buffer, rules.finding_names, mount_dir) catch {
+        std.os.Errno { .. } => {
+            let path = std.text.from_utf8_lossy(path_buf.view_of())
+            record_failure(progress, path, true, 1)
+            Listing {}
+        },
+    }
+    if listing.errors > 0 {
+        let path = std.text.from_utf8_lossy(path_buf.view_of())
+        record_failure(progress, path, false, listing.errors)
+    }
+    let sub = fold_totals_dir(mut buffer, child, mut path_buf, rules, state, progress, cancelled, buffers, move listing)
+    TotalsResult { bytes: entry.size + sub.bytes, files: sub.files, folders: 1 + sub.folders }
+}
+
+priv fn fold_totals_parallel(parent_path: [u8], dir: std.os.DirFd, entries: Vec<ScanEntry>,
+                             all_dirs: bool, dir_indices: Vec<u64>, next: u64, remaining: u64,
+                             group: ScanGroup, bulk: bool, rules: Rules, state: std.sync.Mutex<WalkState>,
+                             progress: std.sync.Mutex<Progress>, cancelled: std.sync.Atomic<bool>,
+                             buffers: BufferPool) -> TotalsResult
+    needs { ScanSys, Platform, std.tasks.Tasks } {
+    let par_bytes = std.sync.Atomic.new(0u64)
+    let par_files = std.sync.Atomic.new(0u64)
+    let par_folders = std.sync.Atomic.new(0u64)
+    std.tasks.for_n_unordered(remaining, group.workers) { i =>
+        defer {
+            if bulk { finish_job(group, rules.bulk_spare) }
+            else { finish_job(group, rules.spare) }
+        }
+        let idx = if all_dirs { next + i } else { dir_indices[next + i] }
+        let (data, child_path) = buffer_pool_take_pair(buffers)
+        child_path.push_bytes(parent_path)
+        let child_res = fold_totals_child(mut data, dir, mut child_path, child_path.len(), entries[idx],
+                                          rules, state, progress, cancelled, buffers)
+        buffer_pool_give_pair(buffers, move data, move child_path)
+        let _ = par_bytes.fetch_add(child_res.bytes, .Relaxed)
+        let _ = par_files.fetch_add(child_res.files, .Relaxed)
+        let _ = par_folders.fetch_add(child_res.folders, .Relaxed)
+    }
+    TotalsResult {
+        bytes: par_bytes.load(.Relaxed),
+        files: par_files.load(.Relaxed),
+        folders: par_folders.load(.Relaxed),
+    }
+}
+
+priv fn fold_totals_dir(mut buffer: std.bytes.Bytes, dir: std.os.DirFd, mut path_buf: std.bytes.Bytes,
+                        rules: Rules, state: std.sync.Mutex<WalkState>,
+                        progress: std.sync.Mutex<Progress>, cancelled: std.sync.Atomic<bool>,
+                        buffers: BufferPool, move listing: Listing) -> TotalsResult
+    needs { ScanSys, Platform, std.tasks.Tasks } {
+    if cancelled.load(.Relaxed) { return TotalsResult {} }
+    let files = listing.omitted
+    let bytes = listing.direct
+    let folders: u64 = 0
+    let all_dirs = true
+    let dir_count: u64 = 0
+    let dir_indices: Vec<u64> = []
+    let first_linked: u64 = 0
+    let linked_count: u64 = 0
+    let base_len = path_buf.len()
+    for i in 0..listing.entries.len() {
+        if listing.entries[i].is_dir {
+            let dev = listing.entries[i].id.dev
+            let admitted = if dev != rules.device && dev != rules.data_device {
+                false
+            } else if base_len >= 15 {
+                true
+            } else {
+                push_path_segment(mut path_buf, listing.entries[i].name)
+                let ok = admits_bytes(rules, path_buf.view_of(), dev)
+                path_buf.truncate(base_len)
+                ok
+            }
+            if admitted {
+                if all_dirs { dir_count += 1 } else { dir_indices.push(i) }
+            } else if all_dirs {
+                all_dirs = false
+                for j in 0..i { dir_indices.push(j) }
+            }
+        } else {
+            if all_dirs {
+                all_dirs = false
+                for j in 0..i { dir_indices.push(j) }
+            }
+            let size = listing.entries[i].size
+            if listing.entries[i].nlink > 1 {
+                if linked_count == 0 { first_linked = i }
+                linked_count += 1
+            }
+            files += 1
+            bytes += size
+        }
+    }
+    if linked_count > 0 {
+        let zeroed: u64 = 0
+        state.with { mut s =>
+            if linked_count == 1 {
+                if !s.hardlinks.insert(listing.entries[first_linked].id) {
+                    zeroed = listing.entries[first_linked].size
+                }
+            } else {
+                for i in first_linked..listing.entries.len() {
+                    if !listing.entries[i].is_dir && listing.entries[i].nlink > 1 {
+                        if !s.hardlinks.insert(listing.entries[i].id) {
+                            zeroed += listing.entries[i].size
+                        }
+                    }
+                }
+            }
+        }
+        bytes -= zeroed
+    }
+    let dirs_done = rules.dirs.fetch_add(1, .Relaxed) + 1
+    let files_total = rules.files.fetch_add(files, .Relaxed) + files
+    let _ = rules.bytes.fetch_add(bytes, .Relaxed)
+    if (dirs_done & 31) == 0 { rules.files_per_dir.store(files_total / dirs_done, .Relaxed) }
+    let n_dirs = if all_dirs { dir_count } else { dir_indices.len() }
+    if n_dirs == 0 { return TotalsResult { bytes, files, folders: 0 } }
+    if n_dirs == 1 {
+        if !cancelled.load(.Relaxed) {
+            let only_idx = if all_dirs { 0 } else { dir_indices[0] }
+            let child_res = fold_totals_child(mut buffer, dir, mut path_buf, base_len, listing.entries[only_idx],
+                                              rules, state, progress, cancelled, buffers)
+            bytes += child_res.bytes
+            files += child_res.files
+            folders += child_res.folders
+        }
+        return TotalsResult { bytes, files, folders }
+    }
+    let next: u64 = 0
+    while next < n_dirs && !cancelled.load(.Relaxed) {
+        let remaining = n_dirs - next
+        let (group, bulk) = walk_group(rules, remaining)
+        if group.workers == 1 {
+            let idx = if all_dirs { next } else { dir_indices[next] }
+            let child_res = fold_totals_child(mut buffer, dir, mut path_buf, base_len, listing.entries[idx],
+                                              rules, state, progress, cancelled, buffers)
+            bytes += child_res.bytes
+            files += child_res.files
+            folders += child_res.folders
+            next += 1
+            continue
+        }
+        let par = fold_totals_parallel(path_buf.view_of(), dir, listing.entries, all_dirs, dir_indices,
+                                       next, remaining, group, bulk, rules, state, progress, cancelled, buffers)
+        bytes += par.bytes
+        files += par.files
+        folders += par.folders
+        break
+    }
+    TotalsResult { bytes, files, folders }
+}
+
 priv fn walk_open(tree: std.sync.Mutex<ScanTree>, mut buffer: std.bytes.Bytes, dir: std.os.DirFd, job: ScanJob,
                   rules: Rules, exclusive: std.sync.Atomic<bool>, state: std.sync.Mutex<WalkState>,
                   progress: std.sync.Mutex<Progress>, cancelled: std.sync.Atomic<bool>,
                   buffers: BufferPool, mut accum: LiveAccum, move listing: Listing)
     needs { ScanSys, Platform, std.tasks.Tasks } {
     if cancelled.load(.Relaxed) { return }
+    if rules.mode is .Report(_) && job.depth >= rules.file_depth {
+        let path_buf = std.bytes.Bytes.with_capacity(job.path.len() + 64)
+        path_buf.push_str(job.path)
+        let res = fold_totals_dir(mut buffer, dir, mut path_buf, rules, state, progress, cancelled, buffers, move listing)
+        if res.folders > 0 { let _ = rules.folded_folders.fetch_add(res.folders, .Relaxed) }
+        tree.with { mut build =>
+            finish_folder(mut build.nodes, job.ix, job.own + res.bytes, res.files)
+        }
+        return
+    }
     let retain_files = job.depth < rules.file_depth
     let files = listing.omitted
     let bytes = listing.direct
@@ -337,7 +581,7 @@ priv fn walk_open(tree: std.sync.Mutex<ScanTree>, mut buffer: std.bytes.Bytes, d
             let own = job.own + (if retain_files { listing.direct } else { bytes })
             build.nodes[ix].size = job.own + bytes
             build.nodes[ix].items = files
-            if own > 0 { build.dir_own.insert(ix, own) }
+            if own > 0 && !(rules.mode is .Report(_)) { build.dir_own.insert(ix, own) }
             if !ordered { sort_children(mut build.nodes, ix) }
         }
         for sub in mut subdirs {
@@ -384,7 +628,7 @@ priv fn walk_open(tree: std.sync.Mutex<ScanTree>, mut buffer: std.bytes.Bytes, d
         let own = if retain_files { job.own + listing.direct } else { job.own + bytes }
         if retain_files { finish_folder(mut build.nodes, ix, own, listing.omitted) }
         else { finish_folder(mut build.nodes, ix, own, files) }
-        if own > 0 { build.dir_own.insert(ix, own) }
+        if own > 0 && !(rules.mode is .Report(_)) { build.dir_own.insert(ix, own) }
     }
     if job.live != NO_LIVE && job.depth <= LIVE_DEPTH && !cancelled.load(.Relaxed) {
         let rem_bytes = if child_accum.live == job.live { child_accum.bytes } else { 0 }
@@ -433,7 +677,7 @@ priv fn walk_batch(job: ScanJob, rules: Rules, state: std.sync.Mutex<WalkState>,
     let build = ScanTree { nodes }
     // The CLI visits catalog targets first. Give full scans the same
     // hard-link precedence when a file also exists outside its target.
-    if job.depth == 0 && !cancelled.load(.Relaxed) {
+    if job.depth == 0 && !(rules.mode is .Report(_)) && !cancelled.load(.Relaxed) {
         build.prescanned = early_passes(job.path, listing, bases, started, rules, state, progress, cancelled, buffers)
     }
     let tree = std.sync.Mutex.new(move build)
@@ -443,6 +687,15 @@ priv fn walk_batch(job: ScanJob, rules: Rules, state: std.sync.Mutex<WalkState>,
     buffer_pool_give(buffers, move buffer)
     let result = std.sync.Mutex.into_inner(move tree)
     WalkResult { nodes: result.nodes, dir_own: result.dir_own }
+}
+
+priv fn record_failed_path(rules: Rules, progress: std.sync.Mutex<Progress>, path: str) {
+    let _ = rules.dirs.fetch_add(1, .Relaxed)
+    progress.with { mut p =>
+        p.errors += 1
+        p.unreadable.push(Unreadable { path: path.clone(), whole: true, errors: 1 })
+        sync_counters(mut p, rules)
+    }
 }
 
 priv fn record_failed_dir(rules: Rules, progress: std.sync.Mutex<Progress>, job: ScanJob) {
