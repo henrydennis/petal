@@ -52,7 +52,7 @@ priv fn Petal.finding_row(a: Petal, mut v: ui.View<UiMsg>, i: u64, chosen: bool,
     let ink = if chosen { p.accent } else { p.text }
     let color = safety_ink(p, f.safety)
     let detail = if added { "In Collector" } else { safety_label(f.safety) }
-    v.stack("finding-$i", ui.Box.fixed(width, 60.0)) { mut v =>
+    v.stack("finding-$i", ui.Box.fixed(width, FINDING_ROW)) { mut v =>
         hot_area(mut v, "select", 0.0, 1.0, width, 57.0, if chosen { p.selected } else { p.base },
             if chosen { p.selected } else { p.hover }, .Review(a.nav.scope, a.nav.filter, .Some(i)))
         box_at(mut v, "tile", 9.0, 11.0, 36.0, 36.0, fill(mut v, if chosen { p.base } else { p.control }, 10.0))
@@ -60,6 +60,46 @@ priv fn Petal.finding_row(a: Petal, mut v: ui.View<UiMsg>, i: u64, chosen: bool,
         caption(mut v, "name", 55.0, 8.0, width - 142.0, 24.0, f.title, 14.0, true, ink, .Left)
         caption(mut v, "safety", 55.0, 31.0, width - 142.0, 20.0, detail, 12.0, false, if added { p.accent } else { p.dim }, .Left)
         caption(mut v, "amount", width - 85.0, 0.0, 76.0, 58.0, if f.pending { "…" } else { format_size(f.size) }, 13.0, true, p.second, .Right)
+    }
+}
+
+pub fn Petal.visible_findings_count(a: Petal) -> u64 {
+    if !a.results() { return 0 }
+    let items = a.summary_for(a.nav.scope)
+    match a.nav.filter {
+        .None => items.indices.len()
+        .Some(.Safe) => items.indices.len().saturating_sub(items.reviews)
+        .Some(.Review) => items.reviews
+        .Some(.ManageInApp) => {
+            let total: u64 = 0
+            for i in items.indices { if a.session.findings[i].safety == .ManageInApp { total += 1 } }
+            total
+        }
+    }
+}
+
+pub fn Petal.scroll_findings(mut a: Petal, dy: f32) {
+    a.nav.findings_scroll = std.num.clamp(a.nav.findings_scroll + dy, 0.0, a.findings_max())
+}
+
+pub fn Petal.reveal_finding(mut a: Petal) {
+    let .Some(target) = a.nav.finding else { return }
+    if !a.results() { return }
+    let items = a.summary_for(a.nav.scope)
+    let filter = a.nav.filter
+    let pos: u64 = 0
+    for i in items.indices {
+        let f = a.session.findings[i]
+        if !include_finding(f, filter) { continue }
+        if !f.nodes.is_empty() && f.nodes[0] == target {
+            let top = pos.to_f32() * FINDING_ROW
+            let space = a.findings_list_height()
+            let max_scroll = a.findings_max()
+            let clamped = std.num.clamp(a.nav.findings_scroll, std.num.max(0.0, top + FINDING_ROW - space), top)
+            a.nav.findings_scroll = std.num.clamp(clamped, 0.0, max_scroll)
+            return
+        }
+        pos += 1
     }
 }
 
@@ -133,7 +173,13 @@ pub fn Petal.findings_page(a: Petal, mut v: ui.View<UiMsg>) {
             if !s.findings[i].nodes.is_empty() && s.findings[i].nodes[0] == ix { selected = i; break }
         }
     }
-    let members: Set<u64> = Set.new()
+    let list_h = a.findings_list_height()
+    let total = visible.len()
+    let max_scroll = std.num.max(0.0, total.to_f32() * FINDING_ROW - list_h)
+    let offset = std.num.clamp(a.nav.findings_scroll, 0.0, max_scroll)
+    let first = (offset / FINDING_ROW).to_u64()
+    let end = std.num.min(total, first + (list_h / FINDING_ROW).to_u64() + 2)
+    let at = ui.ListAt { first, end, count: total, anchor: first, top: first.to_f32() * FINDING_ROW - offset, sticky: .None }
     v.row("review", ui.Box { h: .Fill, gap: 28.0, pad: ui.Insets { left: 28.0, right: 28.0, top: 14.0, bottom: 26.0 } }) { mut v =>
         v.col("categories", ui.Box { w: .Fixed(list), h: .Fill, gap: 10.0 }) { mut v =>
             v.stack("filters", ui.Box { h: .Fixed(38.0), style: fill(mut v, p.control, 10.0) }) { mut v =>
@@ -142,17 +188,22 @@ pub fn Petal.findings_page(a: Petal, mut v: ui.View<UiMsg>) {
                 segment(mut v, "safe", 3.0 + third, 3.0, third, "Safe ${count - items.reviews}", "", .Filter(.Some(.Safe)), filter == .Some(.Safe), p)
                 segment(mut v, "review", 3.0 + third * 2.0, 3.0, third, "Review ${items.reviews}", "", .Filter(.Some(.Review)), filter == .Some(.Review), p)
             }
-            v.scroll("list", ui.Box.fill()) { mut v =>
-                v.col("items", ui.Box { gap: 2.0 }) { mut v =>
-                    for i in visible {
-                        let added = finding_selected(s, i, mut members)
-                        a.finding_row(mut v, i, i == selected, list, added)
-                    }
+            v.list("list", ui.Box { h: .Fixed(list_h) }, at) { mut v =>
+                for pos in first..end {
+                    let i = visible[pos]
+                    let added = a.finding_is_collected(i)
+                    a.finding_row(mut v, i, i == selected, list, added)
+                }
+            }
+            v.on_input() { move e =>
+                match e.kind {
+                    .Wheel { dy, .. } => .Send(.FindingsScroll(dy))
+                    _ => .Pass
                 }
             }
         }
         if !visible.is_empty() {
-            let added = finding_selected(s, selected, mut members)
+            let added = a.finding_is_collected(selected)
             a.finding_detail(mut v, selected, card, h, added)
         } else {
             v.stack("empty", ui.Box { w: .Fixed(card), h: .Fixed(h), style: fill(mut v, p.panel, 12.0) }) { mut v =>

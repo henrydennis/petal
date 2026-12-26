@@ -15,7 +15,7 @@ pub enum UiMsg {
     Tip(Tooltip, f32, f32), LeaveTip,
     Layout(Layout), Page(Workspace), ToggleSidebar, Theme, Back, Forward, Panel(Panel),
     Toggle(u64), Sort(Sort), Move(Direction),
-    Review(u64, Option<Safety>, Option<u64>), Filter(Option<Safety>), CollectorScroll(f32), PathScroll(f32),
+    Review(u64, Option<Safety>, Option<u64>), Filter(Option<Safety>), FindingsScroll(f32), CollectorScroll(f32), PathScroll(f32),
     Query(str), Choose(u64), SearchStep(bool), Shortcut(u64)
 }
 
@@ -170,8 +170,7 @@ pub fn Petal.fix(mut a: Petal, sh: ui.Window, i: u64) needs { ui.WindowHost } {
         }
         .Trash => {
             if f.collectable() && !a.session.trashing {
-                let members: Set<u64> = Set.new()
-                if finding_selected(a.session, i, mut members) { a.session.uncollect_finding(i) }
+                if a.session.finding_collected(i) { a.session.uncollect_finding(i) }
                 else { a.session.collect_finding(i) }
             }
         }
@@ -223,7 +222,8 @@ pub fn Petal.action(mut a: Petal, sh: ui.Window, msg: UiMsg) needs { UiServices 
         }
         .Move(dir) => { if a.nav.panel == .Closed { a.move_selection(dir) } }
         .Review(scope, filter, i) => a.show_finding(scope, filter, i)
-        .Filter(filter) => { a.nav.filter = filter; a.nav.finding = .None }
+        .Filter(filter) => { a.nav.filter = filter; a.nav.finding = .None; a.nav.findings_scroll = 0.0 }
+        .FindingsScroll(dy) => a.scroll_findings(dy)
         .CollectorScroll(dy) => a.nav.collector_scroll = std.num.clamp(a.nav.collector_scroll + dy, 0.0, a.collector_max())
         .PathScroll(dy) => a.scroll_path(dy)
         .Query(value) => { if a.nav.panel == .Search { a.nav.search.start(a.session, value) } }

@@ -151,6 +151,8 @@ pub fn Search.advance_budget(mut q: Search, s: Session, budget_ns: u64) -> bool 
 
 pub fn Petal.show_finding(mut a: Petal, scope: u64, filter: Option<Safety>, index: Option<u64>) {
     if !a.results() || !a.session.valid(scope) { return }
+    let same = a.nav.page == .Findings && a.nav.scope == scope && a.nav.filter == filter
+    let scroll = a.nav.findings_scroll
     a.workspace(.Findings, scope)
     a.nav.filter = filter
     // A background survey can reorder findings between frames. Store the
@@ -159,6 +161,8 @@ pub fn Petal.show_finding(mut a: Petal, scope: u64, filter: Option<Safety>, inde
     if index is .Some(i) && i < a.session.findings.len() && !a.session.findings[i].nodes.is_empty() {
         a.nav.finding = .Some(a.session.findings[i].nodes[0])
     }
+    if same { a.nav.findings_scroll = scroll }
+    a.reveal_finding()
 }
 
 pub fn Petal.visit(mut a: Petal, ix: u64) {

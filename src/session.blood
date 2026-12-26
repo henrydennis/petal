@@ -11,6 +11,7 @@ pub struct Session {
     findings: Vec<Finding> = []
     finding_order: u64 = 0
     labels: Labels = Labels.new([])
+    non_collectable: Set<u64> = Set.new()
     done: Vec<bool> = []
     settled: Vec<Option<u64>> = []
     started: u64 = 0
@@ -31,6 +32,8 @@ pub struct Session {
     trashing: bool = false
     notice: str = ""
     collector: Vec<u64> = []
+    collector_set: Set<u64> = Set.new()
+    collected_ancestors: Set<u64> = Set.new()
     collector_frees: Option<u64> = .None
     focus: u64 = 0
 
@@ -164,9 +167,18 @@ pub fn Session.finish(mut s: Session, move tree: Tree, move findings: Vec<Findin
     s.fraction = 1.0
     s.last_refresh = now
     s.findings = move findings
-    s.labels = Labels.new(s.findings)
+    s.sync_findings()
     s.surveys_due = true
     s.revision += 1
+}
+
+pub fn Session.sync_findings(mut s: Session) {
+    s.labels = Labels.new(s.findings)
+    s.non_collectable.clear()
+    for f in s.findings {
+        if f.collectable() { continue }
+        for ix in f.nodes { let _ = s.non_collectable.insert(ix) }
+    }
 }
 
 pub fn Session.queue_surveys(mut s: Session, w: Worker) {
@@ -196,7 +208,7 @@ pub fn Session.rebuild_findings(mut s: Session) needs { Platform } {
     }
     found.sort_by { a, b => b.size.cmp(a.size) }
     s.findings = move found
-    s.labels = Labels.new(s.findings)
+    s.sync_findings()
     s.surveys_due = true
 }
 
@@ -269,6 +281,7 @@ pub fn Session.splice(mut s: Session, move read: FoldersRead, volumes: Option<St
     }
     let before = s.collector.len()
     s.collector.retain { ix => s.tree.is_attached(ix) }
+    if s.collector.len() != before { s.rebuild_collector_index() }
     if s.collector.len() != before || selection_changed { s.selection_changed() }
     // A new folder, project marker or size threshold can introduce a finding
     // even when no previously visible finding intersects the changed paths.

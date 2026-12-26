@@ -8,6 +8,7 @@ priv const ROW_H: f32 = 38.0
 priv const OPTIONS: f32 = 56.0
 priv const COLLECTOR_ROW: f32 = 66.0
 priv const PATH_ROW: f32 = 44.0
+priv const FINDING_ROW: f32 = 62.0
 
 pub struct Palette {
     base: u32 = 0xffffff, side: u32 = 0xf0f3f8, panel: u32 = 0xf7f9fc,
@@ -89,6 +90,14 @@ pub fn Petal.path_scroll_max(a: Petal) -> f32 {
     let count = a.path_depth().to_f32()
     let h = std.num.min(440.0, 79.0 + count * PATH_ROW)
     std.num.max(0.0, count * PATH_ROW - (h - 76.0))
+}
+
+pub fn Petal.findings_list_height(a: Petal) -> f32 {
+    std.num.max(0.0, a.content_height() - 88.0)
+}
+
+pub fn Petal.findings_max(a: Petal) -> f32 {
+    std.num.max(0.0, a.visible_findings_count().to_f32() * FINDING_ROW - a.findings_list_height())
 }
 
 pub fn ui_rgb(c: u32) -> ui.Color { ui.Color.from_rgb(c, 1.0) }
