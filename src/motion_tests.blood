@@ -176,3 +176,57 @@ test "changing window size, plot or scan invalidates old bounds" {
     assert advance_chart(mut c, s, 1500)
     assert c.marks.is_empty() && c.parts.is_empty() && !c.moving
 }
+
+priv fn baseline_camera(t: Tree, from: u64, to: u64) -> Option<Camera> {
+    if from >= t.nodes.len() || to >= t.nodes.len() || from == to { return .None }
+    let common = to
+    while !t.is_ancestor_or_self(common, from) {
+        let .Some(parent) = t.nodes[common].parent else { return .None }
+        common = parent
+    }
+    let .Some(old) = frame_of(t, common, from) else { return .None }
+    let .Some(next) = frame_of(t, common, to) else { return .None }
+    let span = next.x1 - next.x0
+    if span <= 0.0 || old.x1 <= old.x0 { return .None }
+    .Some(Camera { scale: (old.x1 - old.x0) / span, offset: (old.x0 - next.x0) / span, shift: old.y0 - next.y0 })
+}
+
+test "single-pass camera and frame_of match baseline bit-for-bit across tree shapes" {
+    let s = chart_example()
+    assert frame_of(s.tree, 4, 4) == .Some(Frame { x0: 0.0, x1: 1.0, y0: 0.0, y1: 1.0 })
+    assert frame_of(s.tree, 99, 99).is_none()
+    for from in 0..s.tree.nodes.len() {
+        for to in 0..s.tree.nodes.len() {
+            let a = camera(s.tree, from, to)
+            let b = baseline_camera(s.tree, from, to)
+            assert a.is_some() == b.is_some()
+            if a is .Some(ca) && b is .Some(cb) {
+                assert ca.scale == cb.scale && ca.offset == cb.offset && ca.shift == cb.shift
+            }
+        }
+    }
+    // Detached node returns None.
+    s.tree.nodes.push(Node { name: "orphan", size: 50, kind: .Dir })
+    assert camera(s.tree, 1, 10).is_none()
+    assert camera(s.tree, 10, 1).is_none()
+
+    // Wide sibling folder: lateral and ancestor zooms match bit-for-bit.
+    let nodes: Vec<Node> = [Node { name: "wide", size: 0, kind: .Dir, children: [] }]
+    for i in 0..500 {
+        let sz = 10 + (i % 7) * 3
+        let ix = nodes.len()
+        nodes.push(Node { name: "d$i", size: sz, kind: .Dir, parent: .Some(0) })
+        nodes[0].children.push(ix)
+        nodes[0].size += sz
+    }
+    let wide = Tree { root_path: "/wide", nodes }
+    let pairs: Vec<(u64, u64)> = [(1, 500), (500, 1), (498, 499), (499, 498), (0, 499), (499, 0), (123, 321)]
+    for pair in pairs {
+        let a = camera(wide, pair.0, pair.1)
+        let b = baseline_camera(wide, pair.0, pair.1)
+        assert a.is_some() && b.is_some()
+        if a is .Some(ca) && b is .Some(cb) {
+            assert ca.scale == cb.scale && ca.offset == cb.offset && ca.shift == cb.shift
+        }
+    }
+}

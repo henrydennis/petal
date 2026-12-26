@@ -79,11 +79,28 @@ priv fn trash_url_with(manager: u64, sel_trash: objc.ObjcSel, path: str, is_dir:
     TrashSys.trash(manager, sel_trash, url, 0, 0)
 }
 
+// Prepared paths have canonical parents. The queue and Finder automation
+// can each take time, so use a fresh set of checked parents for each API.
+priv fn trash_parent_matches(path: str, mut checked: Set<str>) -> bool needs { std.sys.Fs } {
+    let parent = std.path.parent(path) ?? return false
+    if checked.contains(parent) { return true }
+    let resolved = std.sys.Fs.resolve(parent) ?? return false
+    if resolved != parent { return false }
+    let _ = checked.insert(move resolved)
+    true
+}
+
 priv fn trash_fallback_with(items: Vec<TrashItem>, finder_error: str, trash_one: |str, bool| -> bool from { trash_one }) -> TrashReply
     needs { std.sys.Fs } {
     let failed: Vec<u64> = []
     let reason = ""
+    let checked: Set<str> = Set.new()
     for item in items {
+        if !trash_parent_matches(item.path, mut checked) {
+            failed.push(item.ix)
+            reason = "The parent folder changed. Rescan before moving the selection."
+            continue
+        }
         match item_presence(item.path) {
             .Ok(.Gone) => {}
             .Ok(kind) => {
@@ -106,7 +123,15 @@ priv fn trash_fallback_with(items: Vec<TrashItem>, finder_error: str, trash_one:
 // stall the interface.
 priv fn trash_batch(items: Vec<TrashItem>) -> TrashReply needs { std.sys.Process, std.sys.Fs, Darwin, TrashSys } {
     let paths: Vec<str> = []
-    for item in items { paths.push(item.path.clone()) }
+    let checked: Set<str> = Set.new()
+    for item in items {
+        if !trash_parent_matches(item.path, mut checked) {
+            let failed: Vec<u64> = []
+            for old in items { failed.push(old.ix) }
+            return TrashReply { failed, reason: "The parent folder changed. Rescan before moving the selection." }
+        }
+        paths.push(item.path.clone())
+    }
     let finder_error = via_finder(paths)
     if finder_error.is_empty() { return TrashReply {} }
     let sel_new = TrashSys.sel_register(c"new")
