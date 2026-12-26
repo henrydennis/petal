@@ -30,11 +30,14 @@ priv enum Update {
     DiskPurgeable { entries: Vec<(str, Option<u64>)> }
 }
 
+priv const DISPOSE_THRESHOLD: u64 = 4096
+
 pub struct Worker {
     roots: std.sync.Channel<WatchRoot>
     requests: std.sync.Channel<Work>
     surveys: std.sync.Channel<Work>
     updates: std.sync.Channel<Reply>
+    disposals: std.sync.Channel<Tree>
     selection: std.sync.Atomic<u64>
     progress: std.sync.Mutex<Progress>
     cancelled: std.sync.Atomic<bool>
@@ -48,6 +51,7 @@ pub fn Worker.new() -> Worker {
         requests: std.sync.Channel.new(0),
         surveys: std.sync.Channel.new(0),
         updates: std.sync.Channel.new(0),
+        disposals: std.sync.Channel.new(0),
         selection: std.sync.Atomic.new(0),
         progress: std.sync.Mutex.new(Progress {}),
         cancelled: std.sync.Atomic.new(false),
@@ -64,15 +68,24 @@ pub fn Worker.shutdown(w: Worker) {
     w.surveys.close()
     w.requests.close()
     w.updates.close()
+    w.disposals.close()
 }
 
 pub fn Worker.release(move w: Worker) {
-    let Worker { roots, requests, surveys, updates, progress, selection: _, cancelled: _, generation: _, active: _ } = move w
+    let Worker { roots, requests, surveys, updates, disposals, progress, selection: _, cancelled: _, generation: _, active: _ } = move w
     std.sync.Channel.release(move roots)
     std.sync.Channel.release(move requests)
     std.sync.Channel.release(move surveys)
     std.sync.Channel.release(move updates)
+    std.sync.Channel.release(move disposals)
     let _ = std.sync.Mutex.into_inner(move progress)
+}
+
+// Offload dropping multi-thousand-node trees so freeing millions of node names
+// and child vectors never stalls the UI thread or the active scan lane.
+pub fn Worker.dispose(w: Worker, move tree: Tree) {
+    if tree.nodes.len() < DISPOSE_THRESHOLD { return }
+    let _ = w.disposals.send(move tree)
 }
 
 pub fn Worker.submit(w: Worker, id: u64, move action: Operation) {
@@ -119,7 +132,7 @@ pub fn Worker.perform(w: Worker, id: u64, move action: Operation) -> Update need
             .Refreshed { changes, volumes }
         }
         .Admin { job, startup } => {
-            let result = run_admin(job)
+            let result = run_admin_current(job, w.generation, id)
             let volumes: Option<StartupVolumes> = if startup && !result.cancelled { startup_volumes() } else { .None }
             .Admin { reply: result, volumes }
         }
@@ -136,72 +149,144 @@ pub fn Worker.perform(w: Worker, id: u64, move action: Operation) -> Update need
     }
 }
 
-priv fn process_requests(w: Worker, background: bool) needs { AdminServices } {
+priv const SURVEY_WORKERS: u64 = 4
+
+priv shareable service SurveyHook {
+    fn before(title: str)
+    fn on_dir()
+    fn after(title: str)
+}
+
+priv layer NoSurveyHook: SurveyHook {
+    fn before(_title: str) {}
+    fn on_dir() {}
+    fn after(_title: str) {}
+}
+
+priv fn survey_worker_count() -> u64 needs { std.tasks.Tasks } {
+    std.num.min(SURVEY_WORKERS, std.num.max(2, std.tasks.Tasks.width()))
+}
+
+priv fn process_requests(w: Worker) needs { AdminServices } {
     loop {
-        let work = if background { w.surveys.recv() ?? break } else { w.requests.recv() ?? break }
+        let work = w.requests.recv() ?? break
         if work.id != w.generation.load(.Acquire) { continue }
         let id = work.id
         let result = w.perform(id, move work.action)
+        if id != w.generation.load(.Acquire) {
+            match move result {
+                .Complete { tree, .. } => w.dispose(move tree)
+                _ => {}
+            }
+            continue
+        }
         w.send_update(id, move result)
     }
 }
 
-// Start FSEvents before the first directory is read, so changes during a
-// long scan are already waiting when its immutable result reaches the UI.
-priv fn follow_root(w: Worker, root: WatchRoot) needs { Platform } {
-    let cfg = watch.Config.new()
-    cfg.coalesce_ms = 150
-    let stream = watch.Watch.open(move cfg) catch {
-        std.sys.IoError { .. } => { w.send_update(root.id, .Watching(false)); return }
-    }
-    defer watch.Watch.close(move stream)
-    let canonical = canonical_path(root.path) ?? root.path.clone()
-    let started = stream.attach(canonical).is_some()
-    w.send_update(root.id, .Watching(started))
-    if !started { return }
-    while root.id == w.generation.load(.Acquire) {
-        let events: Vec<watch.Event> = []
-        let errors: Vec<watch.Overflow> = []
-        let _ = stream.next_batch(mut events, 150) catch {
-            std.sys.IoError { .. } => { w.send_update(root.id, .Events { folders: [], lost: true }); return }
-        }
-        let lost = stream.take_overflow(mut errors) > 0
-        if !lost && events.is_empty() { continue }
-        let folders: Set<str> = Set.new()
-        let paths: Vec<str> = []
-        for event in events {
-            let folder = std.path.parent(event.path) ?? continue
-            // A /tmp or symlink root must retain its spelling in the tree.
-            let path = if canonical != root.path && within_scan(canonical, folder) {
-                let tail = folder[canonical.len()..folder.len()]
-                "${root.path}$tail"
-            } else { folder.clone() }
-            if folders.insert(path.clone()) { paths.push(move path) }
-        }
-        w.send_update(root.id, .Events { folders: paths, lost })
-        if stream.count() == 0 { return }
+priv fn drop_tree(move _tree: Tree) {}
+
+priv fn dispose_trees(w: Worker) {
+    loop {
+        let tree = w.disposals.recv() ?? break
+        drop_tree(move tree)
     }
 }
 
+priv fn run_survey_item(w: Worker, id: u64, move action: Operation, spare: std.sync.Atomic<u64>)
+    needs { AdminServices, SurveyHook } {
+    match move action {
+        .Survey { title, nodes, allocated, paths } => {
+            {
+                defer { let _ = spare.fetch_add(1, .Relaxed) }
+                SurveyHook.before(title)
+                let bytes = frees_while_current_with(paths, w.generation, id, spare)
+                if w.generation.load(.Acquire) == id {
+                    w.send_update(id, .Survey { title: title.clone(), nodes, allocated, bytes })
+                }
+            }
+            SurveyHook.after(title)
+        }
+        other => {
+            defer { let _ = spare.fetch_add(1, .Relaxed) }
+            let result = w.perform(id, move other)
+            if w.generation.load(.Acquire) == id { w.send_update(id, move result) }
+        }
+    }
+}
+
+priv fn survey_worker(w: Worker, spare: std.sync.Atomic<u64>) needs { AdminServices, SurveyHook } {
+    loop {
+        let work = w.surveys.recv() ?? break
+        if work.id != w.generation.load(.Acquire) { continue }
+        let id = work.id
+        if !acquire_slot(spare, w.generation, id) { continue }
+        run_survey_item(w, id, move work.action, spare)
+    }
+}
+
+priv fn run_survey_workers(w: Worker, spare: std.sync.Atomic<u64>, workers: u64)
+    needs { AdminServices, SurveyHook } {
+    if workers <= 1 {
+        survey_worker(w, spare)
+        return
+    }
+    scope {
+        let extra = fork { survey_worker(w, spare) }
+        run_survey_workers(w, spare, workers - 1)
+        std.tasks.Task.join_ok(move extra)
+    }
+}
+
+// Drain finding surveys concurrently across a small worker pool that shares
+// one bounded APFS I/O budget. Each active survey acquires one slot on demand
+// and returns it on completion, so idle workers lend their slots to a solo
+// large walk while total outer + nested walkers stay <= survey_budget().
+priv fn run_survey_pool(w: Worker, spare: std.sync.Atomic<u64>) needs { AdminServices, SurveyHook } {
+    run_survey_workers(w, spare, survey_worker_count())
+}
+
+priv fn process_surveys_hooked(w: Worker) needs { AdminServices, SurveyHook } {
+    let spare = std.sync.Atomic.new(survey_budget())
+    run_survey_pool(w, spare)
+}
+
+priv fn process_surveys(w: Worker) needs { AdminServices } {
+    provide { NoSurveyHook } { process_surveys_hooked(w) }
+}
+
+// Start directory-level FSEvents before the first directory is read, so
+// changes during a long scan are already waiting when its immutable result
+// reaches the UI. Events push directly into w.updates from the serial dispatch
+// queue, so watch_roots stays parked on w.roots and switches roots immediately.
 priv fn watch_roots(w: Worker) needs { Platform } {
+    let watcher = dir_watch_open(w)
+    defer dir_watch_close(move watcher)
     loop {
         let root = w.roots.recv() ?? break
-        if root.id == w.generation.load(.Acquire) { follow_root(w, root) }
+        while w.roots.try_recv() is .Ok(newer) { root = move newer }
+        dir_watch_stop(mut watcher)
+        if root.id != w.generation.load(.Acquire) { continue }
+        if root.path.is_empty() { continue }
+        let started = dir_watch_start(mut watcher, root)
+        w.send_update(root.id, .Watching(started))
     }
 }
 
 pub fn run_app(initial: Option<str>) -> u8 needs { UiServices, AdminServices } {
     let w = Worker.new()
     let status = scope {
-        let scanner = fork { process_requests(w, false) }
-        let surveys = fork { process_requests(w, true) }
+        let scanner = fork { process_requests(w) }
+        let surveys = fork { process_surveys(w) }
         let events = fork { watch_roots(w) }
+        let disposer = fork { dispose_trees(w) }
         let code = run_app_loop(initial, w)
         start_clock()
         w.shutdown()
         std.tasks.Task.join_ok(move events)
         std.tasks.Task.join_ok(move surveys)
         std.tasks.Task.join_ok(move scanner)
+        std.tasks.Task.join_ok(move disposer)
         code
     }
     Worker.release(move w)
