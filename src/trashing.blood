@@ -1,5 +1,8 @@
 namespace petal
 
+pub struct TrashItem { ix: u64, path: str }
+pub struct TrashReply { failed: Vec<u64> = [], reason: str = "" }
+
 // File names are data. Finder gets a fixed AppleScript with literal, escaped
 // POSIX paths on stdin. Never interpolate a path into a shell command.
 priv fn finder_script(paths: Vec<str>) -> str {
@@ -53,27 +56,72 @@ priv fn confirm_action(title: str, detail: str, action: str) -> bool needs { Dia
     }
 }
 
-priv fn trash_via_manager(path: str) -> bool needs { DialogServices } {
-    provide { std.mem.Arena } {
-        let c = std.ffi.CStr.from_str(path) ?? return false
-        let name = AppKit.string(AppKit.string_class(), selector(c"stringWithUTF8String:"), c)
-        defer objc.end_autoreleased(move name)
-        let url = AppKit.file_url(AppKit.url_class(), selector(c"fileURLWithPath:"), name)
-        defer objc.end_autoreleased(move url)
-        let manager = AppKit.singleton(AppKit.file_class(), selector(c"defaultManager"))
-        defer objc.end_autoreleased(move manager)
-        AppKit.trash(manager, selector(c"trashItemAtURL:resultingItemURL:error:"), url, 0, 0)
-    }
-}
+@derive(Copy, Eq)
+priv enum ItemPresence { Gone, File, Dir }
 
 // Finder can succeed for a prefix of the request. Only ENOENT proves an item
 // has gone. Keep inaccessible items in the Collector and surface the failure.
-priv fn still_there(path: str) -> Result<bool, str> needs { std.sys.Fs } {
-    let _ = std.sys.Fs.lstat(path) catch {
-        std.sys.IoError { kind: .NotFound, .. } => return .Ok(false)
+priv fn item_presence(path: str) -> Result<ItemPresence, str> needs { std.sys.Fs } {
+    let st = std.sys.Fs.lstat(path) catch {
+        std.sys.IoError { kind: .NotFound, .. } => return .Ok(.Gone)
         std.sys.IoError { kind, .. } => return .Err("$path: $kind")
     }
-    .Ok(true)
+    if st.kind == .Dir { .Ok(.Dir) } else { .Ok(.File) }
+}
+
+priv fn trash_url_with(manager: u64, sel_trash: objc.ObjcSel, path: str, is_dir: bool) -> bool
+    needs { Darwin, TrashSys } {
+    let pool = TrashSys.pool_push()
+    defer TrashSys.pool_pop(pool)
+    let url = Darwin.url(0, path, if is_dir { 1u8 } else { 0u8 })
+    if url == 0 { return false }
+    defer Darwin.release(url)
+    TrashSys.trash(manager, sel_trash, url, 0, 0)
+}
+
+priv fn trash_fallback_with(items: Vec<TrashItem>, finder_error: str, trash_one: |str, bool| -> bool from { trash_one }) -> TrashReply
+    needs { std.sys.Fs } {
+    let failed: Vec<u64> = []
+    let reason = ""
+    for item in items {
+        match item_presence(item.path) {
+            .Ok(.Gone) => {}
+            .Ok(kind) => {
+                if !trash_one(item.path, kind == .Dir) {
+                    failed.push(item.ix)
+                    reason = "Finder and macOS couldn’t move ${item.path}. $finder_error"
+                }
+            }
+            .Err(error) => {
+                failed.push(item.ix)
+                reason = error.clone()
+            }
+        }
+    }
+    TrashReply { failed, reason }
+}
+
+// Run Finder automation first; if Finder fails or is denied, fall back to a
+// worker-local NSFileManager instance off the UI thread so large batches never
+// stall the interface.
+priv fn trash_batch(items: Vec<TrashItem>) -> TrashReply needs { std.sys.Process, std.sys.Fs, Darwin, TrashSys } {
+    let paths: Vec<str> = []
+    for item in items { paths.push(item.path.clone()) }
+    let finder_error = via_finder(paths)
+    if finder_error.is_empty() { return TrashReply {} }
+    let sel_new = TrashSys.sel_register(c"new")
+    let sel_release = TrashSys.sel_register(c"release")
+    let sel_trash = TrashSys.sel_register(c"trashItemAtURL:resultingItemURL:error:")
+    let manager = TrashSys.create(TrashSys.file_class(), sel_new)
+    if manager == 0 {
+        let failed: Vec<u64> = []
+        for item in items { failed.push(item.ix) }
+        return TrashReply { failed, reason: finder_error }
+    }
+    defer TrashSys.send_void(manager, sel_release)
+    trash_fallback_with(items, finder_error) { path, is_dir =>
+        trash_url_with(manager, sel_trash, path, is_dir)
+    }
 }
 
 test "Finder literals quote backslashes and double quotes" {
@@ -84,7 +132,9 @@ test "Finder literals quote backslashes and double quotes" {
 test "missing files are distinguished from items still awaiting Trash" {
     provide { std.sys.MemFs } {
         std.sys.write_text("/here", "test")?
-        assert still_there("/here") == .Ok(true)
-        assert still_there("/gone") == .Ok(false)
+        std.sys.Fs.make_dir_all("/dir")?
+        assert item_presence("/here") == .Ok(.File)
+        assert item_presence("/dir") == .Ok(.Dir)
+        assert item_presence("/gone") == .Ok(.Gone)
     }
 }

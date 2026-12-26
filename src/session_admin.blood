@@ -66,6 +66,7 @@ pub fn Session.admin_result(mut s: Session, move reply: AdminReply, current: Opt
     let deleting = s.deleting_snapshots
     s.admin_reading = false
     s.deleting_snapshots = false
+    if !s.collector.is_empty() && s.collector_frees.is_none() { s.estimate_due = true }
     if reply.cancelled { return }
     if deleting {
         let before = s.tree.nodes[0].size
