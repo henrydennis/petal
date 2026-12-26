@@ -49,22 +49,22 @@ priv struct PartialClone { name: str, size: u64 }
 
 // Keep the parent open while its children are in flight. Each descendant
 // open resolves just one component, without following a substituted symlink.
-priv fn reclaim_child(parent: std.os.DirFd, name: str, device: u64, shares: std.sync.Mutex<Shares>,
+priv fn reclaim_child(parent: std.os.DirFd, dir_path: str, name: str, device: u64, shares: std.sync.Mutex<Shares>,
                       token: std.sync.Atomic<u64>, expected: u64, bulk_clones: std.sync.Atomic<bool>,
                       spare: std.sync.Atomic<u64>, buffers: BufferPool, mut data: std.bytes.Bytes) -> u64
     needs { ScanSys, std.os.Libc, std.tasks.Tasks } {
     if token.load(.Relaxed) != expected { return 0 }
     let dir = parent.open_dir_at_nofollow(name) ?? return 0
     defer std.os.DirFd.close_quiet(move dir)
-    reclaim_dir(dir, device, shares, token, expected, bulk_clones, spare, buffers, mut data)
+    reclaim_dir(dir, std.path.join(dir_path, name), device, shares, token, expected, bulk_clones, spare, buffers, mut data)
 }
 
-priv fn reclaim_dir(dir: std.os.DirFd, device: u64, shares: std.sync.Mutex<Shares>,
+priv fn reclaim_dir(dir: std.os.DirFd, dir_path: str, device: u64, shares: std.sync.Mutex<Shares>,
                     token: std.sync.Atomic<u64>, expected: u64, bulk_clones: std.sync.Atomic<bool>,
                     spare: std.sync.Atomic<u64>, buffers: BufferPool, mut data: std.bytes.Bytes) -> u64
     needs { ScanSys, std.os.Libc, std.tasks.Tasks } {
     if token.load(.Relaxed) != expected { return 0 }
-    let listing = list_directory_reclaim(dir, .Reclaim, mut data, token, expected, bulk_clones) ?? return 0
+    let listing = list_directory_reclaim(dir, .Reclaim, mut data, token, expected, bulk_clones, dir_path) ?? return 0
     if token.load(.Relaxed) != expected { return 0 }
     let folders: Vec<str> = []
     let partials: Vec<PartialClone> = []
@@ -121,14 +121,14 @@ priv fn reclaim_dir(dir: std.os.DirFd, device: u64, shares: std.sync.Mutex<Share
         let remaining = folders.len() - next
         let group = scan_group(spare, remaining)
         if group.workers == 1 {
-            freed += reclaim_child(dir, folders[next], device, shares, token, expected, bulk_clones, spare, buffers, mut data)
+            freed += reclaim_child(dir, dir_path, folders[next], device, shares, token, expected, bulk_clones, spare, buffers, mut data)
             next += 1
             continue
         }
         let totals = std.tasks.for_n_bounded<u64>(remaining, group.workers) { i =>
             defer finish_job(group, spare)
             let buffer = buffer_pool_take(buffers)
-            let sub = reclaim_child(dir, folders[next + i], device, shares, token, expected, bulk_clones, spare, buffers, mut buffer)
+            let sub = reclaim_child(dir, dir_path, folders[next + i], device, shares, token, expected, bulk_clones, spare, buffers, mut buffer)
             buffer_pool_give(buffers, move buffer)
             sub
         }
@@ -157,7 +157,7 @@ priv fn reclaim_dir_entry(path: str, own: u64, dev: u64, dataless: bool, shares:
     let dir = std.os.DirFd.open_dir_nofollow(path) ?? return own
     defer std.os.DirFd.close_quiet(move dir)
     let data = buffer_pool_take(buffers)
-    let sub = reclaim_dir(dir, dev, shares, token, expected, bulk_clones, spare, buffers, mut data)
+    let sub = reclaim_dir(dir, path, dev, shares, token, expected, bulk_clones, spare, buffers, mut data)
     buffer_pool_give(buffers, move data)
     own + sub
 }
