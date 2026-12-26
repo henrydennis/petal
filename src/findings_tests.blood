@@ -441,3 +441,31 @@ test "targeted CLI findings fast-exit on off-limits roots and honor symlinked pr
         }
     }
 }
+
+test "external hardlink outside project matches full-tree allocation and threshold filtering" {
+    provide { RealTime, Darwin, UserHome(""), std.sys.Host, std.os.Libc, ScanSys, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("petal-ext-link")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = project_fixture(tmp.path())?
+        defer close_fixture(root)
+        scan_file("$root/keep", 131072)?
+        fixture_file(root, "project/package.json")?
+        fixture_file(root, "project/yarn.lock")?
+        scan_file("$root/project/node_modules/small.js", 4096)?
+        std.os.link_bytes("$root/keep", "$root/project/node_modules/payload")?
+        let full = scan(root)
+        let bases = Bases.for_root(root)
+        let ref_low = resolve_findings(full, from_tree_min(full, bases, 1))
+        let (eff_low, fast_low) = cli_findings(root, 1)
+        assert fast_low.len() == 1 && ref_low.len() == 1
+        assert fast_low[0].finding.allocated == ref_low[0].finding.allocated
+        assert fast_low[0].finding.allocated < 131072
+        assert fast_low[0].frees == ref_low[0].frees
+        assert findings_summary(eff_low, fast_low) == findings_summary(full.root_path, ref_low)
+        assert findings_json(eff_low, fast_low) == findings_json(full.root_path, ref_low)
+        // Because `keep` was already credited in the root directory, `node_modules` stays below 131072.
+        assert from_tree_min(full, bases, 131072).is_empty()
+        let (_, fast_high) = cli_findings(root, 131072)
+        assert fast_high.is_empty()
+    }
+}

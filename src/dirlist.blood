@@ -47,6 +47,7 @@ priv struct Listing {
     entries: Vec<ScanEntry> = [], errors: u64 = 0,
     uncertain: bool = false, direct: u64 = 0, omitted: u64 = 0,
     has_cargo: bool = false, has_package: bool = false, has_lock: bool = false,
+    hardlink_inodes: Vec<Inode> = [],
 }
 
 priv fn metadata(path: str) -> Option<ScanEntry> needs { std.os.Libc } {
@@ -177,6 +178,7 @@ priv fn decode_chunk(fd: std.os.DirFd, raw: [u8], count: u64, mode: ListingMode,
                 if mode == .ProjectScan {
                     if !dir {
                         mark_project_file(raw, noff, raw_len, mut out)
+                        if nlink > 1 { out.hardlink_inodes.push(Inode { dev, ino }) }
                         continue
                     }
                     if raw_len > 0 && raw[noff] == '.' && !raw_eq(raw, noff, raw_len, ".git") { continue }
@@ -250,7 +252,8 @@ priv fn list_directory(fd: std.os.DirFd, mode: ListingMode, mut data: std.bytes.
     // The outline only needs directory names, devices, mount status and
     // dataless flags. Do not fetch allocation or inode data for this pass.
     let attrs = match mode {
-        .Outline | .ProjectScan => ScanAttrs { common: 0xa004000b, directory: 4 },
+        .Outline => ScanAttrs { common: 0xa004000b, directory: 4 },
+        .ProjectScan => ScanAttrs { common: 0xa204000b, directory: 4, file: 1 },
         .Scan | .Totals => ScanAttrs { common: 0xa204000b, directory: 12, file: 5 },
         .Sharing | .Verify | .Reclaim | .ReclaimMarkers => ScanAttrs { common: 0xa204000b, directory: 12, file: 5, extended: 0x200 },
     }

@@ -552,6 +552,11 @@ priv fn discover_projects_dir(dir: std.os.DirFd, path: str, depth: u64, bases: B
                               mut buffer: std.bytes.Bytes)
     needs { ScanSys, Platform, std.tasks.Tasks } {
     let listing = list_directory(dir, .ProjectScan, mut buffer) ?? return
+    if !listing.hardlink_inodes.is_empty() {
+        hardlinks.with { mut set =>
+            for id in listing.hardlink_inodes { let _ = set.insert(id) }
+        }
+    }
     let owner: Option<bool> = .None
     let children: Vec<ProjectChild> = []
     for entry in move listing.entries {
