@@ -48,7 +48,7 @@ priv fn interactive(mut a: Petal, worker: Worker, mut sh: ui.Window, mut scene: 
         if !(frame is .Idle) || sh.has_pending_submit() || sh.needs_active_disarm(active) {
             let _ = sh.present(mut scene, frame, active)
         }
-        wait = if changed || active { 12 } else if a.session.scanning { 30 } else { 120 }
+        wait = if a.searching() { 0 } else if changed || active { 12 } else if a.session.scanning { 30 } else { 120 }
     }
 }
 

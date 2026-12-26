@@ -129,7 +129,7 @@ priv fn Petal.search_panel(a: Petal, mut v: ui.View<UiMsg>, w: f32, h: f32) {
     let count = q.hits.len()
     let prompt = if q.needle.is_empty() { "Type a file, folder or finding name." }
         else if q.limited { "Showing the first 100 matches. Type more to narrow the search." }
-        else if q.next < s.tree.nodes.len() { "Searching…" }
+        else if q.searching(s) { "Searching…" }
         else if count == 0 { "No matching items" }
         else if count == 1 { "1 result" } else { "$count results" }
     caption(mut v, "count", 23.0, 108.0, w - 46.0, 24.0, prompt, 12.5, false, p.dim, .Left)

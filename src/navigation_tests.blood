@@ -154,14 +154,179 @@ test "search stays bounded for common names and cancels an incomplete pass" {
         a.session.tree.nodes.push(Node { name: "café-$i", kind: .File, size: 1, parent: .Some(0) })
     }
     a.nav.search.start(a.session, "CAFÉ-16099")
-    assert a.nav.search.advance(a.session)
-    assert a.nav.search.hits.is_empty() && a.nav.search.next == 16000
-    assert a.nav.search.advance(a.session) && a.nav.search.hits == [.Item(16109)]
+    assert !a.nav.search.advance_nodes(a.session, 16000)
+    assert a.nav.search.searching(a.session) && a.nav.search.hits.is_empty() && a.nav.search.next == 16000
+    assert a.nav.search.advance_nodes(a.session, 16000) && !a.nav.search.searching(a.session)
+    assert a.nav.search.hits == [.Item(16109)]
+    assert !a.nav.search.advance(a.session)
     a.nav.search.start(a.session, "  café ")
     assert a.nav.search.advance(a.session)
-    assert a.nav.search.hits.len() == 100 && a.nav.search.limited
+    assert a.nav.search.hits.len() == 100 && a.nav.search.limited && !a.nav.search.searching(a.session)
     a.nav.search.start(a.session, "   ")
     assert a.nav.search.hits.is_empty() && !a.nav.search.limited && !a.nav.search.advance(a.session)
+}
+
+test "search ASCII case-insensitive matching handles edges, symbols and repeats" {
+    let names: Vec<str> = [
+        "README.md",
+        "Project-Component_Module.swift",
+        "v2.0-rc_1+build@home",
+        "v2.0-rc_1+build`home",
+        "bracket[test]",
+        "bracket{test}",
+        "aaaaab",
+        "aaaaa",
+        "ababaab",
+        "hi",
+        "Z",
+        "7-zip.tar.gz",
+    ]
+    let nodes: Vec<Node> = [Node { name: "RootDir", size: 1, kind: .Dir }]
+    for i in 0..names.len() {
+        nodes[0].children.push(i + 1)
+        nodes.push(Node { name: names[i].clone(), kind: .File, size: 1, parent: .Some(0) })
+    }
+    let s = Session { root: "/test", tree: Tree { root_path: "/test", nodes: move nodes } }
+    s.findings.push(Finding {
+        title: "Xcode DerivedData Cache", blurb: "", safety: .Safe, size: 10, allocated: 10, nodes: [1], fix: .Trash
+    })
+
+    let queries: Vec<str> = [
+        "readme.md", "README.MD", "proj", ".SWIFT", "comp_mod",
+        "@home", "`home", "[TEST]", "{TEST}",
+        "AAAB", "ABAAB", "very-long-query-string",
+        "z", "7-ZIP", "rootdir", "deriveddata", "", "   ",
+    ]
+    for query in queries {
+        let q = Search {}
+        q.start(s, query)
+        let _ = q.advance(s)
+        let needle = std.text.lower(query.trim())
+        let expected: Vec<Match> = []
+        if !needle.is_empty() {
+            for f in 0..s.findings.len() {
+                if std.text.lower(s.findings[f].title).contains(needle) { expected.push(.Finding(f)) }
+            }
+            for ix in 0..s.tree.nodes.len() {
+                if std.text.lower(s.tree.nodes[ix].name).contains(needle) { expected.push(.Item(ix)) }
+            }
+        }
+        assert q.hits == expected
+    }
+}
+
+test "search Unicode matching agrees with std.text.lower across accents, emoji and special cases" {
+    let names: Vec<str> = [
+        "Café-Résumé.pdf",
+        "ÜBER_Daten.txt",
+        "Maßnahme_straße.doc",
+        "🚀_Launch_Notes.md",
+        "Notes_🚀_Final.md",
+        "300K.txt",
+        "abccKdef",
+        "aİb",
+        "Ωmega_αlpha.log",
+        "plain_ascii.txt",
+    ]
+    let nodes: Vec<Node> = [Node { name: "root", size: 1, kind: .Dir }]
+    for i in 0..names.len() {
+        nodes[0].children.push(i + 1)
+        nodes.push(Node { name: names[i].clone(), kind: .File, size: 1, parent: .Some(0) })
+    }
+    let s = Session { root: "/uni", tree: Tree { root_path: "/uni", nodes: move nodes } }
+    let queries: Vec<str> = [
+        "CAFÉ", "café", "É", "é", "Ü", "ü", "über", "straße",
+        "🚀", "launch", "notes_🚀", "final", "k", "abcckdef",
+        "ai", "i", "ωmega", "ALPHA", "plain", "missing",
+    ]
+    for query in queries {
+        let q = Search {}
+        q.start(s, query)
+        let _ = q.advance(s)
+        let needle = std.text.lower(query.trim())
+        let expected: Vec<Match> = []
+        for ix in 0..s.tree.nodes.len() {
+            if std.text.lower(s.tree.nodes[ix].name).contains(needle) { expected.push(.Item(ix)) }
+        }
+        assert q.hits == expected
+    }
+}
+
+test "search skips tombstones, detached subtrees and virtual slices while keeping root" {
+    let tree = Tree { root_path: "/root", nodes: [
+        Node { name: "TargetRoot", size: 100, kind: .Dir, children: [1, 2, 4], items: 4 },
+        Node { name: "TargetDir", size: 50, kind: .Dir, parent: .Some(0), children: [3], items: 1 },
+        Node { name: "TargetLive.txt", size: 20, kind: .File, parent: .Some(0) },
+        Node { name: "TargetChild.txt", size: 50, kind: .File, parent: .Some(1) },
+        Node { name: "TargetOther", size: 30, kind: .Other, parent: .Some(0) },
+        Node { name: "TargetTombstone.txt", size: 10, kind: .File, parent: .None },
+    ] }
+    let s = Session { root: "/root", tree }
+    // Detach folder 1 so node 1 becomes a tombstone and node 3 becomes a detached descendant.
+    s.tree.remove(1)
+    let q = Search {}
+    q.start(s, "target")
+    assert q.advance(s)
+    assert q.hits == [.Item(0), .Item(2)]
+}
+
+test "search redraw gating suppresses zero-hit intermediate chunks and fires on hits and completion" {
+    let nodes: Vec<Node> = [Node { name: "root", size: 100, kind: .Dir }]
+    for i in 0..10000 {
+        let name = if i == 4500 { "Target_Mid.txt" } else { "file-$i.dat" }
+        nodes.push(Node { name: move name, kind: .File, size: 1, parent: .Some(0) })
+    }
+    let s = Session { root: "/gate", tree: Tree { root_path: "/gate", nodes: move nodes } }
+
+    // 0-hit intermediate chunk -> false; hit chunk -> true; 0-hit intermediate -> false; final completion -> true.
+    let q = Search {}
+    q.start(s, "target_mid")
+    assert !q.advance_nodes(s, 3000) && q.searching(s) && q.hits.is_empty()
+    assert q.advance_nodes(s, 3000) && q.searching(s) && q.hits == [.Item(4501)]
+    assert !q.advance_nodes(s, 3000) && q.searching(s) && q.hits == [.Item(4501)]
+    assert q.advance_nodes(s, 3000) && !q.searching(s) && q.hits == [.Item(4501)]
+    assert !q.advance_nodes(s, 3000)
+
+    // No-match search: intermediate chunks return false, final chunk returns true to clear "Searching…".
+    q.start(s, "zzzz_never")
+    assert !q.advance_nodes(s, 4000) && q.searching(s)
+    assert !q.advance_nodes(s, 4000) && q.searching(s)
+    assert q.advance_nodes(s, 4000) && !q.searching(s) && q.hits.is_empty()
+    assert !q.advance_nodes(s, 4000)
+
+    // Time-budgeted stepping stops after one sub-batch when budget is 0 ns.
+    provide { std.sys.Host } {
+        q.start(s, "target_mid")
+        assert !q.advance_budget(s, 0) && q.searching(s) && q.next == SEARCH_SUB_BATCH
+        assert q.advance_budget(s, 0) && q.searching(s) && q.hits == [.Item(4501)]
+        assert q.advance_budget(s, 0) && !q.searching(s) && q.hits == [.Item(4501)]
+        assert !q.advance_budget(s, 0)
+    }
+}
+
+test "mid-search interruption discards partial hits and starts the new query from zero" {
+    let nodes: Vec<Node> = [Node { name: "root", size: 100, kind: .Dir }]
+    for i in 0..9000 {
+        let name = if i == 100 { "alpha_early.txt" }
+            else if i == 7500 { "alpha_late.txt" }
+            else if i == 200 { "beta_early.txt" }
+            else if i == 8000 { "beta_late.txt" }
+            else { "item-$i.bin" }
+        nodes.push(Node { name: move name, kind: .File, size: 1, parent: .Some(0) })
+    }
+    let s = Session { root: "/int", tree: Tree { root_path: "/int", nodes: move nodes } }
+
+    let q = Search {}
+    q.start(s, "alpha")
+    assert q.advance_nodes(s, 3000) && q.searching(s)
+    assert q.hits == [.Item(101)]
+    q.cursor = 0
+
+    // User types a new query mid-scan before alpha finishes.
+    q.start(s, "beta")
+    assert q.next == 0 && q.hits.is_empty() && !q.limited && q.cursor == 0 && q.searching(s)
+    assert q.advance(s) && !q.searching(s)
+    assert q.hits == [.Item(201), .Item(8001)]
 }
 
 test "an inspector chart can resize and switch folders without moving the main chart" {
