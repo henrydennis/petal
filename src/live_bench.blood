@@ -13,30 +13,30 @@ priv struct LiveReport {
     settled: Map<u64, u64> = Map.new(),
 }
 
-priv fn sample_live(snap: LiveSnapshot, time: f64, items: u64, mut report: LiveReport) {
-    let covered = snap.tree.nodes[0].size.saturating_sub(other_bytes(snap.tree))
+priv fn sample_live(tree: Tree, done: Vec<bool>, time: f64, items: u64, mut report: LiveReport) {
+    let covered = tree.nodes[0].size.saturating_sub(other_bytes(tree))
     let total = std.num.max(covered, 1).to_f64()
     let shares: Map<str, f64> = Map.new()
     let folders: Vec<u64> = []
     let own = covered
-    for c in snap.tree.nodes[0].children {
-        if snap.tree.nodes[c].kind != Kind.Dir { continue }
-        let size = snap.tree.nodes[c].size
+    for c in tree.nodes[0].children {
+        if tree.nodes[c].kind != Kind.Dir { continue }
+        let size = tree.nodes[c].size
         own = own.saturating_sub(size)
-        shares.insert(snap.tree.nodes[c].name.clone(), size.to_f64() / total)
+        shares.insert(tree.nodes[c].name.clone(), size.to_f64() / total)
         folders.push(c)
     }
     shares.insert("", own.to_f64() / total)
-    folders.sort_by { a, b => snap.tree.nodes[b].size.cmp(snap.tree.nodes[a].size) }
+    folders.sort_by { a, b => tree.nodes[b].size.cmp(tree.nodes[a].size) }
     let top: Vec<str> = []
-    for i in 0..std.num.min(folders.len(), 3) { top.push(snap.tree.nodes[folders[i]].name.clone()) }
-    let final_bytes: u64 = if snap.done[0] { covered } else { 0 }
-    for c in 1..snap.done.len() {
-        if !snap.done[c] || snap.tree.nodes[c].kind != Kind.Dir { continue }
-        let size = snap.tree.nodes[c].size
+    for i in 0..std.num.min(folders.len(), 3) { top.push(tree.nodes[folders[i]].name.clone()) }
+    let final_bytes: u64 = if done[0] { covered } else { 0 }
+    for c in 1..done.len() {
+        if !done[c] || tree.nodes[c].kind != Kind.Dir { continue }
+        let size = tree.nodes[c].size
         if !report.settled.contains(c) { report.settled.insert(c, size) }
-        if snap.tree.nodes[c].parent is .Some(parent) {
-            if !snap.done[parent] { final_bytes += size }
+        if tree.nodes[c].parent is .Some(parent) {
+            if !done[parent] { final_bytes += size }
         }
     }
     report.samples.push(LiveSample { time, items, covered, final_bytes, shares, top })
@@ -140,20 +140,27 @@ priv fn measured_scan(root: str, start: u64, progress: std.sync.Mutex<Progress>,
 }
 
 priv fn sample_scan(root: str, start: u64, progress: std.sync.Mutex<Progress>,
-                    cancelled: std.sync.Atomic<bool>, mut report: LiveReport) -> (Tree, f64)
+                    cancelled: std.sync.Atomic<bool>, mut view: LiveView, mut report: LiveReport) -> (Tree, f64)
     needs { ScanSys, Platform, std.tasks.Tasks } {
     let done = std.sync.WaitFlag.new()
     defer std.sync.WaitFlag.close(move done)
+    let cached_layout: Option<DiskLayout> = .None
     scope {
         let task = fork { measured_scan(root, start, progress, cancelled, done) }
         while !done.wait_timeout(100_000_000) {
             let time = seconds_since(start)
             let before = std.sys.Clock.now()
-            let (snap, items) = progress.with { mut p => (live_snapshot(mut p, root), p.files + p.dirs) }
+            let need_layout = cached_layout.is_none()
+            let (batch, items, layout) = progress.with { mut p =>
+                (live_drain_for_root(mut p, root), p.files + p.dirs,
+                 if need_layout { p.layout.clone() } else { Option<DiskLayout>.None })
+            }
+            if layout is .Some(l) { cached_layout = .Some(move l) }
+            live_view_apply(mut view, move batch, root, cached_layout, now_ms())
             let cost = std.sys.Clock.now().saturating_sub(before)
             report.snapshot_ns += cost
             report.slowest_ns = std.num.max(report.slowest_ns, cost)
-            sample_live(snap, time, items, mut report)
+            sample_live(view.tree, view.done, time, items, mut report)
         }
         std.tasks.Task.join_ok(move task)
     }
@@ -164,28 +171,29 @@ pub fn bench_live(root: str, runs: u64) needs { ScanSys, Platform, std.tasks.Tas
     for run in 0..std.num.max(runs, 1) {
         let progress = std.sync.Mutex.new(Progress {})
         let cancelled = std.sync.Atomic.new(false)
+        let view = LiveView {}
         let report = LiveReport {}
-        let (tree, total) = sample_scan(root, std.sys.Clock.now(), progress, cancelled, mut report)
+        let (tree, total) = sample_scan(root, std.sys.Clock.now(), progress, cancelled, mut view, mut report)
         let p = std.sync.Mutex.into_inner(move progress)
-        let snap = live_snapshot(mut p, root)
-        let gate = if snap.tree.nodes[0].size == tree.nodes[0].size { "ok" } else { "MISMATCH" }
+        live_view_sync(mut view, mut p, root)
+        let gate = if view.tree.nodes[0].size == tree.nodes[0].size { "ok" } else { "MISMATCH" }
         let premature: u64 = 0
         for ix in report.settled.keys_view() {
             let initial = report.settled.lookup(ix) ?? 0
-            if initial != snap.tree.nodes[ix].size {
+            if initial != view.tree.nodes[ix].size {
                 if premature < 8 && std.sys.Env.var("PETAL_DEBUG_PREMATURE").is_some() {
-                    std.sys.Stdio.eprintln("  premature: ${snap.tree.path_of(ix)} marked final at $initial but ends ${snap.tree.nodes[ix].size}")
+                    std.sys.Stdio.eprintln("  premature: ${view.tree.path_of(ix)} marked final at $initial but ends ${view.tree.nodes[ix].size}")
                 }
                 premature += 1
             }
         }
         let avg = report.snapshot_ns.to_f64() / 1_000_000.0 / std.num.max(report.samples.len(), 1).to_f64()
         let max_ms = report.slowest_ns.to_f64() / 1_000_000.0
-        sample_live(snap, total, p.files + p.dirs, mut report)
+        sample_live(view.tree, view.done, total, p.files + p.dirs, mut report)
         let bar = if p.expected_items is .Some(expected) { bar_report(report.samples, expected, total) } else { "" }
         let times = live_times(report.samples, total)
         let out = "run $run: outline ${scan_decimal(p.outline_done_ms.to_f64() / 1000.0, 2)}s  hotspots ${scan_decimal(p.hotspots_done_ms.to_f64() / 1000.0, 2)}s  ${format_times(times)}"
-        out.push("  snapshot avg ${scan_decimal(avg, 2)}ms max ${scan_decimal(max_ms, 2)}ms nodes ${snap.tree.nodes.len()}  gate $gate  premature-final $premature  ${findings_report(tree, p.early_findings)}$bar")
+        out.push("  snapshot avg ${scan_decimal(avg, 2)}ms max ${scan_decimal(max_ms, 2)}ms nodes ${view.tree.nodes.len()}  gate $gate  premature-final $premature  ${findings_report(tree, p.early_findings)}$bar")
         std.sys.Stdio.eprintln(out)
         results.push(move times)
     }

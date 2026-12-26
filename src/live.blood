@@ -2,65 +2,315 @@ namespace petal
 
 pub const LIVE_DEPTH: u64 = 4
 
+priv struct LiveAdded {
+    name: str,
+    parent: Option<u64>,
+}
+
+@derive(Copy)
+priv struct LiveDelta {
+    ix: u64,
+    bytes: u64,
+    items: u64,
+    done: bool,
+}
+
+priv struct LiveBatch {
+    added: Vec<LiveAdded> = [],
+    deltas: Vec<LiveDelta> = [],
+}
+
+priv struct LiveState {
+    visible_children: Vec<u64> = [],
+    live_count: u64 = 0,
+    volume_slices: u64 = 0,
+    root_name: str = "",
+}
+
 /// Every live ID is stable across snapshots. Own bytes are recorded once,
 /// at the nearest visible ancestor for folders deeper than LIVE_DEPTH.
 pub struct Progress {
     files: u64 = 0, dirs: u64 = 0, bytes: u64 = 0, errors: u64 = 0, cloud_only: u64 = 0,
-    current: str = "", outline_done_ms: u64 = 0, hotspots_done_ms: u64 = 0,
+    current: str = "", current_seq: u64 = 0, outline_done_ms: u64 = 0, hotspots_done_ms: u64 = 0,
     layout: Option<DiskLayout> = .None, expected_items: Option<u64> = .None,
     early_findings: Vec<Early> = [], unreadable: Vec<Unreadable> = [],
-    live: Vec<Node> = [], done: Vec<bool> = [], settled: Vec<Option<u64>> = [],
-    index: Map<str, u64> = Map.new(), visible_children: Vec<u64> = [],
+    live_count: u64 = 0,
+    added: Vec<LiveAdded> = [],
+    deltas: Vec<LiveDelta> = [],
+    index: Map<str, u64> = Map.new(),
+    has_deep_index: bool = false,
 }
 
 pub struct LiveSnapshot {
     tree: Tree, done: Vec<bool>, settled: Vec<Option<u64>>,
 }
 
-priv fn live_node(mut p: Progress, path: str, parent: Option<u64>) -> u64 {
-    if p.index.lookup(path) is .Some(ix) { return ix }
-    let ix = p.live.len()
-    p.index.insert(path.clone(), ix)
-    p.live.push(Node { name: display_name(path), kind: .Dir, size: 0, parent })
-    p.done.push(false)
-    p.settled.push(.None)
-    p.visible_children.push(0)
-    if parent is .Some(at) { p.live[at].children.push(ix) }
+priv struct LiveView {
+    tree: Tree = Tree {},
+    done: Vec<bool> = [],
+    settled: Vec<Option<u64>> = [],
+    state: LiveState = LiveState {},
+}
+
+priv fn live_node(mut p: Progress, path: str, parent: Option<u64>,
+                  index_it: bool = true, deep_index: bool = false) -> u64 {
+    if index_it || p.has_deep_index {
+        if p.index.lookup(path) is .Some(ix) { return ix }
+    }
+    let ix = p.live_count
+    p.live_count += 1
+    if index_it {
+        p.index.insert(path.clone(), ix)
+        if deep_index { p.has_deep_index = true }
+    }
+    p.added.push(LiveAdded { name: display_name(path), parent })
     ix
 }
 
-priv fn live_volume(mut snap: LiveSnapshot, name: str, size: u64, exact: bool) {
-    let ix = snap.tree.nodes.len()
-    snap.tree.nodes.push(Node { name: name.clone(), size, kind: .Other, parent: .Some(0) })
-    snap.tree.nodes[0].children.push(ix)
-    snap.tree.nodes[0].size += size
-    snap.done.push(exact)
-    snap.settled.push(.None)
+priv fn live_record(mut p: Progress, ix: u64, bytes: u64, items: u64, done: bool) {
+    if ix >= p.live_count || (bytes == 0 && items == 0 && !done) { return }
+    p.deltas.push(LiveDelta { ix, bytes, items, done })
 }
 
-/// Accumulate children before parents. Keep folders in first-seen order so
-/// growing slices don't repeatedly jump over their neighbours.
-pub fn live_snapshot(mut p: Progress, root: str) -> LiveSnapshot needs { TimeControl, std.sys.Clock } {
+priv fn live_drain(mut p: Progress) -> LiveBatch {
+    LiveBatch {
+        added: std.mem.take(mut p.added),
+        deltas: std.mem.take(mut p.deltas),
+    }
+}
+
+priv fn live_drain_for_root(mut p: Progress, root: str) -> LiveBatch {
+    if p.live_count == 0 { let _ = live_node(mut p, root, .None) }
+    live_drain(mut p)
+}
+
+priv fn append_live_volume(mut tree: Tree, mut done: Vec<bool>, mut settled: Vec<Option<u64>>,
+                           name: str, size: u64, exact: bool) {
+    let ix = tree.nodes.len()
+    tree.nodes.push(Node { name: name.clone(), size, kind: .Other, parent: .Some(0) })
+    tree.nodes[0].children.push(ix)
+    tree.nodes[0].size += size
+    done.push(exact)
+    settled.push(.None)
+}
+
+/// Apply incremental node additions and byte/item/done deltas onto a persistent
+/// live tree in O(changed). Keeps folders in first-seen order so growing slices
+/// never jump over their neighbours.
+priv fn apply_live_batch(mut tree: Tree, mut done: Vec<bool>, mut settled: Vec<Option<u64>>,
+                         mut state: LiveState, move batch: LiveBatch, root: str,
+                         layout: Option<DiskLayout>, now: u64) {
+    if state.volume_slices > 0 && !tree.nodes.is_empty() {
+        let k = state.volume_slices
+        let base = state.live_count
+        let extra_bytes: u64 = 0
+        for i in base..tree.nodes.len() { extra_bytes += tree.nodes[i].size }
+        tree.nodes[0].size = tree.nodes[0].size.saturating_sub(extra_bytes)
+        for _ in 0..k {
+            let _ = tree.nodes[0].children.pop() ?? 0
+            let _ = tree.nodes.pop() ?? Node { name: "", size: 0, kind: .Other }
+            let _ = done.pop() ?? false
+            let _ = settled.pop() ?? .None
+        }
+        tree.nodes[0].name = state.root_name.clone()
+        state.volume_slices = 0
+    }
+    if tree.root_path != root { tree.root_path = root.clone() }
+    if !batch.added.is_empty() {
+        let count = batch.added.len()
+        tree.nodes.reserve(count)
+        done.reserve(count)
+        settled.reserve(count)
+        state.visible_children.reserve(count)
+        for item in move batch.added {
+            let ix = tree.nodes.len()
+            if ix == 0 { state.root_name = item.name.clone() }
+            let parent = item.parent
+            tree.nodes.push(Node { name: move item.name, kind: .Dir, size: 0, parent })
+            done.push(false)
+            settled.push(.None)
+            state.visible_children.push(0)
+            if parent is .Some(at) { tree.nodes[at].children.push(ix) }
+        }
+        state.live_count = tree.nodes.len()
+    }
+    if tree.nodes.is_empty() {
+        let name = display_name(root)
+        state.root_name = name.clone()
+        tree.nodes.push(Node { name, kind: .Dir, size: 0, parent: .None })
+        done.push(false)
+        settled.push(.None)
+        state.visible_children.push(0)
+        state.live_count = 1
+    }
+    if !batch.deltas.is_empty() {
+        let dirty_sort: Vec<u64> = []
+        let dirty_seen: Set<u64> = Set.new()
+        for d in batch.deltas {
+            if d.ix >= state.live_count { continue }
+            if d.done && !done[d.ix] {
+                done[d.ix] = true
+                if settled[d.ix].is_none() { settled[d.ix] = .Some(now) }
+            }
+            if d.bytes == 0 && d.items == 0 { continue }
+            let at = d.ix
+            loop {
+                let was_zero = tree.nodes[at].size == 0
+                tree.nodes[at].size += d.bytes
+                tree.nodes[at].items += d.items
+                let .Some(parent) = tree.nodes[at].parent else { break }
+                if was_zero && d.bytes > 0 && dirty_seen.insert(parent) {
+                    dirty_sort.push(parent)
+                }
+                at = parent
+            }
+        }
+        for ix in dirty_sort {
+            let first = state.visible_children[ix]
+            let end = tree.nodes[ix].children.len()
+            if first >= end { continue }
+            // Keep the visible prefix in arrival order and sort only the
+            // pending suffix by accumulated size. Stable ties preserve
+            // discovery order, including the remaining zeros.
+            let kids = std.mem.take(mut tree.nodes[ix].children)
+            let next = first
+            let previous = std.u64.MAX
+            let ordered = true
+            for i in first..end {
+                let size = tree.nodes[kids[i]].size
+                if size > 0 { next += 1 }
+                if size > previous { ordered = false }
+                previous = size
+            }
+            if !ordered {
+                let k = next - first
+                let pos = Vec.with_capacity<u64>(k)
+                let write = end
+                let r = end
+                while r > first {
+                    r -= 1
+                    let c = kids[r]
+                    if tree.nodes[c].size > 0 {
+                        pos.push(c)
+                    } else {
+                        write -= 1
+                        kids[write] = c
+                    }
+                }
+                pos.reverse()
+                if pos.len() > 1 {
+                    pos.sort_by { a, b => tree.nodes[b].size.cmp(tree.nodes[a].size) }
+                }
+                for i in 0..pos.len() { kids[first + i] = pos[i] }
+            }
+            state.visible_children[ix] = next
+            tree.nodes[ix].children = move kids
+        }
+    }
+    if layout is .Some(disk) {
+        let tail = disk.data_used.saturating_sub(tree.nodes[0].size)
+        let count: u64 = 0
+        for extra in disk.extras {
+            append_live_volume(mut tree, mut done, mut settled, extra.name, extra.size, true)
+            count += 1
+        }
+        append_live_volume(mut tree, mut done, mut settled, NOT_SCANNED, tail, false)
+        count += 1
+        tree.nodes[0].name = disk.name.clone()
+        state.volume_slices = count
+    }
+}
+
+priv fn live_view_apply(mut view: LiveView, move batch: LiveBatch, root: str,
+                        layout: Option<DiskLayout>, now: u64) {
+    apply_live_batch(mut view.tree, mut view.done, mut view.settled, mut view.state,
+                     move batch, root, layout, now)
+}
+
+priv fn live_view_sync(mut view: LiveView, mut p: Progress, root: str) needs { TimeControl, std.sys.Clock } {
     let now = now_ms()
-    if p.live.is_empty() { let _ = live_node(mut p, root, .None) }
-    let nodes = p.live.clone()
+    let batch = live_drain_for_root(mut p, root)
+    live_view_apply(mut view, move batch, root, p.layout, now)
+}
+
+priv fn live_snapshot(mut p: Progress, root: str) -> LiveSnapshot needs { TimeControl, std.sys.Clock } {
+    let view = LiveView {}
+    live_view_sync(mut view, mut p, root)
+    LiveSnapshot { tree: move view.tree, done: move view.done, settled: move view.settled }
+}
+
+test "live snapshots settle once and preserve arrival order" {
+    provide { RealTime, std.sys.Clock.Fixed } {
+        let p = Progress {}
+        let view = LiveView {}
+        let root = live_node(mut p, "/", .None)
+        let a = live_node(mut p, "/a", .Some(root))
+        let b = live_node(mut p, "/b", .Some(root))
+        live_record(mut p, b, 10, 0, true)
+        live_view_sync(mut view, mut p, "/")
+        assert view.tree.nodes[0].size == 10
+        assert view.tree.nodes[0].children[0] == b
+        assert view.settled[b].is_some()
+        let settled_b = view.settled[b]
+        live_record(mut p, a, 20, 0, false)
+        live_view_sync(mut view, mut p, "/")
+        assert view.tree.nodes[0].size == 30
+        assert view.tree.nodes[0].children[0] == b
+        assert view.settled[b] == settled_b
+    }
+}
+
+test "live ordering keeps visible siblings ahead of later batches and preserves ties" {
+    provide { RealTime, std.sys.Clock.Fixed } {
+        let p = Progress {}
+        let view = LiveView {}
+        let root = live_node(mut p, "/", .None)
+        let a = live_node(mut p, "/a", .Some(root))
+        let b = live_node(mut p, "/b", .Some(root))
+        let c = live_node(mut p, "/c", .Some(root))
+        let d = live_node(mut p, "/d", .Some(root))
+        let leaf = live_node(mut p, "/d/leaf", .Some(d))
+        live_record(mut p, b, 5, 0, false)
+        live_record(mut p, leaf, 10, 3, false)
+        live_view_sync(mut view, mut p, "/")
+        assert view.tree.nodes[root].children == [d, b, a, c]
+        assert view.tree.nodes[root].items == 3
+        let e = live_node(mut p, "/e", .Some(root))
+        let f = live_node(mut p, "/f", .Some(root))
+        live_record(mut p, b, 95, 0, false)
+        live_record(mut p, a, 20, 0, false)
+        live_record(mut p, c, 20, 0, false)
+        live_record(mut p, e, 30, 0, false)
+        live_view_sync(mut view, mut p, "/")
+        assert view.tree.nodes[root].children == [d, b, e, a, c, f]
+        assert view.tree.nodes[root].size == 180
+        assert view.tree.nodes[root].items == 3
+        let second_children = view.tree.nodes[root].children.clone()
+        live_record(mut p, f, 200, 0, false)
+        live_view_sync(mut view, mut p, "/")
+        assert view.tree.nodes[root].children == second_children
+        assert view.tree.nodes[root].size == 380
+    }
+}
+
+priv fn reference_live_snapshot(mut ref_nodes: Vec<Node>, ref_done: Vec<bool>,
+                                mut ref_settled: Vec<Option<u64>>, mut ref_visible: Vec<u64>,
+                                root: str, layout: Option<DiskLayout>, now: u64) -> LiveSnapshot {
+    let nodes = ref_nodes.clone()
     let remaining = nodes.len()
     while remaining > 0 {
         remaining -= 1
         let ix = remaining
-        if p.done[ix] && p.settled[ix].is_none() { p.settled[ix] = .Some(now) }
+        if ref_done[ix] && ref_settled[ix].is_none() { ref_settled[ix] = .Some(now) }
         if nodes[ix].parent is .Some(at) {
             let bytes = nodes[ix].size
             let files = nodes[ix].items
             nodes[at].size += bytes
             nodes[at].items += files
         }
-        let first = p.visible_children[ix]
+        let first = ref_visible[ix]
         let end = nodes[ix].children.len()
         if first == end { continue }
-        // New children append to p.live. Keep the visible prefix in arrival
-        // order and sort only the pending suffix by its accumulated size.
-        // Stable ties preserve discovery order, including the remaining zeros.
         let kids = std.mem.take(mut nodes[ix].children)
         let next = first
         let previous = std.u64.MAX
@@ -74,73 +324,175 @@ pub fn live_snapshot(mut p: Progress, root: str) -> LiveSnapshot needs { TimeCon
         if !ordered {
             let pending = kids.items.slice_mut(first, end)
             pending.sort_by { a, b => nodes[b].size.cmp(nodes[a].size) }
-            for i in first..end { p.live[ix].children[i] = kids[i] }
+            for i in first..end { ref_nodes[ix].children[i] = kids[i] }
         }
-        p.visible_children[ix] = next
+        ref_visible[ix] = next
         nodes[ix].children = move kids
     }
     let snap = LiveSnapshot {
-        tree: Tree { root_path: root.clone(), nodes }, done: p.done.clone(), settled: p.settled.clone(),
+        tree: Tree { root_path: root.clone(), nodes }, done: ref_done.clone(), settled: ref_settled.clone(),
     }
-    if p.layout is .Some(layout) {
-        let tail = layout.data_used.saturating_sub(snap.tree.nodes[0].size)
-        for extra in layout.extras { live_volume(mut snap, extra.name, extra.size, true) }
-        live_volume(mut snap, NOT_SCANNED, tail, false)
-        snap.tree.nodes[0].name = layout.name.clone()
+    if layout is .Some(disk) {
+        let tail = disk.data_used.saturating_sub(snap.tree.nodes[0].size)
+        for extra in disk.extras {
+            append_live_volume(mut snap.tree, mut snap.done, mut snap.settled, extra.name, extra.size, true)
+        }
+        append_live_volume(mut snap.tree, mut snap.done, mut snap.settled, NOT_SCANNED, tail, false)
+        snap.tree.nodes[0].name = disk.name.clone()
     }
     snap
 }
 
-test "live snapshots settle once and preserve arrival order" {
-    provide { RealTime, std.sys.Clock.Fixed } {
-        let p = Progress {}
-        let root = live_node(mut p, "/", .None)
-        let a = live_node(mut p, "/a", .Some(root))
-        let b = live_node(mut p, "/b", .Some(root))
-        p.live[b].size = 10
-        p.done[b] = true
-        let first = live_snapshot(mut p, "/")
-        assert first.tree.nodes[0].size == 10
-        assert first.tree.nodes[0].children[0] == b
-        assert first.settled[b].is_some()
-        p.live[a].size = 20
-        let second = live_snapshot(mut p, "/")
-        assert second.tree.nodes[0].size == 30
-        assert second.tree.nodes[0].children[0] == b
-        assert second.settled[b] == first.settled[b]
+priv fn oracle_add(mut p: Progress, mut ref_nodes: Vec<Node>, mut ref_done: Vec<bool>,
+                   mut ref_settled: Vec<Option<u64>>, mut ref_visible: Vec<u64>,
+                   path: str, parent: Option<u64>, index_it: bool, deep: bool) -> u64 {
+    let ix = live_node(mut p, path, parent, index_it, deep)
+    if ix == ref_nodes.len() {
+        ref_nodes.push(Node { name: display_name(path), kind: .Dir, size: 0, parent })
+        ref_done.push(false)
+        ref_settled.push(.None)
+        ref_visible.push(0)
+        if parent is .Some(at) { ref_nodes[at].children.push(ix) }
+    }
+    ix
+}
+
+priv fn oracle_record(mut p: Progress, mut ref_nodes: Vec<Node>, mut ref_done: Vec<bool>,
+                      ix: u64, bytes: u64, items: u64, is_done: bool) {
+    live_record(mut p, ix, bytes, items, is_done)
+    ref_nodes[ix].size += bytes
+    ref_nodes[ix].items += items
+    if is_done { ref_done[ix] = true }
+}
+
+priv fn oracle_check(mut p: Progress, mut view: LiveView, mut ref_nodes: Vec<Node>,
+                     ref_done: Vec<bool>, mut ref_settled: Vec<Option<u64>>,
+                     mut ref_visible: Vec<u64>, root: str, now: u64) {
+    let batch = live_drain_for_root(mut p, root)
+    live_view_apply(mut view, move batch, root, p.layout, now)
+    let expected = reference_live_snapshot(mut ref_nodes, ref_done, mut ref_settled, mut ref_visible,
+                                           root, p.layout, now)
+    assert view.tree.nodes.len() == expected.tree.nodes.len()
+    assert view.done == expected.done
+    assert view.settled == expected.settled
+    for i in 0..expected.tree.nodes.len() {
+        assert view.tree.nodes[i].name == expected.tree.nodes[i].name
+        assert view.tree.nodes[i].size == expected.tree.nodes[i].size
+        assert view.tree.nodes[i].items == expected.tree.nodes[i].items
+        assert view.tree.nodes[i].kind == expected.tree.nodes[i].kind
+        assert view.tree.nodes[i].parent == expected.tree.nodes[i].parent
+        assert view.tree.nodes[i].children == expected.tree.nodes[i].children
     }
 }
 
-test "live ordering keeps visible siblings ahead of later batches and preserves ties" {
-    provide { RealTime, std.sys.Clock.Fixed } {
-        let p = Progress {}
-        let root = live_node(mut p, "/", .None)
-        let a = live_node(mut p, "/a", .Some(root))
-        let b = live_node(mut p, "/b", .Some(root))
-        let c = live_node(mut p, "/c", .Some(root))
-        let d = live_node(mut p, "/d", .Some(root))
-        let leaf = live_node(mut p, "/d/leaf", .Some(d))
-        p.live[b].size = 5
-        p.live[leaf].size = 10
-        p.live[leaf].items = 3
-        let first = live_snapshot(mut p, "/")
-        assert first.tree.nodes[root].children == [d, b, a, c]
-        assert first.tree.nodes[root].items == 3
-        let e = live_node(mut p, "/e", .Some(root))
-        let f = live_node(mut p, "/f", .Some(root))
-        p.live[b].size = 100
-        p.live[a].size = 20
-        p.live[c].size = 20
-        p.live[e].size = 30
-        let second = live_snapshot(mut p, "/")
-        assert second.tree.nodes[root].children == [d, b, e, a, c, f]
-        assert second.tree.nodes[root].size == 180
-        assert second.tree.nodes[root].items == 3
-        assert first.tree.nodes[root].children == [d, b, a, c]
-        p.live[f].size = 200
-        let third = live_snapshot(mut p, "/")
-        assert third.tree.nodes[root].children == second.tree.nodes[root].children
-        assert third.tree.nodes[root].size == 380
-        assert p.live[d].size == 0 && p.live[root].size == 0
+priv fn record_worker_slice(progress: std.sync.Mutex<Progress>, base: u64, count: u64) {
+    progress.with { mut p =>
+        for k in 0..count {
+            live_record(mut p, base + k, 1024, 1, true)
+        }
+    }
+}
+
+test "incremental live view matches full recompute across multi-level frames and volume slices" {
+    let layout = DiskLayout {
+        name: "Macintosh HD", data_root: "/System/Volumes/Data",
+        container_used: 10000, data_used: 8000,
+        extras: [Extra { name: "macOS", size: 1500 }, Extra { name: "Recovery", size: 500 }],
+        snapshots: [], data_device: "/dev/disk3s5",
+    }
+    let p = Progress { layout: .Some(move layout) }
+    let view = LiveView {}
+    let ref_nodes: Vec<Node> = []
+    let ref_done: Vec<bool> = []
+    let ref_settled: Vec<Option<u64>> = []
+    let ref_visible: Vec<u64> = []
+
+    let r = oracle_add(mut p, mut ref_nodes, mut ref_done, mut ref_settled, mut ref_visible,
+                       "/System/Volumes/Data", .None, true, false)
+    let u = oracle_add(mut p, mut ref_nodes, mut ref_done, mut ref_settled, mut ref_visible,
+                       "/System/Volumes/Data/Users", .Some(r), true, false)
+    let a = oracle_add(mut p, mut ref_nodes, mut ref_done, mut ref_settled, mut ref_visible,
+                       "/System/Volumes/Data/Applications", .Some(r), true, false)
+    let me = oracle_add(mut p, mut ref_nodes, mut ref_done, mut ref_settled, mut ref_visible,
+                        "/System/Volumes/Data/Users/me", .Some(u), true, false)
+    // Depth 3 hotspot chain is indexed with deep_index = true.
+    let lib = oracle_add(mut p, mut ref_nodes, mut ref_done, mut ref_settled, mut ref_visible,
+                         "/System/Volumes/Data/Users/me/Library", .Some(me), true, true)
+    let caches = oracle_add(mut p, mut ref_nodes, mut ref_done, mut ref_settled, mut ref_visible,
+                            "/System/Volumes/Data/Users/me/Library/Caches", .Some(lib), true, true)
+    // Re-visiting depth 3 hotspot via child_job (index_it = false) reuses existing ID.
+    assert oracle_add(mut p, mut ref_nodes, mut ref_done, mut ref_settled, mut ref_visible,
+                      "/System/Volumes/Data/Users/me/Library", .Some(me), false, false) == lib
+    assert oracle_add(mut p, mut ref_nodes, mut ref_done, mut ref_settled, mut ref_visible,
+                      "/System/Volumes/Data/Users/me/Library/Caches", .Some(lib), false, false) == caches
+    // Non-hotspot depth 3-4 dirs are NOT added to p.index.
+    let docs = oracle_add(mut p, mut ref_nodes, mut ref_done, mut ref_settled, mut ref_visible,
+                          "/System/Volumes/Data/Users/me/Documents", .Some(me), false, false)
+    let d1 = oracle_add(mut p, mut ref_nodes, mut ref_done, mut ref_settled, mut ref_visible,
+                        "/System/Volumes/Data/Users/me/Documents/d1", .Some(docs), false, false)
+    let d2 = oracle_add(mut p, mut ref_nodes, mut ref_done, mut ref_settled, mut ref_visible,
+                        "/System/Volumes/Data/Users/me/Documents/d2", .Some(docs), false, false)
+    let d3 = oracle_add(mut p, mut ref_nodes, mut ref_done, mut ref_settled, mut ref_visible,
+                        "/System/Volumes/Data/Users/me/Documents/d3", .Some(docs), false, false)
+    assert !p.index.contains("/System/Volumes/Data/Users/me/Documents")
+    assert !p.index.contains("/System/Volumes/Data/Users/me/Documents/d1")
+
+    // Frame 1: sparse updates across depths.
+    oracle_record(mut p, mut ref_nodes, mut ref_done, caches, 400, 4, true)
+    oracle_record(mut p, mut ref_nodes, mut ref_done, d2, 200, 2, false)
+    oracle_check(mut p, mut view, mut ref_nodes, ref_done, mut ref_settled, mut ref_visible,
+                 "/System/Volumes/Data", 100)
+
+    // Frame 2: ties + new siblings + already-visible child grows larger than earlier visible sibling.
+    let d4 = oracle_add(mut p, mut ref_nodes, mut ref_done, mut ref_settled, mut ref_visible,
+                        "/System/Volumes/Data/Users/me/Documents/d4", .Some(docs), false, false)
+    oracle_record(mut p, mut ref_nodes, mut ref_done, d1, 150, 1, true)
+    oracle_record(mut p, mut ref_nodes, mut ref_done, d3, 150, 1, true)
+    oracle_record(mut p, mut ref_nodes, mut ref_done, d4, 300, 3, true)
+    oracle_record(mut p, mut ref_nodes, mut ref_done, d2, 1000, 10, true)
+    oracle_record(mut p, mut ref_nodes, mut ref_done, a, 500, 5, true)
+    oracle_check(mut p, mut view, mut ref_nodes, ref_done, mut ref_settled, mut ref_visible,
+                 "/System/Volumes/Data", 260)
+
+    // Frame 3: remaining dirs finish, volume remainder shrinks cleanly.
+    oracle_record(mut p, mut ref_nodes, mut ref_done, docs, 50, 1, true)
+    oracle_record(mut p, mut ref_nodes, mut ref_done, lib, 100, 1, true)
+    oracle_record(mut p, mut ref_nodes, mut ref_done, me, 20, 0, true)
+    oracle_record(mut p, mut ref_nodes, mut ref_done, u, 10, 0, true)
+    oracle_record(mut p, mut ref_nodes, mut ref_done, r, 5, 0, true)
+    oracle_check(mut p, mut view, mut ref_nodes, ref_done, mut ref_settled, mut ref_visible,
+                 "/System/Volumes/Data", 420)
+}
+
+test "incremental live view handles 50k wide siblings and concurrent deltas accurately" {
+    provide { std.tasks.PoolTasks } {
+        let progress = std.sync.Mutex.new(Progress {})
+        let view = LiveView {}
+        progress.with { mut p =>
+            let r = live_node(mut p, "/wide", .None, true)
+            let p1 = live_node(mut p, "/wide/p1", .Some(r), true)
+            let p2 = live_node(mut p, "/wide/p2", .Some(r), true)
+            // 50,000 depth-3 dirs under p1/p2 (unindexed in p.index).
+            for i in 0..25000 {
+                let _ = live_node(mut p, "/wide/p1/sub_$i", .Some(p1), false)
+                let _ = live_node(mut p, "/wide/p2/sub_$i", .Some(p2), false)
+            }
+            assert p.index.len() == 3
+            assert p.live_count == 50003
+        }
+        // Drain initial 50k nodes.
+        let batch0 = progress.with { mut p => live_drain(mut p) }
+        live_view_apply(mut view, move batch0, "/wide", .None, 100)
+        assert view.tree.nodes.len() == 50003
+        // Concurrent worker updates to disjoint slices of live nodes.
+        std.tasks.for_n_unordered(8, 4) { w =>
+            record_worker_slice(progress, 3 + w * 250, 250)
+        }
+        let batch1 = progress.with { mut p => live_drain(mut p) }
+        live_view_apply(mut view, move batch1, "/wide", .None, 260)
+        assert view.tree.nodes[0].size == 2000 * 1024
+        assert view.tree.nodes[0].items == 2000
+        assert view.state.visible_children[0] == 2
+        let _ = std.sync.Mutex.into_inner(move progress)
     }
 }

@@ -1,0 +1,864 @@
+namespace petal
+
+priv struct CliRules {
+    device: u64,
+    data_device: u64,
+    spare: std.sync.Atomic<u64>,
+}
+
+priv fn cli_scan_rules(root: str) -> CliRules needs { std.os.Libc, std.sys.Fs, std.tasks.Tasks } {
+    let device = try {
+        let st = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(root))?
+        st.dev
+    } catch { std.sys.IoError { .. } => std.u64.MAX }
+    let data_device = device
+    if root == "/" {
+        if metadata("/System/Volumes/Data") is .Some(st) { data_device = st.id.dev }
+    }
+    CliRules { device, data_device, spare: scan_slots() }
+}
+
+priv fn cli_admits(rules: CliRules, path: str, dev: u64) -> bool {
+    (dev == rules.device || dev == rules.data_device) &&
+        path != "/dev" && path != "/Volumes" && path != "/System/Volumes" &&
+        path != "/net" && path != "/home"
+}
+
+priv fn cli_counted_bytes(entry: ScanEntry, hardlinks: std.sync.Mutex<Set<Inode>>) -> u64 {
+    if entry.nlink > 1 {
+        let first = hardlinks.with { mut set => set.insert(entry.id) }
+        if !first { return 0 }
+    }
+    entry.size
+}
+
+priv struct AccBucket {
+    shares: Shares = Shares {},
+    allocated: u64 = 0,
+    frees: u64 = 0,
+}
+
+@derive(Copy)
+priv struct ActiveAcc {
+    id: u64,
+    device: u64,
+}
+
+@derive(Copy)
+priv struct ActiveSet {
+    len: u8 = 0,
+    frees_mask: u8 = 0,
+    a0: ActiveAcc = ActiveAcc { id: 0, device: 0 },
+    a1: ActiveAcc = ActiveAcc { id: 0, device: 0 },
+    a2: ActiveAcc = ActiveAcc { id: 0, device: 0 },
+}
+
+priv fn ActiveSet.single(acc: ActiveAcc) -> ActiveSet {
+    ActiveSet { len: 1, frees_mask: 1, a0: acc }
+}
+
+priv fn ActiveSet.get(s: ActiveSet, i: u64) -> ActiveAcc {
+    match i { 0 => s.a0, 1 => s.a1, _ => s.a2 }
+}
+
+priv fn ActiveSet.counts_frees(s: ActiveSet, i: u64) -> bool {
+    let bit: u8 = match i { 0 => 1, 1 => 2, _ => 4 }
+    (s.frees_mask & bit) != 0
+}
+
+priv fn ActiveSet.with_push(s: ActiveSet, acc: ActiveAcc) -> ActiveSet {
+    let out = s
+    if out.len == 0 { out.a0 = acc; out.len = 1; out.frees_mask |= 1 }
+    else if out.len == 1 { out.a1 = acc; out.len = 2; out.frees_mask |= 2 }
+    else if out.len == 2 { out.a2 = acc; out.len = 3; out.frees_mask |= 4 }
+    out
+}
+
+priv fn ActiveSet.for_child(s: ActiveSet, dev: u64) -> ActiveSet {
+    let out = s
+    if out.len > 0 && dev != out.a0.device { out.frees_mask &= 6 }
+    if out.len > 1 && dev != out.a1.device { out.frees_mask &= 5 }
+    if out.len > 2 && dev != out.a2.device { out.frees_mask &= 3 }
+    out
+}
+
+@derive(Copy)
+priv enum GitTrack {
+    None,
+    GitDir { id: u64 },
+    ObjectsDir { id: u64 },
+    Bucket { id: u64 },
+}
+
+priv struct GitRepoPath {
+    path: str,
+    loose: u64,
+}
+
+priv struct ProjectLists {
+    modules: Vec<str> = [],
+    targets: Vec<str> = [],
+    repos: Vec<GitRepoPath> = [],
+    git_loose: Vec<u64> = [],
+}
+
+@derive(Copy)
+priv struct ProjectContext {
+    modules_id: u64,
+    targets_id: u64,
+    min_git: u64,
+}
+
+priv struct CatalogTarget {
+    category: u64,
+    acc_id: u64,
+    path: str,
+    is_dir: bool,
+    dataless: bool,
+    device: u64,
+    meta: ScanEntry,
+    parent: Option<u64> = .None,
+    discover_projects: bool = false,
+}
+
+priv struct FindingChild {
+    name: str,
+    path: str,
+    accs: ActiveSet,
+    discover: bool,
+    git_track: GitTrack,
+    git_repo_path: Option<str> = .None,
+}
+
+@derive(Copy)
+priv enum ProjectChildKind {
+    Recurse,
+    Module { device: u64 },
+    Target { device: u64 },
+    Git,
+}
+
+priv struct ProjectChild {
+    name: str,
+    path: str,
+    kind: ProjectChildKind,
+}
+
+priv fn take_buffer(pool: std.sync.Mutex<Vec<std.bytes.Bytes>>) -> std.bytes.Bytes {
+    pool.with { mut p =>
+        if (try p.pop()).ok() is .Some(b) { b } else { std.bytes.Bytes.zeroed(32768) }
+    }
+}
+
+priv fn put_buffer(pool: std.sync.Mutex<Vec<std.bytes.Bytes>>, move buf: std.bytes.Bytes) {
+    let slot = move buf
+    pool.with { mut p =>
+        if p.len() < 32 { p.push(std.mem.take(mut slot)) }
+    }
+}
+
+priv fn findings_root(root: str) -> str needs { Platform } {
+    if root == "/" {
+        if startup_layout(startup_disk_name()) is .Some(layout) {
+            return layout.data_root
+        }
+    }
+    root.clone()
+}
+
+priv fn reclaim_entry(entry: ScanEntry, fd: i32, accs: ActiveSet,
+                      buckets: std.sync.Mutex<Vec<AccBucket>>, mut local_freed: [u64; 3]) needs { ScanSys } {
+    let private_cached: Option<u64> = .None
+    for i in 0..accs.len.to_u64() {
+        if !accs.counts_frees(i) { continue }
+        let id = accs.get(i).id
+        if entry.nlink > 1 {
+            let complete = buckets.with { mut b => complete_family(mut b[id].shares.links, entry.id, entry.nlink, entry.size) }
+            if !complete { continue }
+        }
+        if !entry.shared {
+            local_freed[i] += entry.size
+            continue
+        }
+        if entry.refs > 1 {
+            let clone_key = Inode { dev: entry.id.dev, ino: entry.clone_id }
+            let size = buckets.with { mut b =>
+                if complete_family(mut b[id].shares.clones, clone_key, entry.refs, entry.size) {
+                    let family = b[id].shares.clones.lookup(clone_key) ?? Family { total: entry.refs, size: entry.size }
+                    family.size
+                } else { 0 }
+            }
+            local_freed[i] += size
+            continue
+        }
+        let priv_bytes = if private_cached is .Some(b) { b } else {
+            let b = std.num.min(allocation_at(fd, entry.name, true) ?? entry.size, entry.size)
+            private_cached = .Some(b)
+            b
+        }
+        local_freed[i] += priv_bytes
+    }
+}
+
+priv fn add_own(buckets: std.sync.Mutex<Vec<AccBucket>>, id: u64, own: u64) {
+    if own == 0 { return }
+    buckets.with { mut b =>
+        b[id].allocated += own
+        b[id].frees += own
+    }
+}
+
+priv fn walk_finding_child(parent: std.os.DirFd, child: FindingChild, nested: Map<str, u64>,
+                           bases: Bases, rules: CliRules, hardlinks: std.sync.Mutex<Set<Inode>>,
+                           buckets: std.sync.Mutex<Vec<AccBucket>>, lists: std.sync.Mutex<ProjectLists>,
+                           pool: std.sync.Mutex<Vec<std.bytes.Bytes>>, ctx: ProjectContext,
+                           mut buffer: std.bytes.Bytes)
+    needs { ScanSys, Platform, std.tasks.Tasks } {
+    let dir = parent.open_dir_at_nofollow(child.name) catch {
+        std.os.Errno { .. } => {
+            if child.path.is_empty() { return }
+            std.os.DirFd.open_dir_nofollow(child.path) catch {
+                std.os.Errno { .. } => return,
+            }
+        },
+    }
+    defer std.os.DirFd.close_quiet(move dir)
+    walk_finding_dir(dir, child.path, child.accs, nested, child.discover, child.git_track,
+                     bases, rules, hardlinks, buckets, lists, pool, ctx, mut buffer)
+    if child.git_repo_path is .Some(repo_path) {
+        if child.git_track is .GitDir { id } {
+            lists.with { mut l =>
+                let bytes = l.git_loose[id]
+                if bytes > 0 && bytes >= ctx.min_git {
+                    l.repos.push(GitRepoPath { path: repo_path.clone(), loose: bytes })
+                }
+            }
+        }
+    }
+}
+
+priv fn walk_finding_dir(dir: std.os.DirFd, path: str, accs: ActiveSet, nested: Map<str, u64>,
+                         discover: bool, git_track: GitTrack, bases: Bases, rules: CliRules,
+                         hardlinks: std.sync.Mutex<Set<Inode>>, buckets: std.sync.Mutex<Vec<AccBucket>>,
+                         lists: std.sync.Mutex<ProjectLists>, pool: std.sync.Mutex<Vec<std.bytes.Bytes>>,
+                         ctx: ProjectContext, mut buffer: std.bytes.Bytes)
+    needs { ScanSys, Platform, std.tasks.Tasks } {
+    let mode = if git_track is .ObjectsDir { .. } { ListingMode.Sharing }
+        else if discover { ListingMode.ReclaimMarkers }
+        else { ListingMode.Reclaim }
+    let listing = list_directory(dir, mode, mut buffer) ?? return
+    let n_accs = accs.len.to_u64()
+    let local_alloc: [u64; 3] = [0, 0, 0]
+    let local_freed: [u64; 3] = [0, 0, 0]
+    for i in 0..n_accs {
+        local_alloc[i] = listing.direct
+        if accs.counts_frees(i) { local_freed[i] = listing.direct }
+    }
+    let local_git: u64 = if git_track is .Bucket { .. } { listing.direct } else { 0 }
+    let owner: Option<bool> = .None
+    let need_child_path = discover || !nested.is_empty()
+    let subdirs: Vec<FindingChild> = []
+    for entry in move listing.entries {
+        if !entry.is_dir {
+            let alloc = cli_counted_bytes(entry, hardlinks)
+            for i in 0..n_accs { local_alloc[i] += alloc }
+            reclaim_entry(entry, dir.raw_fd(), accs, buckets, mut local_freed)
+            match git_track {
+                .Bucket { .. } => { local_git += alloc },
+                .ObjectsDir { .. } => { if git_bucket(entry.name) { local_git += alloc } },
+                _ => (),
+            }
+            continue
+        }
+        if entry.id.dev != rules.device && entry.id.dev != rules.data_device { continue }
+        let child_path = if need_child_path { std.path.join(path, entry.name) } else { "" }
+        if need_child_path && !cli_admits(rules, child_path, entry.id.dev) { continue }
+        for i in 0..n_accs {
+            local_alloc[i] += entry.size
+            if accs.counts_frees(i) && entry.id.dev == accs.get(i).device { local_freed[i] += entry.size }
+        }
+        let child_accs = accs.for_child(entry.id.dev)
+        if !nested.is_empty() {
+            if nested.lookup_str(child_path) is .Some(nested_id) {
+                add_own(buckets, nested_id, entry.size)
+                child_accs = child_accs.with_push(ActiveAcc { id: nested_id, device: entry.id.dev })
+            }
+        }
+        let child_discover = false
+        let child_git = GitTrack.None
+        let git_repo_path: Option<str> = .None
+        if discover {
+            match entry.name {
+                "node_modules" => {
+                    if listing.has_package && listing.has_lock {
+                        let ok = if owner is .Some(v) { v } else {
+                            let v = owned_by_user(path)
+                            owner = .Some(v)
+                            v
+                        }
+                        if ok {
+                            lists.with { mut l => l.modules.push(child_path.clone()) }
+                            add_own(buckets, ctx.modules_id, entry.size)
+                            child_accs = child_accs.with_push(ActiveAcc { id: ctx.modules_id, device: entry.id.dev })
+                        }
+                    }
+                },
+                "target" => {
+                    if listing.has_cargo {
+                        let ok = if owner is .Some(v) { v } else {
+                            let v = owned_by_user(path)
+                            owner = .Some(v)
+                            v
+                        }
+                        if ok {
+                            lists.with { mut l => l.targets.push(child_path.clone()) }
+                            add_own(buckets, ctx.targets_id, entry.size)
+                            child_accs = child_accs.with_push(ActiveAcc { id: ctx.targets_id, device: entry.id.dev })
+                        } else { child_discover = true }
+                    } else { child_discover = true }
+                },
+                ".git" => {
+                    if !entry.dataless {
+                        let id = lists.with { mut l =>
+                            let ix = l.git_loose.len()
+                            l.git_loose.push(0)
+                            ix
+                        }
+                        child_git = GitTrack.GitDir { id }
+                        git_repo_path = .Some(child_path.clone())
+                    }
+                },
+                name => {
+                    child_discover = !excluded_area(name) && !(name == "System" && off_limits(bases, child_path))
+                },
+            }
+        }
+        match git_track {
+            .GitDir { id } => {
+                if entry.name == "objects" { child_git = GitTrack.ObjectsDir { id } }
+            },
+            .ObjectsDir { id } => {
+                if git_bucket(entry.name) {
+                    local_git += entry.size
+                    child_git = GitTrack.Bucket { id }
+                }
+            },
+            .Bucket { id } => {
+                local_git += entry.size
+                child_git = GitTrack.Bucket { id }
+            },
+            .None => (),
+        }
+        if !entry.dataless {
+            subdirs.push(FindingChild {
+                name: move entry.name, path: move child_path, accs: child_accs,
+                discover: child_discover, git_track: child_git, git_repo_path
+            })
+        }
+    }
+    let any_bytes = for i in 0..n_accs {
+        if local_alloc[i] > 0 || local_freed[i] > 0 { break true }
+    } else { false }
+    if any_bytes {
+        buckets.with { mut b =>
+            for i in 0..n_accs {
+                let id = accs.get(i).id
+                b[id].allocated += local_alloc[i]
+                b[id].frees += local_freed[i]
+            }
+        }
+    }
+    if local_git > 0 {
+        match git_track {
+            .ObjectsDir { id } | .Bucket { id } => { lists.with { mut l => l.git_loose[id] += local_git } },
+            _ => (),
+        }
+    }
+    let next: u64 = 0
+    while next < subdirs.len() {
+        let remaining = subdirs.len() - next
+        let group = scan_group(rules.spare, remaining)
+        if group.workers == 1 {
+            walk_finding_child(dir, subdirs[next], nested, bases, rules, hardlinks, buckets, lists, pool, ctx, mut buffer)
+            next += 1
+            continue
+        }
+        std.tasks.for_n_unordered(remaining, group.workers) { i =>
+            defer finish_job(group, rules.spare)
+            let data = take_buffer(pool)
+            defer put_buffer(pool, move data)
+            walk_finding_child(dir, subdirs[next + i], nested, bases, rules, hardlinks, buckets, lists, pool, ctx, mut data)
+        }
+        break
+    }
+}
+
+priv fn walk_totals_child(parent: std.os.DirFd, name: str, rules: CliRules,
+                          hardlinks: std.sync.Mutex<Set<Inode>>, pool: std.sync.Mutex<Vec<std.bytes.Bytes>>,
+                          mut buffer: std.bytes.Bytes) -> u64
+    needs { ScanSys, std.os.Libc, std.tasks.Tasks } {
+    let dir = parent.open_dir_at_nofollow(name) ?? return 0
+    defer std.os.DirFd.close_quiet(move dir)
+    walk_totals_dir(dir, rules, hardlinks, pool, mut buffer)
+}
+
+priv fn walk_totals_dir(dir: std.os.DirFd, rules: CliRules,
+                        hardlinks: std.sync.Mutex<Set<Inode>>, pool: std.sync.Mutex<Vec<std.bytes.Bytes>>,
+                        mut buffer: std.bytes.Bytes) -> u64
+    needs { ScanSys, std.os.Libc, std.tasks.Tasks } {
+    let listing = list_directory(dir, .Totals, mut buffer) ?? return 0
+    let total = listing.direct
+    let folders: Vec<str> = []
+    for entry in move listing.entries {
+        if !entry.is_dir {
+            total += cli_counted_bytes(entry, hardlinks)
+        } else if entry.id.dev == rules.device || entry.id.dev == rules.data_device {
+            total += entry.size
+            if !entry.dataless { folders.push(move entry.name) }
+        }
+    }
+    let next: u64 = 0
+    while next < folders.len() {
+        let remaining = folders.len() - next
+        let group = scan_group(rules.spare, remaining)
+        if group.workers == 1 {
+            total += walk_totals_child(dir, folders[next], rules, hardlinks, pool, mut buffer)
+            next += 1
+            continue
+        }
+        let totals = std.tasks.for_n_bounded<u64>(remaining, group.workers) { i =>
+            defer finish_job(group, rules.spare)
+            let data = take_buffer(pool)
+            defer put_buffer(pool, move data)
+            walk_totals_child(dir, folders[next + i], rules, hardlinks, pool, mut data)
+        }
+        for size in totals { total += size }
+        break
+    }
+    total
+}
+
+priv fn walk_git_repo(parent: std.os.DirFd, name: str, git_path: str, rules: CliRules,
+                      hardlinks: std.sync.Mutex<Set<Inode>>, lists: std.sync.Mutex<ProjectLists>,
+                      pool: std.sync.Mutex<Vec<std.bytes.Bytes>>, ctx: ProjectContext,
+                      mut buffer: std.bytes.Bytes)
+    needs { ScanSys, std.os.Libc, std.tasks.Tasks } {
+    let git_fd = parent.open_dir_at_nofollow(name) catch {
+        std.os.Errno { .. } => {
+            std.os.DirFd.open_dir_nofollow(git_path) catch {
+                std.os.Errno { .. } => return,
+            }
+        },
+    }
+    defer std.os.DirFd.close_quiet(move git_fd)
+    let obj_path = std.path.join(git_path, "objects")
+    let .Some(obj_meta) = metadata(obj_path) else { return }
+    if !obj_meta.is_dir || obj_meta.dataless || !cli_admits(rules, obj_path, obj_meta.id.dev) { return }
+    let obj_fd = git_fd.open_dir_at_nofollow("objects") ?? return
+    defer std.os.DirFd.close_quiet(move obj_fd)
+    let listing = list_directory(obj_fd, .Scan, mut buffer) ?? return
+    let loose: u64 = 0
+    let buckets: Vec<str> = []
+    for entry in move listing.entries {
+        if !git_bucket(entry.name) { continue }
+        if !entry.is_dir {
+            loose += cli_counted_bytes(entry, hardlinks)
+        } else if entry.id.dev == rules.device || entry.id.dev == rules.data_device {
+            loose += entry.size
+            if !entry.dataless { buckets.push(move entry.name) }
+        }
+    }
+    let next: u64 = 0
+    while next < buckets.len() {
+        let remaining = buckets.len() - next
+        let group = scan_group(rules.spare, remaining)
+        if group.workers == 1 {
+            loose += walk_totals_child(obj_fd, buckets[next], rules, hardlinks, pool, mut buffer)
+            next += 1
+            continue
+        }
+        let totals = std.tasks.for_n_bounded<u64>(remaining, group.workers) { i =>
+            defer finish_job(group, rules.spare)
+            let data = take_buffer(pool)
+            defer put_buffer(pool, move data)
+            walk_totals_child(obj_fd, buckets[next + i], rules, hardlinks, pool, mut data)
+        }
+        for size in totals { loose += size }
+        break
+    }
+    if loose > 0 && loose >= ctx.min_git {
+        lists.with { mut l => l.repos.push(GitRepoPath { path: git_path.clone(), loose }) }
+    }
+}
+
+priv fn check_project_owner(path: str, depth: u64, mut cached: Option<bool>) -> bool needs { Platform } {
+    if cached is .Some(v) { return v }
+    let ok = if depth == 0 {
+        if canonical_path(path) is .Some(real) { owned_by_user(real) } else { false }
+    } else {
+        owned_by_user(path)
+    }
+    cached = .Some(ok)
+    ok
+}
+
+priv fn dispatch_project_child(parent: std.os.DirFd, child: ProjectChild, depth: u64,
+                               bases: Bases, rules: CliRules, walked_for_projects: Set<str>,
+                               hardlinks: std.sync.Mutex<Set<Inode>>, buckets: std.sync.Mutex<Vec<AccBucket>>,
+                               lists: std.sync.Mutex<ProjectLists>, pool: std.sync.Mutex<Vec<std.bytes.Bytes>>,
+                               ctx: ProjectContext, mut buffer: std.bytes.Bytes)
+    needs { ScanSys, Platform, std.tasks.Tasks } {
+    match child.kind {
+        .Git => {
+            walk_git_repo(parent, child.name, child.path, rules, hardlinks, lists, pool, ctx, mut buffer)
+        },
+        .Module { device } => {
+            let dir = parent.open_dir_at_nofollow(child.name) catch {
+                std.os.Errno { .. } => {
+                    std.os.DirFd.open_dir_nofollow(child.path) catch { std.os.Errno { .. } => return }
+                },
+            }
+            defer std.os.DirFd.close_quiet(move dir)
+            walk_finding_dir(dir, "", ActiveSet.single(ActiveAcc { id: ctx.modules_id, device }), Map.new(),
+                             false, .None, bases, rules, hardlinks, buckets, lists, pool, ctx, mut buffer)
+        },
+        .Target { device } => {
+            let dir = parent.open_dir_at_nofollow(child.name) catch {
+                std.os.Errno { .. } => {
+                    std.os.DirFd.open_dir_nofollow(child.path) catch { std.os.Errno { .. } => return }
+                },
+            }
+            defer std.os.DirFd.close_quiet(move dir)
+            walk_finding_dir(dir, "", ActiveSet.single(ActiveAcc { id: ctx.targets_id, device }), Map.new(),
+                             false, .None, bases, rules, hardlinks, buckets, lists, pool, ctx, mut buffer)
+        },
+        .Recurse => {
+            let dir = parent.open_dir_at_nofollow(child.name) catch {
+                std.os.Errno { .. } => {
+                    std.os.DirFd.open_dir_nofollow(child.path) catch { std.os.Errno { .. } => return }
+                },
+            }
+            defer std.os.DirFd.close_quiet(move dir)
+            discover_projects_dir(dir, child.path, depth + 1, bases, rules, walked_for_projects,
+                                  hardlinks, buckets, lists, pool, ctx, mut buffer)
+        },
+    }
+}
+
+priv fn discover_projects_dir(dir: std.os.DirFd, path: str, depth: u64, bases: Bases, rules: CliRules,
+                              walked_for_projects: Set<str>, hardlinks: std.sync.Mutex<Set<Inode>>,
+                              buckets: std.sync.Mutex<Vec<AccBucket>>, lists: std.sync.Mutex<ProjectLists>,
+                              pool: std.sync.Mutex<Vec<std.bytes.Bytes>>, ctx: ProjectContext,
+                              mut buffer: std.bytes.Bytes)
+    needs { ScanSys, Platform, std.tasks.Tasks } {
+    let listing = list_directory(dir, .ProjectScan, mut buffer) ?? return
+    if !listing.hardlink_inodes.is_empty() {
+        hardlinks.with { mut set =>
+            for id in listing.hardlink_inodes { let _ = set.insert(id) }
+        }
+    }
+    let owner: Option<bool> = .None
+    let children: Vec<ProjectChild> = []
+    for entry in move listing.entries {
+        let child_path = std.path.join(path, entry.name)
+        if !cli_admits(rules, child_path, entry.id.dev) { continue }
+        if !walked_for_projects.is_empty() && walked_for_projects.contains_str(child_path) { continue }
+        match entry.name {
+            "node_modules" => {
+                if listing.has_package && listing.has_lock && check_project_owner(path, depth, mut owner) {
+                    lists.with { mut l => l.modules.push(child_path.clone()) }
+                    let own = allocation_at(dir.raw_fd(), entry.name, false) ?? (if metadata(child_path) is .Some(st) { st.size } else { 0 })
+                    add_own(buckets, ctx.modules_id, own)
+                    if !entry.dataless {
+                        children.push(ProjectChild {
+                            name: move entry.name, path: move child_path,
+                            kind: .Module { device: entry.id.dev }
+                        })
+                    }
+                }
+            },
+            "target" => {
+                if listing.has_cargo && check_project_owner(path, depth, mut owner) {
+                    lists.with { mut l => l.targets.push(child_path.clone()) }
+                    let own = allocation_at(dir.raw_fd(), entry.name, false) ?? (if metadata(child_path) is .Some(st) { st.size } else { 0 })
+                    add_own(buckets, ctx.targets_id, own)
+                    if !entry.dataless {
+                        children.push(ProjectChild {
+                            name: move entry.name, path: move child_path,
+                            kind: .Target { device: entry.id.dev }
+                        })
+                    }
+                } else if !entry.dataless {
+                    children.push(ProjectChild { name: move entry.name, path: move child_path, kind: .Recurse })
+                }
+            },
+            ".git" => {
+                if !entry.dataless {
+                    children.push(ProjectChild { name: move entry.name, path: move child_path, kind: .Git })
+                }
+            },
+            name => {
+                if !(name == "System" && off_limits(bases, child_path)) && !entry.dataless {
+                    children.push(ProjectChild { name: move entry.name, path: move child_path, kind: .Recurse })
+                }
+            },
+        }
+    }
+    let next: u64 = 0
+    while next < children.len() {
+        let remaining = children.len() - next
+        let group = scan_group(rules.spare, remaining)
+        if group.workers == 1 {
+            dispatch_project_child(dir, children[next], depth, bases, rules, walked_for_projects,
+                                   hardlinks, buckets, lists, pool, ctx, mut buffer)
+            next += 1
+            continue
+        }
+        std.tasks.for_n_unordered(remaining, group.workers) { i =>
+            defer finish_job(group, rules.spare)
+            let data = take_buffer(pool)
+            defer put_buffer(pool, move data)
+            dispatch_project_child(dir, children[next + i], depth, bases, rules, walked_for_projects,
+                                   hardlinks, buckets, lists, pool, ctx, mut data)
+        }
+        break
+    }
+}
+
+priv fn measure_file_target(target: CatalogTarget, hardlinks: std.sync.Mutex<Set<Inode>>,
+                            buckets: std.sync.Mutex<Vec<AccBucket>>) needs { ScanSys, std.os.Libc } {
+    let meta = ScanEntry {
+        name: target.meta.name.clone(), is_dir: target.meta.is_dir, id: target.meta.id,
+        nlink: target.meta.nlink, size: target.meta.size, dataless: target.meta.dataless
+    }
+    let got = selected_file(target.path, mut meta)
+    if !got {
+        let parent = std.path.parent(target.path) ?? "."
+        if read_listing(parent, .Sharing) is .Some(listing) {
+            for entry in move listing.entries {
+                if entry.name == meta.name {
+                    meta = move entry
+                    break
+                }
+            }
+        }
+    }
+    let alloc = cli_counted_bytes(meta, hardlinks)
+    let local_freed: [u64; 3] = [0, 0, 0]
+    let accs = ActiveSet.single(ActiveAcc { id: target.acc_id, device: target.device })
+    // For single file targets, partial-clone lookup uses AT_FDCWD with full path.
+    let single_entry = ScanEntry {
+        name: target.path.clone(), is_dir: false, id: meta.id, nlink: meta.nlink,
+        size: meta.size, dataless: meta.dataless, shared: meta.shared,
+        clone_id: meta.clone_id, refs: meta.refs
+    }
+    reclaim_entry(single_entry, std.os.AT_FDCWD, accs, buckets, mut local_freed)
+    let id = target.acc_id
+    buckets.with { mut b =>
+        b[id].allocated += alloc
+        b[id].frees += local_freed[0]
+    }
+}
+
+priv fn resolve_catalog_targets(root: str, bases: Bases, rules: CliRules, projects_allowed: bool) -> Vec<CatalogTarget>
+    needs { ScanSys, Platform } {
+    let targets: Vec<CatalogTarget> = []
+    if path_in_bundle(std.path.parent(root) ?? "") { return targets }
+    let entries = catalog()
+    for cat_ix in 0..entries.len() {
+        let .Some(path) = bases.locate(entries[cat_ix]) else { continue }
+        if path == root || !within_scan(root, path) { continue }
+        let parts: Vec<str> = []
+        for part in path[root.len()..path.len()].clone().split("/") {
+            if !part.is_empty() { parts.push(part.clone()) }
+        }
+        if parts.is_empty() { continue }
+        let at = root.clone()
+        let valid = true
+        let discover = projects_allowed
+        for i in 0..parts.len() - 1 {
+            let part = parts[i]
+            if part == "." || part == ".." || is_bundle(part) { valid = false; break }
+            at = std.path.join(at, part)
+            let .Some(st) = metadata(at) else { valid = false; break }
+            if !st.is_dir || st.dataless || !cli_admits(rules, at, st.id.dev) { valid = false; break }
+            if discover && (excluded_area(part) || part == "node_modules" || part == "target" || part == ".git" ||
+                            (part == "System" && off_limits(bases, at))) {
+                discover = false
+            }
+        }
+        if !valid { continue }
+        let last = parts[parts.len() - 1]
+        if last == "." || last == ".." || is_bundle(last) { continue }
+        let .Some(st) = metadata(path) else { continue }
+        if st.is_dir && !cli_admits(rules, path, st.id.dev) { continue }
+        if discover && (excluded_area(last) || last == "node_modules" || last == "target" || last == ".git" ||
+                        (last == "System" && off_limits(bases, path))) {
+            discover = false
+        }
+        let acc_id = targets.len()
+        targets.push(CatalogTarget {
+            category: cat_ix, acc_id, path, is_dir: st.is_dir, dataless: st.dataless,
+            device: st.id.dev, meta: move st, discover_projects: st.is_dir && discover
+        })
+    }
+    for i in 0..targets.len() {
+        if !targets[i].is_dir { continue }
+        let best: Option<u64> = .None
+        let best_len: u64 = 0
+        for j in 0..targets.len() {
+            if i == j || !targets[j].is_dir { continue }
+            if within_scan(targets[j].path, targets[i].path) && targets[j].path.len() > best_len {
+                best = .Some(j)
+                best_len = targets[j].path.len()
+            }
+        }
+        targets[i].parent = best
+    }
+    targets
+}
+
+priv fn walk_catalog_target(target: CatalogTarget, nested: Map<str, u64>, bases: Bases, rules: CliRules,
+                            hardlinks: std.sync.Mutex<Set<Inode>>, buckets: std.sync.Mutex<Vec<AccBucket>>,
+                            lists: std.sync.Mutex<ProjectLists>, pool: std.sync.Mutex<Vec<std.bytes.Bytes>>,
+                            ctx: ProjectContext)
+    needs { ScanSys, Platform, std.tasks.Tasks } {
+    if !target.is_dir {
+        measure_file_target(target, hardlinks, buckets)
+        return
+    }
+    let own = allocation(target.path, false) ?? target.meta.size
+    add_own(buckets, target.acc_id, own)
+    if target.dataless { return }
+    let dir = std.os.DirFd.open_dir_nofollow(target.path) ?? return
+    defer std.os.DirFd.close_quiet(move dir)
+    let buffer = take_buffer(pool)
+    defer put_buffer(pool, move buffer)
+    walk_finding_dir(dir, target.path, ActiveSet.single(ActiveAcc { id: target.acc_id, device: target.device }),
+                     nested, target.discover_projects, .None, bases, rules, hardlinks, buckets, lists, pool,
+                     ctx, mut buffer)
+}
+
+priv fn cli_findings(root: str, min_size: u64 = MIN_SIZE) -> (str, Vec<Resolved>)
+    needs { Platform, ScanSys, std.tasks.Tasks } {
+    disable_cloud_downloads()
+    let effective = findings_root(root)
+    let bases = Bases.for_root(effective)
+    if path_in_bundle(visible_root(effective)) { return (effective, []) }
+    let projects_allowed = project_root_allowed_path(effective, bases)
+    if bases.home.is_none() && bases.user_temp.is_none() && !projects_allowed {
+        return (effective, [])
+    }
+    if metadata(effective) is .Some(st) && st.dataless { return (effective, []) }
+    let rules = cli_scan_rules(effective)
+    let hardlinks = std.sync.Mutex.new(Set.new<Inode>())
+    defer { let _ = std.sync.Mutex.into_inner(move hardlinks) }
+    let pool = std.sync.Mutex.new(Vec.new<std.bytes.Bytes>())
+    defer { let _ = std.sync.Mutex.into_inner(move pool) }
+    let targets = resolve_catalog_targets(effective, bases, rules, projects_allowed)
+    let modules_id = targets.len()
+    let targets_id = targets.len() + 1
+    let init_buckets: Vec<AccBucket> = []
+    for _ in 0..(targets.len() + 2) { init_buckets.push(AccBucket {}) }
+    let buckets = std.sync.Mutex.new(move init_buckets)
+    let lists = std.sync.Mutex.new(ProjectLists {})
+    let ctx = ProjectContext { modules_id, targets_id, min_git: min_size / 10 }
+    let top_indices: Vec<u64> = []
+    let walked_for_projects: Set<str> = Set.new()
+    for i in 0..targets.len() {
+        if targets[i].parent.is_none() {
+            top_indices.push(i)
+            if targets[i].discover_projects { let _ = walked_for_projects.insert(targets[i].path.clone()) }
+        }
+    }
+    // Phase 1: Walk catalog targets in parallel (deduplicating nested catalog
+    // folders like Homebrew inside App caches in a single pass). Running
+    // catalog targets first matches scan_tree's hotspot hard-link precedence.
+    if !top_indices.is_empty() {
+        let nested_maps: Vec<Map<str, u64>> = []
+        for idx in top_indices {
+            let map: Map<str, u64> = Map.new()
+            for j in 0..targets.len() {
+                if targets[j].parent == .Some(idx) {
+                    map.insert(targets[j].path.clone(), targets[j].acc_id)
+                }
+            }
+            nested_maps.push(move map)
+        }
+        let group = scan_group(rules.spare, top_indices.len())
+        std.tasks.for_n_unordered(top_indices.len(), group.workers) { i =>
+            defer finish_job(group, rules.spare)
+            walk_catalog_target(targets[top_indices[i]], nested_maps[i], bases, rules, hardlinks, buckets, lists, pool, ctx)
+        }
+    }
+    // Phase 2: Pruned project discovery skipping excluded areas and catalog
+    // folders already covered for project discovery in Phase 1.
+    if projects_allowed {
+        if (try std.os.DirFd.open_dir(effective)).ok() is .Some(root_fd) {
+            defer std.os.DirFd.close_quiet(move root_fd)
+            let buffer = take_buffer(pool)
+            defer put_buffer(pool, move buffer)
+            discover_projects_dir(root_fd, effective, 0, bases, rules, walked_for_projects,
+                                  hardlinks, buckets, lists, pool, ctx, mut buffer)
+        }
+    }
+    let final_buckets = std.sync.Mutex.into_inner(move buckets)
+    let final_lists = std.sync.Mutex.into_inner(move lists)
+    let entries = catalog()
+    let resolved: Vec<Resolved> = []
+    for target in move targets {
+        let allocated = final_buckets[target.acc_id].allocated
+        let frees = final_buckets[target.acc_id].frees
+        if allocated < min_size { continue }
+        let c = entries[target.category]
+        let finding = Finding {
+            title: c.title.clone(), blurb: c.blurb.clone(), safety: c.safety, fix: c.fix.clone(),
+            size: allocated, allocated, path: .Some(target.path.clone()), pending: false
+        }
+        resolved.push(Resolved { finding, paths: [target.path], frees: .Some(frees) })
+    }
+    let mod_alloc = final_buckets[modules_id].allocated
+    let mod_frees = final_buckets[modules_id].frees
+    if !final_lists.modules.is_empty() && mod_alloc >= min_size {
+        final_lists.modules.sort()
+        let finding = Finding {
+            title: "node_modules", blurb: project_blurb(final_lists.modules.len(), false), safety: .Safe,
+            size: mod_alloc, allocated: mod_alloc, pending: false, fix: .Trash
+        }
+        resolved.push(Resolved { finding, paths: move final_lists.modules, frees: .Some(mod_frees) })
+    }
+    let tgt_alloc = final_buckets[targets_id].allocated
+    let tgt_frees = final_buckets[targets_id].frees
+    if !final_lists.targets.is_empty() && tgt_alloc >= min_size {
+        final_lists.targets.sort()
+        let finding = Finding {
+            title: "Cargo build files", blurb: project_blurb(final_lists.targets.len(), true), safety: .Safe,
+            size: tgt_alloc, allocated: tgt_alloc, pending: false, fix: .Trash
+        }
+        resolved.push(Resolved { finding, paths: move final_lists.targets, frees: .Some(tgt_frees) })
+    }
+    if !final_lists.repos.is_empty() {
+        final_lists.repos.sort_by { a, b =>
+            let ord = b.loose.cmp(a.loose)
+            if ord != .Equal { ord } else { a.path.cmp(b.path) }
+        }
+        let git_size: u64 = 0
+        let git_paths: Vec<str> = []
+        for repo in move final_lists.repos {
+            git_size += repo.loose
+            git_paths.push(move repo.path)
+        }
+        if git_size >= min_size {
+            let finding = Finding {
+                title: "Unpacked Git data", blurb: git_blurb(git_paths.len()),
+                safety: .Review, size: git_size, allocated: git_size,
+                path: .Some(git_paths[0].clone()), pending: false, fix: .GitGc
+            }
+            resolved.push(Resolved { finding, paths: move git_paths, frees: .None })
+        }
+    }
+    // Preserve exact two-stage sort order and tie-breaking of from_tree + resolve_findings.
+    resolved.sort_by { a, b => b.finding.size.cmp(a.finding.size) }
+    resolved.sort_by { a, b => (b.frees ?? b.finding.size).cmp(a.frees ?? a.finding.size) }
+    (effective, resolved)
+}

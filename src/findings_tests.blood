@@ -295,3 +295,177 @@ test "the compact findings scan preserves every detector and all allocation tota
         }
     }
 }
+
+test "targeted CLI findings match full-tree findings on nested catalog, projects, hardlinks, clones and exclusions" {
+    provide { RealTime, Darwin, std.sys.Host, std.os.Libc, ScanSys, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("petal-cli-parity")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = project_fixture(tmp.path())?
+        defer close_fixture(root)
+        // Nested catalog (Homebrew inside App caches): internal hardlink + external hardlink outside Caches.
+        scan_file("$root/Library/Caches/Homebrew/bottle.tar", 65536)?
+        scan_file("$root/Library/Caches/Homebrew/shared.bin", 131072)?
+        scan_file("$root/Library/Caches/OtherApp/unique.dat", 32768)?
+        std.os.link_bytes("$root/Library/Caches/Homebrew/bottle.tar", "$root/Library/Caches/Homebrew/bottle-link.tar")?
+        std.sys.Fs.make_dir_all("$root/code")?
+        std.os.link_bytes("$root/Library/Caches/Homebrew/shared.bin", "$root/code/outside-brew-link.bin")?
+        // Single-file catalog (Docker.raw sparse image).
+        fixture_file(root, "Library/Containers/com.docker.docker/Data/vms/0/data/Docker.raw")?
+        {
+            let fd = std.sys.Fs.open("$root/Library/Containers/com.docker.docker/Data/vms/0/data/Docker.raw", .ReadWrite)?
+            defer std.sys.Fs.close_quiet(move fd)
+            std.sys.Fs.truncate(fd, 4 << 30)?
+        }
+        // pnpm store with hardlink to a project node_modules + unused file.
+        scan_file("$root/Library/pnpm/store/unused.bin", 32768)?
+        scan_file("$root/Library/pnpm/store/linked.bin", 131072)?
+        // Projects: dual JS+Rust, second JS with hardlink across node_modules, APFS clone (full & edited).
+        fixture_file(root, "code/app/package.json")?
+        fixture_file(root, "code/app/pnpm-lock.yaml")?
+        fixture_file(root, "code/app/Cargo.toml")?
+        scan_file("$root/code/app/node_modules/pkg/index.js", 65536)?
+        std.os.link_bytes("$root/Library/pnpm/store/linked.bin", "$root/code/app/node_modules/pkg/linked.bin")?
+        scan_file("$root/code/app/target/debug/bin", 1 << 20)?
+        // APFS clone of target/debug/bin outside finding, plus partial edit inside finding.
+        let cp1 = std.sys.command("/bin/cp")
+        cp1.args = ["-c", "$root/code/app/target/debug/bin", "$root/outside-clone"]
+        let _ = std.sys.Process.run(cp1)?
+        scan_file("$root/code/app/target/debug/partial_src", 2 << 20)?
+        let cp2 = std.sys.command("/bin/cp")
+        cp2.args = ["-c", "$root/code/app/target/debug/partial_src", "$root/outside-partial"]
+        let _ = std.sys.Process.run(cp2)?
+        {
+            let fd = std.sys.Fs.open("$root/code/app/target/debug/partial_src", .ReadWriteNoFollow)?
+            let _ = fd.pwrite(Vec.zeroed_u8(1 << 19), 0) catch {
+                std.os.Errno { .. } => { std.sys.Fs.close_quiet(move fd); assert false; return },
+            }
+            std.sys.Fs.close(move fd)?
+        }
+        // Project inside Downloads (non-excluded catalog folder) + git repo inside Downloads!
+        fixture_file(root, "Downloads/demo/package.json")?
+        fixture_file(root, "Downloads/demo/yarn.lock")?
+        scan_file("$root/Downloads/demo/node_modules/a.js", 49152)?
+        std.os.link_bytes("$root/code/app/node_modules/pkg/index.js", "$root/Downloads/demo/node_modules/shared.js")?
+        scan_file("$root/Downloads/demo/.git/objects/ab/loose1", 65536)?
+        scan_file("$root/Downloads/demo/.git/objects/0f", 16384)?
+        scan_file("$root/Downloads/demo/.git/objects/pack/big.pack", 262144)?
+        // Project git repo outside catalog + nested wrong/target/project.
+        scan_file("$root/code/repo/.git/objects/cd/loose2", 98304)?
+        scan_file("$root/code/repo/.git/objects/pack/packed.pack", 262144)?
+        fixture_file(root, "wrong/Cargo.toml/file")?
+        fixture_file(root, "wrong/target/project/Cargo.toml")?
+        scan_file("$root/wrong/target/project/target/app", 65536)?
+        // Excluded areas that must never produce project findings.
+        for excluded in [".cache/hidden", ".t3/work", "Applications/Ed.app/Contents", "code/Rel.app/Contents", "code/H.framework/Res"] {
+            fixture_file(root, "$excluded/package.json")?
+            fixture_file(root, "$excluded/yarn.lock")?
+            scan_file("$root/$excluded/node_modules/ignored.js", 65536)?
+            fixture_file(root, "$excluded/Cargo.toml")?
+            scan_file("$root/$excluded/target/ignored", 65536)?
+            scan_file("$root/$excluded/.git/objects/aa/ignored", 65536)?
+        }
+        provide { UserHome(root.clone()) } {
+            let full = scan(root)
+            let ref_resolved = resolve_findings(full, from_tree_min(full, Bases.for_root(root), 1))
+            for r in mut ref_resolved {
+                if r.finding.title == "node_modules" || r.finding.title == "Cargo build files" {
+                    r.paths.sort()
+                }
+            }
+            let (effective, fast_resolved) = cli_findings(root, 1)
+            assert effective == root
+            assert fast_resolved.len() == ref_resolved.len()
+            assert fast_resolved.len() >= 7
+            assert findings_summary(effective, fast_resolved) == findings_summary(full.root_path, ref_resolved)
+            assert findings_json(effective, fast_resolved) == findings_json(full.root_path, ref_resolved)
+            // Verify Homebrew frees its internal hardlink once, excludes the external link, and App caches includes OtherApp.
+            let caches_frees: u64 = 0
+            let brew_frees: u64 = 0
+            let brew_alloc: u64 = 0
+            for r in fast_resolved {
+                if r.finding.title == "App caches" { caches_frees = r.frees ?? 0 }
+                if r.finding.title == "Homebrew downloads" { brew_frees = r.frees ?? 0; brew_alloc = r.finding.allocated }
+            }
+            assert brew_alloc >= 65536 + 131072 && brew_frees >= 65536 && brew_frees < 65536 + 131072
+            assert caches_frees >= brew_frees + 32768 && caches_frees < brew_frees + 32768 + 131072
+            // Cross-boundary hardlink between Homebrew and sibling OtherApp inside Library/Caches:
+            // deleting Library/Caches frees it, deleting only Homebrew does not.
+            std.sys.Fs.remove_tree("$root/code/outside-brew-link.bin")?
+            std.os.link_bytes("$root/Library/Caches/Homebrew/shared.bin", "$root/Library/Caches/OtherApp/shared.bin")?
+            let (_, cross) = cli_findings(root, 1)
+            let cross_caches_frees: u64 = 0
+            let cross_brew_frees: u64 = 0
+            for r in cross {
+                if r.finding.title == "App caches" { cross_caches_frees = r.frees ?? 0 }
+                if r.finding.title == "Homebrew downloads" { cross_brew_frees = r.frees ?? 0 }
+            }
+            assert cross_brew_frees >= 65536 && cross_brew_frees < 65536 + 131072
+            assert cross_caches_frees >= cross_brew_frees + 131072 + 32768
+        }
+    }
+}
+
+test "targeted CLI findings fast-exit on off-limits roots and honor symlinked project roots" {
+    provide { RealTime, Darwin, std.sys.Host, std.os.Libc, ScanSys, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("petal-offlimits")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = project_fixture(tmp.path())?
+        defer close_fixture(root)
+        let home = "$root/home"
+        let cases: Vec<str> = ["Library/Caches", "Library/Application Support/Tool", ".cache/pkg", "Editor.app/Contents/Resources", "code/app"]
+        for c in cases {
+            let dir = std.path.join(home, c)
+            fixture_file(dir, "package.json")?
+            fixture_file(dir, "bun.lockb")?
+            scan_file("$dir/node_modules/lib.js", 32768)?
+            fixture_file(dir, "Cargo.toml")?
+            scan_file("$dir/target/app", 32768)?
+        }
+        let lib_link = "$root/lib-alias"
+        let app_link = "$root/app-alias"
+        let proj_link = "$root/proj-alias"
+        std.sys.Fs.symlink("$home/Library/Application Support/Tool", lib_link)?
+        std.sys.Fs.symlink("$home/Editor.app/Contents/Resources", app_link)?
+        std.sys.Fs.symlink("$home/code/app", proj_link)?
+        provide { UserHome(home.clone()) } {
+            for blocked in ["$home/Library", "$home/Library/Caches", "$home/.cache/pkg", "$home/Editor.app/Contents/Resources", lib_link, app_link] {
+                let (eff, res) = cli_findings(blocked, 1)
+                assert eff == blocked && res.is_empty()
+            }
+            let (eff, res) = cli_findings(proj_link, 1)
+            assert eff == proj_link && res.len() == 2
+            let full = scan(proj_link)
+            let ref_res = resolve_findings(full, from_tree_min(full, Bases.for_root(proj_link), 1))
+            assert findings_summary(eff, res) == findings_summary(full.root_path, ref_res)
+            assert findings_json(eff, res) == findings_json(full.root_path, ref_res)
+        }
+    }
+}
+
+test "external hardlink outside project matches full-tree allocation and threshold filtering" {
+    provide { RealTime, Darwin, UserHome(""), std.sys.Host, std.os.Libc, ScanSys, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("petal-ext-link")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = project_fixture(tmp.path())?
+        defer close_fixture(root)
+        scan_file("$root/keep", 131072)?
+        fixture_file(root, "project/package.json")?
+        fixture_file(root, "project/yarn.lock")?
+        scan_file("$root/project/node_modules/small.js", 4096)?
+        std.os.link_bytes("$root/keep", "$root/project/node_modules/payload")?
+        let full = scan(root)
+        let bases = Bases.for_root(root)
+        let ref_low = resolve_findings(full, from_tree_min(full, bases, 1))
+        let (eff_low, fast_low) = cli_findings(root, 1)
+        assert fast_low.len() == 1 && ref_low.len() == 1
+        assert fast_low[0].finding.allocated == ref_low[0].finding.allocated
+        assert fast_low[0].finding.allocated < 131072
+        assert fast_low[0].frees == ref_low[0].frees
+        assert findings_summary(eff_low, fast_low) == findings_summary(full.root_path, ref_low)
+        assert findings_json(eff_low, fast_low) == findings_json(full.root_path, ref_low)
+        // Because `keep` was already credited in the root directory, `node_modules` stays below 131072.
+        assert from_tree_min(full, bases, 131072).is_empty()
+        let (_, fast_high) = cli_findings(root, 131072)
+        assert fast_high.is_empty()
+    }
+}

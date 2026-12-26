@@ -14,23 +14,47 @@ priv struct SuggestionCache {
     items: Suggestions = Suggestions {}
 }
 
-// A large grouped finding can cover thousands of paths. Refresh membership
-// and folder totals on a change, not on every mouse move or animation frame.
+priv struct FindingSelectionCache {
+    valid: bool = false
+    collector_version: u64 = 0
+    revision: u64 = 0
+    order: u64 = 0
+    selected: Vec<bool> = []
+}
+
+priv fn FindingSelectionCache.matches(cache: FindingSelectionCache, s: Session) -> bool {
+    cache.valid && cache.collector_version == s.collector_version && cache.revision == s.revision && cache.order == s.finding_order
+}
+
+// Refresh folder totals and finding selection state on a change, not on every
+// mouse move or animation frame.
 pub fn Petal.refresh_workspace(mut a: Petal) {
     if !a.results() { return }
     let s = a.session
-    if a.nav.member_version != s.collector_version {
-        a.nav.member_version = s.collector_version
-        a.nav.members.clear()
-        if s.collector.len() >= 32 {
-            for ix in s.collector { let _ = a.nav.members.insert(ix) }
+    if a.nav.page == .Findings && !a.nav.finding_selection.matches(s) {
+        let selected: Vec<bool> = []
+        for i in 0..s.findings.len() { selected.push(s.finding_collected(i)) }
+        a.nav.finding_selection = FindingSelectionCache {
+            valid: true, collector_version: s.collector_version, revision: s.revision,
+            order: s.finding_order, selected
         }
     }
-    if a.nav.page == .Collector { return }
-    let ix = if a.nav.page == .Findings { a.nav.scope } else { a.nav.selected }
-    let old = a.nav.summary
-    if old.matches(s, ix) { return }
-    a.nav.summary = SuggestionCache { for_node: .Some(ix), revision: s.revision, order: s.finding_order, items: suggestions(s, ix) }
+    if a.nav.page != .Collector {
+        let ix = if a.nav.page == .Findings { a.nav.scope } else { a.nav.selected }
+        if !a.nav.summary.matches(s, ix) {
+            a.nav.summary = SuggestionCache { for_node: .Some(ix), revision: s.revision, order: s.finding_order, items: suggestions(s, ix) }
+        }
+    }
+    if a.nav.panel is .Details(ix) && s.valid(ix) && !a.nav.summary.matches(s, ix) && !a.nav.detail_summary.matches(s, ix) {
+        a.nav.detail_summary = SuggestionCache { for_node: .Some(ix), revision: s.revision, order: s.finding_order, items: suggestions(s, ix) }
+    }
+}
+
+pub fn Petal.finding_is_collected(a: Petal, i: u64) -> bool {
+    if a.nav.finding_selection.matches(a.session) && i < a.nav.finding_selection.selected.len() {
+        return a.nav.finding_selection.selected[i]
+    }
+    a.session.finding_collected(i)
 }
 
 priv fn SuggestionCache.matches(cache: SuggestionCache, s: Session, ix: u64) -> bool {
@@ -38,9 +62,11 @@ priv fn SuggestionCache.matches(cache: SuggestionCache, s: Session, ix: u64) -> 
 }
 
 pub fn Petal.summary_for(a: Petal, ix: u64) -> Suggestions {
-    let cache = a.nav.summary
-    if cache.matches(a.session, ix) {
-        return cache.items.clone()
+    if a.nav.summary.matches(a.session, ix) {
+        return a.nav.summary.items.clone()
+    }
+    if a.nav.detail_summary.matches(a.session, ix) {
+        return a.nav.detail_summary.items.clone()
     }
     suggestions(a.session, ix)
 }

@@ -15,7 +15,7 @@ pub enum UiMsg {
     Tip(Tooltip, f32, f32), LeaveTip,
     Layout(Layout), Page(Workspace), ToggleSidebar, Theme, Back, Forward, Panel(Panel),
     Toggle(u64), Sort(Sort), Move(Direction),
-    Review(u64, Option<Safety>, Option<u64>), Filter(Option<Safety>), CollectorScroll(f32),
+    Review(u64, Option<Safety>, Option<u64>), Filter(Option<Safety>), FindingsScroll(f32), CollectorScroll(f32), PathScroll(f32),
     Query(str), Choose(u64), SearchStep(bool), Shortcut(u64)
 }
 
@@ -70,6 +70,10 @@ pub struct Petal {
 
 pub fn Petal.results(a: Petal) -> bool {
     !a.session.scanning && !a.session.root.is_empty() && a.session.focus < a.session.tree.nodes.len()
+}
+
+pub fn Petal.searching(a: Petal) -> bool {
+    a.nav.panel == .Search && a.results() && a.nav.search.searching(a.session)
 }
 
 pub fn Petal.reset_hover(mut a: Petal) {
@@ -201,8 +205,7 @@ pub fn Petal.fix(mut a: Petal, sh: ui.Window, i: u64) needs { ui.WindowHost } {
         }
         .Trash => {
             if f.collectable() && !a.session.trashing {
-                let members: Set<u64> = Set.new()
-                if finding_selected(a.session, i, mut members) { a.session.uncollect_finding(i) }
+                if a.session.finding_collected(i) { a.session.uncollect_finding(i) }
                 else { a.session.collect_finding(i) }
             }
         }
@@ -248,6 +251,7 @@ pub fn Petal.action(mut a: Petal, sh: ui.Window, msg: UiMsg) -> bool needs { UiS
         .Panel(panel) => {
             a.reset_hover()
             if panel == .Search { a.nav.search = Search {} }
+            if panel == .Path { a.nav.path_scroll = 0.0 }
             a.nav.panel = panel
         }
         .Toggle(ix) => a.toggle_branch(ix)
@@ -258,11 +262,21 @@ pub fn Petal.action(mut a: Petal, sh: ui.Window, msg: UiMsg) -> bool needs { UiS
         }
         .Move(dir) => { if a.nav.panel == .Closed { a.move_selection(dir) } }
         .Review(scope, filter, i) => a.show_finding(scope, filter, i)
-        .Filter(filter) => { a.nav.filter = filter; a.nav.finding = .None }
+        .Filter(filter) => { a.nav.filter = filter; a.nav.finding = .None; a.nav.findings_scroll = 0.0 }
+        .FindingsScroll(dy) => {
+            let before = a.nav.findings_scroll
+            a.scroll_findings(dy)
+            changed = before != a.nav.findings_scroll
+        }
         .CollectorScroll(dy) => {
             let next = std.num.clamp(a.nav.collector_scroll + dy, 0.0, a.collector_max())
             changed = next != a.nav.collector_scroll
             a.nav.collector_scroll = next
+        }
+        .PathScroll(dy) => {
+            let before = a.nav.path_scroll
+            a.scroll_path(dy)
+            changed = before != a.nav.path_scroll
         }
         .Query(value) => { if a.nav.panel == .Search { a.nav.search.start(a.session, value) } }
         .Choose(i) => a.choose_hit(i)
@@ -459,16 +473,55 @@ priv fn menu_message(tag: u64) -> UiMsg {
     }
 }
 
+pub fn Petal.needs_frame(a: Petal) -> bool {
+    if a.session.root.is_empty() || a.nav.page != .Explore { return false }
+    if a.results() && a.nav.layout == .Outline { a.preview.moving } else { a.chart.moving }
+}
+
+pub fn Petal.sync_preview(mut a: Petal) -> bool {
+    let ix = a.nav.selected
+    if ix < a.session.tree.nodes.len() {
+        let n = a.session.tree.nodes[ix]
+        if n.size > 0 && !n.children.is_empty() {
+            let d = a.preview_diameter()
+            return a.preview.update_focus(a.session, ix, .Sunburst, .Folder, d, d, a.now)
+        }
+    }
+    if a.preview.moving || !a.preview.edges.is_empty() || !a.preview.parts.is_empty() || !a.preview.retiring.is_empty() {
+        a.preview = Chart {}
+    }
+    false
+}
+
 pub fn Petal.snapshots(mut a: Petal) needs { Platform } {
     a.time_machine = false
     a.snapshot_summary = ""
     a.unreadable_size = 0
     if !a.session.tree.nodes.is_empty() {
-        for ix in a.session.tree.nodes[0].children {
-            let child = a.session.tree.nodes[ix]
-            if child.kind == .Other && child.name == NOT_READABLE {
+        // sort_children pins every remainder slice (including any `.Other`
+        // labelled NOT_READABLE) to a contiguous tail sorted descending by
+        // size. Walk that contiguous `.Other` tail backward without breaking
+        // so the earliest (largest) match wins in O(1), and fall back to a
+        // forward scan for unsorted trees.
+        let children = a.session.tree.nodes[0].children
+        let i = children.len()
+        let found = false
+        while i > 0 {
+            let child = a.session.tree.nodes[children[i - 1]]
+            if child.kind != .Other { break }
+            i -= 1
+            if child.name == NOT_READABLE {
                 a.unreadable_size = child.size
-                break
+                found = true
+            }
+        }
+        if !found {
+            for j in 0..i {
+                let child = a.session.tree.nodes[children[j]]
+                if child.kind == .Other && child.name == NOT_READABLE {
+                    a.unreadable_size = child.size
+                    break
+                }
             }
         }
     }
@@ -544,13 +597,13 @@ pub fn Petal.tick(mut a: Petal, worker: Worker, sh: ui.Window) -> bool needs { U
             changed = true
         }
     }
-    if a.nav.panel == .Search && a.results() && a.nav.search.advance(a.session) { changed = true }
+    if a.nav.panel == .Search && a.results() && a.nav.search.advance_budget(a.session, SEARCH_BUDGET_NS) { changed = true }
     a.refresh_workspace()
     if !a.session.root.is_empty() && a.nav.page == .Explore {
         if a.results() && a.nav.layout == .Outline {
-            let d = a.preview_diameter()
-            if a.preview.update_focus(a.session, a.nav.selected, .Sunburst, .Folder, d, d, a.now) { changed = true }
+            if a.sync_preview() { changed = true }
         } else {
+            if a.preview.moving { a.preview = Chart {} }
             let w = a.chart_width()
             let h = a.chart_height()
             if a.chart.update(a.session, a.mode, a.by, w, h, a.now) { changed = true }
@@ -565,8 +618,16 @@ pub fn Petal.tick(mut a: Petal, worker: Worker, sh: ui.Window) -> bool needs { U
                 changed = true
             }
         }
+    } else if a.preview.moving {
+        a.preview = Chart {}
     }
     changed
+}
+
+priv fn Petal.scroll_path(mut a: Petal, dy: f32) {
+    let max = a.path_scroll_max()
+    let cur = std.num.clamp(a.nav.path_scroll, 0.0, max)
+    a.nav.path_scroll = std.num.clamp(cur + dy, 0.0, max)
 }
 
 impl ui.App<UiMsg> for Petal {
@@ -574,4 +635,27 @@ impl ui.App<UiMsg> for Petal {
     fn on(mut a: Petal, msg: UiMsg, mut _cmds: ui.Cmds<UiMsg>) {
         a.messages.push(msg.clone())
     }
+}
+
+test "scroll_path clamps stale offset after ancestry shrinks before applying dy" {
+    let nodes: Vec<Node> = [Node { name: "root", size: 100, kind: .Dir, children: [], items: 1 }]
+    for d in 1..60 {
+        nodes[d - 1].children.push(d)
+        nodes.push(Node { name: "dir_$d", size: 100, kind: .Dir, parent: .Some(d - 1), children: [], items: 1 })
+    }
+    let a = Petal { session: Session { root: "/root", tree: Tree { root_path: "/root", nodes }, focus: 59 }, capture: true }
+    let deep_max = a.path_scroll_max()
+    assert deep_max > 2000.0
+    a.nav.path_scroll = deep_max
+
+    // Live update shrinks the focused ancestry depth from 60 to 15.
+    a.session.focus = 14
+    let shrunk_max = a.path_scroll_max()
+    assert shrunk_max > 100.0 && shrunk_max < deep_max
+
+    // First upward scroll must move immediately below shrunk_max instead of clamping back to shrunk_max.
+    a.scroll_path(-40.0)
+    assert a.nav.path_scroll == shrunk_max - 40.0
+    a.scroll_path(-10000.0)
+    assert a.nav.path_scroll == 0.0
 }

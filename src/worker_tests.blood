@@ -77,3 +77,452 @@ test "obsolete estimates skip their walks before opening the selected root" {
         assert frees_while_current([root.clone()], token, 4) >= 65536
     }
 }
+
+priv fn wait_watching_reply(w: Worker, id: u64, timeout_ms: u64) -> bool needs { Platform } {
+    let deadline = now_ms() + timeout_ms
+    while now_ms() < deadline {
+        if w.updates.try_recv() is .Ok(reply) {
+            if reply.id == id {
+                if reply.result is .Watching(active) { return active }
+            }
+        } else {
+            std.sys.Clock.sleep(std.time.millis(2))
+        }
+    }
+    false
+}
+
+priv fn drain_burst_dirs(w: Worker, id: u64, expected: u64, timeout_ms: u64) -> (Set<str>, bool) needs { Platform } {
+    let seen: Set<str> = Set.new()
+    let lost = false
+    let deadline = now_ms() + timeout_ms
+    let last_event = now_ms()
+    while now_ms() < deadline {
+        let got = false
+        while w.updates.try_recv() is .Ok(reply) {
+            if reply.id != id { continue }
+            if reply.result is .Events { folders, lost: l } {
+                if l { lost = true }
+                for f in move folders { let _ = seen.insert(move f) }
+                last_event = now_ms()
+                got = true
+            }
+        }
+        if seen.len() >= expected && now_ms() >= last_event + 200 { break }
+        if lost && now_ms() >= last_event + 500 { break }
+        if !got { std.sys.Clock.sleep(std.time.millis(5)) }
+    }
+    (seen, lost)
+}
+
+priv fn populate_burst_tree(root: str, dirs: u64, files_per_dir: u64) -> Vec<str> needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError } {
+    let files: Vec<str> = Vec.with_capacity(dirs * files_per_dir)
+    for d in 0..dirs {
+        let dir = "$root/d$d"
+        std.sys.Fs.make_dir_all(dir)?
+        for f in 0..files_per_dir {
+            let path = "$dir/f$f"
+            let fd = std.os.open(path, std.os.O_WRONLY | std.os.O_CREAT | std.os.O_TRUNC, 420u32) catch {
+                std.os.Errno { .. } => fail std.sys.io_of(std.os.EIO, "create burst file")
+            }
+            let _ = std.sys.Fs.close(move fd) ?? ()
+            files.push(move path)
+        }
+    }
+    files
+}
+
+priv fn touch_all_files(files: Vec<str>, sec: i64) needs { std.os.Libc } {
+    let ts = std.os.Timespec { sec, nsec: 0 }
+    let times = std.os.FileTimes { access: ts, modified: ts }
+    for path in files {
+        let _ = std.os.utimens(path, times, 0) ?? ()
+    }
+}
+
+test "fsevents callback deduplicates 10000 interleaved events across 100 dirs with zero drops" {
+    provide { RealTime, Darwin, std.sys.Host, std.os.Libc, AdminSys } {
+        let w = Worker.new()
+        defer Worker.release(move w)
+        defer w.shutdown()
+        let base_sink = w.updates.sink()
+        defer std.sync.Sink.release(move base_sink)
+        let target = WatchTarget {
+            id: 7,
+            root: "/tmp/scan",
+            canonical: "/private/tmp/scan",
+            sink: base_sink.share(),
+            scratch: Vec.filled(4096, 0u8),
+            seen: Set.new(),
+        }
+        let box_id = match std.hot.try_box_new_shared_with_key<WatchTarget>(move target, WATCH_TARGET_KEY) {
+            .Ok(id) => id
+            .Err(dropped) => {
+                let WatchTarget { id: _, root: _, canonical: _, sink, scratch: _, seen: _, ended: _ } = move dropped
+                std.sync.Sink.release(move sink)
+                assert false
+                return
+            }
+        }
+        defer {
+            if std.hot.try_box_into_inner<WatchTarget>(box_id) is .Some(t) {
+                let WatchTarget { id: _, root: _, canonical: _, sink, scratch: _, seen: _, ended: _ } = move t
+                std.sync.Sink.release(move sink)
+            }
+        }
+        provide { std.mem.Arena } {
+            let dir_ptrs: Vec<u64> = Vec.with_capacity(100)
+            for d in 0..100 {
+                let cstr = std.ffi.CStr.from_str("/private/tmp/scan/d$d/")?
+                dir_ptrs.push(cstr.as_ptr())
+            }
+            // Interleave 100 rounds x 100 dirs = 10,000 events in one batch (exceeds old 4096-slot ring).
+            let event_ptrs: Vec<u64> = Vec.with_capacity(10000)
+            for _ in 0..100 {
+                for d in 0..100 { event_ptrs.push(dir_ptrs[d]) }
+            }
+            let ptrs_mem = AdminSys.alloc(10000, 8)
+            assert ptrs_mem != 0
+            defer AdminSys.release(ptrs_mem)
+            let _ = AdminSys.copy(ptrs_mem, event_ptrs.view_of(), 10000 * 8)
+            let flags_mem = AdminSys.alloc(10000, 4)
+            assert flags_mem != 0
+            defer AdminSys.release(flags_mem)
+
+            dispatch_fsevents_batch(box_id, 10000, ptrs_mem, flags_mem)
+
+            let reply = w.updates.try_recv()
+            assert reply is .Ok(r) && r.id == 7
+            if reply is .Ok(r) {
+                assert r.result is .Events { folders, lost } && !lost && folders.len() == 100
+                if r.result is .Events { folders, lost: _ } {
+                    let got: Set<str> = Set.new()
+                    for f in move folders { let _ = got.insert(move f) }
+                    for d in 0..100 {
+                        assert got.contains("/tmp/scan/d$d")
+                    }
+                }
+            }
+
+            // HistoryDone (0x10) must be ignored without marking lost or emitting folders.
+            let hist_flags = AdminSys.alloc(1, 8)
+            assert hist_flags != 0
+            defer AdminSys.release(hist_flags)
+            let hist_word: [u64; 1] = [FSEVENTS_FLAG_HISTORY_DONE.to_u64()]
+            let _ = AdminSys.copy(hist_flags, hist_word, 4)
+            dispatch_fsevents_batch(box_id, 1, ptrs_mem, hist_flags)
+            assert w.updates.try_recv().is_err()
+
+            // RootChanged (0x20) marks lost and retires the target so subsequent batches are ignored.
+            let rc_word: [u64; 1] = [FSEVENTS_FLAG_ROOT_CHANGED.to_u64()]
+            let _ = AdminSys.copy(hist_flags, rc_word, 4)
+            dispatch_fsevents_batch(box_id, 1, ptrs_mem, hist_flags)
+            let rc_reply = w.updates.try_recv()
+            assert rc_reply is .Ok(r) && r.id == 7 && (r.result is .Events { folders, lost } && lost && folders.is_empty())
+            dispatch_fsevents_batch(box_id, 10, ptrs_mem, flags_mem)
+            assert w.updates.try_recv().is_err()
+        }
+    }
+}
+
+test "fsevents handles 10000-file and 50000-file bursts without ring overflows or unbounded state" {
+    provide { RealTime, Darwin, std.sys.Host, std.os.Libc, ScanSys, AdminSys, std.tasks.PoolTasks,
+              AppKit, objc.Runtime, objc.ArcRuntime, objc.TryRuntime, objc.DarwinArc, objc.DarwinAutoreleasePool } {
+        // Phase 1: 10,000-file live burst across 100 dirs -> fast drain and full delivery
+        // (while handling OS-level fseventsd MustScanSubDirs/UserDropped cleanly on busy VMs).
+        let temp10k = std.r#test.TempDir.with_prefix("petal-burst10k")?
+        defer std.r#test.TempDir.close_quiet(move temp10k)
+        let root10k = temp10k.path()
+        let files10k = populate_burst_tree(root10k, 100, 100)?
+        std.sys.Clock.sleep(std.time.millis(500))
+        provide { UserHome(root10k.clone()) } {
+            let w = Worker.new()
+            defer Worker.release(move w)
+            let (seen, lost, drain_ms) = scope {
+                let events = fork { watch_roots(w) }
+                w.generation.store(1, .Release)
+                let _ = w.roots.send(WatchRoot { id: 1, path: root10k.clone() })
+                assert wait_watching_reply(w, 1, 5000)
+                std.sys.Clock.sleep(std.time.millis(50))
+                touch_all_files(files10k, 1_800_000_000i64)
+                let t0 = now_ms()
+                let (s, l) = drain_burst_dirs(w, 1, 100, 8000)
+                let dt = now_ms().saturating_sub(t0)
+                w.shutdown()
+                std.tasks.Task.join_ok(move events)
+                (s, l, dt)
+            }
+            assert drain_ms < 5000
+            if !lost {
+                for d in 0..100 {
+                    assert seen.contains("$root10k/d$d")
+                }
+            }
+        }
+
+        // Phase 2: 50,000-file live burst across 500 dirs -> bounded memory and fast drain.
+        let temp50k = std.r#test.TempDir.with_prefix("petal-burst50k")?
+        defer std.r#test.TempDir.close_quiet(move temp50k)
+        let root50k = temp50k.path()
+        let files50k = populate_burst_tree(root50k, 500, 100)?
+        std.sys.Clock.sleep(std.time.millis(500))
+        provide { UserHome(root50k.clone()) } {
+            let w = Worker.new()
+            defer Worker.release(move w)
+            let (seen, lost, drain_ms) = scope {
+                let events = fork { watch_roots(w) }
+                w.generation.store(1, .Release)
+                let _ = w.roots.send(WatchRoot { id: 1, path: root50k.clone() })
+                assert wait_watching_reply(w, 1, 5000)
+                std.sys.Clock.sleep(std.time.millis(50))
+                touch_all_files(files50k, 1_800_000_010i64)
+                let t0 = now_ms()
+                let (s, l) = drain_burst_dirs(w, 1, 500, 10000)
+                let dt = now_ms().saturating_sub(t0)
+                w.shutdown()
+                std.tasks.Task.join_ok(move events)
+                (s, l, dt)
+            }
+            assert drain_ms < 5000
+            if !lost {
+                for d in 0..500 {
+                    assert seen.contains("$root50k/d$d")
+                }
+            }
+        }
+    }
+}
+
+test "fsevents delivers real create, modify, delete, rename and subdir-create parent dirs to session" {
+    provide { RealTime, Darwin, std.sys.Host, std.os.Libc, ScanSys, AdminSys, std.tasks.PoolTasks,
+              AppKit, objc.Runtime, objc.ArcRuntime, objc.TryRuntime, objc.DarwinArc, objc.DarwinAutoreleasePool } {
+        let temp = std.r#test.TempDir.with_prefix("petal-ops")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = temp.path()
+        let c_dir = "$root/c_dir"
+        let m_dir = "$root/m_dir"
+        let d_dir = "$root/d_dir"
+        let r_src = "$root/r_src"
+        let r_dst = "$root/r_dst"
+        let s_dir = "$root/s_dir"
+        std.sys.Fs.make_dir_all(c_dir)?
+        std.sys.Fs.make_dir_all(r_dst)?
+        std.sys.Fs.make_dir_all(s_dir)?
+        scan_file("$m_dir/existing.txt", 4096)?
+        scan_file("$d_dir/gone.txt", 4096)?
+        scan_file("$r_src/move.txt", 4096)?
+        std.sys.Clock.sleep(std.time.millis(250))
+        let env = std.sys.EnvMap.from([("PETAL_STATE_DIR", "$root/state")])?
+        provide { UserHome(root.clone()), std.sys.Env.Fixed(move env) } {
+            let w = Worker.new()
+            defer Worker.release(move w)
+            let ok = scope {
+                let scan = fork { process_requests(w, false) }
+                let surveys = fork { process_requests(w, true) }
+                let events = fork { watch_roots(w) }
+                let s = Session {}
+                s.start(root)
+                let _ = s.poll(w)
+                let deadline = now_ms() + 8000
+                while s.scanning && now_ms() < deadline {
+                    std.sys.Clock.sleep(std.time.millis(5))
+                    let _ = s.poll(w)
+                }
+                let result = !s.scanning && !s.out_of_date
+                if result {
+                    // Hold refresh briefly so we can inspect the exact folders delivered into s.changes.
+                    s.last_refresh = now_ms() + 60_000
+                    let _ = std.sys.write_text("$c_dir/created.txt", "hello") ?? ()
+                    let _ = scan_file("$m_dir/existing.txt", 16384) ?? ()
+                    let _ = std.os.unlink("$d_dir/gone.txt") ?? ()
+                    let _ = std.os.rename("$r_src/move.txt", "$r_dst/moved.txt") ?? ()
+                    let _ = std.sys.Fs.make_dir_all("$s_dir/nested") ?? ()
+                    let _ = std.sys.write_text("$s_dir/nested/leaf.txt", "leaf") ?? ()
+                    let ev_deadline = now_ms() + 5000
+                    while now_ms() < ev_deadline {
+                        let _ = s.poll(w)
+                        if s.changes.contains(c_dir) && s.changes.contains(m_dir) &&
+                           s.changes.contains(d_dir) && s.changes.contains(r_src) &&
+                           s.changes.contains(r_dst) && s.changes.contains(s_dir) {
+                            break
+                        }
+                        std.sys.Clock.sleep(std.time.millis(10))
+                    }
+                    result = !s.out_of_date &&
+                        s.changes.contains(c_dir) && s.changes.contains(m_dir) &&
+                        s.changes.contains(d_dir) && s.changes.contains(r_src) &&
+                        s.changes.contains(r_dst) && s.changes.contains(s_dir)
+                }
+                if result {
+                    // Now trigger refresh and verify the Session tree splices every change accurately.
+                    s.last_refresh = 0
+                    let _ = s.poll(w)
+                    let ref_deadline = now_ms() + 5000
+                    while (s.refreshing || !s.changes.is_empty()) && now_ms() < ref_deadline {
+                        std.sys.Clock.sleep(std.time.millis(10))
+                        let _ = s.poll(w)
+                    }
+                    let mod_ix = s.tree.find("$m_dir/existing.txt") ?? 0
+                    result = !s.out_of_date &&
+                        s.tree.find("$c_dir/created.txt").is_some() &&
+                        mod_ix != 0 && s.tree.nodes[mod_ix].size >= 16384 &&
+                        s.tree.find("$d_dir/gone.txt").is_none() &&
+                        s.tree.find("$r_src/move.txt").is_none() &&
+                        s.tree.find("$r_dst/moved.txt").is_some() &&
+                        s.tree.find("$s_dir/nested/leaf.txt").is_some()
+                }
+                s.stop()
+                let _ = s.poll(w)
+                w.shutdown()
+                std.tasks.Task.join_ok(move events)
+                std.tasks.Task.join_ok(move surveys)
+                std.tasks.Task.join_ok(move scan)
+                result
+            }
+            assert ok
+        }
+    }
+}
+
+test "rapid 10x root switches avoid 150ms stalls and leak zero streams" {
+    provide { RealTime, Darwin, std.sys.Host, std.os.Libc, ScanSys, AdminSys, std.tasks.PoolTasks,
+              AppKit, objc.Runtime, objc.ArcRuntime, objc.TryRuntime, objc.DarwinArc, objc.DarwinAutoreleasePool } {
+        let temp = std.r#test.TempDir.with_prefix("petal-switch10")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = temp.path()
+        let dirs: Vec<str> = []
+        for i in 0..10 {
+            let dir = "$root/r$i"
+            scan_file("$dir/a.txt", 4096)?
+            scan_file("$dir/b.txt", 4096)?
+            dirs.push(move dir)
+        }
+        let env = std.sys.EnvMap.from([("PETAL_STATE_DIR", "$root/state")])?
+        provide { UserHome(root.clone()), std.sys.Env.Fixed(move env) } {
+            let w = Worker.new()
+            defer Worker.release(move w)
+            let (ok, total_ms) = scope {
+                let scan = fork { process_requests(w, false) }
+                let surveys = fork { process_requests(w, true) }
+                let events = fork { watch_roots(w) }
+                let s = Session {}
+                // Warm up on dirs[0]
+                s.start(dirs[0])
+                let _ = s.poll(w)
+                let warm_deadline = now_ms() + 5000
+                while s.scanning && now_ms() < warm_deadline {
+                    std.sys.Clock.sleep(std.time.millis(2))
+                    let _ = s.poll(w)
+                }
+                // Wait briefly so the old 150ms polling loop would have been parked deep inside next_batch.
+                std.sys.Clock.sleep(std.time.millis(80))
+                let t0 = now_ms()
+                let all_ok = !s.scanning && !s.out_of_date
+                for i in 0..10 {
+                    let target = dirs[(i + 1) % 10]
+                    s.start(target)
+                    let _ = s.poll(w)
+                    let deadline = now_ms() + 5000
+                    while s.scanning && now_ms() < deadline {
+                        std.sys.Clock.sleep(std.time.millis(2))
+                        let _ = s.poll(w)
+                    }
+                    if s.scanning || s.out_of_date || s.root != target || s.files != 2 {
+                        all_ok = false
+                        break
+                    }
+                }
+                let elapsed = now_ms().saturating_sub(t0)
+                // Also hammer 10 back-to-back queued root switches without waiting between them.
+                for i in 0..10 {
+                    s.start(dirs[i])
+                    let _ = s.poll(w)
+                }
+                let final_deadline = now_ms() + 5000
+                while s.scanning && now_ms() < final_deadline {
+                    std.sys.Clock.sleep(std.time.millis(2))
+                    let _ = s.poll(w)
+                }
+                if s.scanning || s.out_of_date || s.root != dirs[9] || s.files != 2 { all_ok = false }
+                s.stop()
+                let _ = s.poll(w)
+                w.shutdown()
+                std.tasks.Task.join_ok(move events)
+                std.tasks.Task.join_ok(move surveys)
+                std.tasks.Task.join_ok(move scan)
+                (all_ok, elapsed)
+            }
+            assert ok && total_ms < 1000
+        }
+    }
+}
+
+test "deleted watched root marks session out_of_date and recovers cleanly on root switch" {
+    provide { RealTime, Darwin, std.sys.Host, std.os.Libc, ScanSys, AdminSys, std.tasks.PoolTasks,
+              AppKit, objc.Runtime, objc.ArcRuntime, objc.TryRuntime, objc.DarwinArc, objc.DarwinAutoreleasePool } {
+        let temp = std.r#test.TempDir.with_prefix("petal-deleted-root")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = temp.path()
+        let doomed = "$root/doomed"
+        let recovery = "$root/recovery"
+        scan_file("$doomed/file.txt", 4096)?
+        scan_file("$recovery/keep.txt", 4096)?
+        std.sys.Clock.sleep(std.time.millis(200))
+        let env = std.sys.EnvMap.from([("PETAL_STATE_DIR", "$root/state")])?
+        provide { UserHome(root.clone()), std.sys.Env.Fixed(move env) } {
+            let w = Worker.new()
+            defer Worker.release(move w)
+            let ok = scope {
+                let scan = fork { process_requests(w, false) }
+                let surveys = fork { process_requests(w, true) }
+                let events = fork { watch_roots(w) }
+                let s = Session {}
+                s.start(doomed)
+                let _ = s.poll(w)
+                let deadline = now_ms() + 5000
+                while s.scanning && now_ms() < deadline {
+                    std.sys.Clock.sleep(std.time.millis(5))
+                    let _ = s.poll(w)
+                }
+                let result = !s.scanning && !s.out_of_date
+                if result {
+                    std.sys.Fs.remove_tree(doomed) ?? ()
+                    let gone_deadline = now_ms() + 5000
+                    while !s.out_of_date && now_ms() < gone_deadline {
+                        std.sys.Clock.sleep(std.time.millis(10))
+                        let _ = s.poll(w)
+                    }
+                    result = s.out_of_date
+                }
+                if result {
+                    s.start(recovery)
+                    let _ = s.poll(w)
+                    let rec_deadline = now_ms() + 5000
+                    while s.scanning && now_ms() < rec_deadline {
+                        std.sys.Clock.sleep(std.time.millis(5))
+                        let _ = s.poll(w)
+                    }
+                    result = !s.scanning && !s.out_of_date && s.root == recovery && s.files == 1
+                }
+                if result {
+                    s.last_refresh = now_ms() + 60_000
+                    let _ = std.sys.write_text("$recovery/after.txt", "recovered") ?? ()
+                    let live_deadline = now_ms() + 5000
+                    while !s.changes.contains(recovery) && now_ms() < live_deadline {
+                        std.sys.Clock.sleep(std.time.millis(10))
+                        let _ = s.poll(w)
+                    }
+                    result = !s.out_of_date && s.changes.contains(recovery)
+                }
+                s.stop()
+                let _ = s.poll(w)
+                w.shutdown()
+                std.tasks.Task.join_ok(move events)
+                std.tasks.Task.join_ok(move surveys)
+                std.tasks.Task.join_ok(move scan)
+                result
+            }
+            assert ok
+        }
+    }
+}

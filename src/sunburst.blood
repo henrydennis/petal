@@ -83,17 +83,10 @@ priv fn divide_sector(t: Tree, parent: u64, depth: u64, limit: u64, start: f32, 
     }
 }
 
-// Locate a descendant even when it was below the depth or width cut-off.
-// Zooming via breadcrumbs and the sidebar uses exactly the chart's proportions.
-priv fn frame_of(t: Tree, ancestor: u64, ix: u64) -> Option<Frame> {
-    if ix >= t.nodes.len() { return .None }
-    let chain = t.ancestry(ix)
-    let i: u64 = 0
-    while i < chain.len() && chain[i] != ancestor { i += 1 }
-    if i == chain.len() { return .None }
-    let x: f64 = 0.0
-    let span: f64 = 1.0
-    let depth = (chain.len() - i - 1).to_f32()
+priv fn frame_tail(t: Tree, chain: Vec<u64>, start: u64, x0: f64, span0: f64, depth: f32) -> Option<Frame> {
+    let x = x0
+    let span = span0
+    let i = start
     while i + 1 < chain.len() {
         let parent = t.nodes[chain[i]]
         if parent.size == 0 { return .None }
@@ -108,6 +101,23 @@ priv fn frame_of(t: Tree, ancestor: u64, ix: u64) -> Option<Frame> {
         i += 1
     }
     .Some(Frame { x0: x.to_f32(), x1: (x + span).to_f32(), y0: depth, y1: depth + 1.0 })
+}
+
+// Locate a descendant even when it was below the depth or width cut-off.
+// Zooming via breadcrumbs and the sidebar uses exactly the chart's proportions.
+priv fn frame_of(t: Tree, ancestor: u64, ix: u64) -> Option<Frame> {
+    if ix >= t.nodes.len() { return .None }
+    if ix == ancestor { return .Some(Frame { x0: 0.0, x1: 1.0, y0: 0.0, y1: 1.0 }) }
+    let chain: Vec<u64> = []
+    let at = ix
+    loop {
+        chain.push(at)
+        if at == ancestor { break }
+        let .Some(parent) = t.nodes[at].parent else { return .None }
+        at = parent
+    }
+    chain.reverse()
+    frame_tail(t, chain, 0, 0.0, 1.0, (chain.len() - 1).to_f32())
 }
 
 priv fn ring_edges(mode: ChartType, w: f32, h: f32, levels: u64) -> Vec<f32> {

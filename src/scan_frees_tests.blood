@@ -114,3 +114,30 @@ test "reclaim listings sum ordinary files and retain hard links, clones and fold
         assert frees_of([root.clone()]) == dirs + 65536 + 4096 + (1 << 20)
     }
 }
+
+test "batched reclaim accounts for multiple hardlinks and clones in the same directory" {
+    provide { std.sys.Host, std.os.Libc, ScanSys, std.tasks.PoolTasks } {
+        let temp = std.r#test.TempDir.with_prefix("petal-batch-frees")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = temp.path()
+        std.sys.Fs.make_dir_all("$root/box")?
+        scan_file("$root/box/hl_a", 65536)?
+        std.os.link_bytes("$root/box/hl_a", "$root/box/hl_b")?
+        std.os.link_bytes("$root/box/hl_a", "$root/box/hl_c")?
+        scan_file("$root/box/cl_a", 1 << 20)?
+        let cp1 = std.sys.command("/bin/cp")
+        cp1.args = ["-c", "$root/box/cl_a", "$root/box/cl_b"]
+        let _ = std.sys.Process.run(cp1)?
+        let cp2 = std.sys.command("/bin/cp")
+        cp2.args = ["-c", "$root/box/cl_a", "$root/box/cl_c"]
+        let _ = std.sys.Process.run(cp2)?
+        // External clone keeps a second family incomplete unless both dirs are selected.
+        scan_file("$root/box/split_a", 512 << 10)?
+        let cp3 = std.sys.command("/bin/cp")
+        cp3.args = ["-c", "$root/box/split_a", "$root/ext_clone"]
+        let _ = std.sys.Process.run(cp3)?
+        let box_own = allocation("$root/box", false) ?? 0
+        assert frees_of(["$root/box"]) == box_own + 65536 + (1 << 20)
+        assert frees_of(["$root/box", "$root/ext_clone"]) == box_own + 65536 + (1 << 20) + (512 << 10)
+    }
+}
