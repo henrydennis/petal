@@ -391,16 +391,55 @@ priv fn menu_message(tag: u64) -> UiMsg {
     }
 }
 
+pub fn Petal.needs_frame(a: Petal) -> bool {
+    if a.session.root.is_empty() || a.nav.page != .Explore { return false }
+    if a.results() && a.nav.layout == .Outline { a.preview.moving } else { a.chart.moving }
+}
+
+pub fn Petal.sync_preview(mut a: Petal) -> bool {
+    let ix = a.nav.selected
+    if ix < a.session.tree.nodes.len() {
+        let n = a.session.tree.nodes[ix]
+        if n.size > 0 && !n.children.is_empty() {
+            let d = a.preview_diameter()
+            return a.preview.update_focus(a.session, ix, .Sunburst, .Folder, d, d, a.now)
+        }
+    }
+    if a.preview.moving || !a.preview.edges.is_empty() || !a.preview.parts.is_empty() || !a.preview.retiring.is_empty() {
+        a.preview = Chart {}
+    }
+    false
+}
+
 pub fn Petal.snapshots(mut a: Petal) needs { Platform } {
     a.time_machine = false
     a.snapshot_summary = ""
     a.unreadable_size = 0
     if !a.session.tree.nodes.is_empty() {
-        for ix in a.session.tree.nodes[0].children {
-            let child = a.session.tree.nodes[ix]
-            if child.kind == .Other && child.name == NOT_READABLE {
+        // sort_children pins every remainder slice (including any `.Other`
+        // labelled NOT_READABLE) to a contiguous tail sorted descending by
+        // size. Walk that contiguous `.Other` tail backward without breaking
+        // so the earliest (largest) match wins in O(1), and fall back to a
+        // forward scan for unsorted trees.
+        let children = a.session.tree.nodes[0].children
+        let i = children.len()
+        let found = false
+        while i > 0 {
+            let child = a.session.tree.nodes[children[i - 1]]
+            if child.kind != .Other { break }
+            i -= 1
+            if child.name == NOT_READABLE {
                 a.unreadable_size = child.size
-                break
+                found = true
+            }
+        }
+        if !found {
+            for j in 0..i {
+                let child = a.session.tree.nodes[children[j]]
+                if child.kind == .Other && child.name == NOT_READABLE {
+                    a.unreadable_size = child.size
+                    break
+                }
             }
         }
     }
@@ -477,9 +516,9 @@ pub fn Petal.tick(mut a: Petal, worker: Worker, sh: ui.Window) -> bool needs { U
     a.refresh_workspace()
     if !a.session.root.is_empty() && a.nav.page == .Explore {
         if a.results() && a.nav.layout == .Outline {
-            let d = a.preview_diameter()
-            if a.preview.update_focus(a.session, a.nav.selected, .Sunburst, .Folder, d, d, a.now) { changed = true }
+            if a.sync_preview() { changed = true }
         } else {
+            if a.preview.moving { a.preview = Chart {} }
             let w = a.chart_width()
             let h = a.chart_height()
             if a.chart.update(a.session, a.mode, a.by, w, h, a.now) { changed = true }
@@ -492,6 +531,8 @@ pub fn Petal.tick(mut a: Petal, worker: Worker, sh: ui.Window) -> bool needs { U
                 changed = true
             }
         }
+    } else if a.preview.moving {
+        a.preview = Chart {}
     }
     changed
 }
