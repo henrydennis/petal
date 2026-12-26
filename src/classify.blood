@@ -372,11 +372,10 @@ priv fn range_shape(s: str, a: u64, b: u64, ascii: bool) -> Shape {
         starts_range_lit(s, a, b, "group.", ascii) { return .BundleId }
     if n > 0 && digits * 2 >= n { return .Num }
     if last_dash < b && b > last_dash + 20 {
-        let all_lower = true
-        for j in (last_dash + 1)..b {
+        let all_lower = for j in (last_dash + 1)..b {
             let c = if ascii { to_ascii_lower(s.byte(j)) } else { s.byte(j) }
-            if !std.text.is_ascii_lower(c) { all_lower = false; break }
-        }
+            if !std.text.is_ascii_lower(c) { break false }
+        } else { true }
         if all_lower { return .Derived }
     }
     .Word

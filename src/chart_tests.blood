@@ -389,7 +389,8 @@ test "deep-tree Chart.layout matches full classify and Labels.of across Folder, 
     // Safety inherits ancestor .Review for d2/f2 and overrides with .Safe for d1/f1
     assert c.update(s, .Sunburst, .Safety, 800.0, 720.0, 400)
     for p in c.parts {
-        let label = s.labels.of(s.tree, p.sector.owner())
+        let owner = match p.sector.hit { .Node(ix) => ix, .Small { parent, .. } => parent, .Center => 0 }
+        let label = s.labels.of(s.tree, owner)
         let expected_rgb = safety_color(if label is .Some(l) { .Some(l.safety) } else { .None })
         let expected_tint = tint_from_rgb(expected_rgb)
         expected_tint.lightness = std.num.min(0.9, expected_tint.lightness + 0.015 * p.sector.depth.to_f32())

@@ -28,14 +28,6 @@ pub struct Sector {
     end: f32
 }
 
-pub fn Sector.owner(sector: Sector) -> u64 {
-    match sector.hit {
-        .Node(ix) => ix
-        .Small { parent, .. } => parent
-        .Center => 0
-    }
-}
-
 priv fn partition(t: Tree, focus: u64, limit: u64) -> Vec<Sector> {
     let out: Vec<Sector> = []
     if limit > 0 && focus < t.nodes.len() {

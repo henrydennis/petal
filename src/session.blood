@@ -130,12 +130,6 @@ priv fn Session.apply_progress(mut s: Session, move sample: ProgressSample, now:
     s.tree.cloud_only = sample.cloud_only
 }
 
-pub fn Session.snapshot(mut s: Session, mut p: Progress, now: u64) needs { Platform } {
-    let take_frame = s.last_frame == 0 || now >= s.last_frame + 160
-    let sample = capture_progress(mut p, s.root, take_frame)
-    s.apply_progress(move sample, now)
-}
-
 pub fn Session.finish(mut s: Session, move tree: Tree, move findings: Vec<Finding>, now: u64) {
     if tree.nodes.is_empty() { s.stop(); s.notice = "Couldn’t read this folder."; return }
     s.tree = move tree
