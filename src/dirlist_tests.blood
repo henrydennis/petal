@@ -84,3 +84,210 @@ test "plain retry after an optional sharing query starts from the beginning and 
         assert compact.entries[0].is_dir && compact.direct == file.size
     }
 }
+
+// Build one synthetic getattrlistbulk record matching walk.bulk_decode_rec.
+priv fn build_bulk_rec(name: str, objtype: u32, dev: u32, ino: u64,
+                       ret_dir: u32, mnt_status: u32, ret_file: u32, nlink: u32,
+                       alloc_size: u64) -> Vec<u8> {
+    let raw_name = std.bytes.of_str(name)
+    // Header (24) + name ref (8) + dev (4) + objtype (4) + flags (4) + fileid (8) = 52
+    let ret_cmn: u32 = 0x8204000b
+    let body: u64 = 52
+    if (ret_dir & 4) != 0 { body += 4 }
+    if (ret_dir & 8) != 0 { body += 8 }
+    if (ret_file & 1) != 0 { body += 4 }
+    if (ret_file & 4) != 0 { body += 8 }
+    let rec_len = body + raw_name.len() + 1
+    let buf = Vec.filled<u8>(rec_len, 0)
+    buf.put_u32_le(0, rec_len.to_u32())
+    buf.put_u32_le(4, ret_cmn)
+    buf.put_u32_le(12, ret_dir)
+    buf.put_u32_le(16, ret_file)
+    // Name attrreference at offset 24: offset is relative to byte 24.
+    buf.put_u32_le(24, (body - 24).to_u32())
+    buf.put_u32_le(28, (raw_name.len() + 1).to_u32())
+    let q: u64 = 32
+    buf.put_u32_le(q, dev); q += 4
+    buf.put_u32_le(q, objtype); q += 4
+    buf.put_u32_le(q, 0); q += 4 // flags
+    buf.put_u64_le(q, ino); q += 8
+    if (ret_dir & 4) != 0 { buf.put_u32_le(q, mnt_status); q += 4 }
+    if (ret_dir & 8) != 0 { buf.put_u64_le(q, alloc_size); q += 8 }
+    if (ret_file & 1) != 0 { buf.put_u32_le(q, nlink); q += 4 }
+    if (ret_file & 4) != 0 { buf.put_u64_le(q, alloc_size); q += 8 }
+    for i in 0..raw_name.len() { buf[q + i] = raw_name[i] }
+    buf[q + raw_name.len()] = 0
+    buf
+}
+
+test "missing ATTR_FILE_ALLOCSIZE falls back to fstatat for FAT32 regular files" {
+    provide { ScanSys, std.os.Libc, std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("petal-fat32-sim")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = temp.path()
+        scan_file("$root/payload.bin", 12288)?
+        scan_file("$root/empty.bin", 0)?
+        let .Some(meta) = metadata("$root/payload.bin") else { assert false; return }
+        assert meta.size >= 12288
+
+        let dir = std.os.DirFd.open_dir_nofollow(root)?
+        defer std.os.DirFd.close_quiet(move dir)
+
+        // Simulate msdosfs/FAT32: ret_file = 1 (LINKCOUNT only, ATTR_FILE_ALLOCSIZE bit 4 omitted).
+        let rec = build_bulk_rec("payload.bin", 1, 7, 101, 0, 0, 1, 1, 0)
+        let scan_out = Listing {}
+        decode_chunk(dir, rec, 1, .Scan, mut scan_out, Set.new(), root)?
+        assert scan_out.errors == 0 && scan_out.entries.len() == 1
+        assert scan_out.entries[0].name == "payload.bin" && scan_out.entries[0].size == meta.size
+
+        // Totals mode must also recover the size rather than folding 0 bytes.
+        let totals_out = Listing {}
+        decode_chunk(dir, rec, 1, .Totals, mut totals_out, Set.new(), root)?
+        assert totals_out.errors == 0 && totals_out.omitted == 1 && totals_out.direct == meta.size
+
+        // Empty 0-byte regular file reports 0 cleanly.
+        let empty_rec = build_bulk_rec("empty.bin", 1, 7, 102, 0, 0, 1, 1, 0)
+        let empty_out = Listing {}
+        decode_chunk(dir, empty_rec, 1, .Scan, mut empty_out, Set.new(), root)?
+        assert empty_out.errors == 0 && empty_out.entries.len() == 1 && empty_out.entries[0].size == 0
+
+        // Vanished file with omitted allocsize records an error instead of crashing.
+        let gone_rec = build_bulk_rec("vanished.bin", 1, 7, 103, 0, 0, 1, 1, 0)
+        let gone_out = Listing {}
+        decode_chunk(dir, gone_rec, 1, .Scan, mut gone_out, Set.new(), root)?
+        assert gone_out.errors == 1 && gone_out.entries.is_empty()
+    }
+}
+
+test "excluded mountpoints and autofs triggers skip fstatat before admits" {
+    assert skip_mount_stat("/", "Volumes", 1)
+    assert skip_mount_stat("/", "dev", 1)
+    assert skip_mount_stat("/", "net", 1)
+    assert skip_mount_stat("/", "home", 1)
+    assert skip_mount_stat("/System", "Volumes", 1)
+    assert skip_mount_stat("/System/Volumes/Data", "home", 1)
+    assert skip_mount_stat("/Volumes", "DroppedSMB", 1)
+    assert skip_mount_stat("/net", "nas.local", 1)
+    assert skip_mount_stat("/home", "alice", 1)
+    assert skip_mount_stat("/tmp/custom", "auto_trigger", 3) // DIR_MNTSTATUS_TRIGGER
+    assert !skip_mount_stat("/tmp/custom", "local_mnt", 1)
+    assert !is_excluded_mount_dir("/Volumes/MyExternalDrive", "Photos")
+
+    provide { ScanSys, std.os.Libc, std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("petal-mnt-skip")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = temp.path()
+        let dir = std.os.DirFd.open_dir_nofollow(root)?
+        defer std.os.DirFd.close_quiet(move dir)
+
+        // None of these directory names exist inside `temp`; if fstatat were called,
+        // it would fail with ENOENT and increment `out.errors`.
+        let cases: Vec<(str, str, u32)> = [
+            ("/Volumes", "DroppedSMB", 1),
+            ("/", "net", 1),
+            ("/", "home", 1),
+            ("/", "dev", 1),
+            ("/System/Volumes/Data", "home", 1),
+            ("/tmp/user", "autofs_trigger", 3),
+        ]
+        for c in cases {
+            let rec = build_bulk_rec(c.1, 2, 10, 200, 4, c.2, 0, 1, 0)
+            let out = Listing {}
+            decode_chunk(dir, rec, 1, .Scan, mut out, Set.new(), c.0)?
+            assert out.errors == 0 && out.entries.len() == 1
+            assert out.entries[0].is_dir && out.entries[0].id.dev == EXCLUDED_MOUNT_DEV
+            let rules = Rules { device: std.u64.MAX, data_device: std.u64.MAX,
+                spare: std.sync.Atomic.new(1u64), bulk_spare: std.sync.Atomic.new(1u64) }
+            assert !admits(rules, std.path.join(c.0, c.1), out.entries[0].id.dev)
+        }
+
+        // Non-excluded mountpoints still call fstatat (failing with ENOENT here).
+        let unexcluded = build_bulk_rec("missing_mnt", 2, 10, 201, 4, 1, 0, 1, 0)
+        let err_out = Listing {}
+        decode_chunk(dir, unexcluded, 1, .Scan, mut err_out, Set.new(), "/tmp/user")?
+        assert err_out.errors == 1 && err_out.entries.is_empty()
+    }
+}
+
+test "ENOTSUP, EOPNOTSUPP, and EINVAL getattrlistbulk fall back to accurate directory listing" {
+    provide { ScanSys, std.os.Libc, std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("petal-enotsup")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = temp.path()
+        scan_file("$root/alpha.bin", 8192)?
+        scan_file("$root/beta.bin", 16384)?
+        scan_file("$root/empty.txt", 0)?
+        scan_file("$root/sub/nested.bin", 4096)?
+        std.os.link_bytes("$root/alpha.bin", "$root/alpha-link.bin")?
+        std.os.symlink("$root/sub", "$root/sym-sub")?
+
+        let dir = std.os.DirFd.open_dir_nofollow(root)?
+        defer std.os.DirFd.close_quiet(move dir)
+        let data = std.bytes.Bytes.new()
+        let expected = list_directory(dir, .Scan, mut data, Set.new(), root)?
+        assert expected.errors == 0 && expected.entries.len() == 6
+
+        // Verify ENOTSUP, DARWIN_EOPNOTSUPP (102), and EINVAL all fall back accurately.
+        let codes: Vec<i32> = [std.os.ENOTSUP, DARWIN_EOPNOTSUPP, std.os.EINVAL]
+        for code in codes {
+            let fb = list_directory_impl(dir, .Scan, mut data, Set.new(), root, code)?
+            assert fb.errors == 0 && fb.entries.len() == expected.entries.len()
+            let by_name: Map<str, ScanEntry> = Map.new()
+            for e in move fb.entries { let k = e.name.clone(); by_name.insert(k, move e) }
+            for want in expected.entries {
+                let .Some(got) = by_name.lookup(want.name) else { assert false; return }
+                assert got.is_dir == want.is_dir
+                assert got.id == want.id
+                assert got.nlink == want.nlink
+                assert got.size == want.size
+                assert got.dataless == want.dataless
+            }
+            let .Some(linked) = by_name.lookup("alpha-link.bin") else { assert false; return }
+            assert linked.nlink == 2
+            let .Some(sym) = by_name.lookup("sym-sub") else { assert false; return }
+            assert !sym.is_dir && sym.size == 0
+        }
+
+        // Outline mode emits only subdirectories.
+        let outline = list_directory_impl(dir, .Outline, mut data, Set.new(), root, std.os.ENOTSUP)?
+        assert outline.errors == 0 && outline.entries.len() == 1 && outline.entries[0].name == "sub"
+
+        // Totals mode folds single-link files and keeps subdirs + hard links (nlink > 1).
+        let totals = list_directory_impl(dir, .Totals, mut data, Set.new(), root, std.os.ENOTSUP)?
+        let .Some(beta_meta) = metadata("$root/beta.bin") else { assert false; return }
+        assert totals.errors == 0 && totals.omitted == 3 && totals.direct == beta_meta.size
+        assert totals.entries.len() == 3 // sub + 2 hard links to alpha.bin
+
+        // Verify mode marks uncertain = true so exclusivity is never falsely certified.
+        let verify = list_directory_impl(dir, .Verify, mut data, Set.new(), root, std.os.ENOTSUP)?
+        assert verify.uncertain && verify.errors == 0 && verify.entries.len() == 6
+
+        // Reclaim mode folds single-link files into direct and keeps subdirs + hard links.
+        let reclaim = list_directory_impl(dir, .Reclaim, mut data, Set.new(), root, std.os.ENOTSUP)?
+        assert reclaim.errors == 0 && reclaim.direct == beta_meta.size && reclaim.entries.len() == 3
+
+        // Findings filter folds non-matching single-link files.
+        let findings = list_directory_impl(dir, .Scan, mut data, finding_filenames(), root, std.os.ENOTSUP)?
+        assert findings.errors == 0 && findings.omitted == 3 && findings.direct == beta_meta.size
+
+        // Non-fallback errors (like EACCES) still fail instead of silently falling back.
+        let denied = try { list_directory_impl(dir, .Scan, mut data, Set.new(), root, std.os.EACCES)? } catch {
+            std.os.Errno { code } => {
+                assert code == std.os.EACCES
+                Listing { errors: 99 }
+            },
+        }
+        assert denied.errors == 99
+
+        // Fallback skips fstatat on excluded mount directories too.
+        let excl = list_directory_fallback(dir, .Scan, Set.new(), "/Volumes")?
+        let saw_sub = false
+        for e in excl.entries {
+            if e.name == "sub" {
+                assert e.is_dir && e.id.dev == EXCLUDED_MOUNT_DEV
+                saw_sub = true
+            }
+        }
+        assert saw_sub
+    }
+}

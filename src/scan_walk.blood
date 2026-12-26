@@ -149,23 +149,23 @@ priv fn mark_cloud(progress: std.sync.Mutex<Progress>, job: ScanJob) {
 // An optional sharing query must never hide a readable folder. Restart
 // from the same open directory, even if the first request advanced its
 // cursor. Ordinary metadata cannot establish exclusive ownership.
-priv fn retry_listing(dir: std.os.DirFd, mut buffer: std.bytes.Bytes, names: Set<str>) -> Listing
+priv fn retry_listing(dir: std.os.DirFd, mut buffer: std.bytes.Bytes, names: Set<str>, dir_path: str = "") -> Listing
     needs { ScanSys, std.os.Libc } fails { std.os.Errno } {
     let fresh = dir.open_dir_at_nofollow(".")?
     defer std.os.DirFd.close_quiet(move fresh)
-    let listing = list_directory(fresh, .Scan, mut buffer, names)?
+    let listing = list_directory(fresh, .Scan, mut buffer, names, dir_path)?
     listing.uncertain = true
     listing
 }
 
-priv fn scan_entries(dir: std.os.DirFd, mode: ListingMode, mut buffer: std.bytes.Bytes, names: Set<str>) -> Listing
+priv fn scan_entries(dir: std.os.DirFd, mode: ListingMode, mut buffer: std.bytes.Bytes, names: Set<str>, dir_path: str = "") -> Listing
     needs { ScanSys, std.os.Libc } fails { std.os.Errno } {
-    if mode != .Verify { return list_directory(dir, mode, mut buffer, names)? }
-    let first = list_directory(dir, .Verify, mut buffer, names) catch {
-        std.os.Errno { .. } => return retry_listing(dir, mut buffer, names)?,
+    if mode != .Verify { return list_directory(dir, mode, mut buffer, names, dir_path)? }
+    let first = list_directory(dir, .Verify, mut buffer, names, dir_path) catch {
+        std.os.Errno { .. } => return retry_listing(dir, mut buffer, names, dir_path)?,
     }
     if first.errors > 0 {
-        if (try retry_listing(dir, mut buffer, names)).ok() is .Some(retry) && retry.errors < first.errors {
+        if (try retry_listing(dir, mut buffer, names, dir_path)).ok() is .Some(retry) && retry.errors < first.errors {
             return move retry
         }
     }
@@ -177,7 +177,7 @@ priv fn scan_listing(dir: std.os.DirFd, job: ScanJob, rules: Rules, progress: st
     gate()
     let mode = if job.depth >= rules.file_depth { ListingMode.Totals }
         else if exclusive.load(.Relaxed) { ListingMode.Verify } else { ListingMode.Scan }
-    let listing = scan_entries(dir, mode, mut buffer, rules.finding_names) catch {
+    let listing = scan_entries(dir, mode, mut buffer, rules.finding_names, job.path) catch {
         std.os.Errno { .. } => {
             exclusive.store(false, .Relaxed)
             record_failure(progress, job.path, true, 1)
