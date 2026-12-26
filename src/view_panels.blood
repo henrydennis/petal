@@ -94,25 +94,63 @@ priv fn Petal.scan_info(a: Petal, mut v: ui.View<UiMsg>, w: f32) {
     }
 }
 
+priv fn path_wheel(move e: ui.InputEvent) -> ui.Reply<UiMsg> {
+    match e.kind {
+        .Wheel { dy, .. } => .Send(.PathScroll(dy))
+        _ => .Pass
+    }
+}
+
+// Build only the visible slice [k_lo..k_hi_excl] of ancestry paths in one O(D)
+// forward pass instead of calling Session.shown_path (O(D)) per row.
+priv fn ancestry_shown_slice(s: Session, chain: Vec<u64>, k_lo: u64, k_hi_excl: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    if chain.is_empty() || k_lo >= k_hi_excl { return out }
+    let cur = if s.root == "/" && s.tree.root_path == "/System/Volumes/Data" { "/" } else { s.tree.root_path.clone() }
+    if k_lo == 0 { out.push(cur.clone()) }
+    for k in 1..k_hi_excl {
+        if !cur.ends_with("/") && !cur.is_empty() { cur.push("/") }
+        cur.push(s.tree.nodes[chain[k]].name)
+        if k >= k_lo { out.push(cur.clone()) }
+    }
+    out
+}
+
 priv fn Petal.path_panel(a: Petal, mut v: ui.View<UiMsg>, w: f32, h: f32) {
     let p = a.ink()
     let s = a.session
     let chain = s.tree.ancestry(s.focus)
+    let count = chain.len()
+    let list_w = w - 28.0
+    let list_h = h - 76.0
+    let offset = std.num.min(a.nav.path_scroll, a.path_scroll_max())
+    let first = (offset / PATH_ROW).to_u64()
+    let end = std.num.min(count, first + (list_h / PATH_ROW).to_u64() + 2)
+    let k_lo = count.saturating_sub(end)
+    let k_hi_excl = count.saturating_sub(first)
+    let shown = ancestry_shown_slice(s, chain, k_lo, k_hi_excl)
+    let at = ui.ListAt { first, end, count, anchor: first, top: first.to_f32() * PATH_ROW - offset, sticky: .None }
     a.panel_title(mut v, "Enclosing folders", w)
-    v.stack("paths-at", point_box(14.0, 60.0, w - 28.0, h - 76.0)) { mut v =>
-        v.scroll("scroll", ui.Box.fill()) { mut v =>
-            v.col("paths", ui.Box { gap: 2.0 }) { mut v =>
-                for i in 0..chain.len() {
-                    let ix = chain[chain.len() - 1 - i]
-                    let ink = if i == 0 { p.accent } else { p.text }
-                    v.stack("crumb-$ix", ui.Box.fixed(w - 28.0, 42.0)) { mut v =>
-                        hot_area(mut v, "open", 0.0, 0.0, w - 28.0, 42.0, if i == 0 { p.selected } else { p.base }, p.hover, .Crumb(ix))
-                        glyph(mut v, "folder", 10.0, 10.0, 22.0, "folder", 15.0, ink)
-                        caption(mut v, "path", 40.0, 0.0, w - 84.0, 42.0, a.shorten(s.shown_path(ix)), 13.0, i == 0, ink, .Left)
+    v.stack("paths-at", point_box(14.0, 60.0, list_w, list_h)) { mut v =>
+        v.list("paths", ui.Box { h: .Fixed(list_h) }, at) { mut v =>
+            for i in first..end {
+                let ix = chain[count - 1 - i]
+                let ink = if i == 0 { p.accent } else { p.text }
+                let bg = if i == 0 { p.selected } else { p.base }
+                let label = a.shorten(shown[end - 1 - i])
+                v.stack("crumb-$ix", ui.Box.fixed(list_w, PATH_ROW)) { mut v =>
+                    let hit_style = v.style(ui.Style { bg: .Some(ui_rgb(bg)), hover_bg: .Some(ui_rgb(p.hover)), radius: 8.0 })
+                    v.stack("open", point_box(0.0, 0.0, list_w, 42.0)) { mut v =>
+                        v.rect("hit", ui.Box { w: .Fixed(list_w), h: .Fixed(42.0), style: hit_style })
+                        v.on_click(.Crumb(ix))
+                        v.on_input(path_wheel)
                     }
+                    glyph(mut v, "folder", 10.0, 10.0, 22.0, "folder", 15.0, ink)
+                    caption(mut v, "path", 40.0, 0.0, w - 84.0, 42.0, label, 13.0, i == 0, ink, .Left)
                 }
             }
         }
+        v.on_input(path_wheel)
     }
 }
 
@@ -162,7 +200,7 @@ pub fn Petal.panel(a: Petal, mut v: ui.View<UiMsg>) {
         .Volumes => std.num.min(a.height - 86.0, 160.0 + a.disks.len().to_f32() * 126.0)
         .ScanInfo => 438.0
         .Details(_) => 330.0
-        .Path => std.num.min(440.0, 79.0 + a.session.tree.ancestry(a.session.focus).len().to_f32() * 44.0)
+        .Path => std.num.min(440.0, 79.0 + a.path_depth().to_f32() * PATH_ROW)
         .Colour => 186.0
         .Closed => return
     }
@@ -217,4 +255,38 @@ pub fn Petal.panel(a: Petal, mut v: ui.View<UiMsg>) {
             }
         }
     }
+}
+
+test "path_panel builds O(D) ancestry paths matching shown_path and virtualizes deep-100 chains" {
+    let nodes: Vec<Node> = [Node { name: "root", size: 100, kind: .Dir, children: [], items: 1 }]
+    for d in 1..100 {
+        nodes[d - 1].children.push(d)
+        nodes.push(Node { name: "dir_$d", size: 100, kind: .Dir, parent: .Some(d - 1), children: [], items: 1 })
+    }
+    let tree = Tree { root_path: "/System/Volumes/Data", nodes }
+    let s = Session { root: "/", tree, focus: 99 }
+    let chain = s.tree.ancestry(99)
+    assert chain.len() == 100
+    let all = ancestry_shown_slice(s, chain, 0, 100)
+    assert all.len() == 100
+    for k in 0..100 { assert all[k] == s.shown_path(chain[k]) }
+    let sub = ancestry_shown_slice(s, chain, 88, 98)
+    assert sub.len() == 10
+    for j in 0..10 { assert sub[j] == s.shown_path(chain[88 + j]) }
+
+    // Virtualized panel keeps UI node count bounded and supports scrolling and crumb clicks.
+    let a = Petal { session: s, capture: true }
+    a.sync_selection()
+    a.nav.panel = .Path
+    let scene = ui.Scene.open<UiMsg>(512, a.width, a.height)
+    let shell = ui.FakeShell {}
+    let _ = scene.step(a, mut shell, ui.OutlineText {})
+    assert scene.slab.v.node_count() < 320
+    assert a.path_depth() == 100 && a.path_scroll_max() > 3000.0
+    scene.input(mut a, .Wheel { x: a.width * 0.5, y: a.height * 0.45, dy: 440.0, precise: true })
+    assert a.messages.contains(.PathScroll(440.0))
+    a.nav.path_scroll = a.path_scroll_max()
+    scene.invalidate()
+    let _ = scene.step(a, mut shell, ui.OutlineText {})
+    assert scene.slab.v.node_count() < 320
 }

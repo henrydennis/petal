@@ -44,6 +44,7 @@ pub struct Explorer {
     filter: Option<Safety> = .None
     finding: Option<u64> = .None
     collector_scroll: f32 = 0.0
+    path_scroll: f32 = 0.0
     undo: Option<CollectorUndo> = .None
     summary: SuggestionCache = SuggestionCache {}
     members: Set<u64> = Set.new()

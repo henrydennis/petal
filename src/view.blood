@@ -7,6 +7,7 @@ priv const FOOTER: f32 = 82.0
 priv const ROW_H: f32 = 38.0
 priv const OPTIONS: f32 = 56.0
 priv const COLLECTOR_ROW: f32 = 66.0
+priv const PATH_ROW: f32 = 44.0
 
 pub struct Palette {
     base: u32 = 0xffffff, side: u32 = 0xf0f3f8, panel: u32 = 0xf7f9fc,
@@ -73,6 +74,23 @@ pub fn Petal.collector_max(a: Petal) -> f32 {
     std.num.max(0.0, a.session.collector.len().to_f32() * COLLECTOR_ROW - (a.content_height() - FOOTER))
 }
 
+pub fn Petal.path_depth(a: Petal) -> u64 {
+    if a.session.tree.nodes.is_empty() || a.session.focus >= a.session.tree.nodes.len() { return 0 }
+    let depth: u64 = 1
+    let at = a.session.focus
+    while a.session.tree.nodes[at].parent is .Some(parent) {
+        depth += 1
+        at = parent
+    }
+    depth
+}
+
+pub fn Petal.path_scroll_max(a: Petal) -> f32 {
+    let count = a.path_depth().to_f32()
+    let h = std.num.min(440.0, 79.0 + count * PATH_ROW)
+    std.num.max(0.0, count * PATH_ROW - (h - 76.0))
+}
+
 pub fn ui_rgb(c: u32) -> ui.Color { ui.Color.from_rgb(c, 1.0) }
 
 priv fn font(pt: f32, bold: bool) -> ui.Font {
@@ -87,21 +105,218 @@ priv fn point_box(x: f32, y: f32, w: f32, h: f32) -> ui.Box {
     ui.Box { w: .Fixed(x + w), h: .Fixed(y + h), pad: ui.Insets { left: x, top: y } }
 }
 
-// Fit filenames without splitting a UTF-8 scalar. Use host metrics, including
-// fallback fonts, for both the truncation and the final text run.
-priv fn fit_text(mut v: ui.View<UiMsg>, label: str, face: ui.Font, width: f32) -> str {
-    if width <= 0.0 { return "" }
-    if v.measure_text(label, face) <= width { return label.clone() }
-    let room = width - v.measure_text("…", face)
-    let lo: u64 = 0
-    let hi = label.len()
-    while lo + 1 < hi {
-        let mid = (lo + hi) / 2
-        if v.measure_text(label[0..label.floor_char_boundary(mid)], face) <= room {
-            lo = mid
-        } else { hi = mid }
+priv fn next_char_boundary(text: str, pos: u64) -> u64 {
+    let n = text.len()
+    if pos >= n { return n }
+    let i = pos + 1
+    while i < n && (text.byte(i) & 0xc0u8) == 0x80u8 { i += 1 }
+    i
+}
+
+priv fn prev_char_boundary(text: str, pos: u64) -> u64 {
+    if pos == 0 { return 0 }
+    let i = pos - 1
+    while i > 0 && (text.byte(i) & 0xc0u8) == 0x80u8 { i -= 1 }
+    i
+}
+
+priv fn count_scalars(text: str, start: u64, end: u64) -> u64 {
+    let count: u64 = 0
+    for i in start..end {
+        if (text.byte(i) & 0xc0u8) != 0x80u8 { count += 1 }
     }
-    let result = label[0..label.floor_char_boundary(lo)].clone()
+    count
+}
+
+priv fn fallback_width(text: str, start: u64, end: u64, face: ui.Font) -> f32 {
+    7.8 * face.effective_scale() * count_scalars(text, start, end).to_f32()
+}
+
+// Conservative lower bound on printable ASCII glyph advance in SF Pro Regular/Semibold
+// (~15% safety margin below measured SF Pro widths). Non-ASCII returns 0.0 so combining
+// marks are never falsely pre-clamped.
+priv fn min_byte_advance(b: u8, pt: f32) -> f32 {
+    if b < 32u8 || b >= 127u8 { return 0.0 }
+    match b {
+        'i' | 'j' | 'l' | 'I' | '|' => pt * 0.21
+        ' ' | '.' | ',' | ':' | ';' | '\'' | '/' | '\\' | '!' => pt * 0.24
+        'f' | 't' | 'r' | '(' | ')' | '[' | ']' | '{' | '}' => pt * 0.31
+        '1' | '"' | '*' | '-' | '`' | '?' | 'J' | 'L' | 's' | 'v' | 'x' | 'y' | 'z' | 'k' => pt * 0.40
+        'm' | 'M' | 'w' | 'W' | '@' | '%' => pt * 0.68
+        _ => pt * 0.47
+    }
+}
+
+// Calibrated slightly conservatively to SF Pro Regular / Semibold glyph advances
+// so Pass 0 lands at or just below the exact CoreText cut (converging in 2 passes).
+priv fn est_byte_advance(b: u8, pt: f32, bold: bool) -> f32 {
+    let s = if bold { pt * 1.035 } else { pt * 0.995 }
+    if b >= 128u8 {
+        return if (b & 0xc0u8) == 0x80u8 { 0.0 } else { s * 0.88 }
+    }
+    match b {
+        'i' | 'j' | 'l' | 'I' | '|' => s * 0.25
+        ' ' | '.' | ',' | ':' | ';' | '\'' | '/' | '\\' | '!' => s * 0.29
+        'f' | 't' | 'r' | '(' | ')' | '[' | ']' | '{' | '}' => s * 0.37
+        '1' | '"' | '*' | '-' | '`' | '?' => s * 0.48
+        's' | 'v' | 'x' | 'y' | 'z' | 'k' | 'a' | 'c' | 'J' | 'L' => s * 0.54
+        'e' | 'h' | 'n' | 'o' | 'u' | '_' | '7' | 'E' | 'F' => s * 0.58
+        'b' | 'd' | 'g' | 'p' | 'q' | '0' | '2' | '3' | '4' | '5' | '6' | '8' | '9' => s * 0.62
+        'm' | 'M' => s * 0.87
+        'w' => s * 0.77
+        'W' | '@' | '%' => s * 0.93
+        c if c >= 'A' && c <= 'Z' => s * 0.69
+        _ => s * 0.60
+    }
+}
+
+priv fn fallback_prefix_end(text: str, hi: u64, room: f32, face: ui.Font) -> u64 {
+    let step = 7.8 * face.effective_scale()
+    if !(step > 0.0) || room <= 0.0 { return 0 }
+    let limit = (room / step).to_u64()
+    let pos: u64 = 0
+    let taken: u64 = 0
+    while pos < hi && taken < limit {
+        let nxt = next_char_boundary(text, pos)
+        if nxt >= hi { break }
+        pos = nxt
+        taken += 1
+    }
+    pos
+}
+
+priv fn fallback_suffix_start(text: str, lo: u64, room: f32, face: ui.Font) -> u64 {
+    let n = text.len()
+    let step = 7.8 * face.effective_scale()
+    if !(step > 0.0) || room <= 0.0 { return n }
+    let limit = (room / step).to_u64()
+    let pos = n
+    let taken: u64 = 0
+    while pos > lo && taken < limit {
+        let prv = prev_char_boundary(text, pos)
+        if prv <= lo { break }
+        pos = prv
+        taken += 1
+    }
+    pos
+}
+
+// Fit filenames without splitting a UTF-8 scalar. Use host metrics, including
+// fallback fonts, for both the truncation and the final text run. Pre-clamping
+// and proportional estimation keep cold frames to 1-2 measure passes instead of
+// blind binary search across all 4 retry passes.
+priv fn fit_text(mut v: ui.View<UiMsg>, label: str, face: ui.Font, width: f32) -> str {
+    if width <= 0.0 || label.is_empty() { return "" }
+    let n = label.len()
+    let pt = face.effective_pt()
+    let bold = face.face == ui.FACE_SEMIBOLD || face.face == ui.FACE_BOLD
+
+    let cap = n
+    let min_sum: f32 = 0.0
+    for i in 0..n {
+        min_sum += min_byte_advance(label.byte(i), pt)
+        if min_sum > width {
+            cap = next_char_boundary(label, i)
+            break
+        }
+    }
+    let full_is_fallback = false
+    if cap == n {
+        let full_w = v.measure_text(label, face)
+        if full_w <= width { return label.clone() }
+        full_is_fallback = full_w == fallback_width(label, 0, n, face)
+    }
+    let room = width - v.measure_text("…", face)
+    if room <= 0.0 { return "…" }
+
+    let est_room = width - pt * 0.80
+    let est: u64 = 0
+    let est_sum: f32 = 0.0
+    while est < cap {
+        let nxt = next_char_boundary(label, est)
+        let adv = est_byte_advance(label.byte(est), pt, bold)
+        if est_sum + adv > est_room { break }
+        est_sum += adv
+        est = nxt
+    }
+    // If full_w missed the cache (fallback) and the heuristic thinks the full
+    // string fits, wait for the resolved full_w on the next pass instead of
+    // queuing a speculative prefix.
+    if full_is_fallback && est >= n {
+        let fb = fallback_prefix_end(label, n, room, face)
+        let result = label[0..fb].clone()
+        result.push("…")
+        return result
+    }
+
+    let lo: u64 = 0
+    let hi = cap
+    let w_lo: f32 = 0.0
+    let w_hi: f32 = 0.0
+    let cut = est
+    let iters: u64 = 0
+    loop {
+        let nxt = next_char_boundary(label, lo)
+        if nxt >= hi { break }
+        let prv = prev_char_boundary(label, hi)
+        if cut < nxt { cut = nxt }
+        if cut > prv { cut = prv }
+        cut = label.floor_char_boundary(cut)
+        if cut < nxt { cut = nxt }
+        if cut > prv { cut = prv }
+
+        let w = v.measure_text(label[0..cut], face)
+        if w == fallback_width(label, 0, cut, face) {
+            if lo == 0 { lo = fallback_prefix_end(label, hi, room, face) }
+            break
+        }
+        if w <= room {
+            lo = cut
+            w_lo = w
+            let rem = room - w
+            let after = next_char_boundary(label, lo)
+            if after >= hi || rem < est_byte_advance(label.byte(lo), pt, bold) * 1.05 { break }
+            if iters < 3 && w_hi > w_lo {
+                cut = lo + ((hi - lo).to_f32() * rem / (w_hi - w_lo)).to_u64()
+            } else if iters < 3 {
+                let target = lo
+                let add: f32 = 0.0
+                while target < hi {
+                    let adv = est_byte_advance(label.byte(target), pt, bold)
+                    if add + adv > rem { break }
+                    add += adv
+                    target = next_char_boundary(label, target)
+                }
+                cut = target
+            } else {
+                cut = (lo + hi) / 2
+            }
+            if cut <= lo { cut = after }
+        } else {
+            hi = cut
+            w_hi = w
+            let before = prev_char_boundary(label, hi)
+            if before <= lo { break }
+            if iters < 3 && lo > 0 && w_hi > w_lo {
+                cut = lo + ((hi - lo).to_f32() * (room - w_lo) / (w_hi - w_lo)).to_u64()
+            } else if iters < 3 {
+                let excess = w_hi - room
+                let target = hi
+                let sub: f32 = 0.0
+                while target > lo && sub < excess {
+                    let p = prev_char_boundary(label, target)
+                    sub += est_byte_advance(label.byte(p), pt, bold)
+                    target = p
+                }
+                cut = target
+            } else {
+                cut = (lo + hi) / 2
+            }
+            if cut >= hi { cut = before }
+        }
+        iters += 1
+    }
+    let result = label[0..lo].clone()
     result.push("…")
     result
 }
@@ -214,15 +429,219 @@ priv fn meter(mut v: ui.View<UiMsg>, x: f32, y: f32, w: f32, fraction: f32, p: P
 
 // While scanning, keep the changing filename visible at the end of the path.
 priv fn fit_path(mut v: ui.View<UiMsg>, path: str, width: f32) -> str {
+    if width <= 0.0 || path.is_empty() { return "" }
     let face = font(12.0, false)
-    if v.measure_text(path, face) <= width { return path.clone() }
-    let budget = width - v.measure_text("…", face)
-    let lo: u64 = 0
-    let hi = path.len()
-    while lo + 1 < hi {
-        let mid = (lo + hi) / 2
-        let suffix = path[path.floor_char_boundary(mid)..path.len()]
-        if v.measure_text(suffix, face) <= budget { hi = mid } else { lo = mid }
+    let n = path.len()
+    let pt: f32 = 12.0
+
+    let cap: u64 = 0
+    let min_sum: f32 = 0.0
+    let idx = n
+    while idx > 0 {
+        let prv = prev_char_boundary(path, idx)
+        min_sum += min_byte_advance(path.byte(prv), pt)
+        if min_sum > width {
+            cap = prv
+            break
+        }
+        idx = prv
     }
-    "…${path[path.floor_char_boundary(hi)..path.len()]}"
+    let full_is_fallback = false
+    if cap == 0 {
+        let full_w = v.measure_text(path, face)
+        if full_w <= width { return path.clone() }
+        full_is_fallback = full_w == fallback_width(path, 0, n, face)
+    }
+    let budget = width - v.measure_text("…", face)
+    if budget <= 0.0 { return "…" }
+
+    let est_budget = width - pt * 0.80
+    let est = n
+    let est_sum: f32 = 0.0
+    while est > cap {
+        let prv = prev_char_boundary(path, est)
+        let adv = est_byte_advance(path.byte(prv), pt, false)
+        if est_sum + adv > est_budget { break }
+        est_sum += adv
+        est = prv
+    }
+    if full_is_fallback && est == 0 {
+        let fb = fallback_suffix_start(path, 0, budget, face)
+        return "…${path[fb..n]}"
+    }
+
+    let lo = cap
+    let hi = n
+    let w_lo: f32 = 0.0
+    let w_hi: f32 = 0.0
+    let cut = est
+    let iters: u64 = 0
+    loop {
+        let nxt = next_char_boundary(path, lo)
+        if nxt >= hi { break }
+        let prv = prev_char_boundary(path, hi)
+        if cut < nxt { cut = nxt }
+        if cut > prv { cut = prv }
+        cut = path.floor_char_boundary(cut)
+        if cut < nxt { cut = nxt }
+        if cut > prv { cut = prv }
+
+        let w = v.measure_text(path[cut..n], face)
+        if w == fallback_width(path, cut, n, face) {
+            if hi == n { hi = fallback_suffix_start(path, lo, budget, face) }
+            break
+        }
+        if w <= budget {
+            hi = cut
+            w_hi = w
+            let rem = budget - w
+            let before = prev_char_boundary(path, hi)
+            if before <= lo || rem < est_byte_advance(path.byte(before), pt, false) * 1.05 { break }
+            if iters < 3 && w_lo > w_hi {
+                let frac = (budget - w_hi) / (w_lo - w_hi)
+                cut = hi - ((hi - lo).to_f32() * frac).to_u64()
+            } else if iters < 3 {
+                let target = hi
+                let add: f32 = 0.0
+                while target > lo {
+                    let p = prev_char_boundary(path, target)
+                    let adv = est_byte_advance(path.byte(p), pt, false)
+                    if add + adv > rem { break }
+                    add += adv
+                    target = p
+                }
+                cut = target
+            } else {
+                cut = (lo + hi) / 2
+            }
+            if cut >= hi { cut = before }
+        } else {
+            lo = cut
+            w_lo = w
+            let after = next_char_boundary(path, lo)
+            if after >= hi { break }
+            if iters < 3 && hi < n && w_lo > w_hi {
+                let frac = (budget - w_hi) / (w_lo - w_hi)
+                cut = hi - ((hi - lo).to_f32() * frac).to_u64()
+            } else if iters < 3 {
+                let excess = w_lo - budget
+                let target = lo
+                let sub: f32 = 0.0
+                while target < hi && sub < excess {
+                    sub += est_byte_advance(path.byte(target), pt, false)
+                    target = next_char_boundary(path, target)
+                }
+                cut = target
+            } else {
+                cut = (lo + hi) / 2
+            }
+            if cut <= lo { cut = after }
+        }
+        iters += 1
+    }
+    "…${path[hi..n]}"
+}
+
+priv struct FitProbe {
+    cases: Vec<(str, f32, f32, bool, bool)>
+    out_box: u64
+}
+
+impl ui.App<UiMsg> for FitProbe {
+    fn draw(p: FitProbe, mut v: ui.View<UiMsg>) {
+        let results: Vec<str> = []
+        v.stack("fit-probe", ui.Box.fill()) { mut v =>
+            for c in p.cases {
+                let (text, width, pt, bold, is_path) = c
+                let fitted = if is_path { fit_path(mut v, text, width) }
+                    else { fit_text(mut v, text, font(pt, bold), width) }
+                results.push(fitted)
+            }
+        }
+        let _ = std.hot.box_take<Vec<str>>(p.out_box)
+        std.hot.box_put<Vec<str>>(p.out_box, move results)
+    }
+    fn on(mut _p: FitProbe, _msg: UiMsg, mut _cmds: ui.Cmds<UiMsg>) {}
+}
+
+test "fit_text and fit_path handle ASCII, UTF-8, short widths, and 1000-byte paths without overflow" {
+    let huge = "/Users/tester"
+    for i in 0..45 { huge.push("/nested_segment_folder_$i") }
+    assert huge.len() > 1000
+    let cases: Vec<(str, f32, f32, bool, bool)> = [
+        ("short.txt", 200.0, 14.0, false, false),
+        ("short.txt", 0.0, 14.0, false, false),
+        ("short.txt", 4.0, 14.0, false, false),
+        ("long_filename_with_many_characters_for_truncation_testing_2026.tar.gz", 160.0, 14.0, false, false),
+        ("WWWWWWWWWWWWWWWWWWWWWWWWWWWWWW", 120.0, 13.0, true, false),
+        ("iiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiii", 120.0, 13.0, false, false),
+        ("🎉🚀🔥📁🎯✨💻🌟🌈🎨🎭🎪🎟🎬🎮🎯", 90.0, 14.0, false, false),
+        ("日本語のファイル名テスト確認用ドキュメント一覧.txt", 140.0, 13.5, false, false),
+        ("café_résumé_naïve_über_crème_brûlée_éléphant.pdf", 130.0, 14.0, true, false),
+        (huge.clone(), 300.0, 13.0, false, false),
+        ("/Users/tester/short.txt", 300.0, 12.0, false, true),
+        ("/Users/tester/short.txt", 0.0, 12.0, false, true),
+        ("/Users/tester/short.txt", 4.0, 12.0, false, true),
+        ("/Users/tester/日本語/フォルダー/café/🚀_release_artifact_final_build.tar.gz", 180.0, 12.0, false, true),
+        (huge.clone(), 420.0, 12.0, false, true),
+    ]
+    // 1. Headless deterministic OutlineText metrics.
+    {
+        let out_box = std.hot.box_new<Vec<str>>([])
+        defer std.hot.box_drop<Vec<str>>(out_box)
+        let probe = FitProbe { cases: cases.clone(), out_box }
+        let scene = ui.Scene.open<UiMsg>(256, 800.0, 600.0)
+        let shell = ui.FakeShell {}
+        let _ = scene.step(probe, mut shell, ui.OutlineText {})
+        let got = std.hot.box_take<Vec<str>>(out_box)
+        std.hot.box_put<Vec<str>>(out_box, [])
+        assert got.len() == cases.len()
+        assert got[0] == "short.txt"
+        assert got[1] == "" && got[2] == "…"
+        assert got[10] == "/Users/tester/short.txt"
+        assert got[11] == "" && got[12] == "…"
+        for i in 0..cases.len() {
+            let (orig, width, pt, bold, is_path) = cases[i]
+            let res = got[i]
+            if width <= 0.0 { assert res.is_empty(); continue }
+            if res != orig {
+                if is_path { assert res.starts_with("…") } else { assert res.ends_with("…") }
+            }
+            let f = font(pt, bold)
+            let w = fallback_width(res, 0, res.len(), f)
+            if width > fallback_width("…", 0, "…".len(), f) { assert w <= width + 0.01 }
+        }
+    }
+    // 2. Real CoreText metrics via headless Metal window.
+    provide { ui.WindowHost } {
+        let sh = ui.Window.open(800.0, 600.0, "fit-test", .Light, .Headless {})
+        if !sh.is_open() { return }
+        defer sh.close()
+        let out_box = std.hot.box_new<Vec<str>>([])
+        defer std.hot.box_drop<Vec<str>>(out_box)
+        let probe = FitProbe { cases: cases.clone(), out_box }
+        let scene = ui.Scene.open<UiMsg>(256, 800.0, 600.0)
+        let _ = scene.step_host(probe, mut sh)
+        let got = std.hot.box_take<Vec<str>>(out_box)
+        std.hot.box_put<Vec<str>>(out_box, [])
+        assert got.len() == cases.len()
+        assert got[0] == "short.txt"
+        assert got[1] == "" && got[2] == "…"
+        assert got[10] == "/Users/tester/short.txt"
+        assert got[11] == "" && got[12] == "…"
+        for i in 0..cases.len() {
+            let (orig, width, pt, bold, is_path) = cases[i]
+            let res = got[i]
+            if width <= 0.0 { assert res.is_empty(); continue }
+            let face_slot = if bold { ui.FACE_SEMIBOLD } else { ui.FACE_REGULAR }
+            let ell_w = sh.measure_text("…", pt, face_slot, "")
+            let actual_w = sh.measure_text(res, pt, face_slot, "")
+            if width > ell_w {
+                assert actual_w <= width + 0.05
+                if res != orig {
+                    if is_path { assert res.starts_with("…") } else { assert res.ends_with("…") }
+                }
+            }
+        }
+    }
 }

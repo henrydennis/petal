@@ -1,5 +1,63 @@
 namespace petal
 
+priv fn sum_i32_checked(x: i32, y: i32) -> Option<i32> {
+    let total = x.to_i64() + y.to_i64()
+    if total < std.i32.MIN.to_i64() || total > std.i32.MAX.to_i64() { return .None }
+    .Some(total.to_i32())
+}
+
+priv fn same_scroll_sign(a: i32, b: i32) -> bool {
+    (a <= 0 && b <= 0) || (a >= 0 && b >= 0)
+}
+
+// Coalesce consecutive hover pointer moves (keeping the latest position and
+// timestamp while no pointer button is held) and consecutive same-direction
+// scroll events with identical modifier/phase bits (summing deltas without
+// overflow). Active pointer presses, scroll direction reversals, and every
+// other event act as ordering barriers.
+priv fn coalesce_host_events(mut events: [ui.engine.HostEvent], n: u64, mut pointer_down: bool) -> u64 {
+    let out: u64 = 0
+    for i in 0..n {
+        let ev = events[i]
+        if ev.kind == ui.engine.EV_DOWN { pointer_down = true }
+        else if ev.kind == ui.engine.EV_UP || ev.kind == ui.engine.EV_BLUR { pointer_down = false }
+        if out > 0 {
+            let prev = events[out - 1]
+            if !pointer_down && prev.kind == ui.engine.EV_MOVE && ev.kind == ui.engine.EV_MOVE {
+                events[out - 1] = ev
+                continue
+            }
+            if prev.kind == ui.engine.EV_SCROLL && ev.kind == ui.engine.EV_SCROLL
+                && prev.mods == ev.mods
+                && same_scroll_sign(prev.a, ev.a) && same_scroll_sign(prev.b, ev.b) {
+                if sum_i32_checked(prev.a, ev.a) is .Some(a) && sum_i32_checked(prev.b, ev.b) is .Some(b) {
+                    events[out - 1] = ui.engine.HostEvent { a, b, t_ns: ev.t_ns, ..prev }
+                    continue
+                }
+            }
+        }
+        events[out] = ev
+        out += 1
+    }
+    out
+}
+
+priv fn poll_coalesced_inputs(
+    wait: u64,
+    mut events: [ui.engine.HostEvent],
+    mut sh: ui.Window,
+    mut scene: ui.Scene<UiMsg>,
+    mut a: Petal,
+    mut pointer_down: bool,
+) -> bool needs { ui.WindowHost } {
+    let n = sh.poll_window(wait, mut events, mut scene, ui.OutlineText {})
+    let count = coalesce_host_events(mut events, n, mut pointer_down)
+    for i in 0..count {
+        if !sh.route_event(events[i], mut scene, mut a) { return false }
+    }
+    true
+}
+
 priv fn interactive(mut a: Petal, worker: Worker, mut sh: ui.Window, mut scene: ui.Scene<UiMsg>) needs { UiServices } {
     let menu = AppKit.create(AppKit.array_class(), selector(c"new"))
     defer objc.release(move menu)
@@ -9,8 +67,9 @@ priv fn interactive(mut a: Petal, worker: Worker, mut sh: ui.Window, mut scene: 
     }
     let events = Vec.filled(32, ui.engine.HostEvent { kind: 0, mods: 0, a: 0, b: 0, t_ns: 0 })
     let wait: u64 = 0
+    let pointer_down = false
     loop {
-        let alive = sh.poll_inputs(wait, mut events.items.slice_mut(0, 32), mut scene, mut a, ui.OutlineText {})
+        let alive = poll_coalesced_inputs(wait, mut events.items.slice_mut(0, 32), mut sh, mut scene, mut a, mut pointer_down)
         if !alive { break }
         let search_was_open = a.nav.panel == .Search
         let old_mode = a.mode
@@ -86,4 +145,126 @@ pub fn run_app_loop(initial: Option<str>, worker: Worker) -> u8 needs { UiServic
     }
     interactive(mut a, worker, mut sh, mut scene)
     0
+}
+
+test "coalesce_host_events merges consecutive moves and scrolls while preserving barriers" {
+    let down = false
+    // 32 consecutive hover EV_MOVE -> 1 event with latest coordinates and timestamp.
+    let moves = Vec.filled(32, ui.engine.HostEvent { kind: 0, mods: 0, a: 0, b: 0, t_ns: 0 })
+    for i in 0..32 {
+        moves[i] = ui.engine.HostEvent {
+            kind: ui.engine.EV_MOVE, mods: 0, a: (i * 16).to_i32(), b: (i * 32).to_i32(), t_ns: i + 100
+        }
+    }
+    let mc = coalesce_host_events(mut moves.items.slice_mut(0, 32), 32, mut down)
+    assert mc == 1 && !down
+    assert moves[0].kind == ui.engine.EV_MOVE && moves[0].a == 31 * 16 && moves[0].b == 31 * 32 && moves[0].t_ns == 131
+
+    // 20 consecutive same-direction EV_SCROLL with identical mods/phase -> 1 summed scroll.
+    let phase_changed = ui.engine.WHEEL_PRECISE | (ui.engine.WHEEL_PHASE_CHANGED << ui.engine.WHEEL_PHASE_SHIFT)
+    let scrolls = Vec.filled(20, ui.engine.HostEvent { kind: 0, mods: 0, a: 0, b: 0, t_ns: 0 })
+    for i in 0..20 {
+        scrolls[i] = ui.engine.HostEvent {
+            kind: ui.engine.EV_SCROLL, mods: phase_changed, a: 3, b: -16, t_ns: 200 + i
+        }
+    }
+    let sc = coalesce_host_events(mut scrolls.items.slice_mut(0, 20), 20, mut down)
+    assert sc == 1
+    assert scrolls[0].kind == ui.engine.EV_SCROLL && scrolls[0].a == 60 && scrolls[0].b == -320 && scrolls[0].t_ns == 219
+
+    // Scroll phase boundaries and i32 overflow guard never merge improperly.
+    let phase_began = ui.engine.WHEEL_PRECISE | (ui.engine.WHEEL_PHASE_BEGAN << ui.engine.WHEEL_PHASE_SHIFT)
+    let phase_ended = ui.engine.WHEEL_PRECISE | (ui.engine.WHEEL_PHASE_ENDED << ui.engine.WHEEL_PHASE_SHIFT)
+    let phased: Vec<ui.engine.HostEvent> = [
+        ui.engine.HostEvent { kind: ui.engine.EV_SCROLL, mods: phase_began, a: 0, b: -8, t_ns: 1 },
+        ui.engine.HostEvent { kind: ui.engine.EV_SCROLL, mods: phase_changed, a: 0, b: -16, t_ns: 2 },
+        ui.engine.HostEvent { kind: ui.engine.EV_SCROLL, mods: phase_changed, a: 0, b: -24, t_ns: 3 },
+        ui.engine.HostEvent { kind: ui.engine.EV_SCROLL, mods: phase_ended, a: 0, b: 0, t_ns: 4 },
+        ui.engine.HostEvent { kind: ui.engine.EV_SCROLL, mods: 0, a: 0, b: std.i32.MAX, t_ns: 5 },
+        ui.engine.HostEvent { kind: ui.engine.EV_SCROLL, mods: 0, a: 0, b: 10, t_ns: 6 },
+    ]
+    let pc = coalesce_host_events(mut phased.items.slice_mut(0, 6), 6, mut down)
+    assert pc == 5
+    assert phased[0].mods == phase_began && phased[0].b == -8
+    assert phased[1].mods == phase_changed && phased[1].b == -40 && phased[1].t_ns == 3
+    assert phased[2].mods == phase_ended && phased[2].b == 0
+    assert phased[3].b == std.i32.MAX && phased[4].b == 10
+
+    // Mixed barriers preserve exact order, coordinates, and moves during a press.
+    let mixed: Vec<ui.engine.HostEvent> = [
+        ui.engine.HostEvent { kind: ui.engine.EV_MOVE, mods: 0, a: 10, b: 20, t_ns: 1 },
+        ui.engine.HostEvent { kind: ui.engine.EV_MOVE, mods: 0, a: 30, b: 40, t_ns: 2 },
+        ui.engine.HostEvent { kind: ui.engine.EV_DOWN, mods: 0, a: 30, b: 40, t_ns: 3 },
+        ui.engine.HostEvent { kind: ui.engine.EV_MOVE, mods: 0, a: 50, b: 60, t_ns: 4 },
+        ui.engine.HostEvent { kind: ui.engine.EV_MOVE, mods: 0, a: 70, b: 80, t_ns: 5 },
+        ui.engine.HostEvent { kind: ui.engine.EV_UP, mods: 0, a: 70, b: 80, t_ns: 6 },
+        ui.engine.HostEvent { kind: ui.engine.EV_KEY, mods: 1, a: 102, b: 0, t_ns: 7 },
+        ui.engine.HostEvent { kind: ui.engine.EV_SCROLL, mods: phase_changed, a: 0, b: -10, t_ns: 8 },
+        ui.engine.HostEvent { kind: ui.engine.EV_SCROLL, mods: phase_changed, a: 0, b: -20, t_ns: 9 },
+        ui.engine.HostEvent { kind: ui.engine.EV_MOVE, mods: 0, a: 90, b: 100, t_ns: 10 },
+        ui.engine.HostEvent { kind: ui.engine.EV_SCROLL, mods: phase_changed, a: 0, b: -5, t_ns: 11 },
+    ]
+    let xc = coalesce_host_events(mut mixed.items.slice_mut(0, 11), 11, mut down)
+    assert xc == 9 && !down
+    assert mixed[0].kind == ui.engine.EV_MOVE && mixed[0].a == 30 && mixed[0].b == 40
+    assert mixed[1].kind == ui.engine.EV_DOWN && mixed[1].a == 30 && mixed[1].b == 40
+    assert mixed[2].kind == ui.engine.EV_MOVE && mixed[2].a == 50 && mixed[2].b == 60
+    assert mixed[3].kind == ui.engine.EV_MOVE && mixed[3].a == 70 && mixed[3].b == 80
+    assert mixed[4].kind == ui.engine.EV_UP && mixed[4].a == 70 && mixed[4].b == 80
+    assert mixed[5].kind == ui.engine.EV_KEY && mixed[5].a == 102
+    assert mixed[6].kind == ui.engine.EV_SCROLL && mixed[6].b == -30
+    assert mixed[7].kind == ui.engine.EV_MOVE && mixed[7].a == 90 && mixed[7].b == 100
+    assert mixed[8].kind == ui.engine.EV_SCROLL && mixed[8].b == -5
+}
+
+test "coalesce_host_events preserves drag-threshold crossings and scroll direction reversals" {
+    // Press -> move past drag threshold -> move back to press point -> release in one batch.
+    let down = false
+    let drag_batch: Vec<ui.engine.HostEvent> = [
+        ui.engine.HostEvent { kind: ui.engine.EV_DOWN, mods: 0, a: 1600, b: 1600, t_ns: 1 },
+        ui.engine.HostEvent { kind: ui.engine.EV_MOVE, mods: 0, a: 2400, b: 1600, t_ns: 2 },
+        ui.engine.HostEvent { kind: ui.engine.EV_MOVE, mods: 0, a: 1600, b: 1600, t_ns: 3 },
+        ui.engine.HostEvent { kind: ui.engine.EV_UP, mods: 0, a: 1600, b: 1600, t_ns: 4 },
+        ui.engine.HostEvent { kind: ui.engine.EV_MOVE, mods: 0, a: 1700, b: 1600, t_ns: 5 },
+        ui.engine.HostEvent { kind: ui.engine.EV_MOVE, mods: 0, a: 1800, b: 1600, t_ns: 6 },
+    ]
+    let dc = coalesce_host_events(mut drag_batch.items.slice_mut(0, 6), 6, mut down)
+    assert dc == 5 && !down
+    assert drag_batch[0].kind == ui.engine.EV_DOWN && drag_batch[0].a == 1600
+    assert drag_batch[1].kind == ui.engine.EV_MOVE && drag_batch[1].a == 2400
+    assert drag_batch[2].kind == ui.engine.EV_MOVE && drag_batch[2].a == 1600
+    assert drag_batch[3].kind == ui.engine.EV_UP && drag_batch[3].a == 1600
+    assert drag_batch[4].kind == ui.engine.EV_MOVE && drag_batch[4].a == 1800
+
+    // Across batches: EV_DOWN in batch 1 keeps pointer_down=true for batch 2 until EV_UP.
+    let batch1: Vec<ui.engine.HostEvent> = [
+        ui.engine.HostEvent { kind: ui.engine.EV_DOWN, mods: 0, a: 1600, b: 1600, t_ns: 10 },
+    ]
+    assert coalesce_host_events(mut batch1.items.slice_mut(0, 1), 1, mut down) == 1 && down
+    let batch2: Vec<ui.engine.HostEvent> = [
+        ui.engine.HostEvent { kind: ui.engine.EV_MOVE, mods: 0, a: 2400, b: 1600, t_ns: 11 },
+        ui.engine.HostEvent { kind: ui.engine.EV_MOVE, mods: 0, a: 1600, b: 1600, t_ns: 12 },
+        ui.engine.HostEvent { kind: ui.engine.EV_UP, mods: 0, a: 1600, b: 1600, t_ns: 13 },
+    ]
+    assert coalesce_host_events(mut batch2.items.slice_mut(0, 3), 3, mut down) == 3 && !down
+
+    // Scroll direction reversal acts as a barrier so clamping at 0..=max is preserved.
+    let phase_changed = ui.engine.WHEEL_PRECISE | (ui.engine.WHEEL_PHASE_CHANGED << ui.engine.WHEEL_PHASE_SHIFT)
+    let rev: Vec<ui.engine.HostEvent> = [
+        ui.engine.HostEvent { kind: ui.engine.EV_SCROLL, mods: phase_changed, a: 0, b: 160, t_ns: 1 },  // dy = -10
+        ui.engine.HostEvent { kind: ui.engine.EV_SCROLL, mods: phase_changed, a: 0, b: 80, t_ns: 2 },   // dy = -5 (same dir -> merges to -15)
+        ui.engine.HostEvent { kind: ui.engine.EV_SCROLL, mods: phase_changed, a: 0, b: -160, t_ns: 3 }, // dy = +10 (reversal -> barrier!)
+        ui.engine.HostEvent { kind: ui.engine.EV_SCROLL, mods: phase_changed, a: 0, b: 0, t_ns: 4 },    // dy = 0 (merges with +10)
+        ui.engine.HostEvent { kind: ui.engine.EV_SCROLL, mods: phase_changed, a: 0, b: -80, t_ns: 5 },  // dy = +5 (same dir -> merges to +15)
+    ]
+    let rc = coalesce_host_events(mut rev.items.slice_mut(0, 5), 5, mut down)
+    assert rc == 2
+    assert rev[0].b == 240 && rev[1].b == -240
+    // Applying clamped scroll at offset 0 yields 15.0 (not 0.0 from cancellation).
+    let offset: f32 = 0.0
+    for i in 0..rc {
+        let dy = 0.0 - rev[i].b.to_f32() / 16.0
+        offset = std.num.clamp(offset + dy, 0.0, 100.0)
+    }
+    assert offset == 15.0
 }
