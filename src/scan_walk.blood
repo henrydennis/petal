@@ -87,10 +87,13 @@ priv struct WalkState {
     hardlinks: Set<Inode> = Set.new(),
 }
 
+priv struct WalkResult { nodes: Vec<Node>, dir_own: Map<u64, u64> = Map.new() }
+
 // Each branch of a scan writes directly into one flat tree. Allocate sibling
 // IDs in listing order before dispatch so equally sized entries stay stable.
 priv struct ScanTree {
-    nodes: Vec<Node>, prescanned: Map<str, Vec<Node>> = Map.new(),
+    nodes: Vec<Node>, prescanned: Map<str, WalkResult> = Map.new(),
+    dir_own: Map<u64, u64> = Map.new(),
 }
 
 priv struct ScanJob {
@@ -99,7 +102,7 @@ priv struct ScanJob {
 }
 
 /// Move an entire flat subtree between workers, rebasing indices once.
-priv fn graft(mut nodes: Vec<Node>, parent: u64, move batch: Vec<Node>) {
+priv fn graft_nodes(mut nodes: Vec<Node>, parent: u64, move batch: Vec<Node>) {
     if batch.is_empty() { return }
     let base = nodes.len()
     for node in mut batch {
@@ -108,6 +111,13 @@ priv fn graft(mut nodes: Vec<Node>, parent: u64, move batch: Vec<Node>) {
     }
     nodes[parent].children.push(base)
     nodes.append_move(move batch)
+}
+
+priv fn graft(mut build: ScanTree, parent: u64, move batch: WalkResult) {
+    if batch.nodes.is_empty() { return }
+    let base = build.nodes.len()
+    graft_nodes(mut build.nodes, parent, move batch.nodes)
+    batch.dir_own.for_each { k, v => build.dir_own.insert(k + base, v) }
 }
 
 priv fn record_failure(progress: std.sync.Mutex<Progress>, path: str, whole: bool, count: u64) {
@@ -158,10 +168,14 @@ priv fn walk_child(tree: std.sync.Mutex<ScanTree>, mut buffer: std.bytes.Bytes, 
         return
     }
     let child = dir.open_dir_at_nofollow(job.name) catch {
-        std.os.Errno { .. } => {
+        std.os.Errno { code } => {
             exclusive.store(false, .Relaxed)
+            if code == std.os.EACCES || code == std.os.EPERM || code == std.os.ENOENT || code == std.os.ENOTDIR {
+                record_failed_dir(rules, progress, job)
+                return
+            }
             std.os.DirFd.open_dir_nofollow(job.path) catch {
-                std.os.Errno { .. } => { record_failure(progress, job.path, true, 1); mark_failed(rules, progress, job); return },
+                std.os.Errno { .. } => { record_failed_dir(rules, progress, job); return },
             }
         },
     }
@@ -320,14 +334,16 @@ priv fn walk_open(tree: std.sync.Mutex<ScanTree>, mut buffer: std.bytes.Bytes, d
             }
         }
         if leaf {
+            let own = job.own + (if retain_files { listing.direct } else { bytes })
             build.nodes[ix].size = job.own + bytes
             build.nodes[ix].items = files
+            if own > 0 { build.dir_own.insert(ix, own) }
             if !ordered { sort_children(mut build.nodes, ix) }
         }
         for sub in mut subdirs {
             if !build.prescanned.is_empty() {
                 if build.prescanned.remove(sub.path) is .Some(saved) {
-                    graft(mut build.nodes, ix, move saved)
+                    graft(mut build, ix, move saved)
                     continue
                 }
             }
@@ -365,8 +381,10 @@ priv fn walk_open(tree: std.sync.Mutex<ScanTree>, mut buffer: std.bytes.Bytes, d
         break
     }
     tree.with { mut build =>
-        if retain_files { finish_folder(mut build.nodes, ix, job.own + listing.direct, listing.omitted) }
-        else { finish_folder(mut build.nodes, ix, job.own + bytes, files) }
+        let own = if retain_files { job.own + listing.direct } else { job.own + bytes }
+        if retain_files { finish_folder(mut build.nodes, ix, own, listing.omitted) }
+        else { finish_folder(mut build.nodes, ix, own, files) }
+        if own > 0 { build.dir_own.insert(ix, own) }
     }
     if job.live != NO_LIVE && job.depth <= LIVE_DEPTH && !cancelled.load(.Relaxed) {
         let rem_bytes = if child_accum.live == job.live { child_accum.bytes } else { 0 }
@@ -392,20 +410,19 @@ priv fn walk_batch(job: ScanJob, rules: Rules, state: std.sync.Mutex<WalkState>,
                    progress: std.sync.Mutex<Progress>, cancelled: std.sync.Atomic<bool>,
                    buffers: BufferPool,
                    bases: Bases = Bases {}, started: u64 = 0,
-                   exclusive: std.sync.Atomic<bool> = std.sync.Atomic.new(false)) -> Vec<Node>
+                   exclusive: std.sync.Atomic<bool> = std.sync.Atomic.new(false)) -> WalkResult
     needs { ScanSys, Platform, std.tasks.Tasks } {
     let nodes: Vec<Node> = [Node { name: job.name.clone(), size: job.own, kind: .Dir }]
-    if cancelled.load(.Relaxed) { return nodes }
+    if cancelled.load(.Relaxed) { return WalkResult { nodes } }
     if job.dataless {
         mark_cloud(progress, job)
-        return nodes
+        return WalkResult { nodes }
     }
     let dir = open_job(job) catch {
         std.os.Errno { .. } => {
             exclusive.store(false, .Relaxed)
-            record_failure(progress, job.path, true, 1)
-            mark_failed(rules, progress, job)
-            return nodes
+            record_failed_dir(rules, progress, job)
+            return WalkResult { nodes }
         },
     }
     defer std.os.DirFd.close_quiet(move dir)
@@ -414,6 +431,8 @@ priv fn walk_batch(job: ScanJob, rules: Rules, state: std.sync.Mutex<WalkState>,
     // Keep the original root descriptor and listing through both early passes.
     // A folder of files with no subdirectories needs just one enumeration.
     let build = ScanTree { nodes }
+    // The CLI visits catalog targets first. Give full scans the same
+    // hard-link precedence when a file also exists outside its target.
     if job.depth == 0 && !cancelled.load(.Relaxed) {
         build.prescanned = early_passes(job.path, listing, bases, started, rules, state, progress, cancelled, buffers)
     }
@@ -423,12 +442,14 @@ priv fn walk_batch(job: ScanJob, rules: Rules, state: std.sync.Mutex<WalkState>,
     flush_live(mut accum, rules, progress, "", false)
     buffer_pool_give(buffers, move buffer)
     let result = std.sync.Mutex.into_inner(move tree)
-    result.nodes
+    WalkResult { nodes: result.nodes, dir_own: result.dir_own }
 }
 
-priv fn mark_failed(rules: Rules, progress: std.sync.Mutex<Progress>, job: ScanJob) {
+priv fn record_failed_dir(rules: Rules, progress: std.sync.Mutex<Progress>, job: ScanJob) {
     let _ = rules.dirs.fetch_add(1, .Relaxed)
     progress.with { mut p =>
+        p.errors += 1
+        p.unreadable.push(Unreadable { path: job.path.clone(), whole: true, errors: 1 })
         sync_counters(mut p, rules)
         if job.live != NO_LIVE {
             live_record(mut p, job.live, job.own, 0, job.depth <= LIVE_DEPTH)

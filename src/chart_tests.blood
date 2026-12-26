@@ -539,3 +539,141 @@ test "headless Metal sunburst triangles match analytical ctx.arc with zero inter
         assert interior == 0 && mean_err < 1.0
     }
 }
+
+priv fn assert_sectors_equal(a: Vec<Sector>, b: Vec<Sector>) {
+    assert a.len() == b.len()
+    for i in 0..a.len() {
+        assert a[i].hit == b[i].hit
+        assert a[i].kind == b[i].kind
+        assert a[i].first == b[i].first
+        assert a[i].depth == b[i].depth
+        assert a[i].start == b[i].start
+        assert a[i].end == b[i].end
+    }
+}
+
+test "sorted partition, treemap and scanned_share match full scans bit-for-bit on wide trees" {
+    // 100k sorted siblings with dir_own > 0 and trailing .Other remainder (both large and small)
+    let n: u64 = 100_000
+    let t = Tree { root_path: "/wide", nodes: Vec.with_capacity(n + 5), sorted: true }
+    t.nodes.push(Node { name: "wide", kind: .Dir, size: 4096 })
+    t.dir_own.insert(0, 4096)
+    let big1 = t.nodes.len()
+    t.nodes.push(Node { name: "big1", kind: .Dir, size: 500_000, parent: .Some(0) })
+    t.nodes[0].children.push(big1)
+    t.nodes[0].size += 500_000
+    let big2 = t.nodes.len()
+    t.nodes.push(Node { name: "big2", kind: .Dir, size: 200_000, parent: .Some(0) })
+    t.nodes[0].children.push(big2)
+    t.nodes[0].size += 200_000
+    for i in 0..n {
+        let ix = t.nodes.len()
+        t.nodes.push(Node { name: "f$i", kind: .File, size: 2, parent: .Some(0) })
+        t.nodes[0].children.push(ix)
+        t.nodes[0].size += 2
+    }
+    // Case A: no trailing .Other
+    let fast_a = partition(t, 0, RING_COUNT)
+    t.sorted = false
+    let ref_a = partition(t, 0, RING_COUNT)
+    assert_sectors_equal(fast_a, ref_a)
+    assert treemap_enclosing(t, big1) == .Some(0)
+    assert treemap_opened(t, 0) == 0
+    t.sorted = true
+    assert treemap_enclosing(t, big1) == .Some(0)
+    assert treemap_opened(t, 0) == 0
+
+    // Case B: large trailing .Other remainder (>= MIN_TURNS)
+    let rem = t.nodes.len()
+    t.nodes.push(Node { name: NOT_READABLE.clone(), kind: .Other, size: 150_000, parent: .Some(0) })
+    t.nodes[0].children.push(rem)
+    t.nodes[0].size += 150_000
+    let fast_b = partition(t, 0, RING_COUNT)
+    t.sorted = false
+    let ref_b = partition(t, 0, RING_COUNT)
+    assert_sectors_equal(fast_b, ref_b)
+    assert fast_b.len() == 4 && fast_b[3].hit == .Node(rem)
+
+    // Case C: tiny trailing .Other remainder (< MIN_TURNS, merges into Small)
+    t.nodes[0].size -= 149_999
+    t.nodes[rem].size = 1
+    t.sorted = true
+    let fast_c = partition(t, 0, RING_COUNT)
+    t.sorted = false
+    let ref_c = partition(t, 0, RING_COUNT)
+    assert_sectors_equal(fast_c, ref_c)
+    assert fast_c.len() == 3 && fast_c[2].hit == .Small { parent: 0, count: n + 1, size: n * 2 + 1 }
+
+    // scanned_share with and without NOT_SCANNED at tail
+    let s = Session { root: "/wide", tree: t, scanning: true, expected: .Some(2_000_000), bytes: 500_000 }
+    assert approximate(scanned_share(s), 0.25)
+    let pending = s.tree.nodes.len()
+    s.tree.nodes.push(Node { name: NOT_SCANNED.clone(), kind: .Other, size: 100, parent: .Some(0) })
+    s.tree.nodes[0].children.push(pending)
+    assert scanned_share(s) == 1.0
+}
+
+test "deep-tree Chart.layout matches full classify and Labels.of across Folder, Kind and Safety" {
+    let t = Tree { root_path: "/Users/sam/code/project", nodes: [Node { name: "project", kind: .Dir, size: 0 }] }
+    let cur: u64 = 0
+    for d in 1..60u64 {
+        let ix = t.nodes.len()
+        t.nodes.push(Node { name: "lvl_$d", kind: .Dir, size: 0, parent: .Some(cur) })
+        t.nodes[cur].children.push(ix)
+        cur = ix
+    }
+    let focus = cur
+    let d1 = t.nodes.len()
+    t.nodes.push(Node { name: "node_modules", kind: .Dir, size: 500, parent: .Some(focus) })
+    t.nodes[focus].children.push(d1)
+    let f1 = t.nodes.len()
+    t.nodes.push(Node { name: "bundle.js", kind: .File, size: 500, parent: .Some(d1) })
+    t.nodes[d1].children.push(f1)
+    let d2 = t.nodes.len()
+    t.nodes.push(Node { name: "Movies", kind: .Dir, size: 500, parent: .Some(focus) })
+    t.nodes[focus].children.push(d2)
+    let f2 = t.nodes.len()
+    t.nodes.push(Node { name: "clip.mov", kind: .File, size: 499, parent: .Some(d2) })
+    t.nodes[d2].children.push(f2)
+    let tiny = t.nodes.len()
+    t.nodes.push(Node { name: "tiny.txt", kind: .File, size: 1, parent: .Some(d2) })
+    t.nodes[d2].children.push(tiny)
+    let at: Option<u64> = .Some(focus)
+    while at is .Some(ix) {
+        t.nodes[ix].size = 1000
+        at = t.nodes[ix].parent
+    }
+    let s = Session { root: "/Users/sam/code/project", tree: t, focus, generation: 1, revision: 1 }
+    s.labels = Labels.new([
+        Finding { title: "Ancestor", blurb: "", safety: .Review, size: 1000, allocated: 1000, nodes: [10], fix: .Trash },
+        Finding { title: "Modules", blurb: "", safety: .Safe, size: 500, allocated: 500, nodes: [d1], fix: .Trash }
+    ])
+
+    let c = Chart {}
+    assert c.update(s, .Sunburst, .Kind, 800.0, 720.0, 100)
+    for p in c.parts {
+        if p.sector.hit is .Node(ix) {
+            let expected = classify(s.tree.path_of(ix), s.tree.nodes[ix].kind == .File)
+            assert c.kind_of(ix) == expected
+            assert p.category == .Some(expected)
+        }
+    }
+    // Switching Kind -> Folder -> Kind preserves cached kinds on same revision
+    assert c.update(s, .Sunburst, .Folder, 800.0, 720.0, 200)
+    assert c.update(s, .Sunburst, .Kind, 800.0, 720.0, 300)
+    assert c.kind_of(f1) == classify(s.tree.path_of(f1), true)
+    assert c.kind_of(f2) == classify(s.tree.path_of(f2), true)
+
+    // Safety inherits ancestor .Review for d2/f2 and overrides with .Safe for d1/f1
+    assert c.update(s, .Sunburst, .Safety, 800.0, 720.0, 400)
+    for p in c.parts {
+        let owner = match p.sector.hit { .Node(ix) => ix, .Small { parent, .. } => parent, .Center => 0 }
+        let label = s.labels.of(s.tree, owner)
+        let expected_rgb = safety_color(if label is .Some(l) { .Some(l.safety) } else { .None })
+        let expected_tint = tint_from_rgb(expected_rgb)
+        expected_tint.lightness = std.num.min(0.9, expected_tint.lightness + 0.015 * p.sector.depth.to_f32())
+        if p.sector.hit is .Small { expected_tint.alpha = 0.5 }
+        assert p.tint.rgb() == expected_tint.rgb()
+        assert p.tint.alpha == expected_tint.alpha
+    }
+}
