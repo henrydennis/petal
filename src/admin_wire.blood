@@ -1,0 +1,500 @@
+namespace petal
+
+// Versioned, strictly bounds-checked binary wire protocol for the privileged
+// administrator helper boundary:
+//   - AdminJob  file: "PTLJ" + version(1) + body
+//   - AdminReply pipe: [16B header "PTLR" + ver(1) + 0x000000 + helper_pid(u32) + parent_pid(u32)]
+//                      [8B payload_len(u64)] [payload] [4B "END!"]
+//
+// Node.children is intentionally omitted from AdminReply: patch() immediately
+// clears children and reconstructs them from Node.parent.
+
+priv const ADMIN_WIRE_VERSION: u8 = 1
+priv const ADMIN_HEADER_BYTES: u64 = 16
+priv const ADMIN_TRAILER_BYTES: u64 = 4
+priv const ADMIN_FRAME_OVERHEAD: u64 = ADMIN_HEADER_BYTES + 8 + ADMIN_TRAILER_BYTES
+priv const MAX_REPLY_BYTES: u64 = 512 * 1024 * 1024
+priv const NO_PARENT_U32: u32 = 4294967295
+priv const MAX_U32_U64: u64 = 4294967295
+priv const MAX_PID_U64: u64 = 2147483647
+priv const MAX_PREALLOC_ITEMS: u64 = 65536
+priv const MAX_PREALLOC_NODES: u64 = 1048576
+priv const MAX_PREALLOC_HARDLINKS: u64 = 2097152
+
+priv const NODE_FLAG_HAS_ITEMS: u8 = 4
+priv const NODE_FLAG_LONG_NAME: u8 = 8
+priv const FRESH_FLAG_GONE: u8 = 1
+priv const FRESH_FLAG_RECURSIVE: u8 = 2
+priv const REPLY_FLAG_CANCELLED: u8 = 1
+
+@derive(Copy)
+pub struct AdminHeader {
+    helper_pid: u64
+    parent_pid: u64
+}
+
+priv fn wire_str_size(s: str) -> Option<u64> {
+    if s.len() > MAX_U32_U64 { return .None }
+    .Some(4 + s.len())
+}
+
+priv fn wire_str_vec_size(items: Vec<str>, limit: u64) -> Option<u64> {
+    if items.len() > MAX_U32_U64 { return .None }
+    let total: u64 = 4
+    for s in items {
+        let part = wire_str_size(s)?
+        if part > limit || total > limit - part { return .None }
+        total += part
+    }
+    .Some(total)
+}
+
+priv fn write_str(mut out: std.bytes.Bytes, s: str) -> bool {
+    if s.len() > MAX_U32_U64 { return false }
+    out.push_u32_le(s.len().to_u32())
+    out.push_str(s)
+    true
+}
+
+priv fn write_str_vec(mut out: std.bytes.Bytes, items: Vec<str>) -> bool {
+    if items.len() > MAX_U32_U64 { return false }
+    out.push_u32_le(items.len().to_u32())
+    for s in items {
+        if !write_str(mut out, s) { return false }
+    }
+    true
+}
+
+priv fn read_str(mut r: std.bytes.Reader) -> Option<str> {
+    let n = r.u32_le()?.to_u64()
+    let raw = r.take(n)?
+    (try std.text.from_utf8_slice(raw)).ok()
+}
+
+priv fn read_bool_strict(mut r: std.bytes.Reader) -> Option<bool> {
+    match r.u8()? {
+        0 => .Some(false)
+        1 => .Some(true)
+        _ => .None
+    }
+}
+
+priv fn read_str_vec(mut r: std.bytes.Reader) -> Option<Vec<str>> {
+    let count = r.u32_le()?.to_u64()
+    if count * 4 > r.remaining() { return .None }
+    let out: Vec<str> = Vec.with_capacity(std.num.min(count, MAX_PREALLOC_ITEMS))
+    for _ in 0..count {
+        out.push(read_str(mut r)?)
+    }
+    .Some(out)
+}
+
+priv fn has_magic(bytes: [u8], at: u64, b0: u8, b1: u8, b2: u8, b3: u8) -> bool {
+    at <= bytes.len() && bytes.len() - at >= 4 &&
+        bytes[at] == b0 && bytes[at + 1] == b1 && bytes[at + 2] == b2 && bytes[at + 3] == b3
+}
+
+// ---- AdminJob binary encoding (PTLJ v1) ----
+
+priv fn hardlinks_single_dev(hardlinks: Vec<Inode>) -> bool {
+    if hardlinks.is_empty() { return true }
+    let first = hardlinks[0].dev
+    for id in hardlinks {
+        if id.dev != first { return false }
+    }
+    true
+}
+
+priv fn encode_admin_job(job: AdminJob) -> Option<std.bytes.Bytes> {
+    if job.stale.len() > MAX_U32_U64 || job.hardlinks.len() > MAX_U32_U64 { return .None }
+    let size: u64 = 5
+    let root_sz = wire_str_size(job.root)?
+    if root_sz > MAX_JOB_BYTES - size { return .None }
+    size += root_sz
+    let dev_sz = wire_str_size(job.device)?
+    if dev_sz > MAX_JOB_BYTES - size { return .None }
+    size += dev_sz
+    size += wire_str_vec_size(job.names, MAX_JOB_BYTES - size)?
+    if 4 > MAX_JOB_BYTES - size { return .None }
+    size += 4
+    for st in job.stale {
+        if 9 > MAX_JOB_BYTES - size { return .None }
+        size += 9
+        let path_sz = wire_str_size(st.path)?
+        if path_sz > MAX_JOB_BYTES - size { return .None }
+        size += path_sz
+        size += wire_str_vec_size(st.known_dirs, MAX_JOB_BYTES - size)?
+    }
+
+    let single = hardlinks_single_dev(job.hardlinks)
+    let group_devs: Vec<u64> = []
+    let group_inos: Vec<Vec<u64>> = []
+    if !job.hardlinks.is_empty() && !single {
+        let dev_map: Map<u64, u64> = Map.new()
+        let use_map = false
+        for id in job.hardlinks {
+            let found: Option<u64> = if use_map {
+                dev_map.lookup(id.dev)
+            } else {
+                let hit: Option<u64> = .None
+                for gi in 0..group_devs.len() {
+                    if group_devs[gi] == id.dev { hit = .Some(gi); break }
+                }
+                hit
+            }
+            if found is .Some(gi) {
+                group_inos[gi].push(id.ino)
+            } else {
+                let gi = group_devs.len()
+                group_devs.push(id.dev)
+                let bucket: Vec<u64> = [id.ino]
+                group_inos.push(move bucket)
+                if use_map {
+                    dev_map.insert(id.dev, gi)
+                } else if group_devs.len() == 8 {
+                    use_map = true
+                    for k in 0..group_devs.len() { dev_map.insert(group_devs[k], k) }
+                }
+            }
+        }
+    }
+
+    let group_count: u64 = if job.hardlinks.is_empty() { 0 } else if single { 1 } else { group_devs.len() }
+    if group_count > MAX_U32_U64 { return .None }
+    let hl_bytes = 8 + group_count * 12 + job.hardlinks.len() * 8
+    if size + hl_bytes > MAX_JOB_BYTES { return .None }
+    size += hl_bytes
+
+    let out = std.bytes.Bytes.with_capacity(size)
+    out.push_str("PTLJ")
+    out.push_byte(ADMIN_WIRE_VERSION)
+    if !write_str(mut out, job.root) { return .None }
+    if !write_str(mut out, job.device) { return .None }
+    if !write_str_vec(mut out, job.names) { return .None }
+    out.push_u32_le(job.stale.len().to_u32())
+    for st in job.stale {
+        out.push_u64_le(st.ix)
+        if !write_str(mut out, st.path) { return .None }
+        out.push_byte(if st.recursive { 1 } else { 0 })
+        if !write_str_vec(mut out, st.known_dirs) { return .None }
+    }
+    out.push_u32_le(job.hardlinks.len().to_u32())
+    out.push_u32_le(group_count.to_u32())
+    if !job.hardlinks.is_empty() {
+        if single {
+            out.push_u64_le(job.hardlinks[0].dev)
+            out.push_u32_le(job.hardlinks.len().to_u32())
+            for id in job.hardlinks { out.push_u64_le(id.ino) }
+        } else {
+            for gi in 0..group_devs.len() {
+                out.push_u64_le(group_devs[gi])
+                out.push_u32_le(group_inos[gi].len().to_u32())
+                for ino in group_inos[gi] { out.push_u64_le(ino) }
+            }
+        }
+    }
+    .Some(move out)
+}
+
+priv fn decode_admin_job(bytes: [u8]) -> Option<AdminJob> {
+    if bytes.len() < 5 || bytes.len() > MAX_JOB_BYTES { return .None }
+    if !has_magic(bytes, 0, 'P', 'T', 'L', 'J') { return .None }
+    let r = std.bytes.Reader.new(bytes)
+    let _ = r.skip(4)?
+    if r.u8()? != ADMIN_WIRE_VERSION { return .None }
+
+    let root = read_str(mut r)?
+    let device = read_str(mut r)?
+    let names = read_str_vec(mut r)?
+
+    let stale_count = r.u32_le()?.to_u64()
+    if stale_count * 17 > r.remaining() { return .None }
+    let stale: Vec<Stale> = Vec.with_capacity(std.num.min(stale_count, MAX_PREALLOC_ITEMS))
+    for _ in 0..stale_count {
+        let ix = r.u64_le()?
+        let path = read_str(mut r)?
+        let recursive = read_bool_strict(mut r)?
+        let known_dirs = read_str_vec(mut r)?
+        stale.push(Stale { ix, path, recursive, known_dirs })
+    }
+
+    let total_hl = r.u32_le()?.to_u64()
+    let group_count = r.u32_le()?.to_u64()
+    if group_count * 12 + total_hl * 8 > r.remaining() { return .None }
+    let hardlinks: Vec<Inode> = Vec.with_capacity(std.num.min(total_hl, MAX_PREALLOC_HARDLINKS))
+    for _ in 0..group_count {
+        let dev = r.u64_le()?
+        let count = r.u32_le()?.to_u64()
+        if count == 0 || count * 8 > r.remaining() || hardlinks.len() + count > total_hl { return .None }
+        for _ in 0..count {
+            let ino = r.u64_le()?
+            hardlinks.push(Inode { dev, ino })
+        }
+    }
+    if hardlinks.len() != total_hl || r.remaining() != 0 { return .None }
+    .Some(AdminJob { root, stale, hardlinks, device, names })
+}
+
+// ---- AdminReply binary framing & encoding (PTLR v1) ----
+
+priv fn encode_admin_header(helper_pid: u64, parent_pid: u64) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(ADMIN_HEADER_BYTES)
+    out.push_str("PTLR")
+    out.push_byte(ADMIN_WIRE_VERSION)
+    out.push_byte(0)
+    out.push_byte(0)
+    out.push_byte(0)
+    out.push_u32_le(helper_pid.to_u32())
+    out.push_u32_le(parent_pid.to_u32())
+    out
+}
+
+priv fn parse_admin_header(bytes: [u8]) -> Option<AdminHeader> {
+    if bytes.len() < ADMIN_HEADER_BYTES { return .None }
+    if !has_magic(bytes, 0, 'P', 'T', 'L', 'R') { return .None }
+    if bytes[4] != ADMIN_WIRE_VERSION || bytes[5] != 0 || bytes[6] != 0 || bytes[7] != 0 { return .None }
+    let helper_pid = std.bytes.load_u32_le(bytes, 8).to_u64()
+    let parent_pid = std.bytes.load_u32_le(bytes, 12).to_u64()
+    if helper_pid == 0 || parent_pid == 0 || helper_pid > MAX_PID_U64 || parent_pid > MAX_PID_U64 { return .None }
+    .Some(AdminHeader { helper_pid, parent_pid })
+}
+
+priv fn node_kind_code(kind: Kind) -> u8 {
+    match kind {
+        .Dir => 0
+        .File => 1
+        .Other => 2
+    }
+}
+
+priv fn node_default_items(kind: Kind) -> u64 {
+    match kind {
+        .File => 1
+        _ => 0
+    }
+}
+
+priv fn estimate_reply_capacity(reply: AdminReply) -> u64 {
+    let est: u64 = 64
+    est = std.num.min(MAX_REPLY_BYTES, est + std.num.min(reply.error.len(), MAX_REPLY_BYTES))
+    est = std.num.min(MAX_REPLY_BYTES, est + std.num.min(reply.read.unreadable.len(), MAX_REPLY_BYTES / 64) * 64)
+    for f in reply.read.fresh {
+        let kd = std.num.min(f.known_dirs.len(), MAX_REPLY_BYTES / 24) * 24
+        let lk = std.num.min(f.linked.len(), MAX_REPLY_BYTES / 24) * 24
+        let nd = std.num.min(f.nodes.len(), MAX_REPLY_BYTES / 42) * 42
+        est = std.num.min(MAX_REPLY_BYTES, est + 48 + kd + lk + nd)
+        if est >= MAX_REPLY_BYTES { return MAX_REPLY_BYTES }
+    }
+    est
+}
+
+priv fn write_reply_payload(mut out: std.bytes.Bytes, reply: AdminReply) -> bool {
+    let max_out = MAX_REPLY_BYTES + ADMIN_FRAME_OVERHEAD
+    if reply.read.unreadable.len() > MAX_U32_U64 || reply.read.fresh.len() > MAX_U32_U64 { return false }
+    out.push_byte(if reply.cancelled { REPLY_FLAG_CANCELLED } else { 0 })
+    if !write_str(mut out, reply.error) || out.len() > max_out { return false }
+    out.push_u64_le(reply.read.errors)
+    out.push_u32_le(reply.read.unreadable.len().to_u32())
+    for u in reply.read.unreadable {
+        if !write_str(mut out, u.path) { return false }
+        out.push_byte(if u.whole { 1 } else { 0 })
+        out.push_u64_le(u.errors)
+        if out.len() > max_out { return false }
+    }
+    out.push_u32_le(reply.read.fresh.len().to_u32())
+    for f in reply.read.fresh {
+        if f.nodes.len() > MAX_U32_U64 { return false }
+        out.push_u64_le(f.ix)
+        let flags: u8 = (if f.gone { FRESH_FLAG_GONE } else { 0 }) |
+            (if f.recursive { FRESH_FLAG_RECURSIVE } else { 0 })
+        out.push_byte(flags)
+        out.push_u64_le(f.own)
+        if !write_str_vec(mut out, f.known_dirs) || out.len() > max_out { return false }
+        if !write_str_vec(mut out, f.linked) || out.len() > max_out { return false }
+        out.push_u32_le(f.nodes.len().to_u32())
+        for node in f.nodes {
+            let name_len = node.name.len()
+            if name_len > MAX_U32_U64 { return false }
+            let need = 25 + name_len
+            if need > max_out || out.len() > max_out - need { return false }
+            let parent_raw: u32 = if node.parent is .Some(p) {
+                if p >= NO_PARENT_U32.to_u64() { return false }
+                p.to_u32()
+            } else { NO_PARENT_U32 }
+            let has_items = node.items != node_default_items(node.kind)
+            let long_name = name_len > 255
+            let tag = node_kind_code(node.kind) |
+                (if has_items { NODE_FLAG_HAS_ITEMS } else { 0 }) |
+                (if long_name { NODE_FLAG_LONG_NAME } else { 0 })
+            out.reserve(need)
+            out.push_byte(tag)
+            out.push_u32_le(parent_raw)
+            out.push_u64_le(node.size)
+            if has_items { out.push_u64_le(node.items) }
+            if long_name {
+                out.push_u32_le(name_len.to_u32())
+            } else {
+                out.push_byte(name_len.to_u8())
+            }
+            out.push_str(node.name)
+        }
+    }
+    out.len() <= max_out
+}
+
+priv fn patch_u64_le(mut out: std.bytes.Bytes, at: u64, v: u64) {
+    let s = out.slice_mut(at, at + 8)
+    s[0] = (v & 255).to_u8()
+    s[1] = ((v >> 8) & 255).to_u8()
+    s[2] = ((v >> 16) & 255).to_u8()
+    s[3] = ((v >> 24) & 255).to_u8()
+    s[4] = ((v >> 32) & 255).to_u8()
+    s[5] = ((v >> 40) & 255).to_u8()
+    s[6] = ((v >> 48) & 255).to_u8()
+    s[7] = ((v >> 56) & 255).to_u8()
+}
+
+/// Encodes the payload frame written after the 16-byte startup header:
+/// `[payload_len: u64_le][payload][END!]`.
+priv fn encode_admin_reply_frame(reply: AdminReply) -> Option<std.bytes.Bytes> {
+    let out = std.bytes.Bytes.with_capacity(8 + estimate_reply_capacity(reply) + ADMIN_TRAILER_BYTES)
+    out.push_u64_le(0)
+    if !write_reply_payload(mut out, reply) { return .None }
+    let payload_len = out.len() - 8
+    if payload_len > MAX_REPLY_BYTES { return .None }
+    patch_u64_le(mut out, 0, payload_len)
+    out.push_str("END!")
+    .Some(move out)
+}
+
+/// Encodes a complete framed reply (`[16B header][8B payload_len][payload][4B END!]`).
+priv fn encode_admin_reply_full(helper_pid: u64, parent_pid: u64, reply: AdminReply) -> Option<std.bytes.Bytes> {
+    let out = std.bytes.Bytes.with_capacity(ADMIN_FRAME_OVERHEAD + estimate_reply_capacity(reply))
+    out.push_str("PTLR")
+    out.push_byte(ADMIN_WIRE_VERSION)
+    out.push_byte(0)
+    out.push_byte(0)
+    out.push_byte(0)
+    out.push_u32_le(helper_pid.to_u32())
+    out.push_u32_le(parent_pid.to_u32())
+    out.push_u64_le(0)
+    if !write_reply_payload(mut out, reply) { return .None }
+    let payload_len = out.len() - (ADMIN_HEADER_BYTES + 8)
+    if payload_len > MAX_REPLY_BYTES { return .None }
+    patch_u64_le(mut out, ADMIN_HEADER_BYTES, payload_len)
+    out.push_str("END!")
+    .Some(move out)
+}
+
+priv fn decode_admin_reply_payload(bytes: [u8]) -> Option<AdminReply> {
+    if bytes.len() > MAX_REPLY_BYTES { return .None }
+    let r = std.bytes.Reader.new(bytes)
+    let rflags = r.u8()?
+    if (rflags & ~REPLY_FLAG_CANCELLED) != 0 { return .None }
+    let cancelled = (rflags & REPLY_FLAG_CANCELLED) != 0
+    let error = read_str(mut r)?
+    let errors = r.u64_le()?
+
+    let ucount = r.u32_le()?.to_u64()
+    if ucount * 13 > r.remaining() { return .None }
+    let unreadable: Vec<Unreadable> = Vec.with_capacity(std.num.min(ucount, MAX_PREALLOC_ITEMS))
+    for _ in 0..ucount {
+        let path = read_str(mut r)?
+        let whole = read_bool_strict(mut r)?
+        let errs = r.u64_le()?
+        unreadable.push(Unreadable { path, whole, errors: errs })
+    }
+
+    let fcount = r.u32_le()?.to_u64()
+    if fcount * 29 > r.remaining() { return .None }
+    let fresh: Vec<Fresh> = Vec.with_capacity(std.num.min(fcount, MAX_PREALLOC_ITEMS))
+    for _ in 0..fcount {
+        let ix = r.u64_le()?
+        let fflags = r.u8()?
+        if (fflags & ~(FRESH_FLAG_GONE | FRESH_FLAG_RECURSIVE)) != 0 { return .None }
+        let gone = (fflags & FRESH_FLAG_GONE) != 0
+        let recursive = (fflags & FRESH_FLAG_RECURSIVE) != 0
+        let own = r.u64_le()?
+        let known_dirs = read_str_vec(mut r)?
+        let linked = read_str_vec(mut r)?
+
+        let ncount = r.u32_le()?.to_u64()
+        if ncount * 14 > r.remaining() { return .None }
+        let nodes: Vec<Node> = Vec.with_capacity(std.num.min(ncount, MAX_PREALLOC_NODES))
+        let pos = r.pos()
+        let end = bytes.len()
+        for i in 0..ncount {
+            if pos + 14 > end { return .None }
+            let tag = bytes[pos]
+            if (tag & 0xF0) != 0 { return .None }
+            let kind = match tag & 0x03 {
+                0 => Kind.Dir
+                1 => Kind.File
+                2 => Kind.Other
+                _ => return .None
+            }
+            let has_items = (tag & NODE_FLAG_HAS_ITEMS) != 0
+            let long_name = (tag & NODE_FLAG_LONG_NAME) != 0
+            let parent_raw = std.bytes.load_u32_le(bytes, pos + 1)
+            let parent: Option<u64> = if i == 0 {
+                if parent_raw != NO_PARENT_U32 { return .None }
+                .None
+            } else {
+                // Every non-root node must reference an earlier node so
+                // patch() always keeps translated.len() == i without trapping.
+                if parent_raw == NO_PARENT_U32 { return .None }
+                let p = parent_raw.to_u64()
+                if p >= i { return .None }
+                .Some(p)
+            }
+            let size = std.bytes.load_u64_le(bytes, pos + 5)
+            pos += 13
+            let items = if has_items {
+                if pos + 8 > end { return .None }
+                let v = std.bytes.load_u64_le(bytes, pos)
+                pos += 8
+                v
+            } else { node_default_items(kind) }
+            let name_len: u64 = if long_name {
+                if pos + 4 > end { return .None }
+                let v = std.bytes.load_u32_le(bytes, pos).to_u64()
+                pos += 4
+                v
+            } else {
+                if pos + 1 > end { return .None }
+                let v = bytes[pos].to_u64()
+                pos += 1
+                v
+            }
+            if name_len > end - pos { return .None }
+            let .Some(name) = (try std.text.from_utf8_slice(bytes[pos..pos + name_len])).ok() else { return .None }
+            pos += name_len
+            nodes.push(Node { name, size, kind, parent, items })
+        }
+        let _ = r.seek(pos)?
+        fresh.push(Fresh { ix, gone, recursive, own, nodes, known_dirs, linked })
+    }
+    if r.remaining() != 0 { return .None }
+    .Some(AdminReply { read: FoldersRead { fresh, errors, unreadable }, cancelled, error })
+}
+
+priv fn parse_admin_reply_bytes(bytes: [u8]) -> AdminReply {
+    let .Some(_) = parse_admin_header(bytes) else {
+        return AdminReply { error: "the administrator helper didn’t start" }
+    }
+    if bytes.len() < ADMIN_FRAME_OVERHEAD {
+        return AdminReply { error: "the administrator helper stopped early" }
+    }
+    let payload_len = std.bytes.load_u64_le(bytes, ADMIN_HEADER_BYTES)
+    if payload_len > MAX_REPLY_BYTES {
+        return AdminReply { error: "the administrator reply exceeded the size limit" }
+    }
+    let expected = ADMIN_FRAME_OVERHEAD + payload_len
+    if bytes.len() < expected {
+        return AdminReply { error: "the administrator helper stopped early" }
+    }
+    if bytes.len() != expected || !has_magic(bytes, ADMIN_HEADER_BYTES + 8 + payload_len, 'E', 'N', 'D', '!') {
+        return AdminReply { error: "the administrator helper stopped early" }
+    }
+    decode_admin_reply_payload(bytes[ADMIN_HEADER_BYTES + 8..ADMIN_HEADER_BYTES + 8 + payload_len]) ?? AdminReply { error: "unexpected administrator reply" }
+}

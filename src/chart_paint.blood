@@ -1,52 +1,146 @@
 namespace petal
 
-priv fn display_tint(m: ChartMark, tree: Tree, by: ColorBy, hover: Option<ChartHit>, legend: Option<FileKind>) -> Tint {
+// Maximum radial chord deviation in points (~0.16 px at 2x Retina) so tessellated
+// annular wedges match analytical arcs from 250pt previews up to 4K displays.
+priv const RING_CHORD_TOL: f32 = 0.08
+priv const RING_MAX_SEGS: u64 = 512
+
+priv fn display_tint(m: ChartMark, tree: Tree, focus: u64, by: ColorBy, hover: Option<ChartHit>,
+                     legend: Option<FileKind>, cover_all: bool) -> Tint {
     let .Some(hit) = m.hit else { return m.tint }
     if legend.is_some() && by == .Kind { return highlighted(m.tint, by, legend == m.category, true) }
     let .Some(target) = hover else { return m.tint }
     if target == .Center { return m.tint }
     let lit = hit == target
-    if target is .Node(parent) {
-        match hit {
-            .Node(ix) => lit = tree.is_ancestor_or_self(parent, ix)
-            .Small { parent: ix, .. } => lit = tree.is_ancestor_or_self(parent, ix)
-            .Center => {}
+    if !lit && target is .Node(parent) {
+        if cover_all {
+            lit = hit != .Center
+        } else {
+            match hit {
+                .Node(ix) => lit = tree.is_ancestor_within(parent, ix, focus)
+                .Small { parent: ix, .. } => lit = tree.is_ancestor_within(parent, ix, focus)
+                .Center => {}
+            }
         }
     }
     highlighted(m.tint, by, lit, false)
 }
 
-priv fn paint_rings(mut v: ui.View<UiMsg>, c: Chart, colors: Vec<Tint>, hub: u32) {
-    let mid = ui.canvas.Pt.new(c.w * 0.5, c.h * 0.5)
-    let inner = c.center_radius() - 0.6
-    mark(mut v, mid.x - inner, mid.y - inner, inner * 2.0, inner * 2.0, hub, inner)
-    // Stay within the canvas stroke budget even for dense six-level scans.
-    let first: u64 = 0
-    while first < c.marks.len() {
-        let last = std.num.min(first + 240, c.marks.len())
-        v.canvas_static("rings-$first", ui.Size { w: c.w, h: c.h }) { mut ctx =>
-            for i in first..last {
-                let f = c.marks[i].at
-                let radius = 0.5 * (f.y0 + f.y1)
-                let gap_px: f32 = if c.w < 300.0 { 1.0 } else { 1.9 }
-                let width = f.y1 - f.y0 - gap_px
-                let gap = if f.x1 - f.x0 >= 0.99999 { 0.0 } else { gap_px * 0.5 / radius }
-                let start = ring_angle(f.x0) + gap
-                let end = ring_angle(f.x1) - gap
-                if width <= 0.0 || end <= start { continue }
-                let ink = ui.Color.from_rgb(colors[i].rgb(), colors[i].alpha)
-                ctx.arc(mid, radius, start, end, ui.canvas.StrokeStyle { width, ink })
-            }
-        }
-        first = last
+priv fn ring_segment_count(r_out: f32, sweep: f32, full: bool) -> u64 {
+    let step = if r_out > RING_CHORD_TOL {
+        std.num.min((8.0 * RING_CHORD_TOL / r_out).sqrt(), 0.5)
+    } else {
+        0.5
     }
+    let segs = std.num.max(1, (sweep / step).ceil().to_u64())
+    if full && segs < 12 { segs = 12 }
+    std.num.min(segs, RING_MAX_SEGS)
+}
+
+priv fn append_ring_wedge(mut out: Vec<ui.engine.TriInst>, cx: f32, cy: f32,
+                          r_in: f32, r_out: f32, start: f32, end: f32, full: bool, ink: ui.Color) {
+    if !std.f32.is_finite(r_in) || !std.f32.is_finite(r_out)
+        || !std.f32.is_finite(start) || !std.f32.is_finite(end) { return }
+    let sweep = end - start
+    if !(r_out > r_in && r_in >= 0.0 && sweep > 0.0 && ink.a > 0.0) { return }
+    let segs = ring_segment_count(r_out, sweep, full)
+    let base = ui.engine.tri_solid(0.0, 0.0, 0.0, 0.0, 0.0, 0.0, ink, 1.0, ui.engine.NO_CLIP, 0u32)
+    let da = sweep / segs.to_f32()
+    let c0 = start.cos()
+    let s0 = start.sin()
+    let in_first = std.simd.f32x2.from_array([cx + r_in * c0, cy + r_in * s0])
+    let out_first = std.simd.f32x2.from_array([cx + r_out * c0, cy + r_out * s0])
+    let in_prev = in_first
+    let out_prev = out_first
+    for k in 0..segs {
+        let last = k + 1 == segs
+        let (in_next, out_next) = if last && full {
+            (in_first, out_first)
+        } else {
+            let ang = if last { end } else { start + (k + 1).to_f32() * da }
+            let ca = ang.cos()
+            let sa = ang.sin()
+            (
+                std.simd.f32x2.from_array([cx + r_in * ca, cy + r_in * sa]),
+                std.simd.f32x2.from_array([cx + r_out * ca, cy + r_out * sa]),
+            )
+        }
+        // Keep internal quad diagonals and inter-segment seams sharp (exact top-left
+        // coverage) while inner, outer, and external radial edges stay analytically AA.
+        let f1_ca: u32 = if r_in > 0.0 || !last || full { ui.engine.TRI_SHARP_CA } else { 0u32 }
+        let f1: u32 = f1_ca | (if k > 0 || full { ui.engine.TRI_SHARP_AB } else { 0u32 })
+        out.push(ui.engine.TriInst {
+            a: in_prev, b: out_prev, c: out_next,
+            meta: std.simd.u32x4.from_array([ui.engine.NO_CLIP, f1, 0u32, 0u32]),
+            ..base
+        })
+        if r_in > 0.0 {
+            let f2: u32 = ui.engine.TRI_SHARP_AB | (if !last || full { ui.engine.TRI_SHARP_BC } else { 0u32 })
+            out.push(ui.engine.TriInst {
+                a: in_prev, b: out_next, c: in_next,
+                meta: std.simd.u32x4.from_array([ui.engine.NO_CLIP, f2, 0u32, 0u32]),
+                ..base
+            })
+        }
+        in_prev = in_next
+        out_prev = out_next
+    }
+}
+
+priv fn ring_mesh(c: Chart, colors: Vec<Tint>) -> Vec<ui.engine.TriInst> {
+    let tris = Vec.with_capacity<ui.engine.TriInst>(c.marks.len() * 4)
+    let cx = c.w * 0.5
+    let cy = c.h * 0.5
+    let gap_px: f32 = if c.w < 300.0 { 1.0 } else { 1.9 }
+    for i in 0..c.marks.len() {
+        let f = c.marks[i].at
+        let radius = 0.5 * (f.y0 + f.y1)
+        let width = f.y1 - f.y0 - gap_px
+        if width <= 0.0 || radius <= 0.0 { continue }
+        let full = f.x1 - f.x0 >= 0.99999
+        let gap = if full { 0.0 } else { gap_px * 0.5 / radius }
+        let start = ring_angle(f.x0) + gap
+        let end = if full { start + motion.TAU } else { ring_angle(f.x1) - gap }
+        if end <= start { continue }
+        let r_in = std.num.max(0.0, radius - 0.5 * width)
+        let r_out = radius + 0.5 * width
+        let ink = ui.Color.from_rgb(colors[i].rgb(), colors[i].alpha)
+        append_ring_wedge(mut tris, cx, cy, r_in, r_out, start, end, full, ink)
+    }
+    tris
+}
+
+priv fn paint_rings(mut v: ui.View<UiMsg>, c: Chart, colors: Vec<Tint>, hub: u32) {
+    let cx = c.w * 0.5
+    let cy = c.h * 0.5
+    let inner = c.center_radius() - 0.6
+    mark(mut v, cx - inner, cy - inner, inner * 2.0, inner * 2.0, hub, inner)
+    let tris = ring_mesh(c, colors)
+    if !tris.is_empty() { v.tris(tris.view_of()) }
+}
+
+priv fn has_line_control(label: str) -> bool {
+    for i in 0..label.len() {
+        let b = label.byte(i)
+        if b == '\n' || b == '\r' || b == '\t' { return true }
+    }
+    false
+}
+
+priv fn sanitize_chart_label(label: str) -> str {
+    if !has_line_control(label) { return label.clone() }
+    label.replace("\n", " ").replace("\r", " ").replace("\t", " ")
 }
 
 priv fn chart_line(mut v: ui.View<UiMsg>, key: str, x: f32, y: f32, w: f32, h: f32,
                    label: str, pt: f32, bold: bool, ink: ui.Color) {
     if w < pt { return }
-    let clean = label.replace("\n", " ").replace("\r", " ").replace("\t", " ")
-    let fitted = fit_text(mut v, clean, font(pt, bold), w)
+    let fitted = if has_line_control(label) {
+        let clean = sanitize_chart_label(label)
+        fit_text(mut v, clean, font(pt, bold), w)
+    } else {
+        fit_text(mut v, label, font(pt, bold), w)
+    }
     draw_text(mut v, key, x, y, w, h, fitted, pt, bold, ink, .Left)
 }
 
@@ -99,9 +193,23 @@ priv fn paint_boxes(mut v: ui.View<UiMsg>, c: Chart, s: Session, colors: Vec<Tin
 
 pub fn paint_chart(mut v: ui.View<UiMsg>, c: Chart, s: Session, hover: Option<ChartHit>, legend: Option<FileKind>, p: Palette, bg: u32) {
     if c.edges.is_empty() { return }
-    let colors: Vec<Tint> = []
-    for m in c.marks { colors.push(display_tint(m, s.tree, c.by, hover, legend)) }
+    let cover_all = if hover is .Some(.Node(parent)) { s.tree.is_ancestor_or_self(parent, c.focus) } else { false }
+    let colors = Vec.with_capacity<Tint>(c.marks.len())
+    for m in c.marks { colors.push(display_tint(m, s.tree, c.focus, c.by, hover, legend, cover_all)) }
     let hub = if hover == .Some(.Center) { p.hover } else if c.mode == .Sunburst { bg } else { p.control }
     if c.mode == .Sunburst { paint_rings(mut v, c, colors, hub) }
     else { paint_boxes(mut v, c, s, colors, hub, p) }
+}
+
+test "chart_line control-byte fast path matches replace parity" {
+    assert !has_line_control("archive_snapshot.tar.gz")
+    assert !has_line_control("日本語_café_🚀.txt")
+    assert !has_line_control("")
+    assert has_line_control("line1\nline2")
+    assert has_line_control("line1\rline2")
+    assert has_line_control("col1\tcol2")
+    assert sanitize_chart_label("clean_ascii.bin") == "clean_ascii.bin"
+    assert sanitize_chart_label("日本語_café_🚀.txt") == "日本語_café_🚀.txt"
+    assert sanitize_chart_label("a\nb\rc\td") == "a b c d"
+    assert sanitize_chart_label("\n\r\t") == "   "
 }

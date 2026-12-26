@@ -34,6 +34,7 @@ test "app-managed and command-only data stay out of the collector" {
         Finding { title: "Packed", blurb: "", safety: .Review, size: 300, allocated: 300, nodes: [2], fix: .GitGc },
         Finding { title: "Local", blurb: "", safety: .Review, size: 200, allocated: 200, nodes: [3], fix: .Trash }
     ]
+    s.sync_findings()
     s.collect_finding(0)
     s.collect_finding(1)
     s.collect(4)
@@ -235,4 +236,91 @@ test "batch detach updates ancestor sizes once and ignores detached descendants"
     assert tree.nodes[1].children == [5] && tree.nodes[1].size == 100
     assert tree.nodes[2].children.is_empty() && tree.nodes[2].size == 0
     assert !tree.is_attached(4) && !tree.is_attached(8) && tree.is_attached(5)
+}
+
+test "non-collectable findings block exact roots and deep descendants without blocking siblings" {
+    let s = Session { root: "/work" }
+    s.tree.root_path = "/work"
+    // 0: /work
+    // 1: /work/repo
+    // 2: /work/repo/.git
+    // 3: /work/repo/.git/objects
+    // 4: /work/repo/.git/objects/packfile
+    // 5: /work/repo/node_modules
+    // 6: /work/repo/node_modules/pkg
+    // 7: /work/managed
+    // 8: /work/managed/sub
+    s.tree.nodes = [
+        Node { name: "work", kind: .Dir, size: 1000, children: [1, 7] },
+        Node { name: "repo", kind: .Dir, size: 700, parent: .Some(0), children: [2, 5] },
+        Node { name: ".git", kind: .Dir, size: 300, parent: .Some(1), children: [3] },
+        Node { name: "objects", kind: .Dir, size: 300, parent: .Some(2), children: [4] },
+        Node { name: "packfile", kind: .File, size: 300, parent: .Some(3) },
+        Node { name: "node_modules", kind: .Dir, size: 400, parent: .Some(1), children: [6] },
+        Node { name: "pkg", kind: .Dir, size: 400, parent: .Some(5) },
+        Node { name: "managed", kind: .Dir, size: 300, parent: .Some(0), children: [8] },
+        Node { name: "sub", kind: .File, size: 300, parent: .Some(7) },
+    ]
+    s.findings = [
+        Finding { title: "Unpacked Git data", blurb: "", safety: .Review, size: 300, allocated: 300, nodes: [2], fix: .GitGc },
+        Finding { title: "Command tool", blurb: "", safety: .Safe, size: 300, allocated: 300, nodes: [7], fix: .Command("tool prune") },
+        Finding { title: "node_modules", blurb: "", safety: .Safe, size: 400, allocated: 400, nodes: [5, 4, 8], fix: .Trash },
+    ]
+    s.sync_findings()
+    assert !s.can_collect(2) && !s.can_collect(3) && !s.can_collect(4)
+    assert !s.can_collect(7) && !s.can_collect(8)
+    assert s.can_collect(1) && s.can_collect(5) && s.can_collect(6)
+    s.collect_finding(2)
+    assert s.collector == [5] && s.is_collected(5) && s.is_collected(6)
+    assert !s.is_collected(2) && !s.is_collected(4) && !s.is_collected(8)
+    // Root itself in non_collectable blocks every descendant.
+    s.findings.push(Finding { title: "Root managed", blurb: "", safety: .ManageInApp, size: 1000, allocated: 1000, nodes: [0], fix: .InApp })
+    s.sync_findings()
+    assert !s.can_collect(1) && !s.can_collect(5) && !s.can_collect(6)
+}
+
+test "collector index stays exact across nested superseding, uncollect and undo" {
+    let a = Petal { session: chart_example(), now: 1000 }
+    // Collect leaf 7 (under 4 -> 1) and sibling 3, then supersede 7 with 4, then uncollect 4,
+    // then collect 7 again and supersede with 1.
+    a.session.collect(7)
+    a.session.collect(3)
+    assert a.session.collector == [7, 3] && a.session.is_collected(7) && a.session.is_collected(3)
+    assert !a.session.is_collected(4) && !a.session.is_collected(5)
+    a.session.collect(4)
+    assert a.session.collector == [3, 4] && a.session.is_collected(7) && a.session.is_collected(4)
+    assert !a.session.collector_set.contains(7) && a.session.collector_set.contains(4)
+    a.session.uncollect(4)
+    assert a.session.collector == [3] && !a.session.is_collected(7) && !a.session.is_collected(4)
+    a.session.collect(7)
+    a.session.collect(5)
+    assert a.session.collector == [3, 7, 5]
+    a.session.collect(1)
+    assert a.session.collector == [3, 1] && a.session.is_collected(7) && a.session.is_collected(5)
+    assert a.session.collector_set.len() == 2
+
+    // Undo restores prior snapshot and keeps index exact for subsequent superseding.
+    a.save_undo([7, 5])
+    a.session.empty_collector()
+    assert a.session.collector_set.is_empty() && a.session.collected_ancestors.is_empty()
+    a.undo_collector()
+    assert a.session.collector == [7, 5] && a.session.is_collected(7) && a.session.is_collected(5)
+    assert !a.session.is_collected(1) && !a.session.is_collected(4)
+    a.session.collect(4)
+    assert a.session.collector == [5, 4] && a.session.is_collected(7) && a.session.collector_set.len() == 2
+}
+
+test "collect_finding supersedes descendants regardless of node ordering" {
+    let s = chart_example()
+    // Child before parent and parent before child inside the same finding.
+    s.findings = [
+        Finding { title: "Child first", blurb: "", safety: .Safe, size: 500, allocated: 500, nodes: [7, 4, 1], fix: .Trash },
+        Finding { title: "Parent first", blurb: "", safety: .Safe, size: 500, allocated: 500, nodes: [1, 4, 7], fix: .Trash },
+    ]
+    s.sync_findings()
+    s.collect_finding(0)
+    assert s.collector == [1] && s.collector_set.len() == 1 && s.finding_collected(0) && s.finding_collected(1)
+    s.empty_collector()
+    s.collect_finding(1)
+    assert s.collector == [1] && s.collector_set.len() == 1 && s.finding_collected(0) && s.finding_collected(1)
 }

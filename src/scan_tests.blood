@@ -136,14 +136,17 @@ test "incremental listings, subtree replacements and removals agree with fresh s
 }
 
 test "cloud-only children deeper than the live chart never settle their ancestor" {
-    let progress = std.sync.Mutex.new(Progress {})
-    progress.with { mut p => let _ = live_node(mut p, "/Data", .None) }
-    let job = ScanJob { path: "/Data/cloud", name: "cloud", own: 4096, depth: LIVE_DEPTH + 1, live: 0, dataless: true }
-    mark_cloud(progress, job)
-    let p = std.sync.Mutex.into_inner(move progress)
-    assert p.cloud_only == 1
-    assert p.live[0].size == 4096
-    assert !p.done[0]
+    provide { RealTime, std.sys.Clock.Fixed } {
+        let progress = std.sync.Mutex.new(Progress {})
+        progress.with { mut p => let _ = live_node(mut p, "/Data", .None) }
+        let job = ScanJob { path: "/Data/cloud", name: "cloud", own: 4096, depth: LIVE_DEPTH + 1, live: 0, dataless: true }
+        mark_cloud(progress, job)
+        let p = std.sync.Mutex.into_inner(move progress)
+        assert p.cloud_only == 1
+        let snap = live_snapshot(mut p, "/Data")
+        assert snap.tree.nodes[0].size == 4096
+        assert !snap.done[0]
+    }
 }
 
 test "a deep single-child chain still visits every parallel branch" {
@@ -261,6 +264,158 @@ test "very wide walks lend a bounded set of slots and return them across density
     }
 }
 
+test "batched hardlinks inside the same directory and across directories count each inode once" {
+    provide { RealTime, Darwin, UserHome("/tmp"), std.sys.Host, std.os.Libc, ScanSys, std.tasks.PoolTasks } {
+        let temp = std.r#test.TempDir.with_prefix("petal-batch-links")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = temp.path()
+        scan_file("$root/same/orig1.bin", 131072)?
+        scan_file("$root/same/orig2.bin", 65536)?
+        // Multiple hardlinks to the same inode in the SAME directory.
+        std.os.link_bytes("$root/same/orig1.bin", "$root/same/dup1a.bin")?
+        std.os.link_bytes("$root/same/orig1.bin", "$root/same/dup1b.bin")?
+        std.os.link_bytes("$root/same/orig2.bin", "$root/same/dup2a.bin")?
+        // Hardlinks to those same inodes across DIFFERENT sibling directories.
+        std.sys.Fs.make_dir_all("$root/other1")?
+        std.sys.Fs.make_dir_all("$root/other2")?
+        std.os.link_bytes("$root/same/orig1.bin", "$root/other1/cross1.bin")?
+        std.os.link_bytes("$root/same/orig2.bin", "$root/other2/cross2.bin")?
+        let .Some(s1) = metadata("$root/same/orig1.bin") else { assert false; return }
+        let .Some(s2) = metadata("$root/same/orig2.bin") else { assert false; return }
+        let d_root = allocation(root, false) ?? 0
+        let d_same = allocation("$root/same", false) ?? 0
+        let d_o1 = allocation("$root/other1", false) ?? 0
+        let d_o2 = allocation("$root/other2", false) ?? 0
+        let expected_bytes = s1.size + s2.size + d_root + d_same + d_o1 + d_o2
+        let tree = scan(root)
+        assert tree.nodes[0].items == 7
+        assert tree.nodes[0].size == expected_bytes
+        let serial = provide { std.tasks.Tasks = std.tasks.Tasks.Deterministic } { scan(root) }
+        assert serial.nodes[0].size == expected_bytes
+        assert serial.nodes[0].items == 7
+    }
+}
+
+test "non-recursive refresh preserves hardlink ownership when a link is replaced by a directory" {
+    provide { RealTime, Darwin, UserHome("/tmp"), std.sys.Host, std.os.Libc, ScanSys, std.tasks.PoolTasks } {
+        // Case 1: replace the counted link (listed first by APFS) with a directory
+        // containing a link to the same inode as the retained 0-sized link.
+        let temp1 = std.r#test.TempDir.with_prefix("petal-hl-refresh-first")?
+        defer std.r#test.TempDir.close_quiet(move temp1)
+        let root1 = temp1.path()
+        scan_file("$root1/a", 65536)?
+        std.os.link_bytes("$root1/a", "$root1/z")?
+        let tree1 = scan(root1)
+        let ax1 = tree1.find("$root1/a") ?? 0
+        let zx1 = tree1.find("$root1/z") ?? 0
+        assert ax1 != 0 && zx1 != 0
+        assert tree1.nodes[ax1].size + tree1.nodes[zx1].size == 65536
+        let first1 = if tree1.nodes[ax1].size == 65536 { "a" } else { "z" }
+        let second1 = if first1 == "a" { "z" } else { "a" }
+        std.sys.Fs.remove("$root1/$first1")?
+        std.sys.Fs.make_dir_all("$root1/$first1")?
+        std.os.link_bytes("$root1/$second1", "$root1/$first1/new")?
+        let read1 = read_changes(root1, [tree1.stale(0, false)])
+        assert apply_changes(mut tree1, move read1.fresh) == 1
+        let fresh1 = scan(root1)
+        assert tree1.nodes[0].size == fresh1.nodes[0].size
+        assert tree1.nodes[0].items == fresh1.nodes[0].items
+        assert tree1.nodes[tree1.find("$root1/$first1/new") ?? 0].size == 65536
+        assert tree1.nodes[tree1.find("$root1/$second1") ?? 0].size == 0
+
+        // Case 2: replace the uncounted link (listed second) with a directory
+        // containing a link to the same inode as the retained counted link (no double count).
+        let temp2 = std.r#test.TempDir.with_prefix("petal-hl-refresh-second")?
+        defer std.r#test.TempDir.close_quiet(move temp2)
+        let root2 = temp2.path()
+        scan_file("$root2/a", 65536)?
+        std.os.link_bytes("$root2/a", "$root2/z")?
+        let tree2 = scan(root2)
+        let ax2 = tree2.find("$root2/a") ?? 0
+        let zx2 = tree2.find("$root2/z") ?? 0
+        assert tree2.nodes[ax2].size + tree2.nodes[zx2].size == 65536
+        let first2 = if tree2.nodes[ax2].size == 65536 { "a" } else { "z" }
+        let second2 = if first2 == "a" { "z" } else { "a" }
+        std.sys.Fs.remove("$root2/$second2")?
+        std.sys.Fs.make_dir_all("$root2/$second2")?
+        std.os.link_bytes("$root2/$first2", "$root2/$second2/new")?
+        let read2 = read_changes(root2, [tree2.stale(0, false)])
+        assert apply_changes(mut tree2, move read2.fresh) == 1
+        let fresh2 = scan(root2)
+        assert tree2.nodes[0].size == fresh2.nodes[0].size
+        assert tree2.nodes[0].items == fresh2.nodes[0].items
+        assert tree2.nodes[tree2.find("$root2/$first2") ?? 0].size == 65536
+        assert tree2.nodes[tree2.find("$root2/$second2/new") ?? 0].size == 0
+
+        // Case 3: multiple hardlinks in a contiguous run plus a known existing dir.
+        let temp3 = std.r#test.TempDir.with_prefix("petal-hl-refresh-batch")?
+        defer std.r#test.TempDir.close_quiet(move temp3)
+        let root3 = temp3.path()
+        scan_file("$root3/a", 65536)?
+        std.os.link_bytes("$root3/a", "$root3/y")?
+        std.os.link_bytes("$root3/a", "$root3/z")?
+        scan_file("$root3/known/keep.bin", 4096)?
+        let tree3 = scan(root3)
+        let names3: Vec<str> = ["a", "y", "z"]
+        let counted3 = for n in names3 {
+            if tree3.nodes[tree3.find("$root3/$n") ?? 0].size == 65536 { break n.clone() }
+        } else { "a" }
+        let survivor3 = if counted3 == "a" { "y" } else { "a" }
+        std.sys.Fs.remove("$root3/$counted3")?
+        std.sys.Fs.make_dir_all("$root3/$counted3")?
+        std.os.link_bytes("$root3/$survivor3", "$root3/$counted3/new")?
+        let read3 = read_changes(root3, [tree3.stale(0, false)])
+        assert apply_changes(mut tree3, move read3.fresh) == 1
+        let fresh3 = scan(root3)
+        assert tree3.nodes[0].size == fresh3.nodes[0].size
+        assert tree3.nodes[0].items == fresh3.nodes[0].items
+        assert tree3.nodes[tree3.find("$root3/$counted3/new") ?? 0].size == 65536
+        for n in names3 {
+            if n != counted3 { assert tree3.nodes[tree3.find("$root3/$n") ?? 0].size == 0 }
+        }
+    }
+}
+
+test "unreadable subdirectories record errors and only live scans publish early findings" {
+    provide { RealTime, Darwin, std.sys.Host, std.os.Libc, ScanSys, std.tasks.PoolTasks } {
+        let temp = std.r#test.TempDir.with_prefix("petal-eacces-nonlive")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = temp.path()
+        scan_file("$root/Downloads/a.bin", 4096)?
+        scan_file("$root/Documents/b.bin", 8192)?
+        let locked = "$root/locked"
+        std.sys.Fs.make_dir_all(locked)?
+        let fd = std.os.DirFd.open_dir_nofollow(locked)?
+        defer std.os.DirFd.close_quiet(move fd)
+        std.os.fchmod(fd.raw_fd(), 0)?
+        defer { let _ = try std.os.fchmod(fd.raw_fd(), 448) }
+        provide { UserHome(root.clone()) } {
+            let p_full = std.sync.Mutex.new(Progress {})
+            let cancel = std.sync.Atomic.new(false)
+            let full = scan_with_bases(root, Bases.for_root(root), p_full, cancel, .Full)
+            let st_full = std.sync.Mutex.into_inner(move p_full)
+            assert st_full.early_findings.is_empty()
+            assert full.errors == 1 && full.unreadable.len() == 1 && full.sorted
+
+            let p_live = std.sync.Mutex.new(Progress {})
+            let live = scan_with_bases(root, Bases.for_root(root), p_live, cancel, .Live)
+            let st_live = std.sync.Mutex.into_inner(move p_live)
+            assert !st_live.early_findings.is_empty()
+            assert live.errors == 1 && live.unreadable.len() == 1
+            assert fingerprint(full) == fingerprint(live)
+
+            // Verify sorted partition parity on a real scanned tree
+            let fast = partition(full, 0, RING_COUNT)
+            full.sorted = false
+            let slow = partition(full, 0, RING_COUNT)
+            assert fast.len() == slow.len()
+            for i in 0..fast.len() {
+                assert fast[i].hit == slow[i].hit && fast[i].start == slow[i].start && fast[i].end == slow[i].end
+            }
+        }
+    }
+}
+
 test "concurrent live hotspots and non-hotspots match fresh scan with zero premature finals" {
     provide { RealTime, Darwin, std.sys.Host, std.os.Libc, ScanSys, std.tasks.PoolTasks } {
         let temp = std.r#test.TempDir.with_prefix("petal-live-concurrent")?
@@ -318,10 +473,11 @@ test "concurrent live hotspots and non-hotspots match fresh scan with zero prema
             let fresh_root = scan(root)
             let p_root = std.sync.Mutex.new(Progress {})
             let report = LiveReport {}
-            let (live_root, _) = sample_scan(root, std.sys.Clock.now(), p_root, cancel, mut report)
+            let snap_root = LiveView {}
+            let (live_root, _) = sample_scan(root, std.sys.Clock.now(), p_root, cancel, mut snap_root, mut report)
             let state_root = std.sync.Mutex.into_inner(move p_root)
             assert fingerprint(fresh_root) == fingerprint(live_root)
-            let snap_root = live_snapshot(mut state_root, root)
+            live_view_sync(mut snap_root, mut state_root, root)
             assert snap_root.tree.nodes[0].size == live_root.nodes[0].size
             assert snap_root.tree.nodes[0].items == live_root.nodes[0].items
             for i in 0..snap_root.done.len() {
@@ -336,36 +492,43 @@ test "concurrent live hotspots and non-hotspots match fresh scan with zero prema
     }
 }
 
-test "mark_failed settles unreached live ancestors without settling in-flight hotspot subtrees" {
+priv fn has_done_delta(p: Progress, ix: u64) -> bool {
+    for d in p.deltas {
+        if d.ix == ix && d.done { return true }
+    }
+    false
+}
+
+test "failed walks settle unreached live ancestors without settling in-flight hotspot subtrees" {
     // Case 1: unreadable parent A fails while nested hotspot A/B/C is still in flight.
     let p1 = std.sync.Mutex.new(Progress {})
     let (a1, b1, c1, d1) = p1.with { mut p =>
         let root = live_node(mut p, "/root", .None)
-        let a = live_node(mut p, "/root/A", .Some(root))
-        let b = live_node(mut p, "/root/A/B", .Some(a))
-        let c = live_node(mut p, "/root/A/B/C", .Some(b))
-        let d = live_node(mut p, "/root/A/B/C/sub", .Some(c))
+        let a = live_hotspot_node(mut p, "/root/A", root, false)
+        let b = live_hotspot_node(mut p, "/root/A/B", a, false)
+        let c = live_hotspot_node(mut p, "/root/A/B/C", b, false)
+        let d = live_hotspot_node(mut p, "/root/A/B/C/sub", c, false)
         p.pending_parts[a] += 1
         p.pending_parts[b] += 1
         p.hotspot_root[c] = true
         (a, b, c, d)
     }
-    mark_failed(p1, ScanJob { path: "/root/A", name: "A", own: 0, depth: 1, live: a1 })
+    p1.with { mut p => settle_failed_live(mut p, a1) }
     p1.with { mut p =>
         // Main-walk part of A and B settled, hotspot part preserved; C and its child untouched.
-        assert p.pending_parts[a1] == 1 && !p.done[a1]
-        assert p.pending_parts[b1] == 1 && !p.done[b1]
-        assert p.pending_parts[c1] == 1 && !p.done[c1]
-        assert p.pending_parts[d1] == 1 && !p.done[d1]
+        assert p.pending_parts[a1] == 1 && !has_done_delta(p, a1)
+        assert p.pending_parts[b1] == 1 && !has_done_delta(p, b1)
+        assert p.pending_parts[c1] == 1 && !has_done_delta(p, c1)
+        assert p.pending_parts[d1] == 1 && !has_done_delta(p, d1)
         // Hotspot C finishes afterwards: everything settles cleanly.
         settle_live(mut p, d1)
         settle_live(mut p, c1)
         settle_live(mut p, b1)
         settle_live(mut p, a1)
-        assert p.pending_parts[a1] == 0 && p.done[a1]
-        assert p.pending_parts[b1] == 0 && p.done[b1]
-        assert p.pending_parts[c1] == 0 && p.done[c1]
-        assert p.pending_parts[d1] == 0 && p.done[d1]
+        assert p.pending_parts[a1] == 0 && has_done_delta(p, a1)
+        assert p.pending_parts[b1] == 0 && has_done_delta(p, b1)
+        assert p.pending_parts[c1] == 0 && has_done_delta(p, c1)
+        assert p.pending_parts[d1] == 0 && has_done_delta(p, d1)
     }
     let _ = std.sync.Mutex.into_inner(move p1)
 
@@ -373,9 +536,9 @@ test "mark_failed settles unreached live ancestors without settling in-flight ho
     let p2 = std.sync.Mutex.new(Progress {})
     let (a2, b2, c2) = p2.with { mut p =>
         let root = live_node(mut p, "/root", .None)
-        let a = live_node(mut p, "/root/A", .Some(root))
-        let b = live_node(mut p, "/root/A/B", .Some(a))
-        let c = live_node(mut p, "/root/A/B/C", .Some(b))
+        let a = live_hotspot_node(mut p, "/root/A", root, false)
+        let b = live_hotspot_node(mut p, "/root/A/B", a, false)
+        let c = live_hotspot_node(mut p, "/root/A/B/C", b, false)
         p.pending_parts[a] += 1
         p.pending_parts[b] += 1
         p.hotspot_root[c] = true
@@ -384,9 +547,9 @@ test "mark_failed settles unreached live ancestors without settling in-flight ho
         settle_live(mut p, a)
         (a, b, c)
     }
-    mark_failed(p2, ScanJob { path: "/root/A", name: "A", own: 0, depth: 1, live: a2 })
+    p2.with { mut p => settle_failed_live(mut p, a2) }
     let s2 = std.sync.Mutex.into_inner(move p2)
-    assert s2.pending_parts[a2] == 0 && s2.done[a2]
-    assert s2.pending_parts[b2] == 0 && s2.done[b2]
-    assert s2.pending_parts[c2] == 0 && s2.done[c2]
+    assert s2.pending_parts[a2] == 0 && has_done_delta(s2, a2)
+    assert s2.pending_parts[b2] == 0 && has_done_delta(s2, b2)
+    assert s2.pending_parts[c2] == 0 && has_done_delta(s2, c2)
 }
