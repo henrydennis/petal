@@ -77,13 +77,16 @@ pub fn run_app_loop(initial: Option<str>, worker: Worker) -> u8 needs { UiServic
     a.access = access
     a.launch_timing = launch_timing
     if initial.is_some() { a.disks = volumes() }
-    a.begin(initial ?? "")
+    a.begin(worker, initial ?? "")
     let scene = ui.Scene.open<UiMsg>(2048, a.width, a.height)
     if capture {
         let default_script = if video.is_empty() { "wait 3; shot main; quit" } else { "until-done 30; wait 2; quit" }
         let script = std.sys.Env.var("PETAL_SCRIPT") ?? default_script
-        return replay(mut a, worker, mut sh, mut scene, prefix, video, script)
+        let code = replay(mut a, worker, mut sh, mut scene, prefix, video, script)
+        a.session.stop_with(worker)
+        return code
     }
     interactive(mut a, worker, mut sh, mut scene)
+    a.session.stop_with(worker)
     0
 }
