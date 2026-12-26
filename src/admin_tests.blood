@@ -521,6 +521,47 @@ test "read_admin gone-check handles mixed gone, alive, and SIP-blocked folders i
         assert reversed.errors == 2
         assert reversed.unreadable.len() == 2
         assert reversed.fresh.len() == 2
+
+        // Duplicate ix entries: if ANY matching stale path exists, every gone
+        // patch for that ix is filtered and attributed to the first existing path.
+        let existing_file = "$root/existing_file.bin"
+        scan_file(existing_file, 1024)?
+        let dup_stale: Vec<Stale> = [
+            Stale { ix: 7, path: "$root/missing_first", recursive: false },
+            Stale { ix: 7, path: existing_file.clone(), recursive: true },
+            Stale { ix: 8, path: "$root/missing_a", recursive: false },
+            Stale { ix: 8, path: "$root/missing_b", recursive: true },
+        ]
+        // Aligned order
+        let dup_aligned = FoldersRead {
+            fresh: [
+                Fresh { ix: 7, gone: true },
+                Fresh { ix: 7, gone: true },
+                Fresh { ix: 8, gone: true },
+                Fresh { ix: 8, gone: true },
+            ],
+        }
+        filter_blocked_gone(dup_stale, mut dup_aligned)
+        assert dup_aligned.errors == 2
+        assert dup_aligned.unreadable.len() == 2
+        assert dup_aligned.unreadable[0] == Unreadable { path: existing_file.clone(), whole: true, errors: 1 }
+        assert dup_aligned.unreadable[1] == Unreadable { path: existing_file.clone(), whole: true, errors: 1 }
+        assert dup_aligned.fresh.len() == 2
+        assert dup_aligned.fresh[0].ix == 8 && dup_aligned.fresh[1].ix == 8
+
+        // Out-of-order duplicate ix
+        let dup_unaligned = FoldersRead {
+            fresh: [
+                Fresh { ix: 8, gone: true },
+                Fresh { ix: 7, gone: true },
+                Fresh { ix: 7, gone: true },
+            ],
+        }
+        filter_blocked_gone(dup_stale, mut dup_unaligned)
+        assert dup_unaligned.errors == 2
+        assert dup_unaligned.unreadable.len() == 2
+        assert dup_unaligned.unreadable[0] == Unreadable { path: existing_file.clone(), whole: true, errors: 1 }
+        assert dup_unaligned.fresh.len() == 1 && dup_unaligned.fresh[0].ix == 8
     }
 }
 
@@ -554,7 +595,7 @@ test "admin stream reader recovers from mid-stream crash, pre-header crash, time
         }
         std.os.close_quiet(std.os.from_raw(r1_raw))
         assert s1.status == .Complete
-        assert reap_target_pid(s1.header, self_pid) == 7777
+        assert reap_target_pid(s1.header, self_pid) == .Some(7777)
         let got1 = decode_stream_result(s1)
         assert got1.error.is_empty() && got1.read.errors == 5
 
@@ -573,11 +614,11 @@ test "admin stream reader recovers from mid-stream crash, pre-header crash, time
         }
         std.os.close_quiet(std.os.from_raw(r2_raw))
         assert s2.status == .Complete
-        assert reap_target_pid(s2.header, self_pid) == 7777
+        assert reap_target_pid(s2.header, self_pid) == .Some(7777)
         let got2 = decode_stream_result(s2)
         assert !got2.error.is_empty() && !got2.cancelled
 
-        // 3. Helper crashes BEFORE emitting header (0 bytes / partial header) -> clean error + fallback reap (-1)
+        // 3. Helper crashes BEFORE emitting header (0 bytes / partial header) -> clean error + NO waitpid(-1)
         let (r3, w3) = std.os.unix_pair()?
         let r3_raw = std.os.into_raw(move r3)
         let w3_raw = std.os.into_raw(move w3)
@@ -592,15 +633,15 @@ test "admin stream reader recovers from mid-stream crash, pre-header crash, time
         }
         std.os.close_quiet(std.os.from_raw(r3_raw))
         assert s3.status == .Complete && s3.header.is_none()
-        assert reap_target_pid(s3.header, self_pid) == -1
+        assert reap_target_pid(s3.header, self_pid).is_none()
         let got3 = decode_stream_result(s3)
         assert !got3.error.is_empty()
 
         // 4. Trampoline & spoofed-PID protection in reap_target_pid
-        assert reap_target_pid(.Some(AdminHeader { helper_pid: 9001, parent_pid: 9000 }), self_pid) == 9000
-        assert reap_target_pid(.Some(AdminHeader { helper_pid: self_pid, parent_pid: self_pid }), self_pid) == -1
-        assert reap_target_pid(.Some(AdminHeader { helper_pid: 9001, parent_pid: 1 }), self_pid) == -1
-        assert reap_target_pid(.Some(AdminHeader { helper_pid: 1, parent_pid: self_pid }), self_pid) == -1
+        assert reap_target_pid(.Some(AdminHeader { helper_pid: 9001, parent_pid: 9000 }), self_pid) == .Some(9000)
+        assert reap_target_pid(.Some(AdminHeader { helper_pid: self_pid, parent_pid: self_pid }), self_pid).is_none()
+        assert reap_target_pid(.Some(AdminHeader { helper_pid: 9001, parent_pid: 1 }), self_pid).is_none()
+        assert reap_target_pid(.Some(AdminHeader { helper_pid: 1, parent_pid: self_pid }), self_pid).is_none()
 
         // 5. Hung helper times out before header & after header without deadlocking
         let (r4, w4) = std.os.unix_pair()?
@@ -676,16 +717,37 @@ test "admin stream reader recovers from mid-stream crash, pre-header crash, time
         assert !ok_hung && hung_calls >= 2
 
         let echild_calls: u64 = 0
-        let ok_echild = reap_pid_with(-1, 200) { _, _ =>
+        let ok_echild = reap_pid_with(7779, 200) { _, _ =>
             echild_calls += 1
             .Err(std.os.Errno { code: std.os.ECHILD })
         }
         assert !ok_echild && echild_calls == 1
 
+        // Pre-header crash (target == .None) or invalid PID must NEVER invoke waitpid(-1) or kill()
+        let preheader_waited = false
+        let preheader_killed = false
+        let ok_preheader = terminate_and_reap_with(
+            .None,
+            .Complete,
+            { _, _ => preheader_waited = true; .Ok(0) },
+            { _, _ => preheader_killed = true },
+        )
+        assert !ok_preheader && !preheader_waited && !preheader_killed
+
+        let pid1_waited = false
+        let pid1_killed = false
+        let ok_pid1 = terminate_and_reap_with(
+            .Some(1),
+            .Cancelled,
+            { _, _ => pid1_waited = true; .Ok(0) },
+            { _, _ => pid1_killed = true },
+        )
+        assert !ok_pid1 && !pid1_waited && !pid1_killed
+
         // Forged/non-child PID (waitpid returns ECHILD) must NEVER be signalled with kill()
         let forged_killed = false
         let ok_forged = terminate_and_reap_with(
-            9999,
+            .Some(9999),
             .Cancelled,
             { _, _ => .Err(std.os.Errno { code: std.os.ECHILD }) },
             { _, _ => forged_killed = true },
@@ -695,7 +757,7 @@ test "admin stream reader recovers from mid-stream crash, pre-header crash, time
         // Already-exited child reaps on probe without kill()
         let exited_killed = false
         let ok_exited = terminate_and_reap_with(
-            8888,
+            .Some(8888),
             .TimedOut,
             { p, _ => .Ok(p) },
             { _, _ => exited_killed = true },
@@ -707,7 +769,7 @@ test "admin stream reader recovers from mid-stream crash, pre-header crash, time
         let live_killed_sig: i32 = 0
         let live_waits: u64 = 0
         let ok_live = terminate_and_reap_with(
-            8889,
+            .Some(8889),
             .Cancelled,
             { p, _ =>
                 live_waits += 1

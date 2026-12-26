@@ -154,17 +154,13 @@ priv fn reap_pid_with(pid: i32, max_wait_ms: u64, wait_fn: |i32, i32| -> Result<
     }
 }
 
-priv fn reap_target_pid(header: Option<AdminHeader>, self_pid: u64) -> i32 {
-    if header is .Some(h) {
-        // Authorization Services may launch a trampoline as our direct child.
-        let child = if h.parent_pid == self_pid { h.helper_pid } else { h.parent_pid }
-        // Never treat PID 0/1 or our own PID as a child process to wait/signal.
-        if child <= 1 || child == self_pid || child > MAX_PID_U64 { return -1 }
-        child.to_i32()
-    } else {
-        // Reap a direct child that crashed before emitting the startup header.
-        -1
-    }
+priv fn reap_target_pid(header: Option<AdminHeader>, self_pid: u64) -> Option<i32> {
+    let .Some(h) = header else { return .None }
+    // Authorization Services may launch a trampoline as our direct child.
+    let child = if h.parent_pid == self_pid { h.helper_pid } else { h.parent_pid }
+    // Never treat PID 0/1 or our own PID as a child process to wait/signal.
+    if child <= 1 || child == self_pid || child > MAX_PID_U64 { return .None }
+    .Some(child.to_i32())
 }
 
 priv fn wait_once_nohang(pid: i32, wait_fn: |i32, i32| -> Result<i32, std.os.Errno>) -> i32 {
@@ -179,23 +175,26 @@ priv fn wait_once_nohang(pid: i32, wait_fn: |i32, i32| -> Result<i32, std.os.Err
     }
 }
 
-priv fn terminate_and_reap_with(target: i32, status: StreamStatus,
+/// Reaps (and on cancel/timeout/oversize, signals) only a validated helper PID.
+/// AuthorizationExecuteWithPrivileges does not expose a child PID, so when no
+/// valid startup header arrived we close the pipe without calling waitpid(-1)
+/// to avoid reaping unrelated children launched concurrently (e.g. /usr/bin/open).
+priv fn terminate_and_reap_with(target: Option<i32>, status: StreamStatus,
                                 wait_fn: |i32, i32| -> Result<i32, std.os.Errno>,
                                 kill_fn: |u64, i32| -> ()) -> bool
     needs { std.sys.Clock } {
-    if target < 0 {
-        return reap_pid_with(-1, 150, wait_fn)
-    }
+    let .Some(pid) = target else { return false }
+    if pid <= 1 { return false }
     if status == .Cancelled || status == .TimedOut || status == .TooLarge {
-        // Probe with WNOHANG before signalling: rc == 0 proves target is a live
+        // Probe with WNOHANG before signalling: rc == 0 proves pid is a live
         // direct child of this process, preventing signals to spoofed/reused PIDs.
-        let probe = wait_once_nohang(target, wait_fn)
+        let probe = wait_once_nohang(pid, wait_fn)
         if probe > 0 { return true }
         if probe < 0 { return false }
-        kill_fn(target.to_u64(), SIGTERM_NUM)
-        return reap_pid_with(target, 200, wait_fn)
+        kill_fn(pid.to_u64(), SIGTERM_NUM)
+        return reap_pid_with(pid, 200, wait_fn)
     }
-    reap_pid_with(target, 1000, wait_fn)
+    reap_pid_with(pid, 1000, wait_fn)
 }
 
 priv fn reap_admin_child(header: Option<AdminHeader>, status: StreamStatus)

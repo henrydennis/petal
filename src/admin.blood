@@ -121,29 +121,62 @@ priv fn validate_job(job: AdminJob) -> str {
 
 priv fn filter_blocked_gone(stale: Vec<Stale>, mut read: FoldersRead) needs { std.sys.Fs } {
     let fresh = std.mem.take(mut read.fresh)
-    let by_ix: Map<u64, u64> = Map.new()
+    let first_ix: Map<u64, u64> = Map.new()
+    let dup_ix: Map<u64, Vec<u64>> = Map.new()
+    let dup_match: Map<u64, Option<u64>> = Map.new()
     let indexed = false
     let i: u64 = 0
     for patch in move fresh {
         let blocked = false
         if patch.gone {
-            let match_ix: Option<u64> = if i < stale.len() && stale[i].ix == patch.ix {
-                .Some(i)
-            } else {
-                if !indexed {
-                    indexed = true
-                    for k in 0..stale.len() {
-                        if !by_ix.contains(stale[k].ix) { by_ix.insert(stale[k].ix, k) }
+            if !indexed {
+                indexed = true
+                for k in 0..stale.len() {
+                    let ix = stale[k].ix
+                    if first_ix.lookup(ix) is .Some(prev) {
+                        if dup_ix.get_view(ix).is_some() {
+                            if dup_ix.remove(ix) is .Some(list) {
+                                list.push(k)
+                                dup_ix.insert(ix, move list)
+                            }
+                        } else {
+                            dup_ix.insert(ix, [prev, k])
+                        }
+                    } else {
+                        first_ix.insert(ix, k)
                     }
                 }
-                by_ix.lookup(patch.ix)
             }
-            if match_ix is .Some(k) {
-                if std.sys.Fs.exists(stale[k].path) ?? false {
-                    read.errors += 1
-                    read.unreadable.push(Unreadable { path: stale[k].path.clone(), whole: stale[k].recursive, errors: 1 })
-                    blocked = true
+            let hit: Option<u64> = if !dup_ix.is_empty() && dup_ix.get_view(patch.ix) is .Some(indices) {
+                if dup_match.lookup(patch.ix) is .Some(cached) {
+                    cached
+                } else {
+                    let found: Option<u64> = .None
+                    for k in indices.view_of() {
+                        if std.sys.Fs.exists(stale[k].path) ?? false {
+                            found = .Some(k)
+                            break
+                        }
+                    }
+                    dup_match.insert(patch.ix, found)
+                    found
                 }
+            } else {
+                let candidate: Option<u64> = if i < stale.len() && stale[i].ix == patch.ix {
+                    .Some(i)
+                } else {
+                    first_ix.lookup(patch.ix)
+                }
+                if candidate is .Some(k) && (std.sys.Fs.exists(stale[k].path) ?? false) {
+                    .Some(k)
+                } else {
+                    .None
+                }
+            }
+            if hit is .Some(k) {
+                read.errors += 1
+                read.unreadable.push(Unreadable { path: stale[k].path.clone(), whole: stale[k].recursive, errors: 1 })
+                blocked = true
             }
         }
         if !blocked { read.fresh.push(move patch) }
