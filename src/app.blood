@@ -71,6 +71,10 @@ pub fn Petal.results(a: Petal) -> bool {
     !a.session.scanning && !a.session.root.is_empty() && a.session.focus < a.session.tree.nodes.len()
 }
 
+pub fn Petal.searching(a: Petal) -> bool {
+    a.nav.panel == .Search && a.results() && a.nav.search.searching(a.session)
+}
+
 pub fn Petal.reset_hover(mut a: Petal) {
     a.hover = .None
     a.pointer = .None
@@ -467,7 +471,7 @@ pub fn Petal.tick(mut a: Petal, worker: Worker, sh: ui.Window) -> bool needs { U
             changed = true
         }
     }
-    if a.nav.panel == .Search && a.results() && a.nav.search.advance(a.session) { changed = true }
+    if a.nav.panel == .Search && a.results() && a.nav.search.advance_budget(a.session, SEARCH_BUDGET_NS) { changed = true }
     a.refresh_workspace()
     if !a.session.root.is_empty() && a.nav.page == .Explore {
         if a.results() && a.nav.layout == .Outline {
