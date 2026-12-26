@@ -167,7 +167,7 @@ test "switching roots does not stall behind the watch batch timeout" {
                 std.sys.Clock.sleep(std.time.millis(20))
                 let sum: u64 = 0
                 for run in 0..5 {
-                    let target = if run % 2 == 0 { second.clone() } else { first.clone() }
+                    let target = if run % 2 == 0 { second } else { first }
                     let t0 = now_ms()
                     s.start(target)
                     let _ = s.poll(w)
