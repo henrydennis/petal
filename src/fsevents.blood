@@ -1,23 +1,20 @@
 namespace petal
 
-// Directory-level macOS FSEvents watcher.
+// Start with coalesced directory notifications. Only scans that actually
+// encounter wide directories switch to file events after the scan. The
+// callback folds large bursts back into folders without any per-file I/O.
 //
-// Petal refreshes whole folders, never individual files, so subscribing WITHOUT
-// kFSEventStreamCreateFlagFileEvents lets fseventsd coalesce bursts of tens of
-// thousands of file writes into a handful of directory notifications in the
-// kernel: zero per-file lstat syscalls, zero unbounded path-history sets, and
-// zero 4096-slot ring overflows.
-//
-// Teardown is zero-UAF: FSEventStreamStop -> FSEventStreamInvalidate ->
-// dispatch_sync_f(queue, nop) proves no callback is executing or can ever run
-// again before FSEventStreamRelease and reclaiming the callback's state box.
-
+// Both modes use one serial queue per stream. Stop, invalidate and drain
+// that queue before releasing the callback's state box.
+priv const WIDE_WATCH_THRESHOLD: u64 = 1024
 priv const FSEVENTS_SINCE_NOW: u64 = 0xFFFF_FFFF_FFFF_FFFF
-// kFSEventStreamCreateFlagWatchRoot (0x4) only.
-// Explicitly omits kFSEventStreamCreateFlagFileEvents (0x10) so fseventsd
-// reports directory paths (not per-file paths), and omits UseCFTypes (0x1) so
-// eventPaths is a raw char** array with zero CFString/CFArray allocations.
+// WatchRoot, optionally FileEvents. Without UseCFTypes paths are char**.
 priv const FSEVENTS_CREATE_FLAGS: u32 = 0x0000_0004
+priv const FSEVENTS_FILE_EVENTS: u32 = 0x0000_0010
+priv const FSEVENTS_ITEM_FILE: u32 = 0x0001_0000
+priv const FSEVENTS_ITEM_DIR: u32 = 0x0002_0000
+priv const FSEVENTS_ITEM_SYMLINK: u32 = 0x0004_0000
+priv const FSEVENTS_ITEM_HARDLINK: u32 = 0x0030_0000
 priv const FSEVENTS_LATENCY_SECS: f64 = 0.05
 priv const FSEVENTS_FLAG_ROOT_CHANGED: u32 = 0x0000_0020
 priv const FSEVENTS_FLAG_HISTORY_DONE: u32 = 0x0000_0010
@@ -62,12 +59,15 @@ priv fn dispatch_fsevents_batch(info: u64, num_events: u64, event_paths: u64, ev
     let _ = std.hot.try_with_box_mut<WatchTarget, ()>(info, |mut target: WatchTarget| -> () {
         if target.ended { return }
         let folders: Vec<str> = []
+        let files: Vec<str> = []
+        let small_batch = num_events <= 256
         let use_set = false
         let lost = false
         let flag_chunk: [u32; 64] = [0; 64]
         let ptr_chunk: [u64; 64] = [0; 64]
         let prev_ptr: u64 = 0
         let prev_len: u64 = 0
+        let prev_flag: u32 = 0
         let base: u64 = 0
         while base < num_events {
             let count = std.num.min(64, num_events - base)
@@ -87,23 +87,38 @@ priv fn dispatch_fsevents_batch(info: u64, num_events: u64, event_paths: u64, ev
                 if (flag & FSEVENTS_FLAG_HISTORY_DONE) != 0 { continue }
                 let cstr_ptr = ptr_chunk[j]
                 if cstr_ptr == 0 { lost = true; continue }
-                if cstr_ptr == prev_ptr { continue }
+                if cstr_ptr == prev_ptr && prev_flag == flag { continue }
                 let cap = target.scratch.len()
                 let len = Darwin.cstr_len(cstr_ptr, cap)
                 if len == 0 || len >= cap { lost = true; continue }
                 // Fast-path: consecutive events for the same directory require
                 // zero copies, zero UTF-8 decoding, and zero heap allocations.
-                if len == prev_len && Darwin.mem_cmp(cstr_ptr, target.scratch.view_of(), len) == 0 {
+                if len == prev_len && prev_flag == flag && Darwin.mem_cmp(cstr_ptr, target.scratch.view_of(), len) == 0 {
                     prev_ptr = cstr_ptr
                     continue
                 }
                 let _ = Darwin.copy_bytes(mut target.scratch.items.slice_mut(0, cap), cstr_ptr, len)
                 prev_ptr = cstr_ptr
                 prev_len = len
+                prev_flag = flag
                 let trimmed = len
                 while trimmed > 1 && target.scratch[trimmed - 1] == '/' { trimmed -= 1 }
                 let raw = std.text.from_utf8_lossy(target.scratch.view_of()[0..trimmed])
                 let mapped = map_watched_folder(raw, target.root, target.canonical)
+                let item = flag & (FSEVENTS_ITEM_FILE | FSEVENTS_ITEM_DIR | FSEVENTS_ITEM_SYMLINK)
+                if item != 0 && mapped != target.root {
+                    // Uncertain identity, directory changes and large batches
+                    // always use full folder reconciliation. Session.refresh
+                    // also caps each parent across multiple callbacks.
+                    if small_batch && (item == FSEVENTS_ITEM_FILE || item == FSEVENTS_ITEM_SYMLINK) &&
+                        (flag & FSEVENTS_ITEM_HARDLINK) == 0 && !mapped.contains("�") {
+                        files.push(move mapped)
+                        continue
+                    }
+                    let parent = std.path.parent(mapped) ?? target.root.clone()
+                    mapped = move parent
+                }
+                if folders.len() >= 32768 { lost = true; continue }
                 if use_set {
                     if target.seen.insert(mapped.clone()) { folders.push(move mapped) }
                 } else {
@@ -120,8 +135,8 @@ priv fn dispatch_fsevents_batch(info: u64, num_events: u64, event_paths: u64, ev
             base += count
         }
         if use_set { target.seen.clear() }
-        if lost || !folders.is_empty() {
-            let _ = target.sink.send(Reply { id: target.id, result: .Events { folders, lost } })
+        if lost || !folders.is_empty() || !files.is_empty() {
+            let _ = target.sink.send(Reply { id: target.id, result: .Events { folders, files, lost } })
         }
     })
 }
@@ -215,7 +230,7 @@ priv fn dir_watch_start(mut dw: DirWatch, root: WatchRoot) -> bool needs { Platf
         paths,
         FSEVENTS_SINCE_NOW,
         FSEVENTS_LATENCY_SECS,
-        FSEVENTS_CREATE_FLAGS,
+        if root.detailed { FSEVENTS_CREATE_FLAGS | FSEVENTS_FILE_EVENTS } else { FSEVENTS_CREATE_FLAGS },
     )
     if stream == 0 {
         if std.hot.try_box_into_inner<WatchTarget>(box_id) is .Some(t) {

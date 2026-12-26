@@ -25,6 +25,43 @@ pub struct Location {
 @derive(Copy)
 pub struct TreeRow { ix: u64, depth: u64, group: u64 }
 
+priv const RADIX_THRESHOLD: u64 = 512
+priv const SORT_CACHE_MIN_CHILDREN: u64 = 1024
+priv const SORT_CACHE_MAX_ENTRIES: u64 = 8
+priv const SORT_CACHE_MAX_ITEMS: u64 = 2_000_000
+
+@derive(Eq)
+priv struct RowsKey {
+    generation: u64
+    revision: u64
+    focus: u64
+    order: Sort
+    expanded_ver: u64
+    nodes_len: u64
+    children_len: u64
+    focus_size: u64
+    focus_items: u64
+}
+
+priv struct SortCacheEntry {
+    parent: u64
+    order: Sort
+    children_len: u64
+    parent_size: u64
+    parent_items: u64
+    used: u64
+    packed: Vec<u64>
+}
+
+priv struct SortCache {
+    generation: u64 = 0
+    revision: u64 = 0
+    nodes_len: u64 = 0
+    clock: u64 = 0
+    total_items: u64 = 0
+    entries: Vec<SortCacheEntry> = []
+}
+
 pub struct Explorer {
     layout: Layout = .Orbit
     page: Workspace = .Explore
@@ -34,7 +71,12 @@ pub struct Explorer {
     selected: u64 = 0
     order: Sort = .Size
     expanded: Set<u64> = Set.new()
+    expanded_ver: u64 = 0
     rows: Vec<TreeRow> = []
+    rows_key: Option<RowsKey> = .None
+    rows_stash: Vec<TreeRow> = []
+    rows_stash_pos: u64 = 0
+    sort_cache: SortCache = SortCache {}
     position: u64 = 0
     reveal_on_switch: bool = false
     back: Vec<Location> = []
@@ -214,8 +256,337 @@ priv fn sort_name_keys(mut keys: Vec<SortKey>, children: Vec<u64>, nodes: Vec<No
     }
 }
 
-priv fn append_children(mut pending: Vec<TreeRow>, tree: Tree, parent: u64, depth: u64, group: u64, order: Sort) {
-    let children = tree.nodes[parent].children
+priv fn current_rows_key(a: Petal) -> RowsKey {
+    let focus = a.session.focus
+    let node = a.session.tree.nodes[focus]
+    RowsKey {
+        generation: a.session.generation,
+        revision: a.session.revision,
+        focus,
+        order: a.nav.order,
+        expanded_ver: a.nav.expanded_ver,
+        nodes_len: a.session.tree.nodes.len(),
+        children_len: node.children.len(),
+        focus_size: node.size,
+        focus_items: node.items,
+    }
+}
+
+priv fn SortCache.sync_epoch(mut c: SortCache, s: Session) {
+    let nodes_len = s.tree.nodes.len()
+    if c.generation != s.generation || c.revision != s.revision || c.nodes_len != nodes_len {
+        c.entries.clear()
+        c.total_items = 0
+        c.clock = 0
+        c.generation = s.generation
+        c.revision = s.revision
+        c.nodes_len = nodes_len
+    }
+}
+
+priv fn SortCache.evict_at(mut c: SortCache, idx: u64) {
+    c.total_items = c.total_items.saturating_sub(c.entries[idx].packed.len())
+    let last = c.entries.pop() ?? return
+    if idx < c.entries.len() { c.entries[idx] = move last }
+}
+
+priv fn SortCache.lookup(mut c: SortCache, s: Session, parent: u64, order: Sort) -> Option<u64> {
+    c.sync_epoch(s)
+    let node = s.tree.nodes[parent]
+    let n = node.children.len()
+    for i in 0..c.entries.len() {
+        if c.entries[i].parent == parent && c.entries[i].order == order {
+            if c.entries[i].children_len == n && c.entries[i].parent_size == node.size && c.entries[i].parent_items == node.items {
+                c.clock += 1
+                c.entries[i].used = c.clock
+                return .Some(i)
+            }
+            c.evict_at(i)
+            return .None
+        }
+    }
+    .None
+}
+
+priv fn SortCache.insert(mut c: SortCache, s: Session, parent: u64, order: Sort, move packed: Vec<u64>) {
+    c.sync_epoch(s)
+    let n = packed.len()
+    if n < SORT_CACHE_MIN_CHILDREN || n > SORT_CACHE_MAX_ITEMS || s.tree.nodes.len() > 0xFFFF_FFFF { return }
+    for i in 0..c.entries.len() {
+        if c.entries[i].parent == parent && c.entries[i].order == order {
+            c.evict_at(i)
+            break
+        }
+    }
+    while c.entries.len() >= SORT_CACHE_MAX_ENTRIES || c.total_items + n > SORT_CACHE_MAX_ITEMS {
+        if c.entries.is_empty() { break }
+        let victim: u64 = 0
+        let oldest = c.entries[0].used
+        for i in 1..c.entries.len() {
+            if c.entries[i].used < oldest {
+                oldest = c.entries[i].used
+                victim = i
+            }
+        }
+        c.evict_at(victim)
+    }
+    c.clock += 1
+    let node = s.tree.nodes[parent]
+    c.total_items += n
+    c.entries.push(SortCacheEntry {
+        parent,
+        order,
+        children_len: node.children.len(),
+        parent_size: node.size,
+        parent_items: node.items,
+        used: c.clock,
+        packed: move packed,
+    })
+}
+
+priv fn pack_positions(children: Vec<u64>, positions: Vec<u64>) -> Vec<u64> {
+    let n = positions.len()
+    let packed: Vec<u64> = Vec.with_capacity(n)
+    for i in 0..n {
+        let pos = positions[i]
+        packed.push((children[pos] << 32) | pos)
+    }
+    packed
+}
+
+priv fn emit_and_pack_flat(mut rows: Vec<TreeRow>, children: Vec<u64>, positions: Vec<u64>, selected: u64) -> (u64, Vec<u64>) {
+    let n = positions.len()
+    let packed: Vec<u64> = Vec.with_capacity(n)
+    let position: u64 = 0
+    for i in 0..n {
+        let pos = positions[i]
+        let ix = children[pos]
+        if ix == selected { position = i }
+        rows.push(TreeRow { ix, depth: 0, group: pos })
+        packed.push((ix << 32) | pos)
+    }
+    (position, packed)
+}
+
+priv fn emit_pending_packed(mut pending: Vec<TreeRow>, packed: Vec<u64>, depth: u64, group: u64) {
+    let i = packed.len()
+    if depth == 0 {
+        while i > 0 {
+            i -= 1
+            let v = packed[i]
+            pending.push(TreeRow { ix: v >> 32, depth: 0, group: v & 0xFFFF_FFFF })
+        }
+    } else {
+        while i > 0 {
+            i -= 1
+            pending.push(TreeRow { ix: packed[i] >> 32, depth, group })
+        }
+    }
+}
+
+priv fn emit_flat_packed(mut rows: Vec<TreeRow>, packed: Vec<u64>, selected: u64) -> u64 {
+    let position: u64 = 0
+    for i in 0..packed.len() {
+        let v = packed[i]
+        let ix = v >> 32
+        if ix == selected { position = i }
+        rows.push(TreeRow { ix, depth: 0, group: v & 0xFFFF_FFFF })
+    }
+    position
+}
+
+// Adaptive LSB 8-bit radix sort for `.Files` / `.Fewest` returning original
+// child positions in display order (preserving ascending original index on ties).
+priv fn sort_file_counts(children: Vec<u64>, nodes: Vec<Node>, fewest: bool) -> Vec<u64> {
+    let n = children.len()
+    let mask: u64 = if fewest { 0 } else { std.u64.MAX }
+    let first_key = listed_files(nodes[children[0]]) ^ mask
+    let diff_bits: u64 = 0
+    let src: Vec<SortKey> = Vec.with_capacity(n)
+    for idx in 0..n {
+        let k = listed_files(nodes[children[idx]]) ^ mask
+        diff_bits |= k ^ first_key
+        src.push(SortKey { key: k, pos: idx })
+    }
+    if diff_bits == 0 {
+        let positions: Vec<u64> = Vec.with_capacity(n)
+        for idx in 0..n { positions.push(idx) }
+        return positions
+    }
+    if n < RADIX_THRESHOLD {
+        src.sort_unstable_by { a, b =>
+            let ord = a.key.cmp(b.key)
+            if ord != .Equal { ord } else { a.pos.cmp(b.pos) }
+        }
+        let positions: Vec<u64> = Vec.with_capacity(n)
+        for k in src { positions.push(k.pos) }
+        return positions
+    }
+    let shifts: Vec<u64> = []
+    let s: u64 = 0
+    while s < 64 {
+        if ((diff_bits >> s) & 0xFF) != 0 { shifts.push(s) }
+        s += 8
+    }
+    let m = shifts.len()
+    let hist: Vec<u64> = Vec.filled(m * 256, 0)
+    if m == 1 {
+        let s0 = shifts[0]
+        for item in src {
+            let b = (item.key >> s0) & 0xFF
+            hist[b] += 1
+        }
+    } else if m == 2 {
+        let s0 = shifts[0]
+        let s1 = shifts[1]
+        for item in src {
+            let k = item.key
+            hist[(k >> s0) & 0xFF] += 1
+            hist[256 + ((k >> s1) & 0xFF)] += 1
+        }
+    } else if m == 3 {
+        let s0 = shifts[0]
+        let s1 = shifts[1]
+        let s2 = shifts[2]
+        for item in src {
+            let k = item.key
+            hist[(k >> s0) & 0xFF] += 1
+            hist[256 + ((k >> s1) & 0xFF)] += 1
+            hist[512 + ((k >> s2) & 0xFF)] += 1
+        }
+    } else {
+        for item in src {
+            let k = item.key
+            for p in 0..m {
+                let b = p * 256 + ((k >> shifts[p]) & 0xFF)
+                hist[b] += 1
+            }
+        }
+    }
+    for p in 0..m {
+        let base = p * 256
+        let sum: u64 = 0
+        for b in 0..256 {
+            let c = hist[base + b]
+            hist[base + b] = sum
+            sum += c
+        }
+    }
+    if m > 1 {
+        let dst: Vec<SortKey> = Vec.filled(n, SortKey { key: 0, pos: 0 })
+        for p in 0..(m - 1) {
+            let shift = shifts[p]
+            let base = p * 256
+            for item in src {
+                let b = base + ((item.key >> shift) & 0xFF)
+                let out_ix = hist[b]
+                hist[b] = out_ix + 1
+                dst[out_ix] = item
+            }
+            let tmp = move src
+            src = move dst
+            dst = move tmp
+        }
+    }
+    let last_shift = shifts[m - 1]
+    let last_base = (m - 1) * 256
+    let positions: Vec<u64> = Vec.filled(n, 0)
+    for item in src {
+        let b = last_base + ((item.key >> last_shift) & 0xFF)
+        let out_ix = hist[b]
+        hist[b] = out_ix + 1
+        positions[out_ix] = item.pos
+    }
+    positions
+}
+
+// Returns original child indices in display order for any non-`.Size` sort.
+priv fn compute_sorted_positions(children: Vec<u64>, nodes: Vec<Node>, order: Sort) -> Vec<u64> {
+    let n = children.len()
+    if order == .Smallest {
+        // Scanned directories already store children descending by size.
+        // Walk equal-size runs from the end in a single linear pass so
+        // display order is ascending size while preserving original tie order.
+        let positions: Vec<u64> = Vec.with_capacity(n)
+        let end = n
+        let cur_size = nodes[children[n - 1]].size
+        let ordered = true
+        while end > 0 {
+            let start = end - 1
+            let prev_size: u64 = 0
+            while start > 0 {
+                prev_size = nodes[children[start - 1]].size
+                if prev_size != cur_size { break }
+                start -= 1
+            }
+            for k in start..end { positions.push(k) }
+            if start > 0 && prev_size < cur_size {
+                ordered = false
+                break
+            }
+            cur_size = prev_size
+            end = start
+        }
+        if ordered { return positions }
+        positions.clear()
+        let keys: Vec<SortKey> = Vec.with_capacity(n)
+        for idx in 0..n {
+            keys.push(SortKey { key: nodes[children[idx]].size, pos: idx })
+        }
+        keys.sort_unstable_by { a, b =>
+            let ord = a.key.cmp(b.key)
+            if ord != .Equal { ord } else { a.pos.cmp(b.pos) }
+        }
+        for k in keys { positions.push(k.pos) }
+        return positions
+    }
+    if order == .Name || order == .ReverseName {
+        let keys: Vec<SortKey> = Vec.with_capacity(n)
+        for idx in 0..n {
+            keys.push(SortKey { key: name_prefix_at(nodes[children[idx]].name, 0), pos: idx })
+        }
+        sort_name_keys(mut keys, children, nodes, order == .ReverseName)
+        let positions: Vec<u64> = Vec.with_capacity(n)
+        let i = keys.len()
+        while i > 0 {
+            i -= 1
+            positions.push(keys[i].pos)
+        }
+        return positions
+    }
+    sort_file_counts(children, nodes, order == .Fewest)
+}
+
+priv fn emit_pending_positions(mut pending: Vec<TreeRow>, children: Vec<u64>, positions: Vec<u64>, depth: u64, group: u64) {
+    let i = positions.len()
+    if depth == 0 {
+        while i > 0 {
+            i -= 1
+            let pos = positions[i]
+            pending.push(TreeRow { ix: children[pos], depth: 0, group: pos })
+        }
+    } else {
+        while i > 0 {
+            i -= 1
+            let pos = positions[i]
+            pending.push(TreeRow { ix: children[pos], depth, group })
+        }
+    }
+}
+
+priv fn emit_flat_positions(mut rows: Vec<TreeRow>, children: Vec<u64>, positions: Vec<u64>, selected: u64) -> u64 {
+    let position: u64 = 0
+    for i in 0..positions.len() {
+        let pos = positions[i]
+        let ix = children[pos]
+        if ix == selected { position = i }
+        rows.push(TreeRow { ix, depth: 0, group: pos })
+    }
+    position
+}
+
+priv fn append_children(mut pending: Vec<TreeRow>, mut cache: SortCache, s: Session, parent: u64, depth: u64, group: u64, order: Sort) {
+    let children = s.tree.nodes[parent].children
     let n = children.len()
     if n == 0 { return }
     pending.reserve(n)
@@ -231,109 +602,147 @@ priv fn append_children(mut pending: Vec<TreeRow>, tree: Tree, parent: u64, dept
         }
         return
     }
-    let nodes = tree.nodes
-    if order == .Smallest {
-        // Scanned directories already store children descending by size.
-        // Emit equal-size runs in reverse index order in a single linear pass
-        // so popping yields ascending size while preserving original tie order.
-        let first = pending.len()
-        let i: u64 = 0
-        let cur_size = nodes[children[0]].size
-        let ordered = true
-        while i < n {
-            let j = i + 1
-            let next_size: u64 = 0
-            while j < n {
-                next_size = nodes[children[j]].size
-                if next_size != cur_size { break }
-                j += 1
-            }
-            let k = j
-            while k > i {
-                k -= 1
-                pending.push(TreeRow { ix: children[k], depth, group: if depth == 0 { k } else { group } })
-            }
-            if j < n && next_size > cur_size {
-                ordered = false
-                break
-            }
-            cur_size = next_size
-            i = j
+    if n >= SORT_CACHE_MIN_CHILDREN && n <= SORT_CACHE_MAX_ITEMS && s.tree.nodes.len() <= 0xFFFF_FFFF {
+        if cache.lookup(s, parent, order) is .Some(slot) {
+            emit_pending_packed(mut pending, cache.entries[slot].packed, depth, group)
+            return
         }
-        if ordered { return }
-        pending.truncate(first)
-        let keys: Vec<SortKey> = Vec.with_capacity(n)
-        let idx = n
-        while idx > 0 {
-            idx -= 1
-            keys.push(SortKey { key: nodes[children[idx]].size, pos: idx })
-        }
-        keys.sort_unstable_by { a, b =>
-            let ord = b.key.cmp(a.key)
-            if ord != .Equal { ord } else { b.pos.cmp(a.pos) }
-        }
-        for k in keys {
-            pending.push(TreeRow { ix: children[k.pos], depth, group: if depth == 0 { k.pos } else { group } })
-        }
+        let positions = compute_sorted_positions(children, s.tree.nodes, order)
+        let packed = pack_positions(children, positions)
+        emit_pending_packed(mut pending, packed, depth, group)
+        cache.insert(s, parent, order, move packed)
         return
     }
-    if order == .Name || order == .ReverseName {
-        let keys: Vec<SortKey> = Vec.with_capacity(n)
-        for idx in 0..n {
-            keys.push(SortKey { key: name_prefix_at(nodes[children[idx]].name, 0), pos: idx })
-        }
-        sort_name_keys(mut keys, children, nodes, order == .ReverseName)
-        for k in keys {
-            pending.push(TreeRow { ix: children[k.pos], depth, group: if depth == 0 { k.pos } else { group } })
-        }
-        return
-    }
-    // .Files / .Fewest: pack file counts into compact keys so sorting stays in cache.
-    let keys: Vec<SortKey> = Vec.with_capacity(n)
-    let idx = n
-    while idx > 0 {
-        idx -= 1
-        keys.push(SortKey { key: listed_files(nodes[children[idx]]), pos: idx })
-    }
-    if order == .Files {
-        keys.sort_unstable_by { a, b =>
-            let ord = a.key.cmp(b.key)
-            if ord != .Equal { ord } else { b.pos.cmp(a.pos) }
-        }
-    } else {
-        keys.sort_unstable_by { a, b =>
-            let ord = b.key.cmp(a.key)
-            if ord != .Equal { ord } else { b.pos.cmp(a.pos) }
-        }
-    }
-    for k in keys {
-        pending.push(TreeRow { ix: children[k.pos], depth, group: if depth == 0 { k.pos } else { group } })
-    }
+    let positions = compute_sorted_positions(children, s.tree.nodes, order)
+    emit_pending_positions(mut pending, children, positions, depth, group)
 }
 
 // Only expanded branches enter the flat list. Build on a change to the
 // tree or its disclosure state, never on pointer motion or scrolling.
 pub fn Petal.rebuild_rows(mut a: Petal) {
-    let e = a.nav
-    let rows: Vec<TreeRow> = []
+    if !a.results() || a.nav.layout == .Orbit {
+        a.nav.rows.clear()
+        a.nav.rows_stash.clear()
+        a.nav.rows_key = .None
+        a.nav.position = 0
+        return
+    }
+    if a.nav.rows.is_empty() && !a.nav.rows_stash.is_empty() {
+        a.nav.rows = std.mem.take(mut a.nav.rows_stash)
+    }
+    a.nav.rows_stash.clear()
+    a.nav.rows.clear()
+    let focus = a.session.focus
+    let order = a.nav.order
+    let selected = a.nav.selected
     let position: u64 = 0
-    if a.results() && e.layout != .Orbit {
+    if a.nav.expanded.is_empty() {
+        let children = a.session.tree.nodes[focus].children
+        let n = children.len()
+        a.nav.rows.reserve(n)
+        if n == 1 {
+            let ix = children[0]
+            if ix == selected { position = 0 }
+            a.nav.rows.push(TreeRow { ix, depth: 0, group: 0 })
+        } else if n > 1 {
+            if order == .Size {
+                for i in 0..n {
+                    let ix = children[i]
+                    if ix == selected { position = i }
+                    a.nav.rows.push(TreeRow { ix, depth: 0, group: i })
+                }
+            } else if n >= SORT_CACHE_MIN_CHILDREN && n <= SORT_CACHE_MAX_ITEMS && a.session.tree.nodes.len() <= 0xFFFF_FFFF {
+                if a.nav.sort_cache.lookup(a.session, focus, order) is .Some(slot) {
+                    position = emit_flat_packed(mut a.nav.rows, a.nav.sort_cache.entries[slot].packed, selected)
+                } else {
+                    let positions = compute_sorted_positions(children, a.session.tree.nodes, order)
+                    let (pos_found, packed) = emit_and_pack_flat(mut a.nav.rows, children, positions, selected)
+                    position = pos_found
+                    a.nav.sort_cache.insert(a.session, focus, order, move packed)
+                }
+            } else {
+                let positions = compute_sorted_positions(children, a.session.tree.nodes, order)
+                position = emit_flat_positions(mut a.nav.rows, children, positions, selected)
+            }
+        }
+    } else {
         let pending: Vec<TreeRow> = []
-        let tree = a.session.tree
-        rows.reserve(tree.nodes[a.session.focus].children.len())
-        append_children(mut pending, tree, a.session.focus, 0, 0, e.order)
+        a.nav.rows.reserve(a.session.tree.nodes[focus].children.len())
+        append_children(mut pending, mut a.nav.sort_cache, a.session, focus, 0, 0, order)
         loop {
             let row = pending.pop() ?? break
-            if row.ix == e.selected { position = rows.len() }
-            rows.push(row)
-            if e.expanded.contains(row.ix) {
-                append_children(mut pending, tree, row.ix, row.depth + 1, row.group, e.order)
+            if row.ix == selected { position = a.nav.rows.len() }
+            a.nav.rows.push(row)
+            if a.nav.expanded.contains(row.ix) {
+                append_children(mut pending, mut a.nav.sort_cache, a.session, row.ix, row.depth + 1, row.group, order)
             }
         }
     }
-    a.nav.rows = move rows
+    a.nav.rows_key = .Some(current_rows_key(a))
     a.nav.position = position
-    if a.nav.layout != .Orbit { a.scroll = std.num.clamp(a.scroll, 0.0, a.scroll_max()) }
+    a.scroll = std.num.clamp(a.scroll, 0.0, a.scroll_max())
+}
+
+priv fn Petal.find_row_pos(a: Petal, ix: u64, hint: u64) -> Option<u64> {
+    let rows = a.nav.rows
+    let count = rows.len()
+    if count == 0 { return .None }
+    if hint < count && rows[hint].ix == ix { return .Some(hint) }
+    let lo_h = hint.saturating_sub(4)
+    let hi_h = std.num.min(count, hint + 5)
+    for i in lo_h..hi_h {
+        if rows[i].ix == ix { return .Some(i) }
+    }
+    let offset = std.num.clamp(a.scroll, 0.0, a.scroll_max())
+    let first = std.num.min(count, (offset / ROW_H).to_u64())
+    let vis = (std.num.max(0.0, a.row_space()) / ROW_H).to_u64() + 4
+    let end = std.num.min(count, first + vis)
+    for i in first..end {
+        if rows[i].ix == ix { return .Some(i) }
+    }
+    for i in 0..first {
+        if rows[i].ix == ix { return .Some(i) }
+    }
+    for i in end..count {
+        if rows[i].ix == ix { return .Some(i) }
+    }
+    .None
+}
+
+priv fn Petal.ensure_rows(mut a: Petal) {
+    if !a.results() {
+        a.nav.rows.clear()
+        a.nav.rows_stash.clear()
+        a.nav.rows_key = .None
+        a.nav.position = 0
+        return
+    }
+    let key = current_rows_key(a)
+    if a.nav.layout == .Orbit {
+        if a.nav.rows_key == .Some(key) {
+            if !a.nav.rows.is_empty() {
+                a.nav.rows_stash = std.mem.take(mut a.nav.rows)
+                a.nav.rows_stash_pos = a.nav.position
+            }
+        } else {
+            a.nav.rows.clear()
+            a.nav.rows_stash.clear()
+            a.nav.rows_key = .None
+        }
+        a.nav.position = 0
+        return
+    }
+    if a.nav.rows_key == .Some(key) {
+        let hint = a.nav.position
+        if a.nav.rows.is_empty() && !a.nav.rows_stash.is_empty() {
+            a.nav.rows = std.mem.take(mut a.nav.rows_stash)
+            hint = a.nav.rows_stash_pos
+        }
+        a.nav.position = a.find_row_pos(a.nav.selected, hint) ?? 0
+        a.scroll = std.num.clamp(a.scroll, 0.0, a.scroll_max())
+        return
+    }
+    a.rebuild_rows()
 }
 
 pub fn Petal.reveal_row(mut a: Petal) {
@@ -344,6 +753,24 @@ pub fn Petal.reveal_row(mut a: Petal) {
 
 pub fn Petal.sync_selection(mut a: Petal) {
     if !a.results() { return }
+    if !a.nav.expanded.is_empty() {
+        let dead: Vec<u64> = []
+        for ix in a.nav.expanded.items_view() {
+            if !a.session.valid(ix) { dead.push(ix) }
+        }
+        for ix in dead { let _ = a.nav.expanded.remove(ix) }
+    }
+    a.nav.back.retain { loc => a.session.valid(loc.focus) && a.session.valid(loc.scope) }
+    for loc in mut a.nav.back {
+        if !a.session.valid(loc.selected) { loc.selected = loc.focus }
+        if loc.finding is .Some(f) && !a.session.valid(f) { loc.finding = .None }
+    }
+    a.nav.forward.retain { loc => a.session.valid(loc.focus) && a.session.valid(loc.scope) }
+    for loc in mut a.nav.forward {
+        if !a.session.valid(loc.selected) { loc.selected = loc.focus }
+        if loc.finding is .Some(f) && !a.session.valid(f) { loc.finding = .None }
+    }
+    if a.nav.finding is .Some(f) && !a.session.valid(f) { a.nav.finding = .None }
     if !a.session.contains(a.nav.selected) || a.nav.selected == a.session.focus {
         a.nav.selected = a.session.first_child()
     }
@@ -360,11 +787,11 @@ pub fn Petal.sync_selection(mut a: Petal) {
     if a.nav.selected != a.session.focus {
         let parent = a.session.tree.nodes[a.nav.selected].parent
         while parent is .Some(ix) && ix != a.session.focus {
-            let _ = a.nav.expanded.insert(ix)
+            if a.nav.expanded.insert(ix) { a.nav.expanded_ver += 1 }
             parent = a.session.tree.nodes[ix].parent
         }
     }
-    a.rebuild_rows()
+    a.ensure_rows()
 }
 
 pub fn Petal.remember(mut a: Petal) {
@@ -408,12 +835,10 @@ pub fn Petal.select_item(mut a: Petal, ix: u64) {
     if !a.results() || !a.session.contains(ix) { return }
     a.nav.selected = ix
     a.nav.reveal_on_switch = a.nav.layout == .Orbit
-    for i in 0..a.nav.rows.len() {
-        if a.nav.rows[i].ix == ix {
-            a.nav.position = i
-            a.reveal_row()
-            return
-        }
+    if a.find_row_pos(ix, a.nav.position) is .Some(pos) {
+        a.nav.position = pos
+        a.reveal_row()
+        return
     }
     a.sync_selection()
     a.reveal_row()
@@ -439,14 +864,6 @@ pub fn Petal.pick_item(mut a: Petal, ix: u64) {
     a.select_item(ix)
 }
 
-priv fn find_row_pos(rows: Vec<TreeRow>, hint: u64, ix: u64) -> Option<u64> {
-    if hint < rows.len() && rows[hint].ix == ix { return .Some(hint) }
-    for i in 0..rows.len() {
-        if rows[i].ix == ix { return .Some(i) }
-    }
-    .None
-}
-
 priv fn sync_row_position(rows: Vec<TreeRow>, selected: u64, hint: u64) -> u64 {
     if hint < rows.len() && rows[hint].ix == selected { return hint }
     for i in 0..rows.len() {
@@ -457,6 +874,7 @@ priv fn sync_row_position(rows: Vec<TreeRow>, selected: u64, hint: u64) -> u64 {
 
 pub fn Petal.toggle_branch(mut a: Petal, ix: u64) {
     if !a.results() || !a.session.contains(ix) || a.session.tree.nodes[ix].children.is_empty() { return }
+    let was_valid = a.nav.rows_key == .Some(current_rows_key(a))
     let collapsing = a.nav.expanded.contains(ix)
     if collapsing {
         let _ = a.nav.expanded.remove(ix)
@@ -464,13 +882,20 @@ pub fn Petal.toggle_branch(mut a: Petal, ix: u64) {
     } else {
         let _ = a.nav.expanded.insert(ix)
     }
+    a.nav.expanded_ver += 1
     a.nav.last_click = .None
     if a.nav.layout == .Orbit {
         a.nav.rows.clear()
+        a.nav.rows_stash.clear()
+        a.nav.rows_key = .None
         a.nav.position = 0
         return
     }
-    let .Some(pos) = find_row_pos(a.nav.rows, a.nav.position, ix) else {
+    if !was_valid {
+        a.rebuild_rows()
+        return
+    }
+    let .Some(pos) = a.find_row_pos(ix, a.nav.position) else {
         a.rebuild_rows()
         return
     }
@@ -494,17 +919,16 @@ pub fn Petal.toggle_branch(mut a: Petal, ix: u64) {
     } else {
         let sub: Vec<TreeRow> = []
         let pending: Vec<TreeRow> = []
-        let tree = a.session.tree
         let order = a.nav.order
-        sub.reserve(tree.nodes[ix].children.len())
-        append_children(mut pending, tree, ix, row.depth + 1, row.group, order)
+        sub.reserve(a.session.tree.nodes[ix].children.len())
+        append_children(mut pending, mut a.nav.sort_cache, a.session, ix, row.depth + 1, row.group, order)
         let sub_sel: Option<u64> = .None
         loop {
             let child = pending.pop() ?? break
             if child.ix == a.nav.selected { sub_sel = .Some(sub.len()) }
             sub.push(child)
             if a.nav.expanded.contains(child.ix) {
-                append_children(mut pending, tree, child.ix, child.depth + 1, child.group, order)
+                append_children(mut pending, mut a.nav.sort_cache, a.session, child.ix, child.depth + 1, child.group, order)
             }
         }
         let added = sub.len()
@@ -523,14 +947,42 @@ pub fn Petal.toggle_branch(mut a: Petal, ix: u64) {
             else { old_pos + added }
         a.nav.position = sync_row_position(a.nav.rows, a.nav.selected, hint)
     }
+    a.nav.rows_key = .Some(current_rows_key(a))
     a.scroll = std.num.clamp(a.scroll, 0.0, a.scroll_max())
+}
+
+priv fn Petal.find_parent_row_above(a: Petal, pos: u64, parent: u64) -> Option<u64> {
+    let rows = a.nav.rows
+    if pos == 0 || pos > rows.len() { return .None }
+    if rows[pos - 1].ix == parent { return .Some(pos - 1) }
+    if pos < rows.len() {
+        let g = rows[pos].group
+        if g < pos && rows[g].ix == parent { return .Some(g) }
+    }
+    // Probe immediate neighborhood above pos first (typical small/medium parent),
+    // then top of list (wide parent near row 0), then walk backward across the middle.
+    let back_stop = pos.saturating_sub(64)
+    let k = pos - 1
+    while k > back_stop {
+        k -= 1
+        if rows[k].ix == parent { return .Some(k) }
+    }
+    let head_end = std.num.min(back_stop, 64)
+    for j in 0..head_end {
+        if rows[j].ix == parent { return .Some(j) }
+    }
+    k = back_stop
+    while k > head_end {
+        k -= 1
+        if rows[k].ix == parent { return .Some(k) }
+    }
+    .None
 }
 
 pub fn Petal.move_selection(mut a: Petal, dir: Direction) {
     if !a.results() || a.nav.rows.is_empty() { return }
     let i = a.nav.position
     let ix = a.nav.selected
-    let node = a.session.tree.nodes[ix]
     let last = a.nav.rows.len() - 1
     let target = match dir {
         .Previous => i.saturating_sub(1)
@@ -538,14 +990,24 @@ pub fn Petal.move_selection(mut a: Petal, dir: Direction) {
         .First => 0
         .Last => last
         .Expand => {
-            if node.children.is_empty() { return }
+            if a.session.tree.nodes[ix].children.is_empty() { return }
             if !a.nav.expanded.contains(ix) { a.toggle_branch(ix); return }
             std.num.min(last, i + 1)
         }
         .Collapse => {
             if a.nav.expanded.contains(ix) { a.toggle_branch(ix); return }
-            let parent = node.parent ?? return
-            if parent != a.session.focus { a.select_item(parent) }
+            let parent = a.session.tree.nodes[ix].parent ?? return
+            if parent != a.session.focus {
+                if a.find_parent_row_above(i, parent) is .Some(pos) {
+                    a.nav.selected = parent
+                    a.nav.position = pos
+                    a.nav.reveal_on_switch = false
+                    a.nav.last_click = .None
+                    a.reveal_row()
+                } else {
+                    a.select_item(parent)
+                }
+            }
             return
         }
     }
@@ -563,7 +1025,7 @@ pub fn Petal.initial_disclosure(mut a: Petal) {
     for _ in 0..2 {
         let n = a.session.tree.nodes[ix]
         if n.kind != .Dir || n.children.is_empty() || n.children.len() > 64 { break }
-        let _ = a.nav.expanded.insert(ix)
+        if a.nav.expanded.insert(ix) { a.nav.expanded_ver += 1 }
         ix = n.children[0]
     }
 }

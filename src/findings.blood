@@ -416,7 +416,8 @@ pub struct FindingsIndex {
     home: str = ""
     root_in_bundle: bool = false
     bases: Bases = Bases {}
-    catalog_paths: Vec<Option<str>> = []
+    catalog_nodes: Vec<Option<(u64, str)>> = []
+    catalog_names: Set<str> = Set.new()
     modules: Vec<u64> = []
     targets: Vec<u64> = []
     gits: Vec<u64> = []
@@ -428,8 +429,22 @@ pub fn FindingsIndex.build(tree: Tree, bases: Bases, home: str, move owner_cache
     if root_in_bundle {
         return FindingsIndex { valid: true, root: tree.root_path.clone(), home: home.clone(), root_in_bundle: true, bases: bases.clone(), owner_cache }
     }
-    let catalog_paths: Vec<Option<str>> = []
-    for c in catalog() { catalog_paths.push(bases.locate(c)) }
+    let lookup = FolderLookup { batch: true }
+    let categories = catalog()
+    let catalog_nodes: Vec<Option<(u64, str)>> = Vec.with_capacity(categories.len())
+    // Catalog entries can be regular files. Record even absent targets
+    // so creation and slot reuse invalidate the index on the next patch.
+    let catalog_names: Set<str> = Set.new()
+    for c in categories {
+        let entry: Option<(u64, str)> = if bases.locate(c) is .Some(path) {
+            if (try std.path.file_name(path)).ok() is .Some(leaf) { let _ = catalog_names.insert(move leaf) }
+            if lookup.find(tree, path) is .Some(ix) &&
+                !is_bundle(tree.nodes[ix].name) && !is_inside_bundle(tree, ix) {
+                .Some((ix, move path))
+            } else { .None }
+        } else { .None }
+        catalog_nodes.push(move entry)
+    }
     let modules: Vec<u64> = []
     let targets: Vec<u64> = []
     let gits: Vec<u64> = []
@@ -445,6 +460,9 @@ pub fn FindingsIndex.build(tree: Tree, bases: Bases, home: str, move owner_cache
         for child in tree.nodes[ix].children {
             let node = tree.nodes[child]
             if node.kind == .File {
+                // Once both project types are known, only directories can
+                // affect the index. We still need every nested project.
+                if has_cargo && has_package && has_lock { continue }
                 match project_marker(node.name) {
                     .Cargo => { has_cargo = true },
                     .Package => { has_package = true },
@@ -479,7 +497,7 @@ pub fn FindingsIndex.build(tree: Tree, bases: Bases, home: str, move owner_cache
     }
     FindingsIndex {
         valid: true, root: tree.root_path.clone(), home: home.clone(), root_in_bundle: false,
-        bases: bases.clone(), catalog_paths, modules, targets, gits, owner_cache
+        bases: bases.clone(), catalog_nodes, catalog_names, modules, targets, gits, owner_cache
     }
 }
 
@@ -487,11 +505,12 @@ pub fn FindingsIndex.findings(idx: FindingsIndex, tree: Tree, min_size: u64 = MI
     let found: Vec<Finding> = []
     if tree.nodes.is_empty() || idx.root_in_bundle { return found }
     let categories = catalog()
-    for i in 0..categories.len() {
-        let .Some(path) = idx.catalog_paths[i] else { continue }
-        let .Some(ix) = tree.find(path) else { continue }
+    for i in 0..std.num.min(categories.len(), idx.catalog_nodes.len()) {
+        let .Some((ix, path)) = idx.catalog_nodes[i] else { continue }
+        if !tree.is_attached(ix) { continue }
+        if tree.nodes[ix].kind == .File && tree.path_of(ix) != path { continue }
         let size = tree.nodes[ix].size
-        if size >= min_size && !is_bundle(tree.nodes[ix].name) && !is_inside_bundle(tree, ix) {
+        if size >= min_size {
             found.push(location_finding(categories[i], path, size, [ix]))
         }
     }
@@ -524,7 +543,7 @@ priv fn findings_and_index_after_scan(tree: Tree, early: Vec<Early>) -> (Vec<Fin
     let index = FindingsIndex.build(tree, bases_with_home(tree.root_path, home), home, Map.new())
     let found = index.findings(tree, MIN_SIZE)
     for f in mut found {
-        if f.pending && verified_finding(f, early) { f.pending = false }
+        if f.pending && (verified_finding(f, early) || nodes_exclusive(tree, f.nodes)) { f.pending = false }
     }
     (move found, move index)
 }

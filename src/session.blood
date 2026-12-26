@@ -8,11 +8,10 @@ priv const SURVEY_QUIET_RESET_MS: u64 = 60_000
 priv struct SurveyPace {
     started: u64 = 0
     last_done: u64 = 0
-    last_dur: u64 = 0
     backoff_ms: u64 = 0
     next_at: u64 = 0
     dirty: bool = false
-    deferred_run: bool = false
+    last_edit: u64 = 0
 }
 
 priv fn next_pace_cooldown(prev_backoff: u64, dur: u64) -> u64 {
@@ -21,11 +20,49 @@ priv fn next_pace_cooldown(prev_backoff: u64, dur: u64) -> u64 {
     std.num.min(SURVEY_MAX_COOLDOWN_MS, doubled)
 }
 
+// The first walk and an isolated edit start immediately. Coalesce more
+// writes behind one deadline. New events must never push that deadline out.
+priv fn SurveyPace.invalidate(mut p: SurveyPace, now: u64) {
+    if !p.dirty && now >= p.last_done.saturating_add(SURVEY_QUIET_RESET_MS) {
+        p.backoff_ms = 0
+        p.next_at = 0
+    }
+    p.dirty = true
+    p.last_edit = now
+}
+
+// A busy folder still gets its scheduled walk under continuous writes.
+// After a burst, take a final reading once changes have been quiet for 5s
+// instead of leaving the UI pending for the entire 60s cooldown.
+priv fn SurveyPace.wake_at(p: SurveyPace) -> u64 {
+    if !p.dirty || p.last_edit == 0 { return p.next_at }
+    let quiet = std.num.max(p.last_done, p.last_edit).saturating_add(SURVEY_MIN_COOLDOWN_MS)
+    std.num.min(p.next_at, quiet)
+}
+
+priv fn SurveyPace.begin(mut p: SurveyPace, now: u64) {
+    p.started = now
+    p.last_edit = 0
+    p.dirty = false
+}
+
+priv fn SurveyPace.complete(mut p: SurveyPace, now: u64, stale: bool) {
+    let recent = p.last_done > 0 && now < p.last_done.saturating_add(SURVEY_QUIET_RESET_MS)
+    let busy = stale || p.backoff_ms > 0 || recent
+    p.backoff_ms = if busy { next_pace_cooldown(p.backoff_ms, now.saturating_sub(p.started)) } else { 0 }
+    p.next_at = if p.backoff_ms > 0 { now.saturating_add(p.backoff_ms) } else { 0 }
+    p.last_done = std.num.max(now, 1)
+    p.dirty = stale
+}
+
 priv struct PendingTrash {
     revision: u64 = 0
     collector_version: u64 = 0
     items: Vec<TrashItem> = []
 }
+
+@derive(Copy)
+priv struct SurveyTrack { seq: u64, stale: bool }
 
 // All mutations of the visible tree and the Collector happen here, on the UI
 // thread. The scanner publishes progress snapshots, then transfers the tree.
@@ -70,21 +107,18 @@ pub struct Session {
     last_refresh: u64 = 0
     refreshing: bool = false
     changes: Set<str> = Set.new()
+    file_changes: Set<str> = Set.new()
     admin_paths: Vec<str> = []
     asked: Vec<Stale> = []
     collector_version: u64 = 0
     estimate_due: bool = false
     surveys_due: bool = false
-    // One walk per finding. A true value means its files changed in flight.
-    surveying: Map<u64, bool> = Map.new()
+    // One walk per finding. A monotonic seq rejects replies from detached IDs.
+    survey_seq: u64 = 0
+    surveying: Map<u64, SurveyTrack> = Map.new()
     survey_pace: Map<u64, SurveyPace> = Map.new()
-    estimate_started: u64 = 0
-    estimate_last_done: u64 = 0
-    estimate_last_dur: u64 = 0
-    estimate_backoff_ms: u64 = 0
-    estimate_next_at: u64 = 0
-    estimate_deferred: bool = false
-    estimate_deferred_run: bool = false
+    survey_wake_at: u64 = 0
+    estimate_pace: SurveyPace = SurveyPace {}
     estimating: bool = false
     admin_due: bool = false
     trash_due: bool = false
@@ -217,6 +251,34 @@ priv fn Session.poll_progress(mut s: Session, worker: Worker, now: u64) -> bool 
     changed || s.fraction != old_fraction
 }
 
+// An event can arrive before the scan completes or while a refresh is
+// running. Use fresh paths until this session has applied the changes.
+pub fn Session.reclaim_hints_current(s: Session) -> bool {
+    !s.out_of_date && !s.refreshing && s.changes.is_empty() && s.file_changes.is_empty() &&
+        !s.scanning && !s.trashing && !s.admin_reading && !s.deleting_snapshots
+}
+
+// A lost event also invalidates estimates created before the loss. Advance
+// the selection version and let the existing dirty-survey path discard an
+// old reply before resubmitting the same finding with all its paths.
+priv fn Session.mark_out_of_date(mut s: Session) {
+    s.out_of_date = true
+    s.survey_pace.clear()
+    s.survey_wake_at = 0
+    if !s.collector.is_empty() { s.selection_changed() }
+    let active: Vec<u64> = []
+    for ix in s.surveying.keys_view() { active.push(ix) }
+    for ix in active {
+        if s.surveying.lookup(ix) is .Some(track) {
+            s.surveying.insert(ix, SurveyTrack { seq: track.seq, stale: true })
+        }
+    }
+    for f in mut s.findings {
+        if !(f.fix is .GitGc) && !f.nodes.is_empty() { f.pending = true }
+    }
+    s.surveys_due = true
+}
+
 pub fn Session.finish(mut s: Session, move tree: Tree, move findings: Vec<Finding>, now: u64,
                       move index: FindingsIndex = FindingsIndex {}) {
     if tree.nodes.is_empty() { s.stop(); s.notice = "Couldn’t read this folder."; return }
@@ -235,21 +297,24 @@ pub fn Session.finish(mut s: Session, move tree: Tree, move findings: Vec<Findin
     s.last_refresh = now
     if s.root == "/" { s.purgeable_at = .Some(now) }
     s.findings = move findings
+    let current = s.reclaim_hints_current()
+    for f in mut s.findings {
+        if !current {
+            if !(f.fix is .GitGc) && !f.nodes.is_empty() { f.pending = true }
+        } else if f.pending && nodes_exclusive(s.tree, f.nodes) {
+            f.pending = false
+        }
+    }
     s.findings_index = move index
     s.surveying.clear()
     s.survey_pace.clear()
-    s.estimate_started = 0
-    s.estimate_last_done = 0
-    s.estimate_last_dur = 0
-    s.estimate_backoff_ms = 0
-    s.estimate_next_at = 0
-    s.estimate_deferred = false
-    s.estimate_deferred_run = false
+    s.survey_wake_at = 0
+    s.estimate_pace = SurveyPace {}
     s.estimating = false
     s.sync_findings()
     for f in s.findings {
         if !f.pending && !f.nodes.is_empty() {
-            s.survey_pace.insert(f.nodes[0], SurveyPace { last_done: if now == 0 { 1 } else { now } })
+            s.survey_pace.insert(f.nodes[0], SurveyPace { last_done: std.num.max(now, 1) })
         }
     }
     s.surveys_due = true
@@ -265,41 +330,33 @@ pub fn Session.sync_findings(mut s: Session) {
     }
 }
 
-priv fn Session.has_ready_survey(s: Session, now: u64) -> bool {
-    for f in s.findings {
-        if f.nodes.is_empty() { continue }
-        let key = f.nodes[0]
-        if s.surveying.lookup(key).is_some() { continue }
-        let pace = s.survey_pace.lookup(key) ?? SurveyPace {}
-        if f.pending && pace.last_done == 0 { return true }
-        if (f.pending || pace.dirty) && now >= pace.next_at { return true }
-    }
-    false
-}
-
 pub fn Session.queue_surveys(mut s: Session, w: Worker, now: u64 = 0) {
     s.surveys_due = false
-    for f in s.findings {
-        if f.nodes.is_empty() { continue }
+    s.survey_wake_at = 0
+    let current = s.reclaim_hints_current()
+    for f in mut s.findings {
+        if !f.pending || f.nodes.is_empty() || s.surveying.lookup(f.nodes[0]).is_some() { continue }
+        if current && nodes_exclusive(s.tree, f.nodes) {
+            f.size = f.allocated
+            f.pending = false
+            s.finding_order += 1
+            continue
+        }
         let key = f.nodes[0]
-        if s.surveying.lookup(key).is_some() { continue }
         let pace = s.survey_pace.lookup(key) ?? SurveyPace {}
-        if !f.pending && !pace.dirty { continue }
-        if pace.last_done > 0 && now < pace.next_at { continue }
-        s.survey_pace.insert(key, SurveyPace {
-            started: now,
-            last_done: pace.last_done,
-            last_dur: pace.last_dur,
-            backoff_ms: pace.backoff_ms,
-            next_at: pace.next_at,
-            dirty: false,
-            deferred_run: pace.backoff_ms > 0,
-        })
-        s.surveying.insert(key, false)
-        let paths: Vec<str> = []
-        for ix in f.nodes { paths.push(s.tree.path_of(ix)) }
+        let wake = pace.wake_at()
+        if now < wake {
+            if s.survey_wake_at == 0 || wake < s.survey_wake_at { s.survey_wake_at = wake }
+            continue
+        }
+        pace.begin(now)
+        s.survey_pace.insert(key, pace)
+        s.survey_seq += 1
+        let seq = s.survey_seq
+        s.surveying.insert(f.nodes[0], SurveyTrack { seq, stale: false })
+        let plan = build_reclaim_plan(s.tree, f.nodes, current)
         w.submit(s.generation, .Survey {
-            title: f.title.clone(), nodes: f.nodes.clone(), allocated: f.allocated, paths
+            seq, title: f.title.clone(), nodes: f.nodes.clone(), allocated: f.allocated, plan
         })
     }
 }
@@ -317,7 +374,7 @@ priv fn same_finding_labels(a: Vec<Finding>, b: Vec<Finding>) -> bool {
     true
 }
 
-priv fn Session.update_findings(mut s: Session, structural: bool, reuse_cache: bool, now: u64) needs { Platform } {
+priv fn Session.update_findings(mut s: Session, structural: bool, reuse_cache: bool) needs { Platform } {
     let home = home_path()
     let index_valid = s.findings_index.valid && s.findings_index.root == s.tree.root_path && s.findings_index.home == home
     if structural || !index_valid {
@@ -331,77 +388,151 @@ priv fn Session.update_findings(mut s: Session, structural: bool, reuse_cache: b
     for f in mut found {
         if !f.pending { continue }
         for old in s.findings {
-            if old.title == f.title && old.nodes == f.nodes && !old.pending {
-                if old.allocated == f.allocated {
-                    f.pending = false
-                    f.size = old.size
-                    break
-                }
-                if !f.nodes.is_empty() {
-                    let key = f.nodes[0]
-                    if s.survey_pace.lookup(key) is .Some(pace) && pace.last_done > 0 {
-                        f.pending = false
-                        f.size = old.size
-                        break
-                    }
-                }
+            if old.title == f.title && old.nodes == f.nodes && !old.pending && old.allocated == f.allocated {
+                f.pending = false
+                f.size = old.size
+                break
             }
+        }
+        if f.pending && s.reclaim_hints_current() && nodes_exclusive(s.tree, f.nodes) {
+            f.pending = false
         }
     }
     found.sort_by { a, b => b.size.cmp(a.size) }
     let rebuild_labels = !index_valid || !same_finding_labels(s.findings, found)
     s.findings = move found
-    if rebuild_labels { s.sync_findings() }
-    if !s.survey_pace.is_empty() {
-        let active: Set<u64> = Set.new()
+    if rebuild_labels {
+        s.sync_findings()
+        // A disappearing finding may release its first node for later reuse.
+        let live: Set<u64> = Set.new()
         for f in s.findings {
-            if !f.nodes.is_empty() { let _ = active.insert(f.nodes[0]) }
+            if !f.nodes.is_empty() { let _ = live.insert(f.nodes[0]) }
         }
-        let drop_keys: Vec<u64> = []
+        let dead: Vec<u64> = []
         for key in s.survey_pace.keys_view() {
-            if !active.contains(key) { drop_keys.push(key) }
+            if !live.contains(key) { dead.push(key) }
         }
-        for key in drop_keys { let _ = s.survey_pace.remove(key) }
+        for key in dead { let _ = s.survey_pace.remove(key) }
     }
-    if s.has_ready_survey(now) { s.surveys_due = true }
+    // In-flight walks schedule their own retry on completion. The remaining
+    // pending findings are checked once, then only at the earliest deadline.
+    s.surveys_due = for f in s.findings {
+        if f.pending && !f.nodes.is_empty() && s.surveying.lookup(f.nodes[0]).is_none() { break true }
+    } else { false }
 }
 
 pub fn Session.rebuild_findings(mut s: Session) needs { Platform } {
-    s.update_findings(true, false, now_ms())
+    s.update_findings(true, false)
 }
 
-// Coalesce file events by the nearest known folder. The ordinary watcher
+// Match within_scan(admin, dir) in O(depth) by checking exact path and every
+// '/' prefix boundary against the fallback Set<str> (including "/" and trailing
+// slashes, while never matching sibling prefixes like "/foo" vs "/foobar").
+priv fn covered_by_fallback_admin(fallback: Set<str>, dir: str, has_root: bool,
+                                  has_trailing: bool, has_empty: bool) -> bool {
+    if has_root && dir.starts_with("/") { return true }
+    if has_empty && (dir.is_empty() || dir.starts_with("/")) { return true }
+    if fallback.contains_str(dir) { return true }
+    for i in 1..dir.len() {
+        if dir.byte(i) != '/' { continue }
+        if fallback.contains_str(dir[0..i]) { return true }
+        if has_trailing && i + 1 < dir.len() && fallback.contains_str(dir[0..i + 1]) { return true }
+    }
+    false
+}
+
+// Coalesce file events by the nearest known folder. Keep small per-folder
+// file edits targeted, falling back to full directory listings on bursts,
+// directories, hardlink folders, or missing parents. The ordinary watcher
 // must never replace privileged results with an unprivileged, empty listing.
 pub fn Session.refresh(mut s: Session, w: Worker, now: u64) {
-    let folders: Set<u64> = Set.new()
-    let stale: Vec<Stale> = []
-    let lookup = FolderLookup { batch: s.changes.len() + s.admin_paths.len() >= 8 }
+    let full_folders: Set<u64> = Set.with_capacity(s.changes.len())
+    let targeted: Map<u64, Vec<str>> = Map.new()
+    let total = s.changes.len() + s.file_changes.len() + s.admin_paths.len()
+    let lookup = FolderLookup { batch: total >= 8 }
     let admin_nodes: Set<u64> = Set.new()
-    let fallback_admin: Vec<str> = []
+    let fallback_admin: Set<str> = Set.new()
+    let fallback_root = false
+    let fallback_trailing = false
+    let fallback_empty = false
     for admin in s.admin_paths {
         if (!admin.ends_with("/") || admin == "/") && lookup.find(s.tree, admin) is .Some(admin_ix) {
             let _ = admin_nodes.insert(admin_ix)
         } else {
-            fallback_admin.push(admin.clone())
+            if admin == "/" { fallback_root = true }
+            else if admin.is_empty() { fallback_empty = true }
+            else if admin.ends_with("/") { fallback_trailing = true }
+            let _ = fallback_admin.insert(admin.clone())
         }
     }
     for path in s.changes.items_view() {
         let .Some(ix) = lookup.changed_folder(s.tree, path) else { continue }
-        if !folders.insert(ix) { continue }
-        if !admin_nodes.is_empty() && covered_by_member(s.tree, admin_nodes, ix) {
-            s.out_of_date = true
+        let _ = full_folders.insert(ix)
+    }
+    for path in s.file_changes.items_view() {
+        let .Some(mapped) = FolderLookup.map_path(s.tree, path) else { continue }
+        let parent_path = std.path.parent(mapped) catch { NotFound { .. } => {
+            if lookup.changed_folder(s.tree, path) is .Some(ix) { let _ = full_folders.insert(ix) }
+            continue
+        } }
+        let name = std.path.file_name(mapped) catch { NotFound { .. } => {
+            if lookup.changed_folder(s.tree, path) is .Some(ix) { let _ = full_folders.insert(ix) }
+            continue
+        } }
+        if mapped == s.tree.root_path || !valid_entry_name(name) {
+            if lookup.changed_folder(s.tree, path) is .Some(ix) { let _ = full_folders.insert(ix) }
             continue
         }
-        if !fallback_admin.is_empty() {
-            let dir = s.tree.path_of(ix)
-            let protected = for admin in fallback_admin {
-                if within_scan(admin, dir) { break true }
-            } else { false }
-            if protected { s.out_of_date = true; continue }
+        let parent_ix = match lookup.find(s.tree, parent_path) {
+            .Some(ix) if s.tree.nodes[ix].kind == Kind.Dir => ix
+            _ => {
+                if lookup.changed_folder(s.tree, parent_path) is .Some(ix) { let _ = full_folders.insert(ix) }
+                continue
+            }
         }
-        stale.push(s.tree.stale(ix, false))
+        if full_folders.contains(parent_ix) { continue }
+        if s.tree.hardlink_dirs.contains(parent_ix) || s.tree.dir_own.contains(parent_ix) ||
+            lookup.needs_full_refresh_for_file(s.tree, parent_ix, name) {
+            let _ = full_folders.insert(parent_ix)
+            let _ = targeted.remove(parent_ix)
+            continue
+        }
+        let list = targeted.remove(parent_ix) ?? []
+        if !list.contains(name) {
+            if list.len() >= MAX_TARGETED_FILES {
+                let _ = full_folders.insert(parent_ix)
+                continue
+            }
+            list.push(move name)
+        }
+        targeted.insert(parent_ix, move list)
     }
+    let invalidate = false
+    let stale: Vec<Stale> = []
+    for ix in full_folders.items_view() {
+        if !admin_nodes.is_empty() && covered_by_member(s.tree, admin_nodes, ix) { invalidate = true; continue }
+        let dir = s.tree.path_of(ix)
+        if !fallback_admin.is_empty() && covered_by_fallback_admin(fallback_admin, dir, fallback_root, fallback_trailing, fallback_empty) {
+            invalidate = true
+            continue
+        }
+        stale.push(stale_with_path(s.tree, ix, false, move dir))
+    }
+    for ix in targeted.keys_view() {
+        if full_folders.contains(ix) { continue }
+        if !admin_nodes.is_empty() && covered_by_member(s.tree, admin_nodes, ix) { invalidate = true; continue }
+        let dir = s.tree.path_of(ix)
+        if !fallback_admin.is_empty() && covered_by_fallback_admin(fallback_admin, dir, fallback_root, fallback_trailing, fallback_empty) {
+            invalidate = true
+            continue
+        }
+        if targeted.lookup(ix) is .Some(files) {
+            stale.push(s.tree.stale_files(ix, files.clone(), move dir))
+        }
+    }
+    if invalidate { s.mark_out_of_date() }
     s.changes.clear()
+    s.file_changes.clear()
     s.last_refresh = now
     if !stale.is_empty() {
         s.refreshing = true
@@ -416,34 +547,27 @@ pub fn Session.refresh(mut s: Session, w: Worker, now: u64) {
     }
 }
 
-priv fn Session.background_selection_changed(mut s: Session, now: u64, detached: bool) {
-    s.pending_trash = .None
-    if s.collector.is_empty() {
+// A user selection always resets pacing. For a background edit let an
+// in-flight walk finish, but only use its duration if its inputs changed.
+priv fn Session.background_selection_changed(mut s: Session, detached: bool, now: u64) {
+    if detached || s.collector.is_empty() ||
+        (s.reclaim_hints_current() && nodes_exclusive(s.tree, s.collector)) {
         s.selection_changed()
         return
     }
-    if !s.estimate_deferred && s.estimate_last_done > 0 && now >= s.estimate_last_done.saturating_add(SURVEY_QUIET_RESET_MS) {
-        s.estimate_backoff_ms = 0
-        s.estimate_next_at = 0
-    }
-    let can_run_now = !s.estimating && !s.estimate_due && s.estimate_backoff_ms == 0 && now >= s.estimate_next_at
-    if can_run_now {
-        s.collector_version += 1
-        if s.estimate_last_done == 0 || detached { s.collector_frees = .None }
-        s.estimate_due = true
-        s.estimate_deferred = false
+    s.pending_trash = .None
+    s.collector_frees = .None
+    if s.estimating {
+        s.estimate_pace.dirty = true
+        s.estimate_pace.last_edit = now
         return
     }
-    if detached {
-        s.collector_version += 1
-        s.collector_frees = .None
-        s.estimating = false
-    }
-    s.estimate_deferred = true
-    if !s.estimating && !s.estimate_due && now >= s.estimate_next_at {
+    if s.estimate_due { return }
+    s.estimate_pace.invalidate(now)
+    if now >= s.estimate_pace.next_at {
         s.collector_version += 1
         s.estimate_due = true
-        s.estimate_deferred = false
+        s.estimate_pace.dirty = false
     }
 }
 
@@ -457,6 +581,9 @@ pub fn Session.splice(mut s: Session, move read: FoldersRead, volumes: Option<St
     let listed: Set<u64> = Set.new()
     for change in read.fresh {
         if !s.tree.is_attached(change.ix) { continue }
+        // The root cannot be detached. A failed read retains its old
+        // descendants for navigation, but none can prove current savings.
+        if change.ix == 0 && change.gone { s.mark_out_of_date() }
         if change.gone || change.recursive {
             let _ = s.findings_index.owner_cache.remove(change.ix)
         }
@@ -470,30 +597,20 @@ pub fn Session.splice(mut s: Session, move read: FoldersRead, volumes: Option<St
         }
     } else { false }
     for f in mut s.findings {
-        if f.nodes.is_empty() { continue }
-        let hit = for ix in f.nodes {
+        for ix in f.nodes {
             if affected.contains(ix) || (s.tree.nodes[ix].kind == .File && listed.contains(s.tree.nodes[ix].parent ?? 0)) {
-                break true
+                f.pending = true
+                if s.surveying.lookup(f.nodes[0]) is .Some(track) {
+                    s.surveying.insert(f.nodes[0], SurveyTrack { seq: track.seq, stale: true })
+                }
+                if s.survey_pace.lookup(f.nodes[0]) is .Some(prev) {
+                    let pace = prev
+                    if s.surveying.lookup(f.nodes[0]).is_some() { pace.last_edit = now }
+                    else { pace.invalidate(now) }
+                    s.survey_pace.insert(f.nodes[0], pace)
+                }
+                break
             }
-        } else { false }
-        if !hit { continue }
-        let key = f.nodes[0]
-        let pace = s.survey_pace.lookup(key) ?? SurveyPace {}
-        if s.surveying.lookup(key).is_some() {
-            s.surveying.insert(key, true)
-            if pace.last_done == 0 { f.pending = true }
-            continue
-        }
-        if pace.last_done == 0 {
-            f.pending = true
-        } else {
-            if !pace.dirty && now >= pace.last_done.saturating_add(SURVEY_QUIET_RESET_MS) {
-                pace.backoff_ms = 0
-                pace.next_at = 0
-            }
-            pace.dirty = true
-            s.survey_pace.insert(key, pace)
-            if now >= pace.next_at { s.surveys_due = true }
         }
     }
     s.tree.errors += read.errors
@@ -523,7 +640,8 @@ pub fn Session.splice(mut s: Session, move read: FoldersRead, volumes: Option<St
             }
         }
     }
-    let summary = apply_changes_detailed(mut s.tree, move read.fresh)
+    let summary = apply_changes_detailed(mut s.tree, move read.fresh, s.findings_index.catalog_names)
+    record_hardlink_dirs(mut s.tree, read.hardlink_dirs)
     if volumes is .Some(current) { refresh_volume_slices(mut s.tree, current) }
     if summary.changed == 0 && volumes.is_none() { return }
     if !s.tree.is_attached(s.focus) {
@@ -535,12 +653,24 @@ pub fn Session.splice(mut s: Session, move read: FoldersRead, volumes: Option<St
     }
     let before = s.collector.len()
     s.collector.retain { ix => s.tree.is_attached(ix) }
-    let detached = s.collector.len() != before
-    if detached { s.rebuild_collector_index() }
-    if detached || selection_changed { s.background_selection_changed(now, detached) }
+    if s.collector.len() != before { s.rebuild_collector_index() }
+    if s.collector.len() != before || selection_changed {
+        s.background_selection_changed(s.collector.len() != before, now)
+    }
+    if !s.surveying.is_empty() {
+        let dead_surveys: Vec<u64> = []
+        for ix in s.surveying.keys_view() {
+            if !s.tree.is_attached(ix) { dead_surveys.push(ix) }
+        }
+        for ix in dead_surveys { let _ = s.surveying.remove(ix) }
+    }
     // A new folder, project marker or size threshold can introduce a finding
     // even when no previously visible finding intersects the changed paths.
-    if summary.changed > 0 { s.update_findings(summary.structural, true, now) }
+    // A detached ID may later be reused for an unrelated project.
+    if !s.findings_index.owner_cache.is_empty() {
+        for dead in s.tree.quarantine { let _ = s.findings_index.owner_cache.remove(dead) }
+    }
+    if summary.changed > 0 { s.update_findings(summary.structural, true) }
     s.revision += 1
 }
 
@@ -548,45 +678,62 @@ pub fn Session.receive(mut s: Session, w: Worker, move result: Update, now: u64)
     needs { Platform } {
     match move result {
         .Watching(active) => {
-            if !active { s.out_of_date = true }
+            if !active { s.mark_out_of_date() }
             w.submit(s.generation, .Scan(s.root.clone()))
         }
-        .Events { folders, lost } => {
-            if lost { s.out_of_date = true }
+        .Events { folders, files, lost } => {
+            let invalidate = lost
             for path in move folders {
-                if s.changes.len() >= 32768 { s.out_of_date = true; break }
+                if s.changes.len() + s.file_changes.len() >= 32768 { invalidate = true; break }
                 let _ = s.changes.insert(move path)
             }
+            for path in move files {
+                if s.changes.len() + s.file_changes.len() >= 32768 { invalidate = true; break }
+                let _ = s.file_changes.insert(move path)
+            }
+            if invalidate { s.mark_out_of_date() }
         }
         .Complete { tree, findings, index } => {
+            if tree.wide_folders && !s.out_of_date && !s.root.is_empty() {
+                let _ = w.roots.send(WatchRoot { id: s.generation, path: s.root.clone(), detailed: true })
+            }
             w.dispose(std.mem.replace(mut s.tree, Tree {}))
             s.finish(move tree, move findings, now, move index)
         }
         .Estimate { version, bytes } => {
             if s.collector_version == version {
-                s.collector_frees = .Some(bytes)
+                let stale = s.estimate_pace.dirty
+                if !stale { s.collector_frees = .Some(bytes) }
+                if s.estimating { s.estimate_pace.complete(now, stale) }
                 s.estimating = false
-                let dur = now.saturating_sub(s.estimate_started)
-                let was_busy = s.estimate_deferred || s.estimate_deferred_run ||
-                    (s.estimate_last_done > 0 && now < s.estimate_last_done.saturating_add(SURVEY_QUIET_RESET_MS))
-                s.estimate_last_dur = dur
-                s.estimate_last_done = if now == 0 { 1 } else { now }
-                s.estimate_deferred_run = false
-                if was_busy {
-                    let cooldown = next_pace_cooldown(s.estimate_backoff_ms, dur)
-                    s.estimate_backoff_ms = cooldown
-                    s.estimate_next_at = now.saturating_add(cooldown)
-                } else {
-                    s.estimate_backoff_ms = 0
-                    s.estimate_next_at = 0
-                }
             }
         }
-        .Survey { title, nodes, allocated, bytes } => {
-            let key = if nodes.is_empty() { 0 } else { nodes[0] }
-            let stale = if !nodes.is_empty() { s.surveying.remove(key) ?? false } else { false }
+        .Survey { seq, title, nodes, allocated, bytes } => {
+            if !nodes.is_empty() {
+                let key = nodes[0]
+                if seq != 0 {
+                    let .Some(track) = s.surveying.lookup(key) else { return }
+                    if track.seq != seq { return }
+                }
+                if s.surveying.remove(key) is .Some(track) {
+                    if s.survey_pace.lookup(key) is .Some(prev) {
+                        let pace = prev
+                        pace.complete(now, track.stale)
+                        s.survey_pace.insert(key, pace)
+                        if track.stale {
+                            let wake = pace.wake_at()
+                            if s.survey_wake_at == 0 || wake < s.survey_wake_at { s.survey_wake_at = wake }
+                            return
+                        }
+                    } else if track.stale {
+                        // Event loss invalidates all hints and forces a full retry.
+                        s.surveys_due = true
+                        return
+                    }
+                }
+            }
             let matched = for f in mut s.findings {
-                if f.title == title && f.nodes == nodes && f.allocated == allocated {
+                if f.pending && f.title == title && f.nodes == nodes && f.allocated == allocated {
                     f.size = bytes
                     f.pending = false
                     break true
@@ -595,56 +742,17 @@ pub fn Session.receive(mut s: Session, w: Worker, move result: Update, now: u64)
             if matched {
                 s.findings.sort_by { a, b => b.size.cmp(a.size) }
                 s.finding_order += 1
-                if !nodes.is_empty() {
-                    let prev = s.survey_pace.lookup(key) ?? SurveyPace {}
-                    let dur = now.saturating_sub(prev.started)
-                    let was_busy = stale || prev.dirty || prev.deferred_run ||
-                        (prev.last_done > 0 && now < prev.last_done.saturating_add(SURVEY_QUIET_RESET_MS))
-                    let backoff = if was_busy { next_pace_cooldown(prev.backoff_ms, dur) } else { 0 }
-                    let next_at = if backoff > 0 { now.saturating_add(backoff) } else { 0 }
-                    s.survey_pace.insert(key, SurveyPace {
-                        started: prev.started,
-                        last_done: if now == 0 { 1 } else { now },
-                        last_dur: dur,
-                        backoff_ms: backoff,
-                        next_at,
-                        dirty: stale || prev.dirty,
-                        deferred_run: false,
-                    })
+                if s.collector_frees.is_none() && s.surveyed_collector_frees() is .Some(reclaim) {
+                    s.collector_version += 1
+                    s.collector_frees = .Some(reclaim)
+                    s.estimate_due = false
+                    s.estimate_pace = SurveyPace {}
+                    s.estimating = false
+                    w.selection.store(s.collector_version, .Release)
                 }
                 return
             }
-            // Group membership or allocation changed while the worker was busy.
-            // If this finding was tracked in-flight (or previously surveyed), apply
-            // the completed bytes and pace the follow-up instead of looping at 0 ms.
-            if !nodes.is_empty() {
-                let prev = s.survey_pace.lookup(key) ?? SurveyPace {}
-                if prev.last_done > 0 || stale || prev.dirty {
-                    let updated = for f in mut s.findings {
-                        if f.title == title && f.nodes == nodes {
-                            f.size = bytes
-                            f.pending = false
-                            break true
-                        }
-                    } else { false }
-                    if updated {
-                        s.findings.sort_by { a, b => b.size.cmp(a.size) }
-                        s.finding_order += 1
-                        let dur = now.saturating_sub(prev.started)
-                        let backoff = next_pace_cooldown(prev.backoff_ms, dur)
-                        s.survey_pace.insert(key, SurveyPace {
-                            started: prev.started,
-                            last_done: if now == 0 { 1 } else { now },
-                            last_dur: dur,
-                            backoff_ms: backoff,
-                            next_at: now.saturating_add(backoff),
-                            dirty: true,
-                            deferred_run: false,
-                        })
-                        return
-                    }
-                }
-            }
+            // Group membership may have changed while the worker was busy.
             s.surveys_due = true
         }
         .Refreshed { changes, volumes } => {
@@ -670,9 +778,9 @@ pub fn Session.poll(mut s: Session, worker: Worker) -> bool needs { Platform, st
     let now = now_ms()
     let changed = false
     worker.selection.store(s.collector_version, .Release)
-    if worker.generation.load(.Acquire) != s.generation {
-        worker.generation.store(s.generation, .Release)
-        worker.cancelled.store(true, .Release)
+    if worker.generation.load(.SeqCst) != s.generation {
+        worker.generation.store(s.generation, .SeqCst)
+        worker.cancelled.store(true, .SeqCst)
         if s.scanning {
             mark_first_run_done()
             let _ = worker.roots.send(WatchRoot { id: s.generation, path: s.root.clone() })
@@ -710,9 +818,8 @@ pub fn Session.poll(mut s: Session, worker: Worker) -> bool needs { Platform, st
             // Cancel any in-flight savings estimate before moving items to Trash.
             s.collector_version += 1
             s.estimate_due = false
-            s.estimate_deferred = false
-            s.estimate_deferred_run = false
             s.estimating = false
+            s.estimate_pace = SurveyPace {}
             worker.selection.store(s.collector_version, .Release)
             worker.submit(s.generation, .Trash(move batch))
         } else {
@@ -721,34 +828,49 @@ pub fn Session.poll(mut s: Session, worker: Worker) -> bool needs { Platform, st
         }
     }
     if s.admin_due && !s.refreshing {
-        if !s.collector.is_empty() && (s.collector_frees.is_none() || s.estimating) {
-            let had_frees = s.collector_frees.is_some()
+        if !s.collector.is_empty() && s.collector_frees.is_none() {
             s.collector_version += 1
             s.estimate_due = false
             s.estimating = false
-            if had_frees { s.estimate_deferred = true }
+            s.estimate_pace = SurveyPace {}
             worker.selection.store(s.collector_version, .Release)
         }
         s.send_admin(worker)
+        if !s.admin_reading && !s.deleting_snapshots {
+            // If no job was sent, there is no AdminReply to resume the estimate.
+            s.estimate_due = !s.collector.is_empty() && s.collector_frees.is_none()
+            changed = true
+        }
     }
-    if !s.estimate_due && s.estimate_deferred && !s.estimating && !s.collector.is_empty()
-        && !s.trashing && !s.admin_reading && !s.deleting_snapshots && now >= s.estimate_next_at {
-        s.estimate_deferred = false
+    if !s.estimate_due && s.estimate_pace.dirty && !s.estimating && !s.collector.is_empty()
+        && !s.trashing && !s.admin_reading && !s.deleting_snapshots && now >= s.estimate_pace.wake_at() {
+        s.estimate_pace.dirty = false
         s.collector_version += 1
         s.estimate_due = true
     }
     if s.estimate_due && !s.trashing && !s.admin_reading && !s.deleting_snapshots {
         worker.selection.store(s.collector_version, .Release)
         s.estimate_due = false
-        s.estimating = true
-        s.estimate_started = now
-        s.estimate_deferred_run = s.estimate_backoff_ms > 0
-        worker.submit(s.generation, .Estimate { version: s.collector_version, paths: s.selection_paths() })
+        s.estimate_pace.dirty = false
+        if s.surveyed_collector_frees() is .Some(bytes) {
+            s.collector_frees = .Some(bytes)
+            changed = true
+        } else if s.reclaim_hints_current() && nodes_exclusive(s.tree, s.collector) {
+            s.collector_frees = .Some(s.collected_size())
+            changed = true
+        } else {
+            let plan = if !s.reclaim_hints_current() { ReclaimPlan { paths: s.selection_paths() } }
+                else { build_reclaim_plan(s.tree, s.collector, true) }
+            s.estimating = true
+            s.estimate_pace.begin(now)
+            worker.submit(s.generation, .Estimate { version: s.collector_version, plan })
+        }
     }
-    if !s.surveys_due && s.has_ready_survey(now) { s.surveys_due = true }
-    if s.surveys_due { s.queue_surveys(worker, now) }
+    if s.surveys_due || (s.survey_wake_at > 0 && now >= s.survey_wake_at) {
+        s.queue_surveys(worker, now)
+    }
     if !s.refreshing && !s.admin_reading && !s.trashing && !s.deleting_snapshots {
-        if !s.changes.is_empty() && now >= s.last_refresh + 1000 { s.refresh(worker, now) }
+        if (!s.changes.is_empty() || !s.file_changes.is_empty()) && now >= s.last_refresh + 1000 { s.refresh(worker, now) }
         if !s.reload_at.is_empty() && now >= s.reload_at[s.reload_at.len() - 1] {
             let _ = s.reload_at.pop() ?? 0
             worker.submit(s.generation, .Volumes)

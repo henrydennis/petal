@@ -614,6 +614,399 @@ test "pending trash rejects a redirected parent before any notification arrives"
     }
 }
 
+priv fn survey_reuse_wide_session(count: u64) -> Session {
+    let nodes: Vec<Node> = [Node { name: "root", kind: .Dir, size: count * 100, children: [] }]
+    let group: Vec<u64> = []
+    for i in 0..count {
+        let ix = nodes.len()
+        nodes.push(Node { name: "pkg_$i", kind: .Dir, size: 100, parent: .Some(0) })
+        nodes[0].children.push(ix)
+        group.push(ix)
+    }
+    let s = Session { root: "/wide", tree: Tree { root_path: "/wide", nodes }, generation: 1 }
+    s.findings.push(Finding {
+        title: "node_modules", blurb: "", safety: .Safe, fix: .Trash,
+        size: count * 75, allocated: count * 100, nodes: group, pending: false,
+    })
+    s.sync_findings()
+    s
+}
+
+test "surveyed finding reuses exact reclaimable bytes without submitting Estimate" {
+    provide { RealTime, Darwin, UserHome("/fixture"), std.sys.Host, std.os.Libc,
+              AppKit, objc.Runtime, objc.ArcRuntime, objc.TryRuntime, objc.DarwinArc, objc.DarwinAutoreleasePool } {
+        let w = Worker.new()
+        defer Worker.release(move w)
+        defer w.shutdown()
+        let s = chart_example()
+        s.generation = 1
+        w.generation.store(1, .Release)
+        s.findings = [
+            Finding { title: "Downloads", blurb: "", safety: .Review, fix: .Trash, size: 222, allocated: 300, nodes: [2], pending: false },
+            Finding { title: "node_modules", blurb: "", safety: .Safe, fix: .Trash, size: 410, allocated: 500, nodes: [4, 5], pending: false },
+            Finding { title: "Pending", blurb: "", safety: .Safe, fix: .Trash, size: 200, allocated: 200, nodes: [3], pending: true },
+        ]
+        s.sync_findings()
+
+        // Single-node finished finding: immediate reuse, 0 Estimate requests.
+        s.collect_finding(0)
+        assert s.estimate_due && s.collector_frees.is_none()
+        assert s.poll(w)
+        assert !s.estimate_due && s.collector_frees == .Some(222)
+        assert w.estimates.try_recv().is_err()
+        assert w.selection.load(.Acquire) == s.collector_version
+
+        // Multi-node finished finding collected via collect_finding (in-order fast path).
+        s.empty_collector()
+        s.collect_finding(1)
+        assert s.poll(w)
+        assert !s.estimate_due && s.collector_frees == .Some(410)
+        assert w.estimates.try_recv().is_err()
+
+        // Same multi-node finding collected manually in reverse order (unordered set path).
+        s.empty_collector()
+        s.collect(5)
+        s.collect(4)
+        assert s.poll(w)
+        assert !s.estimate_due && s.collector_frees == .Some(410)
+        assert w.estimates.try_recv().is_err()
+
+        // Pending finding still submits Estimate.
+        s.empty_collector()
+        s.collect_finding(2)
+        let _ = s.poll(w)
+        assert !s.estimate_due && s.collector_frees.is_none()
+        let req = w.estimates.try_recv()
+        assert req is .Ok(work) && work.action is .Estimate { .. }
+
+        // Large (>= 16 nodes) multi-node finding: both in-order and reversed order reuse.
+        let wide = survey_reuse_wide_session(24)
+        wide.collect_finding(0)
+        assert wide.poll(w)
+        assert wide.collector_frees == .Some(24 * 75) && w.estimates.try_recv().is_err()
+        wide.empty_collector()
+        let i: u64 = 24
+        while i > 0 {
+            wide.collect(i)
+            i -= 1
+        }
+        assert wide.poll(w)
+        assert wide.collector_frees == .Some(24 * 75) && w.estimates.try_recv().is_err()
+    }
+}
+
+test "survey reuse rejects multi-finding, out_of_date, subset, superset, non-collectable and duplicate nodes" {
+    provide { RealTime, Darwin, UserHome("/fixture"), std.sys.Host, std.os.Libc,
+              AppKit, objc.Runtime, objc.ArcRuntime, objc.TryRuntime, objc.DarwinArc, objc.DarwinAutoreleasePool } {
+        let w = Worker.new()
+        defer Worker.release(move w)
+        defer w.shutdown()
+        let s = chart_example()
+        s.generation = 1
+        w.generation.store(1, .Release)
+        s.findings = [
+            Finding { title: "GroupA", blurb: "", safety: .Safe, fix: .Trash, size: 410, allocated: 500, nodes: [4, 5], pending: false },
+            Finding { title: "SingleB", blurb: "", safety: .Review, fix: .Trash, size: 150, allocated: 200, nodes: [3], pending: false },
+            Finding { title: "DupNode", blurb: "", safety: .Safe, fix: .Trash, size: 999, allocated: 999, nodes: [4, 4], pending: false },
+            Finding { title: "CommandOnly", blurb: "", safety: .Safe, fix: .Command("brew cleanup"), size: 300, allocated: 300, nodes: [2], pending: false },
+        ]
+        s.sync_findings()
+
+        // Two findings collected together must NEVER sum; must submit Estimate.
+        s.collect_finding(0)
+        s.collect_finding(1)
+        let _ = s.poll(w)
+        assert s.collector_frees.is_none()
+        assert w.estimates.try_recv() is .Ok(work) && work.action is .Estimate { .. }
+
+        // Subset of finding nodes ([4] of [4, 5]) must submit Estimate.
+        s.empty_collector()
+        s.collect(4)
+        let _ = s.poll(w)
+        assert s.collector_frees.is_none()
+        assert w.estimates.try_recv() is .Ok(work) && work.action is .Estimate { .. }
+
+        // Superset of finding nodes ([3, 4] vs [3]) must submit Estimate.
+        s.empty_collector()
+        s.collect(3)
+        s.collect(4)
+        let _ = s.poll(w)
+        assert s.collector_frees.is_none()
+        assert w.estimates.try_recv() is .Ok(work) && work.action is .Estimate { .. }
+
+        // Duplicate-node finding ([4, 4]) must not match collector [4, 3].
+        assert s.surveyed_collector_frees().is_none()
+
+        // out_of_date == true must NOT reuse even for an exact single finding.
+        s.empty_collector()
+        s.out_of_date = true
+        s.collect_finding(1)
+        assert s.surveyed_collector_frees().is_none()
+        let _ = s.poll(w)
+        assert s.collector_frees.is_none()
+        assert w.estimates.try_recv() is .Ok(work) && work.action is .Estimate { .. }
+        s.out_of_date = false
+
+        // Non-collectable finding must never be reused.
+        s.empty_collector()
+        s.collector = [2]
+        s.rebuild_collector_index()
+        assert s.surveyed_collector_frees().is_none()
+
+        // Detached node must never be reused.
+        s.empty_collector()
+        s.collect_finding(1)
+        s.tree.nodes[3].parent = .None
+        assert s.surveyed_collector_frees().is_none()
+    }
+}
+
+test "in-flight Survey completion satisfies Collector estimate and cancels stale Estimate" {
+    provide { RealTime, Darwin, UserHome("/fixture"), std.sys.Host, std.os.Libc,
+              AppKit, objc.Runtime, objc.ArcRuntime, objc.TryRuntime, objc.DarwinArc, objc.DarwinAutoreleasePool } {
+        let w = Worker.new()
+        defer Worker.release(move w)
+        defer w.shutdown()
+        let s = chart_example()
+        s.generation = 1
+        w.generation.store(1, .Release)
+        s.findings = [
+            Finding { title: "node_modules", blurb: "", safety: .Safe, fix: .Trash, size: 500, allocated: 500, nodes: [4, 5], pending: true },
+        ]
+        s.sync_findings()
+        s.surveys_due = true
+        let _ = s.poll(w)
+        let .Ok(survey) = w.surveys.try_recv() else { assert false; return }
+        let .Survey { seq, .. } = survey.action else { assert false; return }
+        assert seq != 0
+
+        // User collects finding while Survey is still in flight -> Estimate v1 is submitted.
+        s.collect_finding(0)
+        let v1 = s.collector_version
+        let _ = s.poll(w)
+        assert s.collector_frees.is_none()
+        assert w.estimates.try_recv() is .Ok(work) && work.action is .Estimate { .. }
+
+        // Survey finishes first -> fills collector_frees, bumps collector_version & w.selection.
+        w.send_update(1, .Survey { seq, title: "node_modules", nodes: [4, 5], allocated: 500, bytes: 377 })
+        assert s.poll(w)
+        assert s.collector_frees == .Some(377)
+        assert !s.estimate_due
+        assert s.collector_version > v1
+        assert w.selection.load(.Acquire) == s.collector_version
+
+        // Late cancelled Estimate reply for v1 (0 bytes) must be ignored.
+        w.send_update(1, .Estimate { version: v1, bytes: 0 })
+        let _ = s.poll(w)
+        assert s.collector_frees == .Some(377)
+    }
+}
+
+test "splice invalidates surveyed finding so Collector does not reuse stale size" {
+    provide { RealTime, Darwin, UserHome("/petal-splice-reuse"), std.sys.Host, std.os.Libc,
+              AppKit, objc.Runtime, objc.ArcRuntime, objc.TryRuntime, objc.DarwinArc, objc.DarwinAutoreleasePool } {
+        let w = Worker.new()
+        defer Worker.release(move w)
+        defer w.shutdown()
+        let tree = Tree { root_path: "/petal-splice-reuse", nodes: [
+            Node { name: "petal-splice-reuse", kind: .Dir, size: MIN_SIZE, children: [1], items: 1 },
+            Node { name: "Downloads", kind: .Dir, size: MIN_SIZE, parent: .Some(0), children: [2], items: 1 },
+            Node { name: "archive.zip", kind: .File, size: MIN_SIZE, parent: .Some(1), items: 1 },
+        ] }
+        let s = Session { root: "/petal-splice-reuse", tree, generation: 1 }
+        w.generation.store(1, .Release)
+        s.rebuild_findings()
+        s.findings[0].pending = false
+        s.findings[0].size = 12345
+
+        // Before splice: collecting Downloads reuses 12345 with 0 Estimate.
+        s.collect_finding(0)
+        assert s.poll(w) && s.collector_frees == .Some(12345) && w.estimates.try_recv().is_err()
+
+        // Same-size splice inside Downloads marks the finding pending again.
+        let read = FoldersRead { fresh: [Fresh { ix: 1, nodes: [
+            Node { name: "Downloads", kind: .Dir, size: 0, children: [1] },
+            Node { name: "archive.zip", kind: .File, size: MIN_SIZE, parent: .Some(0), items: 1 },
+        ] }] }
+        s.splice(move read, .None)
+        assert s.findings[0].pending
+        assert s.surveyed_collector_frees().is_none()
+
+        // Re-collecting after splice must submit Estimate, never reuse 12345.
+        s.empty_collector()
+        s.collect_finding(0)
+        let _ = s.poll(w)
+        assert s.collector_frees.is_none()
+        assert w.estimates.try_recv() is .Ok(work) && work.action is .Estimate { .. }
+    }
+}
+
+test "multi-finding cross-sharing still runs frees_of while single finding reuses exact bytes" {
+    provide { RealTime, Darwin, std.sys.Host, std.os.Libc, ScanSys, AdminSys, TrashSys, std.tasks.PoolTasks,
+              AppKit, objc.Runtime, objc.ArcRuntime, objc.TryRuntime, objc.DarwinArc, objc.DarwinAutoreleasePool } {
+        let tmp = std.r#test.TempDir.with_prefix("petal-survey-reuse-disk")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = project_fixture(tmp.path())?
+        defer close_fixture(root)
+        fixture_file(root, "app/package.json")?
+        fixture_file(root, "app/yarn.lock")?
+        fixture_file(root, "app/Cargo.toml")?
+        scan_file("$root/app/node_modules/unique.bin", 65536)?
+        scan_file("$root/app/node_modules/shared_hl.bin", 131072)?
+        scan_file("$root/app/target/unique.bin", 65536)?
+        std.os.link_bytes("$root/app/node_modules/shared_hl.bin", "$root/app/target/shared_hl.bin")?
+        scan_file("$root/app/node_modules/shared_cl.bin", 262144)?
+        let cp = std.sys.command("/bin/cp")
+        cp.args = ["-c", "$root/app/node_modules/shared_cl.bin", "$root/app/target/shared_cl.bin"]
+        let _ = std.sys.Process.run(cp)?
+        provide { UserHome(root.clone()) } {
+            let tree = scan(root)
+            let found = from_tree_min(tree, Bases {}, 1)
+            assert found.len() == 2
+            let w = Worker.new()
+            defer Worker.release(move w)
+            scope {
+                let req_task = fork { process_requests(w, .Estimates) }
+                let surv_task = fork { process_surveys(w) }
+                let s = Session { root: root.clone(), generation: 1 }
+                w.generation.store(1, .Release)
+                s.finish(move tree, move found, now_ms())
+                let deadline = now_ms() + 5000
+                let _ = s.poll(w)
+                while (s.findings[0].pending || s.findings[1].pending) && now_ms() < deadline {
+                    std.sys.Clock.sleep(std.time.millis(2))
+                    let _ = s.poll(w)
+                }
+                assert !s.findings[0].pending && !s.findings[1].pending
+
+                // Single finding reuses exact surveyed bytes on first poll.
+                let f0 = s.findings[0].size
+                let f1 = s.findings[1].size
+                s.collect_finding(0)
+                let _ = s.poll(w)
+                assert s.collector_frees == .Some(f0)
+                assert f0 == frees_of(s.selection_paths())
+
+                // Adding second finding must NOT sum f0 + f1; Estimate computes full shared reclaim.
+                s.collect_finding(1)
+                let _ = s.poll(w)
+                while s.collector_frees.is_none() && now_ms() < deadline {
+                    std.sys.Clock.sleep(std.time.millis(2))
+                    let _ = s.poll(w)
+                }
+                let combined = s.collector_frees ?? 0
+                assert combined == frees_of(s.selection_paths())
+                assert combined > f0 + f1
+
+                w.shutdown()
+                std.tasks.Task.join_ok(move surv_task)
+                std.tasks.Task.join_ok(move req_task)
+            }
+        }
+    }
+}
+
+test "queued folder and file events prevent Collector hints until refresh finishes" {
+    provide { RealTime, Darwin, UserHome("/fixture"), std.sys.Host, std.os.Libc } {
+        let w = Worker.new()
+        defer Worker.release(move w)
+        defer w.shutdown()
+        w.generation.store(1, .Release)
+        let s = chart_example()
+        s.findings = [
+            Finding { title: "Downloads", blurb: "", safety: .Review, fix: .Trash,
+                      size: 300, allocated: 300, nodes: [2], pending: false },
+        ]
+        s.sync_findings()
+        s.tree.nodes[2].exclusive = true
+        s.collect_finding(0)
+        assert s.surveyed_collector_frees() == .Some(300)
+        let _ = s.changes.insert("/chart/Downloads")
+        assert s.surveyed_collector_frees().is_none()
+        s.changes.clear()
+        s.empty_collector()
+        s.receive(w, .Events { folders: [], files: ["/chart/Downloads/file.txt"], lost: false }, now_ms())
+        s.collect_finding(0)
+        assert s.surveyed_collector_frees().is_none()
+        assert s.collector_frees.is_none() && s.estimate_due
+        s.last_refresh = now_ms()
+        let _ = s.poll(w)
+        assert s.collector_frees.is_none()
+        let .Ok(work) = w.estimates.try_recv() else { assert false; return }
+        assert work.action is .Estimate { plan, .. } && plan.paths == ["/chart/Downloads"]
+        s.file_changes.clear()
+        s.refreshing = true
+        assert s.surveyed_collector_frees().is_none()
+        s.refreshing = false
+        assert s.surveyed_collector_frees() == .Some(300)
+    }
+}
+
+priv fn fast_tree_fallback_session() -> Session {
+    let tree = Tree { root_path: "/scan", nodes: [
+        Node { name: "scan", kind: .Dir, size: 0, children: [1, 3, 4] },
+        Node { name: "foo", kind: .Dir, size: 0, parent: .Some(0), children: [2] },
+        Node { name: "sub", kind: .Dir, size: 0, parent: .Some(1) },
+        Node { name: "foobar", kind: .Dir, size: 0, parent: .Some(0) },
+        Node { name: "bar", kind: .Dir, size: 0, parent: .Some(0), children: [5] },
+        Node { name: "sub", kind: .Dir, size: 0, parent: .Some(4) },
+    ] }
+    Session { root: "/scan", tree }
+}
+
+test "FastTree fallback_admin prefix matching handles root, trailing slash, sibling prefixes and admin_paths dedup" {
+    provide { RealTime, Darwin, UserHome(""), std.sys.Host, std.os.Libc } {
+        let w = Worker.new()
+        defer Worker.release(move w)
+        defer w.shutdown()
+
+        // Case 1: Trailing slash "/scan/bar/" protects "/scan/bar/sub" but NOT "/scan/bar" itself;
+        // sibling prefix "/scan/foo" (even if detached/fallback) must NOT protect "/scan/foobar".
+        let s1 = fast_tree_fallback_session()
+        s1.admin_paths = ["/scan/bar/", "/scan/foo/"]
+        let _ = s1.changes.insert("/scan/bar")
+        let _ = s1.changes.insert("/scan/bar/sub")
+        let _ = s1.changes.insert("/scan/foo")
+        let _ = s1.changes.insert("/scan/foo/sub")
+        let _ = s1.changes.insert("/scan/foobar")
+        s1.refresh(w, 2000)
+        assert s1.out_of_date && s1.refreshing
+        let .Ok(req1) = w.requests.try_recv() else { assert false; return }
+        let .Refresh { stale: st1, .. } = req1.action else { assert false; return }
+        let got1: Set<u64> = Set.new()
+        for item in st1 { let _ = got1.insert(item.ix) }
+        // Only /scan/bar (4), /scan/foo (1), and /scan/foobar (3) should refresh; sub dirs (2, 5) are protected!
+        assert got1.len() == 3 && got1.contains(1) && got1.contains(3) && got1.contains(4)
+
+        // Case 2: Non-attached fallback prefix "/scan/fo" must NOT match "/scan/foo" or "/scan/foobar".
+        let s2 = fast_tree_fallback_session()
+        s2.admin_paths = ["/scan/fo"]
+        let _ = s2.changes.insert("/scan/foo")
+        let _ = s2.changes.insert("/scan/foobar")
+        s2.refresh(w, 2000)
+        assert !s2.out_of_date && s2.refreshing
+        let .Ok(req2) = w.requests.try_recv() else { assert false; return }
+        let .Refresh { stale: st2, .. } = req2.action else { assert false; return }
+        assert st2.len() == 2
+
+        // Case 3: Root "/" fallback protects every directory under "/scan".
+        let s3 = fast_tree_fallback_session()
+        s3.admin_paths = ["/"]
+        let _ = s3.changes.insert("/scan/foobar")
+        let _ = s3.changes.insert("/scan/bar/sub")
+        s3.refresh(w, 2000)
+        assert s3.out_of_date && !s3.refreshing
+        assert w.requests.try_recv().is_err()
+
+        // Case 4: Session.admin_result deduplicates repeated s.admin_paths entries.
+        let s4 = fast_tree_fallback_session()
+        s4.admin_paths = ["/scan/foo"]
+        s4.asked = [s4.tree.stale(1, false), s4.tree.stale(4, false), s4.tree.stale(4, false)]
+        s4.admin_result(AdminReply {}, .None, 3000)
+        assert s4.admin_paths == ["/scan/foo", "/scan/bar"]
+    }
+}
+
 priv layer BgPaceClock(state: std.sync.Atomic<u64>): TimeControl {
     fn time(_real_ms: u64) -> u64 { state.load(.Acquire) }
     fn pause(_real_ms: u64) {}
@@ -652,7 +1045,7 @@ priv fn BgPaceRunInitial(w: Worker, clock: std.sync.Atomic<u64>) needs { Darwin,
         assert s.surveys_due && s.findings[0].pending
         // First poll at the exact finish timestamp submits immediately (0 ms delay).
         let _ = s.poll(w)
-        assert !s.surveys_due && s.surveying.lookup(1) == .Some(false)
+        assert !s.surveys_due && s.surveying.lookup(1).is_some()
         assert w.surveys.try_recv().is_ok()
         assert !w.surveys.try_recv().is_ok()
     }
@@ -686,13 +1079,14 @@ priv fn BgPaceRunBackoff(w: Worker, clock: std.sync.Atomic<u64>) needs { Darwin,
         let now: u64 = 1_000
         for step in 0..expected.len() {
             // Refresh arrives while survey is in flight.
-            s.surveying.insert(1, true)
+            let .Some(track) = s.surveying.lookup(1) else { assert false; return }
+            s.surveying.insert(1, SurveyTrack { seq: track.seq, stale: true })
             now += 100
             clock.store(now, .Release)
             let bytes = MIN_SIZE - step * 1000
             s.receive(w, .Survey { title: "Downloads", nodes: [1], allocated: MIN_SIZE, bytes }, now)
-            // Must apply bytes immediately (never livelocked in pending=true).
-            assert !s.findings[0].pending && s.findings[0].size == bytes
+            // An invalidated result must not become an exact estimate during cooldown.
+            assert s.findings[0].pending && s.findings[0].size == MIN_SIZE
             let pace = s.survey_pace.lookup(1) ?? SurveyPace {}
             assert pace.dirty && pace.backoff_ms == expected[step]
             assert pace.next_at == now + expected[step]
@@ -722,26 +1116,58 @@ priv fn BgPaceRunBackoff(w: Worker, clock: std.sync.Atomic<u64>) needs { Darwin,
         clock.store(10_000, .Release)
         let _ = slow.poll(w)
         assert w.surveys.try_recv().is_ok()
-        slow.surveying.insert(1, true)
+        let .Some(track) = slow.surveying.lookup(1) else { assert false; return }
+        slow.surveying.insert(1, SurveyTrack { seq: track.seq, stale: true })
         slow.receive(w, .Survey { title: "Downloads", nodes: [1], allocated: MIN_SIZE, bytes: MIN_SIZE }, 12_000)
         let slow_pace = slow.survey_pace.lookup(1) ?? SurveyPace {}
-        assert slow_pace.last_dur == 2_000 && slow_pace.backoff_ms == 16_000 && slow_pace.next_at == 28_000
+        assert slow_pace.backoff_ms == 16_000 && slow_pace.next_at == 28_000
 
-        // Growing file while in flight (allocated mismatch) still applies bytes & backs off (no 0 ms loop).
+        // A growing file invalidates the measured allocation and uses the same backoff.
         clock.store(28_000, .Release)
         let _ = slow.poll(w)
         assert w.surveys.try_recv().is_ok()
         clock.store(28_500, .Release)
         slow.splice(BgPaceListing(MIN_SIZE + 4096), .None)
-        assert !slow.findings[0].pending && slow.findings[0].allocated == MIN_SIZE + 4096
-        slow.receive(w, .Survey { title: "Downloads", nodes: [1], allocated: MIN_SIZE, bytes: MIN_SIZE + 4096 }, 29_000)
-        assert !slow.findings[0].pending && slow.findings[0].size == MIN_SIZE + 4096 && !slow.surveys_due
+        assert slow.findings[0].pending && slow.findings[0].allocated == MIN_SIZE + 4096
+        slow.receive(w, .Survey { title: "Downloads", nodes: [1], allocated: MIN_SIZE, bytes: 50 }, 29_000)
+        assert slow.findings[0].pending && slow.findings[0].size != 50 && !slow.surveys_due
         let grown_pace = slow.survey_pace.lookup(1) ?? SurveyPace {}
         assert grown_pace.dirty && grown_pace.backoff_ms == 32_000 && grown_pace.next_at == 61_000
+        assert slow.survey_wake_at == 34_000
+
+        // Another write defers the early retry.
+        clock.store(33_500, .Release)
+        slow.splice(BgPaceListing(MIN_SIZE + 4096), .None)
+        let _ = slow.poll(w)
+        assert !w.surveys.try_recv().is_ok() && slow.survey_wake_at == 38_500
+
+        // Once the folder is quiet, publish only the new exact measurement.
+        clock.store(38_499, .Release)
+        assert !slow.poll(w) && !w.surveys.try_recv().is_ok()
+        clock.store(38_500, .Release)
+        let _ = slow.poll(w)
+        let .Ok(fresh) = w.surveys.try_recv() else { assert false; return }
+        let .Survey { seq, title, nodes, allocated, .. } = fresh.action else { assert false; return }
+        assert allocated == MIN_SIZE + 4096
+        slow.receive(w, .Survey { seq, title, nodes, allocated, bytes: 1_234 }, 38_600)
+        assert !slow.findings[0].pending && slow.findings[0].size == 1_234
+        assert !w.surveys.try_recv().is_ok()
+
+        // Writes that persist through a full minute cannot postpone that deadline.
+        for step in 1..60 {
+            clock.store(38_600 + step * 1_000, .Release)
+            slow.splice(BgPaceListing(MIN_SIZE + 4096), .None)
+            let _ = slow.poll(w)
+            assert !w.surveys.try_recv().is_ok()
+        }
+        assert slow.survey_wake_at == 98_600
+        clock.store(98_600, .Release)
+        let _ = slow.poll(w)
+        assert w.surveys.try_recv().is_ok() && !w.surveys.try_recv().is_ok()
     }
 }
 
-test "BgPace stale survey applies bytes without livelock and backs off exponentially to 60s" {
+test "BgPace discards stale survey bytes and backs off exponentially to 60s" {
     let clock = std.sync.Atomic.new(1_000u64)
     let w = Worker.new()
     defer Worker.release(move w)
@@ -806,7 +1232,7 @@ priv fn BgPaceRunEstimate(w: Worker, clock: std.sync.Atomic<u64>) needs { Darwin
         assert w.estimates.try_recv().is_ok()
         let v0 = s.collector_version
         s.receive(w, .Estimate { version: v0, bytes: MIN_SIZE }, 1_100)
-        assert s.collector_frees == .Some(MIN_SIZE) && s.estimate_backoff_ms == 0
+        assert s.collector_frees == .Some(MIN_SIZE) && s.estimate_pace.backoff_ms == 0
 
         // 1st background refresh runs promptly (single-edit semantics).
         clock.store(2_000, .Release)
@@ -818,11 +1244,11 @@ priv fn BgPaceRunEstimate(w: Worker, clock: std.sync.Atomic<u64>) needs { Darwin
         let v1 = s.collector_version
         clock.store(2_050, .Release)
         s.splice(BgPaceListing(MIN_SIZE + 200), .None)
-        assert s.collector_version == v1 && s.estimate_deferred && !s.estimate_due
-        // 1st background estimate finishes at t=2_100 -> applies bytes, engages 5s backoff.
+        assert s.collector_version == v1 && s.estimate_pace.dirty && !s.estimate_due
+        // 1st background estimate finishes at t=2_100 and sets a 5s cooldown without publishing stale bytes.
         s.receive(w, .Estimate { version: v1, bytes: MIN_SIZE + 100 }, 2_100)
-        assert s.collector_frees == .Some(MIN_SIZE + 100)
-        assert s.estimate_backoff_ms == 5_000 && s.estimate_next_at == 7_100 && s.estimate_deferred
+        assert s.collector_frees.is_none()
+        assert s.estimate_pace.backoff_ms == 5_000 && s.estimate_pace.next_at == 7_100 && s.estimate_pace.dirty
 
         // Before 7_100, poll does not launch a new estimate.
         clock.store(7_099, .Release)
@@ -835,14 +1261,53 @@ priv fn BgPaceRunEstimate(w: Worker, clock: std.sync.Atomic<u64>) needs { Darwin
         assert w.estimates.try_recv().is_ok()
         let v2 = s.collector_version
         s.receive(w, .Estimate { version: v2, bytes: MIN_SIZE + 200 }, 7_200)
-        assert s.estimate_backoff_ms == 10_000 && s.estimate_next_at == 17_200
+        assert s.estimate_pace.backoff_ms == 10_000 && s.estimate_pace.next_at == 17_200
+        assert s.collector_frees == .Some(MIN_SIZE + 200)
 
-        // Mid-backoff (t=8_000 < 17_200), user uncollect + re-collect MUST reset backoff and submit at 0 ms!
+        // The Collector also takes an early reading after a burst goes quiet.
         clock.store(8_000, .Release)
+        s.splice(BgPaceListing(MIN_SIZE + 300), .None)
+        assert s.estimate_pace.dirty && s.collector_frees.is_none()
+        clock.store(12_999, .Release)
+        let _ = s.poll(w)
+        assert !w.estimates.try_recv().is_ok()
+        clock.store(13_000, .Release)
+        let _ = s.poll(w)
+        assert w.estimates.try_recv().is_ok()
+        s.receive(w, .Estimate { version: s.collector_version, bytes: MIN_SIZE + 300 }, 13_100)
+        assert s.collector_frees == .Some(MIN_SIZE + 300)
+        assert s.estimate_pace.next_at > 14_000
+
+        // A protected directory can disappear while its request is queued.
+        // No AdminReply will arrive to restart a deferred estimate in that case.
+        clock.store(13_200, .Release)
+        s.splice(BgPaceListing(MIN_SIZE + 400), .None)
+        assert s.estimate_pace.dirty && s.collector_frees.is_none()
+        s.tree.unreadable.push(Unreadable { path: "$BG_PACE_HOME/missing", whole: true, errors: 1 })
+        s.read_as_admin()
+        let old_version = s.collector_version
+        let _ = s.poll(w)
+        assert !s.admin_reading && !s.admin_due && s.asked.is_empty()
+        let .Ok(retry) = w.estimates.try_recv() else { assert false; return }
+        let .Estimate { version, .. } = retry.action else { assert false; return }
+        assert version > old_version
+        s.receive(w, .Estimate { version: old_version, bytes: 1 }, 13_250)
+        assert s.collector_frees.is_none()
+        s.receive(w, .Estimate { version, bytes: MIN_SIZE + 400 }, 13_300)
+        assert s.collector_frees == .Some(MIN_SIZE + 400)
+
+        // A manual selection change still bypasses the remaining cooldown.
+        clock.store(13_450, .Release)
+        s.splice(BgPaceListing(MIN_SIZE + 500), .None)
+        let _ = s.poll(w)
+        assert w.estimates.try_recv().is_ok()
+        s.receive(w, .Estimate { version: s.collector_version, bytes: MIN_SIZE + 500 }, 13_500)
+        assert s.estimate_pace.backoff_ms > 0
+        clock.store(14_000, .Release)
         s.uncollect(1)
-        assert s.estimate_backoff_ms == 0 && s.estimate_next_at == 0 && !s.estimate_due
+        assert s.estimate_pace.backoff_ms == 0 && s.estimate_pace.next_at == 0 && !s.estimate_due
         s.collect(1)
-        assert s.estimate_backoff_ms == 0 && s.estimate_next_at == 0 && s.estimate_due
+        assert s.estimate_pace.backoff_ms == 0 && s.estimate_pace.next_at == 0 && s.estimate_due
         let _ = s.poll(w)
         assert w.estimates.try_recv().is_ok()
         assert !w.estimates.try_recv().is_ok()
@@ -870,11 +1335,12 @@ priv fn BgPaceRunNoRedraws(w: Worker, clock: std.sync.Atomic<u64>) needs { Darwi
         let _ = s.poll(w)
         assert w.surveys.try_recv().is_ok() && w.estimates.try_recv().is_ok()
         // Mark both stale / deferred while in flight, then complete at t = 1_100 -> both wait until 6_100.
-        s.surveying.insert(1, true)
-        s.estimate_deferred = true
+        let .Some(track) = s.surveying.lookup(1) else { assert false; return }
+        s.surveying.insert(1, SurveyTrack { seq: track.seq, stale: true })
+        s.estimate_pace.dirty = true
         s.receive(w, .Survey { title: "Downloads", nodes: [1], allocated: MIN_SIZE, bytes: MIN_SIZE }, 1_100)
         s.receive(w, .Estimate { version: s.collector_version, bytes: MIN_SIZE }, 1_100)
-        assert !s.surveys_due && !s.estimate_due && s.estimate_deferred
+        assert !s.surveys_due && !s.estimate_due && s.estimate_pace.dirty
 
         // Poll repeatedly across the cooldown window: every tick must return false and queue nothing.
         for step in 1..50 {

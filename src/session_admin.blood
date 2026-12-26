@@ -85,10 +85,14 @@ pub fn Session.admin_result(mut s: Session, move reply: AdminReply, current: Opt
     }
     if !reply.error.is_empty() { s.notice = "Couldn’t read as administrator: ${reply.error}"; return }
     let before = counted_space(s.tree)
-    let sent: Set<str> = Set.new()
+    let existing_admin: Set<str> = Set.with_capacity(s.admin_paths.len() + s.asked.len())
+    for p in s.admin_paths { let _ = existing_admin.insert(p.clone()) }
+    let sent: Set<str> = Set.with_capacity(s.asked.len())
     for request in s.asked {
         let _ = sent.insert(request.path.clone())
-        s.admin_paths.push(request.path.clone())
+        if existing_admin.insert(request.path.clone()) {
+            s.admin_paths.push(request.path.clone())
+        }
     }
     let remaining: Vec<Unreadable> = []
     let unreadable = std.mem.take(mut s.tree.unreadable)

@@ -4,6 +4,7 @@ priv struct CliRules {
     device: u64,
     data_device: u64,
     spare: std.sync.Atomic<u64>,
+    token: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64),
 }
 
 priv fn cli_scan_rules(root: str) -> CliRules needs { std.os.Libc, std.sys.Fs, std.tasks.Tasks } {
@@ -130,6 +131,12 @@ priv struct FindingChild {
     git_repo_path: Option<str> = .None,
 }
 
+priv struct FindingPartial {
+    name: str,
+    size: u64,
+    mask: u8,
+}
+
 @derive(Copy)
 priv enum ProjectChildKind {
     Recurse,
@@ -188,6 +195,7 @@ priv fn reclaim_entry(entry: ScanEntry, fd: i32, accs: ActiveSet,
             local_freed[i] += size
             continue
         }
+        if entry.size == 0 { continue }
         let priv_bytes = if private_cached is .Some(b) { b } else {
             let b = std.num.min(allocation_at(fd, entry.name, true) ?? entry.size, entry.size)
             private_cached = .Some(b)
@@ -209,7 +217,7 @@ priv fn walk_finding_child(parent: std.os.DirFd, child: FindingChild, nested: Ma
                            bases: Bases, rules: CliRules, hardlinks: std.sync.Mutex<Set<Inode>>,
                            buckets: std.sync.Mutex<Vec<AccBucket>>, lists: std.sync.Mutex<ProjectLists>,
                            pool: std.sync.Mutex<Vec<std.bytes.Bytes>>, ctx: ProjectContext,
-                           mut buffer: std.bytes.Bytes)
+                           bulk_clones: std.sync.Atomic<bool>, mut buffer: std.bytes.Bytes)
     needs { ScanSys, Platform, std.tasks.Tasks } {
     let dir = parent.open_dir_at_nofollow(child.name) catch {
         std.os.Errno { .. } => {
@@ -221,7 +229,7 @@ priv fn walk_finding_child(parent: std.os.DirFd, child: FindingChild, nested: Ma
     }
     defer std.os.DirFd.close_quiet(move dir)
     walk_finding_dir(dir, child.path, child.accs, nested, child.discover, child.git_track,
-                     bases, rules, hardlinks, buckets, lists, pool, ctx, mut buffer)
+                     bases, rules, hardlinks, buckets, lists, pool, ctx, bulk_clones, mut buffer)
     if child.git_repo_path is .Some(repo_path) {
         if child.git_track is .GitDir { id } {
             lists.with { mut l =>
@@ -238,12 +246,16 @@ priv fn walk_finding_dir(dir: std.os.DirFd, path: str, accs: ActiveSet, nested: 
                          discover: bool, git_track: GitTrack, bases: Bases, rules: CliRules,
                          hardlinks: std.sync.Mutex<Set<Inode>>, buckets: std.sync.Mutex<Vec<AccBucket>>,
                          lists: std.sync.Mutex<ProjectLists>, pool: std.sync.Mutex<Vec<std.bytes.Bytes>>,
-                         ctx: ProjectContext, mut buffer: std.bytes.Bytes)
+                         ctx: ProjectContext, bulk_clones: std.sync.Atomic<bool>, mut buffer: std.bytes.Bytes)
     needs { ScanSys, Platform, std.tasks.Tasks } {
     let mode = if git_track is .ObjectsDir { .. } { ListingMode.Sharing }
         else if discover { ListingMode.ReclaimMarkers }
         else { ListingMode.Reclaim }
-    let listing = list_directory(dir, mode, mut buffer, Set.new(), path) ?? return
+    let listing = if mode == .Sharing {
+        list_directory(dir, mode, mut buffer, Set.new(), path) ?? return
+    } else {
+        list_directory_reclaim(dir, mode, mut buffer, rules.token, 0, bulk_clones, path) ?? return
+    }
     let n_accs = accs.len.to_u64()
     let local_alloc: [u64; 3] = [0, 0, 0]
     let local_freed: [u64; 3] = [0, 0, 0]
@@ -255,15 +267,30 @@ priv fn walk_finding_dir(dir: std.os.DirFd, path: str, accs: ActiveSet, nested: 
     let owner: Option<bool> = .None
     let need_child_path = discover || !nested.is_empty()
     let subdirs: Vec<FindingChild> = []
+    let shared_files: Vec<ScanEntry> = []
+    let partials: Vec<FindingPartial> = []
+    let has_links = false
+    let entry_count = listing.entries.len()
     for entry in move listing.entries {
         if !entry.is_dir {
-            let alloc = cli_counted_bytes(entry, hardlinks)
-            for i in 0..n_accs { local_alloc[i] += alloc }
-            reclaim_entry(entry, dir.raw_fd(), accs, buckets, mut local_freed)
+            if entry.nlink > 1 || (entry.shared && entry.refs > 1) {
+                if shared_files.is_empty() { shared_files.reserve(entry_count) }
+                if entry.nlink > 1 { has_links = true }
+                shared_files.push(move entry)
+                continue
+            }
+            let alloc = entry.size
+            for i in 0..n_accs {
+                local_alloc[i] += alloc
+                if accs.counts_frees(i) && !entry.shared { local_freed[i] += alloc }
+            }
             match git_track {
                 .Bucket { .. } => { local_git += alloc },
                 .ObjectsDir { .. } => { if git_bucket(entry.name) { local_git += alloc } },
                 _ => (),
+            }
+            if entry.shared && entry.size > 0 && accs.frees_mask != 0 {
+                partials.push(FindingPartial { name: move entry.name, size: entry.size, mask: accs.frees_mask })
             }
             continue
         }
@@ -353,15 +380,82 @@ priv fn walk_finding_dir(dir: std.os.DirFd, path: str, accs: ActiveSet, nested: 
             })
         }
     }
-    let any_bytes = for i in 0..n_accs {
-        if local_alloc[i] > 0 || local_freed[i] > 0 { break true }
-    } else { false }
-    if any_bytes {
+    if !shared_files.is_empty() {
+        if has_links {
+            hardlinks.with { mut set =>
+                for entry in shared_files {
+                    let alloc = if entry.nlink > 1 {
+                        if set.insert(entry.id) { entry.size } else { 0 }
+                    } else {
+                        entry.size
+                    }
+                    for i in 0..n_accs { local_alloc[i] += alloc }
+                    match git_track {
+                        .Bucket { .. } => { local_git += alloc },
+                        .ObjectsDir { .. } => { if git_bucket(entry.name) { local_git += alloc } },
+                        _ => (),
+                    }
+                }
+            }
+        } else {
+            for entry in shared_files {
+                let alloc = entry.size
+                for i in 0..n_accs { local_alloc[i] += alloc }
+                match git_track {
+                    .Bucket { .. } => { local_git += alloc },
+                    .ObjectsDir { .. } => { if git_bucket(entry.name) { local_git += alloc } },
+                    _ => (),
+                }
+            }
+        }
+    }
+    let committed = false
+    if !shared_files.is_empty() && accs.frees_mask != 0 {
         buckets.with { mut b =>
-            for i in 0..n_accs {
-                let id = accs.get(i).id
-                b[id].allocated += local_alloc[i]
-                b[id].frees += local_freed[i]
+            for entry in move shared_files {
+                let mask: u8 = 0
+                for i in 0..n_accs {
+                    if !accs.counts_frees(i) { continue }
+                    let id = accs.get(i).id
+                    let (freed, need_private) = reclaim_shared_locked(mut b[id].shares, entry)
+                    local_freed[i] += freed
+                    if need_private {
+                        let bit: u8 = match i { 0 => 1, 1 => 2, _ => 4 }
+                        mask |= bit
+                    }
+                }
+                if mask != 0 {
+                    partials.push(FindingPartial { name: move entry.name, size: entry.size, mask })
+                }
+            }
+            if partials.is_empty() {
+                for i in 0..n_accs {
+                    let id = accs.get(i).id
+                    b[id].allocated += local_alloc[i]
+                    b[id].frees += local_freed[i]
+                }
+                committed = true
+            }
+        }
+    }
+    for p in move partials {
+        let priv_bytes = std.num.min(allocation_at(dir.raw_fd(), p.name, true) ?? p.size, p.size)
+        for i in 0..n_accs {
+            let bit: u8 = match i { 0 => 1, 1 => 2, _ => 4 }
+            if (p.mask & bit) != 0 { local_freed[i] += priv_bytes }
+        }
+    }
+    if !committed {
+        let any_bytes = for i in 0..n_accs {
+            if local_alloc[i] > 0 || local_freed[i] > 0 { break true }
+        } else { false }
+        if any_bytes {
+            buckets.with { mut b =>
+                for i in 0..n_accs {
+                    let id = accs.get(i).id
+                    b[id].allocated += local_alloc[i]
+                    b[id].frees += local_freed[i]
+                }
             }
         }
     }
@@ -376,7 +470,7 @@ priv fn walk_finding_dir(dir: std.os.DirFd, path: str, accs: ActiveSet, nested: 
         let remaining = subdirs.len() - next
         let group = scan_group(rules.spare, remaining)
         if group.workers == 1 {
-            walk_finding_child(dir, subdirs[next], nested, bases, rules, hardlinks, buckets, lists, pool, ctx, mut buffer)
+            walk_finding_child(dir, subdirs[next], nested, bases, rules, hardlinks, buckets, lists, pool, ctx, bulk_clones, mut buffer)
             next += 1
             continue
         }
@@ -384,7 +478,7 @@ priv fn walk_finding_dir(dir: std.os.DirFd, path: str, accs: ActiveSet, nested: 
             defer finish_job(group, rules.spare)
             let data = take_buffer(pool)
             defer put_buffer(pool, move data)
-            walk_finding_child(dir, subdirs[next + i], nested, bases, rules, hardlinks, buckets, lists, pool, ctx, mut data)
+            walk_finding_child(dir, subdirs[next + i], nested, bases, rules, hardlinks, buckets, lists, pool, ctx, bulk_clones, mut data)
         }
         break
     }
@@ -516,8 +610,9 @@ priv fn dispatch_project_child(parent: std.os.DirFd, child: ProjectChild, depth:
                 },
             }
             defer std.os.DirFd.close_quiet(move dir)
+            let bulk_clones = std.sync.Atomic.new(false)
             walk_finding_dir(dir, "", ActiveSet.single(ActiveAcc { id: ctx.modules_id, device }), Map.new(),
-                             false, .None, bases, rules, hardlinks, buckets, lists, pool, ctx, mut buffer)
+                             false, .None, bases, rules, hardlinks, buckets, lists, pool, ctx, bulk_clones, mut buffer)
         },
         .Target { device } => {
             let dir = parent.open_dir_at_nofollow(child.name) catch {
@@ -526,8 +621,9 @@ priv fn dispatch_project_child(parent: std.os.DirFd, child: ProjectChild, depth:
                 },
             }
             defer std.os.DirFd.close_quiet(move dir)
+            let bulk_clones = std.sync.Atomic.new(false)
             walk_finding_dir(dir, "", ActiveSet.single(ActiveAcc { id: ctx.targets_id, device }), Map.new(),
-                             false, .None, bases, rules, hardlinks, buckets, lists, pool, ctx, mut buffer)
+                             false, .None, bases, rules, hardlinks, buckets, lists, pool, ctx, bulk_clones, mut buffer)
         },
         .Recurse => {
             let dir = parent.open_dir_at_nofollow(child.name) catch {
@@ -731,9 +827,10 @@ priv fn walk_catalog_target(target: CatalogTarget, nested: Map<str, u64>, bases:
     defer std.os.DirFd.close_quiet(move dir)
     let buffer = take_buffer(pool)
     defer put_buffer(pool, move buffer)
+    let bulk_clones = std.sync.Atomic.new(false)
     walk_finding_dir(dir, target.path, ActiveSet.single(ActiveAcc { id: target.acc_id, device: target.device }),
                      nested, target.discover_projects, .None, bases, rules, hardlinks, buckets, lists, pool,
-                     ctx, mut buffer)
+                     ctx, bulk_clones, mut buffer)
 }
 
 priv fn cli_findings(root: str, min_size: u64 = MIN_SIZE) -> (str, Vec<Resolved>)
