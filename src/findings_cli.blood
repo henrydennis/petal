@@ -1,5 +1,37 @@
 namespace petal
 
+priv struct CliRules {
+    device: u64,
+    data_device: u64,
+    spare: std.sync.Atomic<u64>,
+}
+
+priv fn cli_scan_rules(root: str) -> CliRules needs { std.os.Libc, std.sys.Fs, std.tasks.Tasks } {
+    let device = try {
+        let st = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(root))?
+        st.dev
+    } catch { std.sys.IoError { .. } => std.u64.MAX }
+    let data_device = device
+    if root == "/" {
+        if metadata("/System/Volumes/Data") is .Some(st) { data_device = st.id.dev }
+    }
+    CliRules { device, data_device, spare: scan_slots() }
+}
+
+priv fn cli_admits(rules: CliRules, path: str, dev: u64) -> bool {
+    (dev == rules.device || dev == rules.data_device) &&
+        path != "/dev" && path != "/Volumes" && path != "/System/Volumes" &&
+        path != "/net" && path != "/home"
+}
+
+priv fn cli_counted_bytes(entry: ScanEntry, hardlinks: std.sync.Mutex<Set<Inode>>) -> u64 {
+    if entry.nlink > 1 {
+        let first = hardlinks.with { mut set => set.insert(entry.id) }
+        if !first { return 0 }
+    }
+    entry.size
+}
+
 priv struct AccBucket {
     shares: Shares = Shares {},
     allocated: u64 = 0,
@@ -177,7 +209,7 @@ priv fn add_own(buckets: std.sync.Mutex<Vec<AccBucket>>, id: u64, own: u64) {
 }
 
 priv fn walk_finding_child(parent: std.os.DirFd, child: FindingChild, nested: Map<str, u64>,
-                           bases: Bases, rules: Rules, walk_state: std.sync.Mutex<WalkState>,
+                           bases: Bases, rules: CliRules, hardlinks: std.sync.Mutex<Set<Inode>>,
                            buckets: std.sync.Mutex<Vec<AccBucket>>, lists: std.sync.Mutex<ProjectLists>,
                            pool: std.sync.Mutex<Vec<std.bytes.Bytes>>, ctx: ProjectContext,
                            mut buffer: std.bytes.Bytes)
@@ -192,7 +224,7 @@ priv fn walk_finding_child(parent: std.os.DirFd, child: FindingChild, nested: Ma
     }
     defer std.os.DirFd.close_quiet(move dir)
     walk_finding_dir(dir, child.path, child.accs, nested, child.discover, child.git_track,
-                     bases, rules, walk_state, buckets, lists, pool, ctx, mut buffer)
+                     bases, rules, hardlinks, buckets, lists, pool, ctx, mut buffer)
     if child.git_repo_path is .Some(repo_path) {
         if child.git_track is .GitDir { id } {
             lists.with { mut l =>
@@ -206,8 +238,8 @@ priv fn walk_finding_child(parent: std.os.DirFd, child: FindingChild, nested: Ma
 }
 
 priv fn walk_finding_dir(dir: std.os.DirFd, path: str, accs: ActiveSet, nested: Map<str, u64>,
-                         discover: bool, git_track: GitTrack, bases: Bases, rules: Rules,
-                         walk_state: std.sync.Mutex<WalkState>, buckets: std.sync.Mutex<Vec<AccBucket>>,
+                         discover: bool, git_track: GitTrack, bases: Bases, rules: CliRules,
+                         hardlinks: std.sync.Mutex<Set<Inode>>, buckets: std.sync.Mutex<Vec<AccBucket>>,
                          lists: std.sync.Mutex<ProjectLists>, pool: std.sync.Mutex<Vec<std.bytes.Bytes>>,
                          ctx: ProjectContext, mut buffer: std.bytes.Bytes)
     needs { ScanSys, Platform, std.tasks.Tasks } {
@@ -228,7 +260,7 @@ priv fn walk_finding_dir(dir: std.os.DirFd, path: str, accs: ActiveSet, nested: 
     let subdirs: Vec<FindingChild> = []
     for entry in move listing.entries {
         if !entry.is_dir {
-            let alloc = counted_bytes(entry, walk_state)
+            let alloc = cli_counted_bytes(entry, hardlinks)
             for i in 0..n_accs { local_alloc[i] += alloc }
             reclaim_entry(entry, dir.raw_fd(), accs, buckets, mut local_freed)
             match git_track {
@@ -240,7 +272,7 @@ priv fn walk_finding_dir(dir: std.os.DirFd, path: str, accs: ActiveSet, nested: 
         }
         if entry.id.dev != rules.device && entry.id.dev != rules.data_device { continue }
         let child_path = if need_child_path { std.path.join(path, entry.name) } else { "" }
-        if need_child_path && !admits(rules, child_path, entry.id.dev) { continue }
+        if need_child_path && !cli_admits(rules, child_path, entry.id.dev) { continue }
         for i in 0..n_accs {
             local_alloc[i] += entry.size
             if accs.counts_frees(i) && entry.id.dev == accs.get(i).device { local_freed[i] += entry.size }
@@ -347,7 +379,7 @@ priv fn walk_finding_dir(dir: std.os.DirFd, path: str, accs: ActiveSet, nested: 
         let remaining = subdirs.len() - next
         let group = scan_group(rules.spare, remaining)
         if group.workers == 1 {
-            walk_finding_child(dir, subdirs[next], nested, bases, rules, walk_state, buckets, lists, pool, ctx, mut buffer)
+            walk_finding_child(dir, subdirs[next], nested, bases, rules, hardlinks, buckets, lists, pool, ctx, mut buffer)
             next += 1
             continue
         }
@@ -355,23 +387,23 @@ priv fn walk_finding_dir(dir: std.os.DirFd, path: str, accs: ActiveSet, nested: 
             defer finish_job(group, rules.spare)
             let data = take_buffer(pool)
             defer put_buffer(pool, move data)
-            walk_finding_child(dir, subdirs[next + i], nested, bases, rules, walk_state, buckets, lists, pool, ctx, mut data)
+            walk_finding_child(dir, subdirs[next + i], nested, bases, rules, hardlinks, buckets, lists, pool, ctx, mut data)
         }
         break
     }
 }
 
-priv fn walk_totals_child(parent: std.os.DirFd, name: str, rules: Rules,
-                          walk_state: std.sync.Mutex<WalkState>, pool: std.sync.Mutex<Vec<std.bytes.Bytes>>,
+priv fn walk_totals_child(parent: std.os.DirFd, name: str, rules: CliRules,
+                          hardlinks: std.sync.Mutex<Set<Inode>>, pool: std.sync.Mutex<Vec<std.bytes.Bytes>>,
                           mut buffer: std.bytes.Bytes) -> u64
     needs { ScanSys, std.os.Libc, std.tasks.Tasks } {
     let dir = parent.open_dir_at_nofollow(name) ?? return 0
     defer std.os.DirFd.close_quiet(move dir)
-    walk_totals_dir(dir, rules, walk_state, pool, mut buffer)
+    walk_totals_dir(dir, rules, hardlinks, pool, mut buffer)
 }
 
-priv fn walk_totals_dir(dir: std.os.DirFd, rules: Rules,
-                        walk_state: std.sync.Mutex<WalkState>, pool: std.sync.Mutex<Vec<std.bytes.Bytes>>,
+priv fn walk_totals_dir(dir: std.os.DirFd, rules: CliRules,
+                        hardlinks: std.sync.Mutex<Set<Inode>>, pool: std.sync.Mutex<Vec<std.bytes.Bytes>>,
                         mut buffer: std.bytes.Bytes) -> u64
     needs { ScanSys, std.os.Libc, std.tasks.Tasks } {
     let listing = list_directory(dir, .Totals, mut buffer) ?? return 0
@@ -379,7 +411,7 @@ priv fn walk_totals_dir(dir: std.os.DirFd, rules: Rules,
     let folders: Vec<str> = []
     for entry in move listing.entries {
         if !entry.is_dir {
-            total += counted_bytes(entry, walk_state)
+            total += cli_counted_bytes(entry, hardlinks)
         } else if entry.id.dev == rules.device || entry.id.dev == rules.data_device {
             total += entry.size
             if !entry.dataless { folders.push(move entry.name) }
@@ -390,7 +422,7 @@ priv fn walk_totals_dir(dir: std.os.DirFd, rules: Rules,
         let remaining = folders.len() - next
         let group = scan_group(rules.spare, remaining)
         if group.workers == 1 {
-            total += walk_totals_child(dir, folders[next], rules, walk_state, pool, mut buffer)
+            total += walk_totals_child(dir, folders[next], rules, hardlinks, pool, mut buffer)
             next += 1
             continue
         }
@@ -398,7 +430,7 @@ priv fn walk_totals_dir(dir: std.os.DirFd, rules: Rules,
             defer finish_job(group, rules.spare)
             let data = take_buffer(pool)
             defer put_buffer(pool, move data)
-            walk_totals_child(dir, folders[next + i], rules, walk_state, pool, mut data)
+            walk_totals_child(dir, folders[next + i], rules, hardlinks, pool, mut data)
         }
         for size in totals { total += size }
         break
@@ -406,8 +438,8 @@ priv fn walk_totals_dir(dir: std.os.DirFd, rules: Rules,
     total
 }
 
-priv fn walk_git_repo(parent: std.os.DirFd, name: str, git_path: str, rules: Rules,
-                      walk_state: std.sync.Mutex<WalkState>, lists: std.sync.Mutex<ProjectLists>,
+priv fn walk_git_repo(parent: std.os.DirFd, name: str, git_path: str, rules: CliRules,
+                      hardlinks: std.sync.Mutex<Set<Inode>>, lists: std.sync.Mutex<ProjectLists>,
                       pool: std.sync.Mutex<Vec<std.bytes.Bytes>>, ctx: ProjectContext,
                       mut buffer: std.bytes.Bytes)
     needs { ScanSys, std.os.Libc, std.tasks.Tasks } {
@@ -421,7 +453,7 @@ priv fn walk_git_repo(parent: std.os.DirFd, name: str, git_path: str, rules: Rul
     defer std.os.DirFd.close_quiet(move git_fd)
     let obj_path = std.path.join(git_path, "objects")
     let .Some(obj_meta) = metadata(obj_path) else { return }
-    if !obj_meta.is_dir || obj_meta.dataless || !admits(rules, obj_path, obj_meta.id.dev) { return }
+    if !obj_meta.is_dir || obj_meta.dataless || !cli_admits(rules, obj_path, obj_meta.id.dev) { return }
     let obj_fd = git_fd.open_dir_at_nofollow("objects") ?? return
     defer std.os.DirFd.close_quiet(move obj_fd)
     let listing = list_directory(obj_fd, .Scan, mut buffer) ?? return
@@ -430,7 +462,7 @@ priv fn walk_git_repo(parent: std.os.DirFd, name: str, git_path: str, rules: Rul
     for entry in move listing.entries {
         if !git_bucket(entry.name) { continue }
         if !entry.is_dir {
-            loose += counted_bytes(entry, walk_state)
+            loose += cli_counted_bytes(entry, hardlinks)
         } else if entry.id.dev == rules.device || entry.id.dev == rules.data_device {
             loose += entry.size
             if !entry.dataless { buckets.push(move entry.name) }
@@ -441,7 +473,7 @@ priv fn walk_git_repo(parent: std.os.DirFd, name: str, git_path: str, rules: Rul
         let remaining = buckets.len() - next
         let group = scan_group(rules.spare, remaining)
         if group.workers == 1 {
-            loose += walk_totals_child(obj_fd, buckets[next], rules, walk_state, pool, mut buffer)
+            loose += walk_totals_child(obj_fd, buckets[next], rules, hardlinks, pool, mut buffer)
             next += 1
             continue
         }
@@ -449,7 +481,7 @@ priv fn walk_git_repo(parent: std.os.DirFd, name: str, git_path: str, rules: Rul
             defer finish_job(group, rules.spare)
             let data = take_buffer(pool)
             defer put_buffer(pool, move data)
-            walk_totals_child(obj_fd, buckets[next + i], rules, walk_state, pool, mut data)
+            walk_totals_child(obj_fd, buckets[next + i], rules, hardlinks, pool, mut data)
         }
         for size in totals { loose += size }
         break
@@ -471,14 +503,14 @@ priv fn check_project_owner(path: str, depth: u64, mut cached: Option<bool>) -> 
 }
 
 priv fn dispatch_project_child(parent: std.os.DirFd, child: ProjectChild, depth: u64,
-                               bases: Bases, rules: Rules, walked_for_projects: Set<str>,
-                               walk_state: std.sync.Mutex<WalkState>, buckets: std.sync.Mutex<Vec<AccBucket>>,
+                               bases: Bases, rules: CliRules, walked_for_projects: Set<str>,
+                               hardlinks: std.sync.Mutex<Set<Inode>>, buckets: std.sync.Mutex<Vec<AccBucket>>,
                                lists: std.sync.Mutex<ProjectLists>, pool: std.sync.Mutex<Vec<std.bytes.Bytes>>,
                                ctx: ProjectContext, mut buffer: std.bytes.Bytes)
     needs { ScanSys, Platform, std.tasks.Tasks } {
     match child.kind {
         .Git => {
-            walk_git_repo(parent, child.name, child.path, rules, walk_state, lists, pool, ctx, mut buffer)
+            walk_git_repo(parent, child.name, child.path, rules, hardlinks, lists, pool, ctx, mut buffer)
         },
         .Module { device } => {
             let dir = parent.open_dir_at_nofollow(child.name) catch {
@@ -488,7 +520,7 @@ priv fn dispatch_project_child(parent: std.os.DirFd, child: ProjectChild, depth:
             }
             defer std.os.DirFd.close_quiet(move dir)
             walk_finding_dir(dir, "", ActiveSet.single(ActiveAcc { id: ctx.modules_id, device }), Map.new(),
-                             false, .None, bases, rules, walk_state, buckets, lists, pool, ctx, mut buffer)
+                             false, .None, bases, rules, hardlinks, buckets, lists, pool, ctx, mut buffer)
         },
         .Target { device } => {
             let dir = parent.open_dir_at_nofollow(child.name) catch {
@@ -498,7 +530,7 @@ priv fn dispatch_project_child(parent: std.os.DirFd, child: ProjectChild, depth:
             }
             defer std.os.DirFd.close_quiet(move dir)
             walk_finding_dir(dir, "", ActiveSet.single(ActiveAcc { id: ctx.targets_id, device }), Map.new(),
-                             false, .None, bases, rules, walk_state, buckets, lists, pool, ctx, mut buffer)
+                             false, .None, bases, rules, hardlinks, buckets, lists, pool, ctx, mut buffer)
         },
         .Recurse => {
             let dir = parent.open_dir_at_nofollow(child.name) catch {
@@ -508,13 +540,13 @@ priv fn dispatch_project_child(parent: std.os.DirFd, child: ProjectChild, depth:
             }
             defer std.os.DirFd.close_quiet(move dir)
             discover_projects_dir(dir, child.path, depth + 1, bases, rules, walked_for_projects,
-                                  walk_state, buckets, lists, pool, ctx, mut buffer)
+                                  hardlinks, buckets, lists, pool, ctx, mut buffer)
         },
     }
 }
 
-priv fn discover_projects_dir(dir: std.os.DirFd, path: str, depth: u64, bases: Bases, rules: Rules,
-                              walked_for_projects: Set<str>, walk_state: std.sync.Mutex<WalkState>,
+priv fn discover_projects_dir(dir: std.os.DirFd, path: str, depth: u64, bases: Bases, rules: CliRules,
+                              walked_for_projects: Set<str>, hardlinks: std.sync.Mutex<Set<Inode>>,
                               buckets: std.sync.Mutex<Vec<AccBucket>>, lists: std.sync.Mutex<ProjectLists>,
                               pool: std.sync.Mutex<Vec<std.bytes.Bytes>>, ctx: ProjectContext,
                               mut buffer: std.bytes.Bytes)
@@ -524,7 +556,7 @@ priv fn discover_projects_dir(dir: std.os.DirFd, path: str, depth: u64, bases: B
     let children: Vec<ProjectChild> = []
     for entry in move listing.entries {
         let child_path = std.path.join(path, entry.name)
-        if !admits(rules, child_path, entry.id.dev) { continue }
+        if !cli_admits(rules, child_path, entry.id.dev) { continue }
         if !walked_for_projects.is_empty() && walked_for_projects.contains_str(child_path) { continue }
         match entry.name {
             "node_modules" => {
@@ -573,7 +605,7 @@ priv fn discover_projects_dir(dir: std.os.DirFd, path: str, depth: u64, bases: B
         let group = scan_group(rules.spare, remaining)
         if group.workers == 1 {
             dispatch_project_child(dir, children[next], depth, bases, rules, walked_for_projects,
-                                   walk_state, buckets, lists, pool, ctx, mut buffer)
+                                   hardlinks, buckets, lists, pool, ctx, mut buffer)
             next += 1
             continue
         }
@@ -582,13 +614,13 @@ priv fn discover_projects_dir(dir: std.os.DirFd, path: str, depth: u64, bases: B
             let data = take_buffer(pool)
             defer put_buffer(pool, move data)
             dispatch_project_child(dir, children[next + i], depth, bases, rules, walked_for_projects,
-                                   walk_state, buckets, lists, pool, ctx, mut data)
+                                   hardlinks, buckets, lists, pool, ctx, mut data)
         }
         break
     }
 }
 
-priv fn measure_file_target(target: CatalogTarget, walk_state: std.sync.Mutex<WalkState>,
+priv fn measure_file_target(target: CatalogTarget, hardlinks: std.sync.Mutex<Set<Inode>>,
                             buckets: std.sync.Mutex<Vec<AccBucket>>) needs { ScanSys, std.os.Libc } {
     let meta = ScanEntry {
         name: target.meta.name.clone(), is_dir: target.meta.is_dir, id: target.meta.id,
@@ -606,7 +638,7 @@ priv fn measure_file_target(target: CatalogTarget, walk_state: std.sync.Mutex<Wa
             }
         }
     }
-    let alloc = counted_bytes(meta, walk_state)
+    let alloc = cli_counted_bytes(meta, hardlinks)
     let local_freed: [u64; 3] = [0, 0, 0]
     let accs = ActiveSet.single(ActiveAcc { id: target.acc_id, device: target.device })
     // For single file targets, partial-clone lookup uses AT_FDCWD with full path.
@@ -623,7 +655,7 @@ priv fn measure_file_target(target: CatalogTarget, walk_state: std.sync.Mutex<Wa
     }
 }
 
-priv fn resolve_catalog_targets(root: str, bases: Bases, rules: Rules, projects_allowed: bool) -> Vec<CatalogTarget>
+priv fn resolve_catalog_targets(root: str, bases: Bases, rules: CliRules, projects_allowed: bool) -> Vec<CatalogTarget>
     needs { ScanSys, Platform } {
     let targets: Vec<CatalogTarget> = []
     if path_in_bundle(std.path.parent(root) ?? "") { return targets }
@@ -644,7 +676,7 @@ priv fn resolve_catalog_targets(root: str, bases: Bases, rules: Rules, projects_
             if part == "." || part == ".." || is_bundle(part) { valid = false; break }
             at = std.path.join(at, part)
             let .Some(st) = metadata(at) else { valid = false; break }
-            if !st.is_dir || st.dataless || !admits(rules, at, st.id.dev) { valid = false; break }
+            if !st.is_dir || st.dataless || !cli_admits(rules, at, st.id.dev) { valid = false; break }
             if discover && (excluded_area(part) || part == "node_modules" || part == "target" || part == ".git" ||
                             (part == "System" && off_limits(bases, at))) {
                 discover = false
@@ -654,7 +686,7 @@ priv fn resolve_catalog_targets(root: str, bases: Bases, rules: Rules, projects_
         let last = parts[parts.len() - 1]
         if last == "." || last == ".." || is_bundle(last) { continue }
         let .Some(st) = metadata(path) else { continue }
-        if st.is_dir && !admits(rules, path, st.id.dev) { continue }
+        if st.is_dir && !cli_admits(rules, path, st.id.dev) { continue }
         if discover && (excluded_area(last) || last == "node_modules" || last == "target" || last == ".git" ||
                         (last == "System" && off_limits(bases, path))) {
             discover = false
@@ -681,13 +713,13 @@ priv fn resolve_catalog_targets(root: str, bases: Bases, rules: Rules, projects_
     targets
 }
 
-priv fn walk_catalog_target(target: CatalogTarget, nested: Map<str, u64>, bases: Bases, rules: Rules,
-                            walk_state: std.sync.Mutex<WalkState>, buckets: std.sync.Mutex<Vec<AccBucket>>,
+priv fn walk_catalog_target(target: CatalogTarget, nested: Map<str, u64>, bases: Bases, rules: CliRules,
+                            hardlinks: std.sync.Mutex<Set<Inode>>, buckets: std.sync.Mutex<Vec<AccBucket>>,
                             lists: std.sync.Mutex<ProjectLists>, pool: std.sync.Mutex<Vec<std.bytes.Bytes>>,
                             ctx: ProjectContext)
     needs { ScanSys, Platform, std.tasks.Tasks } {
     if !target.is_dir {
-        measure_file_target(target, walk_state, buckets)
+        measure_file_target(target, hardlinks, buckets)
         return
     }
     let own = allocation(target.path, false) ?? target.meta.size
@@ -698,7 +730,7 @@ priv fn walk_catalog_target(target: CatalogTarget, nested: Map<str, u64>, bases:
     let buffer = take_buffer(pool)
     defer put_buffer(pool, move buffer)
     walk_finding_dir(dir, target.path, ActiveSet.single(ActiveAcc { id: target.acc_id, device: target.device }),
-                     nested, target.discover_projects, .None, bases, rules, walk_state, buckets, lists, pool,
+                     nested, target.discover_projects, .None, bases, rules, hardlinks, buckets, lists, pool,
                      ctx, mut buffer)
 }
 
@@ -713,9 +745,9 @@ priv fn cli_findings(root: str, min_size: u64 = MIN_SIZE) -> (str, Vec<Resolved>
         return (effective, [])
     }
     if metadata(effective) is .Some(st) && st.dataless { return (effective, []) }
-    let rules = scan_rules(effective)
-    let walk_state = std.sync.Mutex.new(WalkState {})
-    defer { let _ = std.sync.Mutex.into_inner(move walk_state) }
+    let rules = cli_scan_rules(effective)
+    let hardlinks = std.sync.Mutex.new(Set.new<Inode>())
+    defer { let _ = std.sync.Mutex.into_inner(move hardlinks) }
     let pool = std.sync.Mutex.new(Vec.new<std.bytes.Bytes>())
     defer { let _ = std.sync.Mutex.into_inner(move pool) }
     let targets = resolve_catalog_targets(effective, bases, rules, projects_allowed)
@@ -751,7 +783,7 @@ priv fn cli_findings(root: str, min_size: u64 = MIN_SIZE) -> (str, Vec<Resolved>
         let group = scan_group(rules.spare, top_indices.len())
         std.tasks.for_n_unordered(top_indices.len(), group.workers) { i =>
             defer finish_job(group, rules.spare)
-            walk_catalog_target(targets[top_indices[i]], nested_maps[i], bases, rules, walk_state, buckets, lists, pool, ctx)
+            walk_catalog_target(targets[top_indices[i]], nested_maps[i], bases, rules, hardlinks, buckets, lists, pool, ctx)
         }
     }
     // Phase 2: Pruned project discovery skipping excluded areas and catalog
@@ -762,7 +794,7 @@ priv fn cli_findings(root: str, min_size: u64 = MIN_SIZE) -> (str, Vec<Resolved>
             let buffer = take_buffer(pool)
             defer put_buffer(pool, move buffer)
             discover_projects_dir(root_fd, effective, 0, bases, rules, walked_for_projects,
-                                  walk_state, buckets, lists, pool, ctx, mut buffer)
+                                  hardlinks, buckets, lists, pool, ctx, mut buffer)
         }
     }
     let final_buckets = std.sync.Mutex.into_inner(move buckets)
