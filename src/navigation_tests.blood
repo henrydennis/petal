@@ -240,3 +240,79 @@ test "details use the scan root when a collected item is outside the open folder
     assert a.shorten("/charts/other") == "/charts/other"
     assert elapsed_text(0) == "<1 ms" && elapsed_text(41) == "41 ms" && elapsed_text(1306) == "1.3 s"
 }
+
+test "switching layout away from Outline stops in-flight preview animation" {
+    let a = Petal { session: chart_example(), now: 100 }
+    a.show_layout(.Outline)
+    a.select_item(1)
+    assert a.sync_preview() && a.preview.moving
+    a.show_layout(.Orbit)
+    assert !a.preview.moving && a.preview.retiring.is_empty() && a.preview.parts.is_empty()
+
+    a.show_layout(.Outline)
+    a.select_item(1)
+    a.now = 200
+    assert a.sync_preview() && a.preview.moving
+    a.show_layout(.Split)
+    assert !a.preview.moving && a.preview.retiring.is_empty()
+
+    a.show_layout(.Outline)
+    a.select_item(1)
+    a.now = 300
+    assert a.sync_preview() && a.preview.moving
+    a.show_page(.Findings)
+    assert !a.preview.moving && !a.needs_frame()
+}
+
+test "refresh_places preserves exact preferred order across all, partial, and zero matches" {
+    // 1. All 9 preferred folders in reverse child order (home == root -> 5 slots).
+    let nodes: Vec<Node> = [Node { name: "sam", size: 1000, kind: .Dir, children: [] }]
+    let all_names = ["Work", "Pictures", "Music", "Desktop", "Documents", "Movies", "Projects", "Downloads", "Library"]
+    for name in all_names {
+        let ix = nodes.len()
+        nodes.push(Node { name: name.clone(), size: 100, kind: .Dir, parent: .Some(0) })
+        nodes[0].children.push(ix)
+    }
+    let a = Petal { session: Session { root: "/Users/sam", tree: Tree { root_path: "/Users/sam", nodes } }, home: "/Users/sam" }
+    a.refresh_places()
+    let got: Vec<str> = []
+    for ix in a.places { got.push(a.session.tree.nodes[ix].name.clone()) }
+    assert got == ["Library", "Downloads", "Projects", "Movies", "Documents"]
+
+    // 2. Partial preferred folders with non-root home, hidden dirs, and files.
+    let pnodes: Vec<Node> = [
+        Node { name: "Users", size: 1000, kind: .Dir, children: [1] },
+        Node { name: "sam", size: 1000, kind: .Dir, parent: .Some(0), children: [] },
+    ]
+    let mixed: Vec<(str, Kind)> = [
+        ("Library", .File), (".hidden", .Dir), ("Alpha", .Dir), ("Work", .Dir),
+        ("readme.txt", .File), ("Beta", .Dir), ("Music", .Dir), ("Gamma", .Dir),
+    ]
+    for entry in mixed {
+        let ix = pnodes.len()
+        pnodes.push(Node { name: entry.0.clone(), size: 50, kind: entry.1, parent: .Some(1) })
+        pnodes[1].children.push(ix)
+    }
+    let b = Petal { session: Session { root: "/Users", tree: Tree { root_path: "/Users", nodes: pnodes } }, home: "/Users/sam" }
+    b.refresh_places()
+    let pgot: Vec<str> = []
+    for ix in b.places { pgot.push(b.session.tree.nodes[ix].name.clone()) }
+    assert pgot == ["Users", "Music", "Work", "Alpha", "Beta"]
+
+    // 3. Zero preferred folders -> fills from non-hidden dirs in child order.
+    let znodes: Vec<Node> = [Node { name: "sam", size: 1000, kind: .Dir, children: [] }]
+    let others: Vec<(str, Kind)> = [
+        (".cache", .Dir), ("notes.md", .File), ("One", .Dir), ("Two", .Dir),
+        ("Three", .Dir), ("Four", .Dir), ("Five", .Dir), ("Six", .Dir),
+    ]
+    for entry in others {
+        let ix = znodes.len()
+        znodes.push(Node { name: entry.0.clone(), size: 10, kind: entry.1, parent: .Some(0) })
+        znodes[0].children.push(ix)
+    }
+    let c = Petal { session: Session { root: "/Users/sam", tree: Tree { root_path: "/Users/sam", nodes: znodes } }, home: "/Users/sam" }
+    c.refresh_places()
+    let zgot: Vec<str> = []
+    for ix in c.places { zgot.push(c.session.tree.nodes[ix].name.clone()) }
+    assert zgot == ["One", "Two", "Three", "Four", "Five"]
+}

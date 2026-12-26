@@ -44,7 +44,7 @@ priv fn interactive(mut a: Petal, worker: Worker, mut sh: ui.Window, mut scene: 
             else if a.hover is .Some(.Node(ix)) { a.results() && a.session.valid(ix) }
             else { a.hover.is_some() && (a.hover != .Some(.Center) || a.up().is_some() || (a.nav.layout == .Split && a.mode == .Sunburst)) }
         let _ = sh.set_cursor(if clickable { .Pointer } else { .Default })
-        let active = scene.wants_frame()
+        let active = scene.wants_frame() || a.needs_frame()
         if !(frame is .Idle) || sh.has_pending_submit() || sh.needs_active_disarm(active) {
             let _ = sh.present(mut scene, frame, active)
         }

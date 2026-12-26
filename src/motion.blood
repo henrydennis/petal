@@ -64,13 +64,57 @@ pub struct Camera { scale: f32, offset: f32, shift: f32 }
 
 priv fn camera(t: Tree, from: u64, to: u64) -> Option<Camera> {
     if from >= t.nodes.len() || to >= t.nodes.len() || from == to { return .None }
-    let common = to
-    while !t.is_ancestor_or_self(common, from) {
-        let .Some(parent) = t.nodes[common].parent else { return .None }
-        common = parent
+    let from_chain = t.ancestry(from)
+    let to_chain = t.ancestry(to)
+    if from_chain[0] != to_chain[0] { return .None }
+    let k: u64 = 0
+    while k + 1 < from_chain.len() && k + 1 < to_chain.len() && from_chain[k + 1] == to_chain[k + 1] {
+        k += 1
     }
-    let .Some(old) = frame_of(t, common, from) else { return .None }
-    let .Some(next) = frame_of(t, common, to) else { return .None }
+    let old = Frame { x0: 0.0, x1: 1.0, y0: 0.0, y1: 1.0 }
+    let next = Frame { x0: 0.0, x1: 1.0, y0: 0.0, y1: 1.0 }
+    if k + 1 == from_chain.len() {
+        let .Some(f) = frame_tail(t, to_chain, k, 0.0, 1.0, (to_chain.len() - k - 1).to_f32()) else { return .None }
+        next = f
+    } else if k + 1 == to_chain.len() {
+        let .Some(f) = frame_tail(t, from_chain, k, 0.0, 1.0, (from_chain.len() - k - 1).to_f32()) else { return .None }
+        old = f
+    } else {
+        // Lateral zoom: compute both branch offsets under the nearest common
+        // ancestor in a single pass instead of scanning its children twice.
+        let parent = t.nodes[from_chain[k]]
+        if parent.size == 0 { return .None }
+        let from_child = from_chain[k + 1]
+        let to_child = to_chain[k + 1]
+        let before_from: u64 = 0
+        let before_to: u64 = 0
+        let found_from = false
+        let found_to = false
+        let sum: u64 = 0
+        for sibling in parent.children {
+            if sibling == from_child {
+                before_from = sum
+                found_from = true
+                if found_to { break }
+            } else if sibling == to_child {
+                before_to = sum
+                found_to = true
+                if found_from { break }
+            }
+            sum += t.nodes[sibling].size
+        }
+        if !found_from { before_from = sum }
+        if !found_to { before_to = sum }
+        let parent_size = parent.size.to_f64()
+        let old_x = before_from.to_f64() / parent_size
+        let old_span = t.nodes[from_child].size.to_f64() / parent_size
+        let next_x = before_to.to_f64() / parent_size
+        let next_span = t.nodes[to_child].size.to_f64() / parent_size
+        let .Some(of) = frame_tail(t, from_chain, k + 1, old_x, old_span, (from_chain.len() - k - 1).to_f32()) else { return .None }
+        let .Some(nf) = frame_tail(t, to_chain, k + 1, next_x, next_span, (to_chain.len() - k - 1).to_f32()) else { return .None }
+        old = of
+        next = nf
+    }
     let span = next.x1 - next.x0
     if span <= 0.0 || old.x1 <= old.x0 { return .None }
     .Some(Camera { scale: (old.x1 - old.x0) / span, offset: (old.x0 - next.x0) / span, shift: old.y0 - next.y0 })

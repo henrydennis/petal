@@ -211,6 +211,7 @@ pub fn Petal.workspace(mut a: Petal, page: Workspace, scope: u64) {
     a.nav.panel = .Closed
     a.nav.page = page
     a.nav.scope = scope
+    if page != .Explore && a.preview.moving { a.preview = Chart {} }
     if page == .Findings {
         a.nav.filter = .None
         a.nav.finding = .None
@@ -219,6 +220,7 @@ pub fn Petal.workspace(mut a: Petal, page: Workspace, scope: u64) {
 
 pub fn Petal.show_layout(mut a: Petal, layout: Layout) {
     a.nav.layout = layout
+    if layout != .Outline { a.preview = Chart {} }
     a.show_page(.Explore)
     a.sync_selection()
     if layout != .Orbit && a.nav.reveal_on_switch {

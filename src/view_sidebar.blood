@@ -34,6 +34,18 @@ pub fn Petal.shortcut(mut a: Petal, i: u64) {
     if i < a.places.len() { let ix = a.places[i]; a.visit(ix) }
 }
 
+priv fn preferred_place(name: str) -> Option<u64> {
+    match name.len() {
+        4 => if name == "Work" { .Some(8) } else { .None }
+        5 => if name == "Music" { .Some(6) } else { .None }
+        6 => if name == "Movies" { .Some(3) } else { .None }
+        7 => if name == "Library" { .Some(0) } else if name == "Desktop" { .Some(5) } else { .None }
+        8 => if name == "Projects" { .Some(2) } else if name == "Pictures" { .Some(7) } else { .None }
+        9 => if name == "Downloads" { .Some(1) } else if name == "Documents" { .Some(4) } else { .None }
+        _ => .None
+    }
+}
+
 pub fn Petal.refresh_places(mut a: Petal) {
     a.places.clear()
     if !a.results() { return }
@@ -42,14 +54,36 @@ pub fn Petal.refresh_places(mut a: Petal) {
     if home != .Some(0) { a.places.push(0) }
     let parent = home ?? 0
     let children = t.nodes[parent].children
-    let preferred = ["Library", "Downloads", "Projects", "Movies", "Documents", "Desktop", "Music", "Pictures", "Work"]
     if home.is_some() {
-        for name in preferred {
-            for ix in children {
-                if t.nodes[ix].name == name && t.nodes[ix].kind == .Dir { a.places.push(ix); break }
+        let needed = 5 - a.places.len()
+        let slots: Vec<Option<u64>> = Vec.filled(9, .None)
+        let fallback: Vec<u64> = []
+        let found: u64 = 0
+        let prefix_found: u64 = 0
+        for ix in children {
+            let n = t.nodes[ix]
+            if n.kind != .Dir { continue }
+            if preferred_place(n.name) is .Some(slot) && slots[slot].is_none() {
+                slots[slot] = .Some(ix)
+                found += 1
+                if slot < needed {
+                    prefix_found += 1
+                    if prefix_found == needed { break }
+                }
+                if found == 9 { break }
+            } else if fallback.len() < needed && !n.name.starts_with(".") {
+                fallback.push(ix)
             }
-            if a.places.len() >= 5 { return }
         }
+        for slot in slots {
+            if a.places.len() >= 5 { return }
+            if slot is .Some(ix) { a.places.push(ix) }
+        }
+        for ix in fallback {
+            if a.places.len() >= 5 { break }
+            if !a.places.contains(ix) { a.places.push(ix) }
+        }
+        return
     }
     for ix in children {
         if a.places.len() >= 5 { break }

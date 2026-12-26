@@ -385,13 +385,38 @@ priv fn menu_message(tag: u64) -> UiMsg {
     }
 }
 
+pub fn Petal.needs_frame(a: Petal) -> bool {
+    if a.session.root.is_empty() || a.nav.page != .Explore { return false }
+    if a.results() && a.nav.layout == .Outline { a.preview.moving } else { a.chart.moving }
+}
+
+pub fn Petal.sync_preview(mut a: Petal) -> bool {
+    let ix = a.nav.selected
+    if ix < a.session.tree.nodes.len() {
+        let n = a.session.tree.nodes[ix]
+        if n.size > 0 && !n.children.is_empty() {
+            let d = a.preview_diameter()
+            return a.preview.update_focus(a.session, ix, .Sunburst, .Folder, d, d, a.now)
+        }
+    }
+    if a.preview.moving || !a.preview.edges.is_empty() || !a.preview.parts.is_empty() || !a.preview.retiring.is_empty() {
+        a.preview = Chart {}
+    }
+    false
+}
+
 pub fn Petal.snapshots(mut a: Petal) needs { Platform } {
     a.time_machine = false
     a.snapshot_summary = ""
     a.unreadable_size = 0
     if !a.session.tree.nodes.is_empty() {
-        for ix in a.session.tree.nodes[0].children {
-            let child = a.session.tree.nodes[ix]
+        // sort_children pins remainder slices like NOT_READABLE to the tail.
+        // Scan backward so typical scans hit it in O(1) while preserving full fallback.
+        let children = a.session.tree.nodes[0].children
+        let i = children.len()
+        while i > 0 {
+            i -= 1
+            let child = a.session.tree.nodes[children[i]]
             if child.kind == .Other && child.name == NOT_READABLE {
                 a.unreadable_size = child.size
                 break
@@ -471,9 +496,9 @@ pub fn Petal.tick(mut a: Petal, worker: Worker, sh: ui.Window) -> bool needs { U
     a.refresh_workspace()
     if !a.session.root.is_empty() && a.nav.page == .Explore {
         if a.results() && a.nav.layout == .Outline {
-            let d = a.preview_diameter()
-            if a.preview.update_focus(a.session, a.nav.selected, .Sunburst, .Folder, d, d, a.now) { changed = true }
+            if a.sync_preview() { changed = true }
         } else {
+            if a.preview.moving { a.preview = Chart {} }
             let w = a.chart_width()
             let h = a.chart_height()
             if a.chart.update(a.session, a.mode, a.by, w, h, a.now) { changed = true }
@@ -486,6 +511,8 @@ pub fn Petal.tick(mut a: Petal, worker: Worker, sh: ui.Window) -> bool needs { U
                 changed = true
             }
         }
+    } else if a.preview.moving {
+        a.preview = Chart {}
     }
     changed
 }
