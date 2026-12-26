@@ -97,7 +97,7 @@ priv struct ProgressPoll {
     batch: Option<LiveBatch>,
 }
 
-priv fn Session.poll_progress(mut s: Session, worker: Worker, now: u64) needs { Platform } {
+priv fn Session.poll_progress(mut s: Session, worker: Worker, now: u64) -> bool needs { Platform } {
     let due = s.last_frame == 0 || now >= s.last_frame + 160
     let need_layout = s.live_layout.is_none()
     let prev_seq = s.current_seq
@@ -107,7 +107,10 @@ priv fn Session.poll_progress(mut s: Session, worker: Worker, now: u64) needs { 
             let current = if p.current_seq != prev_seq { Option<str>.Some(p.current.clone()) } else { Option<str>.None }
             let layout = if need_layout { p.layout.clone() } else { Option<DiskLayout>.None }
             let early = if due && p.early_findings.len() != prev_early { Option<Vec<Early>>.Some(p.early_findings.clone()) } else { Option<Vec<Early>>.None }
-            let batch = if due { Option<LiveBatch>.Some(live_drain(mut p)) } else { Option<LiveBatch>.None }
+            // An empty delta after a stalled scan needs no chart rebuild.
+            // A late volume layout must also trigger a frame on its own.
+            let dirty = !p.added.is_empty() || !p.deltas.is_empty() || early.is_some()
+            let batch = if (due && dirty) || layout.is_some() { Option<LiveBatch>.Some(live_drain(mut p)) } else { Option<LiveBatch>.None }
             Option<ProgressPoll>.Some(ProgressPoll {
                 files: p.files, dirs: p.dirs, bytes: p.bytes, errors: p.errors, cloud_only: p.cloud_only,
                 expected_items: p.expected_items, current, current_seq: p.current_seq,
@@ -115,7 +118,11 @@ priv fn Session.poll_progress(mut s: Session, worker: Worker, now: u64) needs { 
             })
         }
     }
-    let .Some(.Some(snap)) = move polled else { return }
+    let .Some(.Some(snap)) = move polled else { return false }
+    let old_fraction = s.fraction
+    let changed = s.files != snap.files || s.dirs != snap.dirs || s.bytes != snap.bytes ||
+        s.expected_items != snap.expected_items || snap.current.is_some() || snap.layout.is_some() ||
+        s.tree.errors != snap.errors || s.tree.cloud_only != snap.cloud_only
     s.files = snap.files
     s.bytes = snap.bytes
     s.dirs = snap.dirs
@@ -133,11 +140,18 @@ priv fn Session.poll_progress(mut s: Session, worker: Worker, now: u64) needs { 
     }
     if s.expected_items is .Some(total) {
         s.fraction = fraction(count, total).to_f32()
-        if s.eta.remaining(t, count, total) is .Some(seconds) { s.eta_text = describe(seconds) }
+        if s.eta.remaining(t, count, total) is .Some(seconds) {
+            let next_eta = describe(seconds)
+            if s.eta_text != next_eta {
+                s.eta_text = move next_eta
+                changed = true
+            }
+        }
     } else if s.expected is .Some(total) {
         s.fraction = fraction(s.bytes, total).to_f32()
     }
     if snap.batch is .Some(batch) {
+        changed = true
         let path = if s.live_layout is .Some(layout) { layout.data_root.clone() } else { s.root.clone() }
         apply_live_batch(mut s.tree, mut s.done, mut s.settled, mut s.live, move batch, path, s.live_layout, now)
         if snap.early is .Some(early) {
@@ -149,6 +163,7 @@ priv fn Session.poll_progress(mut s: Session, worker: Worker, now: u64) needs { 
     }
     s.tree.errors = snap.errors
     s.tree.cloud_only = snap.cloud_only
+    changed || s.fraction != old_fraction
 }
 
 pub fn Session.finish(mut s: Session, move tree: Tree, move findings: Vec<Finding>, now: u64) {
@@ -361,11 +376,13 @@ pub fn Session.poll(mut s: Session, worker: Worker) -> bool needs { Platform, Di
         }
     }
     if s.scanning {
+        let old_elapsed = s.elapsed
         s.elapsed = now.saturating_sub(s.started)
+        if elapsed_bucket(old_elapsed) != elapsed_bucket(s.elapsed) { changed = true }
         if worker.active.load(.Acquire) == s.generation {
-            s.poll_progress(worker, now)
+            if s.poll_progress(worker, now) { changed = true }
         }
-        return true
+        return changed
     }
     if s.root.is_empty() { return changed }
     if s.trash_due {
