@@ -63,6 +63,11 @@ pub fn Session.stop(mut s: Session) {
     s = Session { generation: s.generation + 1, revision: s.revision + 1 }
 }
 
+pub fn Session.stop_with(mut s: Session, w: Worker) {
+    w.dispose(std.mem.replace(mut s.tree, Tree {}))
+    s.stop()
+}
+
 pub fn Session.start(mut s: Session, path: str) needs { Platform } {
     if s.trashing || s.deleting_snapshots { return }
     s.stop()
@@ -77,6 +82,12 @@ pub fn Session.start(mut s: Session, path: str) needs { Platform } {
         }
         .Err(error) => s.notice = "Couldn’t scan $error"
     }
+}
+
+pub fn Session.start_with(mut s: Session, w: Worker, path: str) needs { Platform } {
+    if s.trashing || s.deleting_snapshots { return }
+    w.dispose(std.mem.replace(mut s.tree, Tree {}))
+    s.start(path)
 }
 
 pub fn Session.shown_path(s: Session, ix: u64) -> str {
@@ -318,7 +329,10 @@ pub fn Session.receive(mut s: Session, w: Worker, move result: Update, now: u64)
                 let _ = s.changes.insert(move path)
             }
         }
-        .Complete { tree, findings } => s.finish(move tree, move findings, now)
+        .Complete { tree, findings } => {
+            w.dispose(std.mem.replace(mut s.tree, Tree {}))
+            s.finish(move tree, move findings, now)
+        }
         .Estimate { version, bytes } => {
             if s.collector_version == version { s.collector_frees = .Some(bytes) }
         }
@@ -373,6 +387,11 @@ pub fn Session.poll(mut s: Session, worker: Worker) -> bool needs { Platform, Di
         if reply.id == s.generation {
             s.receive(worker, move reply.result, now)
             changed = true
+        } else {
+            match move reply.result {
+                .Complete { tree, .. } => worker.dispose(move tree)
+                _ => {}
+            }
         }
     }
     if s.scanning {
