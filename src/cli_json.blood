@@ -97,17 +97,14 @@ priv fn smaller_items_len(n: u64) -> u64 {
 }
 
 priv fn json_escaped_inner_len(bytes: [u8]) -> u64 {
-    if std.json.find_escape(bytes, 0) == bytes.len &&
-        std.bytes.find_byte(bytes, 0, bytes.len, 0x7fu8) == bytes.len {
-        return bytes.len
-    }
+    if std.json.find_escape(bytes, 0) == bytes.len { return bytes.len }
     let n: u64 = 0
     for i in 0..bytes.len {
         let b = bytes[i]
         if b == 0x22u8 || b == 0x5cu8 || b == 0x08u8 || b == 0x0cu8 ||
             b == 0x0au8 || b == 0x0du8 || b == 0x09u8 {
             n += 2
-        } else if b < 0x20u8 || b == 0x7fu8 {
+        } else if b < 0x20u8 {
             n += 6
         } else {
             n += 1
@@ -120,12 +117,12 @@ priv fn pretty_entry_len(level: u64, name_len: u64, path_val_len: u64, kind_len:
     61 + 10 * level + name_len + path_val_len + kind_len + u64_len(size) + u64_len(files)
 }
 
-// Compute the exact pretty-printed byte length without allocating an output
-// buffer, aborting immediately when depth or DEFAULT_MAX_PRETTY_OUTPUT is
-// exceeded. This preserves the exact pretty/compact switching boundary while
-// letting large exports stream compact JSON directly without a 64 MiB dry run.
-priv fn pretty_size(head: str, tree: Tree, depth: u64, top: u64) -> Option<u64> {
-    let limit = std.json.DEFAULT_MAX_PRETTY_OUTPUT
+// Compute the pre-DEL pretty-printed byte length without allocating an output
+// buffer, aborting immediately when depth or `limit` is exceeded. Counting 0x7f
+// as 1 byte preserves the exact legacy pretty/compact cutoff (which checked
+// DEFAULT_MAX_PRETTY_OUTPUT before finish_cli_json expanded 0x7f to \u007f)
+// while large exports stream compact JSON directly without a 64 MiB dry run.
+priv fn pretty_size(head: str, tree: Tree, depth: u64, top: u64, limit: u64 = std.json.DEFAULT_MAX_PRETTY_OUTPUT) -> Option<u64> {
     let bytes = head.len().saturating_sub(2) + 12
     if bytes > limit { return .None }
     let root_len = json_escaped_inner_len(tree.root_path)
@@ -304,7 +301,8 @@ priv fn render_cli_json(move raw: str) -> str {
     finish_cli_json(std.json.format_pretty(raw) ?? raw)
 }
 
-priv fn scan_json_plan(tree: Tree, depth: u64, top: u64) -> (bool, str, u64) {
+priv fn scan_json_plan(tree: Tree, depth: u64, top: u64,
+                       pretty_limit: u64 = std.json.DEFAULT_MAX_PRETTY_OUTPUT) -> (bool, str, u64) {
     let unreadable: Vec<CliUnreadable> = []
     for u in tree.unreadable { unreadable.push(CliUnreadable { path: u.path.clone(), whole: u.whole }) }
     let snapshots: Vec<CliSnapshot> = []
@@ -316,12 +314,13 @@ priv fn scan_json_plan(tree: Tree, depth: u64, top: u64) -> (bool, str, u64) {
         folders: folder_count(tree), errors: tree.errors, unreadable, cloud_only_folders: tree.cloud_only,
         purgeable_bytes: tree.purgeable, snapshots, depth, top
     }
-    let encoded = escape_del(std.json.encode(header))
-    if (try std.json.format_pretty(encoded)).ok() is .Some(head) {
-        if pretty_size(head, tree, depth, top) is .Some(exact) {
-            return (true, head[0..head.len() - 2].clone(), exact)
+    let raw_encoded = std.json.encode(header)
+    if (try std.json.format_pretty(raw_encoded)).ok() is .Some(raw_head) {
+        if pretty_size(raw_head, tree, depth, top, pretty_limit) is .Some(pre_del_len) {
+            return (true, escape_del(raw_head[0..raw_head.len() - 2].clone()), pre_del_len)
         }
     }
+    let encoded = escape_del(move raw_encoded)
     (false, encoded[0..encoded.len() - 1].clone(), 0)
 }
 

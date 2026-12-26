@@ -319,8 +319,17 @@ test "streaming JSON matches in-memory JSON byte-for-byte across escapes, multi-
     assert streamed == mem
     assert mem.contains(r"\u007f") && !mem.contains("\u{7f}")
     assert mem == render_cli_json(mem.clone())
-    let (pretty, _, exact) = scan_json_plan(tree, 4, 4)
-    assert pretty && exact == mem.len() - 1
+    // Pretty-limit accounting counts DEL (0x7f) as 1 byte pre-expansion (matching
+    // legacy ScanJson.document) while emitted output still expands it to \u007f.
+    let del_count = mem.split(r"\u007f").len() - 1
+    assert del_count >= 6
+    let (pretty, _, pre_del_len) = scan_json_plan(tree, 4, 4)
+    assert pretty && pre_del_len == mem.len() - 1 - 5 * del_count
+    // Exact pretty/compact cutoff at pre-DEL length (even though post-DEL length exceeds it).
+    let (at_boundary, _, at_len) = scan_json_plan(tree, 4, 4, pre_del_len)
+    assert at_boundary && at_len == pre_del_len && mem.len() - 1 > pre_del_len
+    let (below_boundary, _, _) = scan_json_plan(tree, 4, 4, pre_del_len - 1)
+    assert !below_boundary
 
     // 2. Wide tree (> 100 KiB pretty output) flushes multiple <= ~64 KiB chunks with exact parity.
     let wide = Tree { root_path: "/wide", nodes: [Node { name: "wide", size: 1000 * 600, items: 600, kind: .Dir }] }

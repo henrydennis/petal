@@ -43,9 +43,10 @@ priv fn hotspot(root: str, path: str, category: u64, shared: bool, rules: Rules,
     // own walk and this hotspot; if depth > LIVE_DEPTH, the shared LIVE_DEPTH
     // ancestor waits as well.
     if depth <= LIVE_DEPTH && !live_ancestors.is_empty() { let _ = (try live_ancestors.pop()).ok() }
-    if !live_ancestors.is_empty() {
+    if !live_ancestors.is_empty() || (depth <= LIVE_DEPTH && live != NO_LIVE) {
         progress.with { mut p =>
             for anc in live_ancestors { p.pending_parts[anc] += 1 }
+            if depth <= LIVE_DEPTH && live < p.hotspot_root.len() { p.hotspot_root[live] = true }
         }
     }
     let bytes = allocation(path, false)

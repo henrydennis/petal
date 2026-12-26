@@ -489,7 +489,7 @@ priv fn mark_failed(progress: std.sync.Mutex<Progress>, job: ScanJob) {
         p.dirs += 1
         if job.live < p.live.len() {
             p.live[job.live].size += job.own
-            if job.depth <= LIVE_DEPTH { settle_live(mut p, job.live) }
+            if job.depth <= LIVE_DEPTH { settle_failed_live(mut p, job.live) }
         }
     }
 }

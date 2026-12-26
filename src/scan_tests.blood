@@ -335,3 +335,58 @@ test "concurrent live hotspots and non-hotspots match fresh scan with zero prema
         }
     }
 }
+
+test "mark_failed settles unreached live ancestors without settling in-flight hotspot subtrees" {
+    // Case 1: unreadable parent A fails while nested hotspot A/B/C is still in flight.
+    let p1 = std.sync.Mutex.new(Progress {})
+    let (a1, b1, c1, d1) = p1.with { mut p =>
+        let root = live_node(mut p, "/root", .None)
+        let a = live_node(mut p, "/root/A", .Some(root))
+        let b = live_node(mut p, "/root/A/B", .Some(a))
+        let c = live_node(mut p, "/root/A/B/C", .Some(b))
+        let d = live_node(mut p, "/root/A/B/C/sub", .Some(c))
+        p.pending_parts[a] += 1
+        p.pending_parts[b] += 1
+        p.hotspot_root[c] = true
+        (a, b, c, d)
+    }
+    mark_failed(p1, ScanJob { path: "/root/A", name: "A", own: 0, depth: 1, live: a1 })
+    p1.with { mut p =>
+        // Main-walk part of A and B settled, hotspot part preserved; C and its child untouched.
+        assert p.pending_parts[a1] == 1 && !p.done[a1]
+        assert p.pending_parts[b1] == 1 && !p.done[b1]
+        assert p.pending_parts[c1] == 1 && !p.done[c1]
+        assert p.pending_parts[d1] == 1 && !p.done[d1]
+        // Hotspot C finishes afterwards: everything settles cleanly.
+        settle_live(mut p, d1)
+        settle_live(mut p, c1)
+        settle_live(mut p, b1)
+        settle_live(mut p, a1)
+        assert p.pending_parts[a1] == 0 && p.done[a1]
+        assert p.pending_parts[b1] == 0 && p.done[b1]
+        assert p.pending_parts[c1] == 0 && p.done[c1]
+        assert p.pending_parts[d1] == 0 && p.done[d1]
+    }
+    let _ = std.sync.Mutex.into_inner(move p1)
+
+    // Case 2: nested hotspot A/B/C finishes BEFORE unreadable parent A fails.
+    let p2 = std.sync.Mutex.new(Progress {})
+    let (a2, b2, c2) = p2.with { mut p =>
+        let root = live_node(mut p, "/root", .None)
+        let a = live_node(mut p, "/root/A", .Some(root))
+        let b = live_node(mut p, "/root/A/B", .Some(a))
+        let c = live_node(mut p, "/root/A/B/C", .Some(b))
+        p.pending_parts[a] += 1
+        p.pending_parts[b] += 1
+        p.hotspot_root[c] = true
+        settle_live(mut p, c)
+        settle_live(mut p, b)
+        settle_live(mut p, a)
+        (a, b, c)
+    }
+    mark_failed(p2, ScanJob { path: "/root/A", name: "A", own: 0, depth: 1, live: a2 })
+    let s2 = std.sync.Mutex.into_inner(move p2)
+    assert s2.pending_parts[a2] == 0 && s2.done[a2]
+    assert s2.pending_parts[b2] == 0 && s2.done[b2]
+    assert s2.pending_parts[c2] == 0 && s2.done[c2]
+}
