@@ -1,5 +1,11 @@
 namespace petal
 
+priv struct PendingTrash {
+    revision: u64 = 0
+    collector_version: u64 = 0
+    items: Vec<TrashItem> = []
+}
+
 // All mutations of the visible tree and the Collector happen here, on the UI
 // thread. The scanner publishes progress snapshots, then transfers the tree.
 pub struct Session {
@@ -11,6 +17,7 @@ pub struct Session {
     findings: Vec<Finding> = []
     finding_order: u64 = 0
     labels: Labels = Labels.new([])
+    non_collectable: Set<u64> = Set.new()
     done: Vec<bool> = []
     settled: Vec<Option<u64>> = []
     started: u64 = 0
@@ -31,6 +38,8 @@ pub struct Session {
     trashing: bool = false
     notice: str = ""
     collector: Vec<u64> = []
+    collector_set: Set<u64> = Set.new()
+    collected_ancestors: Set<u64> = Set.new()
     collector_frees: Option<u64> = .None
     focus: u64 = 0
 
@@ -49,11 +58,24 @@ pub struct Session {
     surveying: Map<u64, bool> = Map.new()
     admin_due: bool = false
     trash_due: bool = false
+    pending_trash: Option<PendingTrash> = .None
     reload_at: Vec<u64> = []
+    live: LiveState = LiveState {}
+    live_layout: Option<DiskLayout> = .None
+    current_seq: u64 = 0
+    early_count: u64 = 0
+    findings_index: FindingsIndex = FindingsIndex {}
+    purgeable_at: Option<u64> = .None
+    disk_purgeable: Option<Vec<(str, Option<u64>)>> = .None
 }
 
 pub fn Session.stop(mut s: Session) {
     s = Session { generation: s.generation + 1, revision: s.revision + 1 }
+}
+
+pub fn Session.stop_with(mut s: Session, w: Worker) {
+    w.dispose(std.mem.replace(mut s.tree, Tree {}))
+    s.stop()
 }
 
 pub fn Session.start(mut s: Session, path: str) needs { Platform } {
@@ -72,6 +94,12 @@ pub fn Session.start(mut s: Session, path: str) needs { Platform } {
     }
 }
 
+pub fn Session.start_with(mut s: Session, w: Worker, path: str) needs { Platform } {
+    if s.trashing || s.deleting_snapshots { return }
+    w.dispose(std.mem.replace(mut s.tree, Tree {}))
+    s.start(path)
+}
+
 pub fn Session.shown_path(s: Session, ix: u64) -> str {
     let path = s.tree.path_of(ix)
     if s.root == "/" && s.tree.root_path == "/System/Volumes/Data" {
@@ -81,80 +109,175 @@ pub fn Session.shown_path(s: Session, ix: u64) -> str {
     path
 }
 
-pub fn Session.snapshot(mut s: Session, mut p: Progress, now: u64) needs { Platform } {
-    s.files = p.files
-    s.bytes = p.bytes
-    s.dirs = p.dirs
-    s.current = p.current.clone()
-    s.expected_items = p.expected_items
+priv struct ProgressPoll {
+    files: u64, dirs: u64, bytes: u64, errors: u64, cloud_only: u64,
+    expected_items: Option<u64>,
+    current: Option<str>, current_seq: u64,
+    layout: Option<DiskLayout>,
+    early: Option<Vec<Early>>,
+    batch: Option<LiveBatch>,
+}
+
+priv fn Session.poll_progress(mut s: Session, worker: Worker, now: u64) -> bool needs { Platform } {
+    let due = s.last_frame == 0 || now >= s.last_frame + 160
+    let need_layout = s.live_layout.is_none()
+    let prev_seq = s.current_seq
+    let prev_early = s.early_count
+    let polled = worker.progress.try_with { mut p =>
+        if p.live_count == 0 { Option<ProgressPoll>.None } else {
+            let current = if p.current_seq != prev_seq { Option<str>.Some(p.current.clone()) } else { Option<str>.None }
+            let layout = if need_layout { p.layout.clone() } else { Option<DiskLayout>.None }
+            let early = if due && p.early_findings.len() != prev_early { Option<Vec<Early>>.Some(p.early_findings.clone()) } else { Option<Vec<Early>>.None }
+            // An empty delta after a stalled scan needs no chart rebuild.
+            // A late volume layout must also trigger a frame on its own.
+            let dirty = !p.added.is_empty() || !p.deltas.is_empty() || early.is_some()
+            let batch = if (due && dirty) || layout.is_some() { Option<LiveBatch>.Some(live_drain(mut p)) } else { Option<LiveBatch>.None }
+            Option<ProgressPoll>.Some(ProgressPoll {
+                files: p.files, dirs: p.dirs, bytes: p.bytes, errors: p.errors, cloud_only: p.cloud_only,
+                expected_items: p.expected_items, current, current_seq: p.current_seq,
+                layout, early, batch,
+            })
+        }
+    }
+    let .Some(.Some(snap)) = move polled else { return false }
+    let old_fraction = s.fraction
+    let changed = s.files != snap.files || s.dirs != snap.dirs || s.bytes != snap.bytes ||
+        s.expected_items != snap.expected_items || snap.current.is_some() || snap.layout.is_some() ||
+        s.tree.errors != snap.errors || s.tree.cloud_only != snap.cloud_only
+    s.files = snap.files
+    s.bytes = snap.bytes
+    s.dirs = snap.dirs
+    if snap.current is .Some(cur) {
+        s.current = move cur
+        s.current_seq = snap.current_seq
+    }
+    s.expected_items = snap.expected_items
     let t = s.elapsed.to_f64() / 1000.0
-    let count = p.dirs + p.files
+    let count = snap.dirs + snap.files
     s.eta.update(t, count)
-    if p.layout is .Some(layout) { s.expected = .Some(layout.container_used) }
+    if snap.layout is .Some(layout) {
+        s.expected = .Some(layout.container_used)
+        s.live_layout = .Some(move layout)
+    }
     if s.expected_items is .Some(total) {
         s.fraction = fraction(count, total).to_f32()
-        if s.eta.remaining(t, count, total) is .Some(seconds) { s.eta_text = describe(seconds) }
+        if s.eta.remaining(t, count, total) is .Some(seconds) {
+            let next_eta = describe(seconds)
+            if s.eta_text != next_eta {
+                s.eta_text = move next_eta
+                changed = true
+            }
+        }
     } else if s.expected is .Some(total) {
         s.fraction = fraction(s.bytes, total).to_f32()
     }
-    if s.last_frame == 0 || now >= s.last_frame + 160 {
-        let path = if p.layout is .Some(layout) { layout.data_root.clone() } else { s.root.clone() }
-        let live = live_snapshot(mut p, path)
-        s.tree = move live.tree
-        s.done = move live.done
-        s.settled = move live.settled
-        s.findings = early_findings(p.early_findings)
+    if snap.batch is .Some(batch) {
+        changed = true
+        let path = if s.live_layout is .Some(layout) { layout.data_root.clone() } else { s.root.clone() }
+        apply_live_batch(mut s.tree, mut s.done, mut s.settled, mut s.live, move batch, path, s.live_layout, now)
+        if snap.early is .Some(early) {
+            s.early_count = early.len()
+            s.findings = early_findings(early)
+        }
         s.revision += 1
         s.last_frame = now
     }
-    s.tree.errors = p.errors
-    s.tree.cloud_only = p.cloud_only
+    s.tree.errors = snap.errors
+    s.tree.cloud_only = snap.cloud_only
+    changed || s.fraction != old_fraction
 }
 
-pub fn Session.finish(mut s: Session, move tree: Tree, move findings: Vec<Finding>, now: u64) {
+// An event can arrive before the scan completes or while a refresh is
+// running. Use fresh paths until this session has applied the changes.
+pub fn Session.reclaim_hints_current(s: Session) -> bool {
+    !s.out_of_date && !s.refreshing && s.changes.is_empty() &&
+        !s.scanning && !s.trashing && !s.admin_reading && !s.deleting_snapshots
+}
+
+pub fn Session.finish(mut s: Session, move tree: Tree, move findings: Vec<Finding>, now: u64,
+                      move index: FindingsIndex = FindingsIndex {}) {
     if tree.nodes.is_empty() { s.stop(); s.notice = "Couldn’t read this folder."; return }
     s.tree = move tree
     s.scanning = false
     s.done.clear()
     s.settled.clear()
+    s.live = LiveState {}
+    s.live_layout = .None
+    s.current_seq = 0
+    s.early_count = 0
     s.files = s.tree.nodes[0].items
     s.bytes = s.tree.nodes[0].size
     s.elapsed = now.saturating_sub(s.started)
     s.fraction = 1.0
     s.last_refresh = now
+    if s.root == "/" { s.purgeable_at = .Some(now) }
     s.findings = move findings
+    let current = s.reclaim_hints_current()
     for f in mut s.findings {
-        if s.out_of_date {
+        if !current {
             if !(f.fix is .GitGc) && !f.nodes.is_empty() { f.pending = true }
         } else if f.pending && nodes_exclusive(s.tree, f.nodes) {
             f.pending = false
         }
     }
-    s.labels = Labels.new(s.findings)
+    s.findings_index = move index
+    s.sync_findings()
     s.surveys_due = true
     s.revision += 1
 }
 
+pub fn Session.sync_findings(mut s: Session) {
+    s.labels = Labels.new(s.findings)
+    s.non_collectable.clear()
+    for f in s.findings {
+        if f.collectable() { continue }
+        for ix in f.nodes { let _ = s.non_collectable.insert(ix) }
+    }
+}
+
 pub fn Session.queue_surveys(mut s: Session, w: Worker) {
     s.surveys_due = false
+    let current = s.reclaim_hints_current()
     for f in mut s.findings {
         if !f.pending || f.nodes.is_empty() || s.surveying.lookup(f.nodes[0]).is_some() { continue }
-        if !s.out_of_date && nodes_exclusive(s.tree, f.nodes) {
+        if current && nodes_exclusive(s.tree, f.nodes) {
             f.size = f.allocated
             f.pending = false
             s.finding_order += 1
             continue
         }
         s.surveying.insert(f.nodes[0], false)
-        let plan = build_reclaim_plan(s.tree, f.nodes, !s.out_of_date)
+        let plan = build_reclaim_plan(s.tree, f.nodes, current)
         w.submit(s.generation, .Survey {
             title: f.title.clone(), nodes: f.nodes.clone(), allocated: f.allocated, plan
         })
     }
 }
 
-pub fn Session.rebuild_findings(mut s: Session) needs { Platform } {
-    let found = from_tree(s.tree, Bases.for_root(s.tree.root_path))
+priv fn same_finding_labels(a: Vec<Finding>, b: Vec<Finding>) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        let x = a[i]
+        let y = b[i]
+        if x.title != y.title || x.safety != y.safety || x.collectable() != y.collectable() ||
+            (x.fix is .GitGc) != (y.fix is .GitGc) || x.nodes != y.nodes {
+            return false
+        }
+    }
+    true
+}
+
+priv fn Session.update_findings(mut s: Session, structural: bool, reuse_cache: bool) needs { Platform } {
+    let home = home_path()
+    let index_valid = s.findings_index.valid && s.findings_index.root == s.tree.root_path && s.findings_index.home == home
+    if structural || !index_valid {
+        let bases = if index_valid { s.findings_index.bases.clone() } else { bases_with_home(s.tree.root_path, home) }
+        let cache: Map<u64, bool> = if reuse_cache && index_valid {
+            std.mem.take(mut s.findings_index.owner_cache)
+        } else { Map.new() }
+        s.findings_index = FindingsIndex.build(s.tree, bases, home, move cache)
+    }
+    let found = s.findings_index.findings(s.tree, MIN_SIZE)
     for f in mut found {
         if !f.pending { continue }
         for old in s.findings {
@@ -164,14 +287,19 @@ pub fn Session.rebuild_findings(mut s: Session) needs { Platform } {
                 break
             }
         }
-        if f.pending && !s.out_of_date && nodes_exclusive(s.tree, f.nodes) {
+        if f.pending && s.reclaim_hints_current() && nodes_exclusive(s.tree, f.nodes) {
             f.pending = false
         }
     }
     found.sort_by { a, b => b.size.cmp(a.size) }
+    let rebuild_labels = !index_valid || !same_finding_labels(s.findings, found)
     s.findings = move found
-    s.labels = Labels.new(s.findings)
+    if rebuild_labels { s.sync_findings() }
     s.surveys_due = true
+}
+
+pub fn Session.rebuild_findings(mut s: Session) needs { Platform } {
+    s.update_findings(true, false)
 }
 
 // Coalesce file events by the nearest known folder. The ordinary watcher
@@ -179,13 +307,26 @@ pub fn Session.rebuild_findings(mut s: Session) needs { Platform } {
 pub fn Session.refresh(mut s: Session, w: Worker, now: u64) {
     let folders: Set<u64> = Set.new()
     let stale: Vec<Stale> = []
-    let lookup = FolderLookup { batch: s.changes.len() >= 8 }
+    let lookup = FolderLookup { batch: s.changes.len() + s.admin_paths.len() >= 8 }
+    let admin_nodes: Set<u64> = Set.new()
+    let fallback_admin: Vec<str> = []
+    for admin in s.admin_paths {
+        if (!admin.ends_with("/") || admin == "/") && lookup.find(s.tree, admin) is .Some(admin_ix) {
+            let _ = admin_nodes.insert(admin_ix)
+        } else {
+            fallback_admin.push(admin.clone())
+        }
+    }
     for path in s.changes.items_view() {
         let .Some(ix) = lookup.changed_folder(s.tree, path) else { continue }
         if !folders.insert(ix) { continue }
-        if !s.admin_paths.is_empty() {
+        if !admin_nodes.is_empty() && covered_by_member(s.tree, admin_nodes, ix) {
+            s.out_of_date = true
+            continue
+        }
+        if !fallback_admin.is_empty() {
             let dir = s.tree.path_of(ix)
-            let protected = for admin in s.admin_paths {
+            let protected = for admin in fallback_admin {
                 if within_scan(admin, dir) { break true }
             } else { false }
             if protected { s.out_of_date = true; continue }
@@ -196,7 +337,14 @@ pub fn Session.refresh(mut s: Session, w: Worker, now: u64) {
     s.last_refresh = now
     if !stale.is_empty() {
         s.refreshing = true
-        w.submit(s.generation, .Refresh { root: s.tree.root_path.clone(), stale, startup: s.root == "/" })
+        let refresh_purgeable = s.root == "/" && match s.purgeable_at {
+            .Some(at) => now >= at + 30_000
+            .None => true
+        }
+        if refresh_purgeable { s.purgeable_at = .Some(now) }
+        w.submit(s.generation, .Refresh {
+            root: s.tree.root_path.clone(), stale, startup: s.root == "/", refresh_purgeable
+        })
     }
 }
 
@@ -209,6 +357,9 @@ pub fn Session.splice(mut s: Session, move read: FoldersRead, volumes: Option<St
     let listed: Set<u64> = Set.new()
     for change in read.fresh {
         if !s.tree.is_attached(change.ix) { continue }
+        if change.gone || change.recursive {
+            let _ = s.findings_index.owner_cache.remove(change.ix)
+        }
         let _ = listed.insert(change.ix)
         let at = change.ix
         while affected.insert(at) { at = s.tree.nodes[at].parent ?? break }
@@ -228,12 +379,35 @@ pub fn Session.splice(mut s: Session, move read: FoldersRead, volumes: Option<St
         }
     }
     s.tree.errors += read.errors
-    for issue in move read.unreadable {
-        if !s.tree.unreadable.contains(issue) { s.tree.unreadable.push(move issue) }
+    if !read.unreadable.is_empty() {
+        if s.tree.unreadable.len() + read.unreadable.len() <= 16 {
+            for issue in move read.unreadable {
+                if !s.tree.unreadable.contains(issue) { s.tree.unreadable.push(move issue) }
+            }
+        } else {
+            let seen: Map<str, u64> = Map.new()
+            let dup_paths: Set<str> = Set.new()
+            for i in 0..s.tree.unreadable.len() {
+                let path = s.tree.unreadable[i].path
+                if seen.lookup_str(path).is_some() { let _ = dup_paths.insert(path.clone()) }
+                else { seen.insert(path.clone(), i) }
+            }
+            for issue in move read.unreadable {
+                if seen.lookup_str(issue.path) is .Some(idx) {
+                    if s.tree.unreadable[idx] == issue { continue }
+                    if dup_paths.contains_str(issue.path) && s.tree.unreadable.contains(issue) { continue }
+                    let _ = dup_paths.insert(issue.path.clone())
+                    s.tree.unreadable.push(move issue)
+                } else {
+                    seen.insert(issue.path.clone(), s.tree.unreadable.len())
+                    s.tree.unreadable.push(move issue)
+                }
+            }
+        }
     }
-    let changed = apply_changes(mut s.tree, move read.fresh)
+    let summary = apply_changes_detailed(mut s.tree, move read.fresh)
     if volumes is .Some(current) { refresh_volume_slices(mut s.tree, current) }
-    if changed == 0 && volumes.is_none() { return }
+    if summary.changed == 0 && volumes.is_none() { return }
     if !s.tree.is_attached(s.focus) {
         s.focus = 0
         for ix in chain {
@@ -243,18 +417,19 @@ pub fn Session.splice(mut s: Session, move read: FoldersRead, volumes: Option<St
     }
     let before = s.collector.len()
     s.collector.retain { ix => s.tree.is_attached(ix) }
+    if s.collector.len() != before { s.rebuild_collector_index() }
     if s.collector.len() != before || selection_changed { s.selection_changed() }
     // A new folder, project marker or size threshold can introduce a finding
     // even when no previously visible finding intersects the changed paths.
-    if changed > 0 { s.rebuild_findings() }
+    if summary.changed > 0 { s.update_findings(summary.structural, true) }
     s.revision += 1
 }
 
 pub fn Session.receive(mut s: Session, w: Worker, move result: Update, now: u64)
-    needs { Platform, DialogServices } {
+    needs { Platform } {
     match move result {
         .Watching(active) => {
-            s.out_of_date = !active
+            if !active { s.out_of_date = true }
             w.submit(s.generation, .Scan(s.root.clone()))
         }
         .Events { folders, lost } => {
@@ -264,7 +439,10 @@ pub fn Session.receive(mut s: Session, w: Worker, move result: Update, now: u64)
                 let _ = s.changes.insert(move path)
             }
         }
-        .Complete { tree, findings } => s.finish(move tree, move findings, now)
+        .Complete { tree, findings, index } => {
+            w.dispose(std.mem.replace(mut s.tree, Tree {}))
+            s.finish(move tree, move findings, now, move index)
+        }
         .Estimate { version, bytes } => {
             if s.collector_version == version { s.collector_frees = .Some(bytes) }
         }
@@ -290,17 +468,21 @@ pub fn Session.receive(mut s: Session, w: Worker, move result: Update, now: u64)
             s.splice(move changes, volumes)
         }
         .Admin { reply, volumes } => s.admin_result(move reply, volumes, now)
-        .Trashed(error) => s.trash_result(error)
+        .Trashed(reply) => s.trash_result(reply)
         .Volumes(current) => {
             if current is .Some(volumes) {
+                if volumes.has_purgeable { s.purgeable_at = .Some(now) }
                 refresh_volume_slices(mut s.tree, volumes)
                 s.revision += 1
             }
         }
+        .DiskPurgeable { entries } => {
+            s.disk_purgeable = .Some(entries)
+        }
     }
 }
 
-pub fn Session.poll(mut s: Session, worker: Worker) -> bool needs { Platform, DialogServices, std.sys.Env } {
+pub fn Session.poll(mut s: Session, worker: Worker) -> bool needs { Platform, std.sys.Env } {
     let now = now_ms()
     let changed = false
     worker.selection.store(s.collector_version, .Release)
@@ -310,6 +492,8 @@ pub fn Session.poll(mut s: Session, worker: Worker) -> bool needs { Platform, Di
         if s.scanning {
             mark_first_run_done()
             let _ = worker.roots.send(WatchRoot { id: s.generation, path: s.root.clone() })
+        } else {
+            let _ = worker.roots.send(WatchRoot { id: s.generation, path: "" })
         }
         changed = true
     }
@@ -317,36 +501,54 @@ pub fn Session.poll(mut s: Session, worker: Worker) -> bool needs { Platform, Di
         if reply.id == s.generation {
             s.receive(worker, move reply.result, now)
             changed = true
+        } else {
+            match move reply.result {
+                .Complete { tree, .. } => worker.dispose(move tree)
+                _ => {}
+            }
         }
     }
     if s.scanning {
+        let old_elapsed = s.elapsed
         s.elapsed = now.saturating_sub(s.started)
+        if elapsed_bucket(old_elapsed) != elapsed_bucket(s.elapsed) { changed = true }
         if worker.active.load(.Acquire) == s.generation {
-            let _ = worker.progress.try_with { mut p =>
-                if !p.live.is_empty() { s.snapshot(mut p, now) }
-            }
+            if s.poll_progress(worker, now) { changed = true }
         }
-        return true
+        return changed
     }
     if s.root.is_empty() { return changed }
     if s.trash_due {
         s.trash_due = false
-        if s.trash_paths() is .Some(paths) {
-            worker.submit(s.generation, .Trash(move paths))
+        let pending = std.mem.replace(mut s.pending_trash, .None)
+        let items = confirmed_trash_items(s, move pending)
+        if items is .Some(batch) {
+            // Cancel any in-flight savings estimate before moving items to Trash.
+            s.collector_version += 1
+            s.estimate_due = false
+            worker.selection.store(s.collector_version, .Release)
+            worker.submit(s.generation, .Trash(move batch))
         } else {
             s.trashing = false
             s.notice = "The selection has changed. Rescan before moving it to the Trash."
         }
     }
-    if s.admin_due && !s.refreshing { s.send_admin(worker) }
-    if s.estimate_due {
+    if s.admin_due && !s.refreshing {
+        if !s.collector.is_empty() && s.collector_frees.is_none() {
+            s.collector_version += 1
+            s.estimate_due = false
+            worker.selection.store(s.collector_version, .Release)
+        }
+        s.send_admin(worker)
+    }
+    if s.estimate_due && !s.trashing && !s.admin_reading && !s.deleting_snapshots {
         worker.selection.store(s.collector_version, .Release)
         s.estimate_due = false
-        if !s.out_of_date && nodes_exclusive(s.tree, s.collector) {
+        if s.reclaim_hints_current() && nodes_exclusive(s.tree, s.collector) {
             s.collector_frees = .Some(s.collected_size())
             changed = true
         } else {
-            let plan = if s.out_of_date { ReclaimPlan { paths: s.selection_paths() } }
+            let plan = if !s.reclaim_hints_current() { ReclaimPlan { paths: s.selection_paths() } }
                 else { build_reclaim_plan(s.tree, s.collector, true) }
             worker.submit(s.generation, .Estimate { version: s.collector_version, plan })
         }

@@ -131,8 +131,14 @@ priv fn Petal.legend_view(a: Petal, mut v: ui.View<UiMsg>, w: f32) {
                     v.describe(0u8, kind_label(k))
                     v.on_input() { move e =>
                         match e.kind {
-                            .Move => .Send(.Legend(kind))
-                            .Leave => .Send(.Legend(.None))
+                            .Move => {
+                                if a.messages.is_empty() && a.tip.is_none() && a.legend == kind { .Take }
+                                else { .Send(.Legend(kind)) }
+                            }
+                            .Leave => {
+                                if a.messages.is_empty() && a.tip.is_none() && a.legend.is_none() { .Take }
+                                else { .Send(.Legend(.None)) }
+                            }
                             _ => .Pass
                         }
                     }
@@ -142,7 +148,7 @@ priv fn Petal.legend_view(a: Petal, mut v: ui.View<UiMsg>, w: f32) {
     }
 }
 
-priv fn chart_choice(mut v: ui.View<UiMsg>, key: str, mode: ChartType, current: ChartType, x: f32, p: Palette) {
+priv fn chart_choice(mut v: ui.View<UiMsg>, key: str, mode: ChartType, current: ChartType, x: f32, p: Palette) needs { TipQuery } {
     let on = mode == current
     hot_area(mut v, key, x, 3.0, 34.0, 28.0, if on { p.base } else { p.control }, p.hover, .Chart(mode))
     v.stack("$key-glyph", point_box(x + 10.0, 10.0, 14.0, 14.0)) { mut v =>
@@ -150,7 +156,7 @@ priv fn chart_choice(mut v: ui.View<UiMsg>, key: str, mode: ChartType, current: 
     }
 }
 
-priv fn Petal.map_options(a: Petal, mut v: ui.View<UiMsg>, w: f32) {
+priv fn Petal.map_options(a: Petal, mut v: ui.View<UiMsg>, w: f32) needs { TipQuery } {
     let p = a.ink()
     let name = match a.by { .Folder => "Folder", .Kind => "Kind", .Safety => "Safety" }
     v.stack("options", ui.Box.fixed(w, OPTIONS)) { mut v =>
@@ -240,7 +246,7 @@ priv fn Petal.map_labels(a: Petal, mut v: ui.View<UiMsg>, w: f32, h: f32) {
     }
 }
 
-priv fn Petal.empty_map(a: Petal, mut v: ui.View<UiMsg>, w: f32, h: f32) {
+priv fn Petal.empty_map(a: Petal, mut v: ui.View<UiMsg>, w: f32, h: f32) needs { TipQuery } {
     let p = a.ink()
     let empty = a.session.tree.nodes[a.session.focus].children.is_empty()
     let can_go_up = a.up().is_some()
@@ -256,7 +262,7 @@ priv fn Petal.empty_map(a: Petal, mut v: ui.View<UiMsg>, w: f32, h: f32) {
     }
 }
 
-pub fn Petal.chart_view(a: Petal, mut v: ui.View<UiMsg>) {
+pub fn Petal.chart_view(a: Petal, mut v: ui.View<UiMsg>) needs { TipQuery } {
     let p = a.ink()
     let w = a.map_width()
     let h = a.chart_height()
@@ -278,11 +284,20 @@ pub fn Petal.chart_view(a: Petal, mut v: ui.View<UiMsg>) {
                     a.map_labels(mut v, width, h)
                 }
                 if a.results() {
+                    let hint_shown = a.map_hint_shown(mut v)
+                    let skip_leave = a.messages.is_empty() && a.pointer.is_none() && a.hover.is_none() && a.tip.is_none()
                     v.on_input() { move e =>
                         match e.kind {
-                            .Move => .Send(.Hover(e.x, e.y))
+                            .Move => {
+                                if a.messages.is_empty() && a.pointer.is_some() && a.tip.is_none()
+                                    && !hint_shown && a.chart.hit(e.x, e.y) == a.hover {
+                                    .Take
+                                } else {
+                                    .Send(.Hover(e.x, e.y))
+                                }
+                            }
                             .Down { .. } => .Send(.Pick(e.x, e.y))
-                            .Leave => .Send(.LeaveChart)
+                            .Leave => if skip_leave { .Take } else { .Send(.LeaveChart) }
                             _ => .Pass
                         }
                     }
