@@ -262,6 +262,284 @@ test "live resize uses the latest byte count between tree revisions" {
     assert approximate(c.parts[0].target.x1, 0.375)
 }
 
+priv fn tri_area2(t: ui.engine.TriInst) -> f32 {
+    let a = std.simd.f32x2.to_array(t.a)
+    let b = std.simd.f32x2.to_array(t.b)
+    let c = std.simd.f32x2.to_array(t.c)
+    (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])
+}
+
+priv fn tri_flags(t: ui.engine.TriInst) -> u32 { std.simd.u32x4.to_array(t.meta)[1] }
+
+test "annular wedge tessellation maintains positive winding, sharp seams, and chord tolerance" {
+    let ink = ui.Color.from_rgb(0x407af2, 0.75)
+
+    // Partial wedge across multiple segments: external radial edges stay AA, internal seams & diagonals sharp.
+    let partial: Vec<ui.engine.TriInst> = []
+    append_ring_wedge(mut partial, 200.0, 200.0, 80.0, 120.0, 0.2, 1.8, false, ink)
+    let segs = ring_segment_count(120.0, 1.6, false)
+    assert segs >= 10 && partial.len() == segs * 2
+    let half_da = (1.6 / segs.to_f32()) * 0.5
+    let sagitta = 120.0 * (1.0 - half_da.cos())
+    assert sagitta <= RING_CHORD_TOL + 0.001
+    for i in 0..partial.len() {
+        assert tri_area2(partial[i]) > 0.0
+    }
+    // First segment's start radial edge (AB) and last segment's end radial edge (BC) are AA.
+    assert (tri_flags(partial[0]) & ui.engine.TRI_SHARP_AB) == 0u32
+    assert (tri_flags(partial[0]) & ui.engine.TRI_SHARP_CA) != 0u32
+    assert (tri_flags(partial[0]) & ui.engine.TRI_SHARP_BC) == 0u32
+    let last_t2 = partial[partial.len() - 1]
+    assert (tri_flags(last_t2) & ui.engine.TRI_SHARP_AB) != 0u32
+    assert (tri_flags(last_t2) & ui.engine.TRI_SHARP_BC) == 0u32
+    assert (tri_flags(last_t2) & ui.engine.TRI_SHARP_CA) == 0u32
+    // Interior seam between segment 0 and segment 1 shares bit-exact vertices and sharp flags.
+    assert (tri_flags(partial[1]) & ui.engine.TRI_SHARP_BC) != 0u32
+    assert (tri_flags(partial[2]) & ui.engine.TRI_SHARP_AB) != 0u32
+    let s0_in = std.simd.f32x2.to_array(partial[1].c)
+    let s0_out = std.simd.f32x2.to_array(partial[1].b)
+    let s1_in = std.simd.f32x2.to_array(partial[2].a)
+    let s1_out = std.simd.f32x2.to_array(partial[2].b)
+    assert s0_in[0] == s1_in[0] && s0_in[1] == s1_in[1]
+    assert s0_out[0] == s1_out[0] && s0_out[1] == s1_out[1]
+
+    // Full 360° ring: all radial seams (including start & closure) are sharp and bit-exact closed.
+    let full: Vec<ui.engine.TriInst> = []
+    append_ring_wedge(mut full, 300.0, 300.0, 100.0, 160.0, -1.0, -1.0 + motion.TAU, true, ink)
+    assert full.len() == ring_segment_count(160.0, motion.TAU, true) * 2
+    for t in full { assert tri_area2(t) > 0.0 }
+    assert (tri_flags(full[0]) & ui.engine.TRI_SHARP_AB) != 0u32
+    assert (tri_flags(full[full.len() - 1]) & ui.engine.TRI_SHARP_BC) != 0u32
+    let f0_in = std.simd.f32x2.to_array(full[0].a)
+    let f0_out = std.simd.f32x2.to_array(full[0].b)
+    let fn_in = std.simd.f32x2.to_array(full[full.len() - 1].c)
+    let fn_out = std.simd.f32x2.to_array(full[full.len() - 1].b)
+    assert f0_in[0] == fn_in[0] && f0_in[1] == fn_in[1]
+    assert f0_out[0] == fn_out[0] && f0_out[1] == fn_out[1]
+
+    // Tiny sliver (1 segment = 2 triangles, both radial edges AA, internal diagonal sharp).
+    let sliver: Vec<ui.engine.TriInst> = []
+    append_ring_wedge(mut sliver, 200.0, 200.0, 140.0, 180.0, 0.0, 0.01, false, ink)
+    assert sliver.len() == 2 && tri_area2(sliver[0]) > 0.0 && tri_area2(sliver[1]) > 0.0
+    assert tri_flags(sliver[0]) == ui.engine.TRI_SHARP_CA
+    assert tri_flags(sliver[1]) == ui.engine.TRI_SHARP_AB
+
+    // Degenerate / zero-sweep / inverted / transparent wedges emit zero triangles.
+    let empty: Vec<ui.engine.TriInst> = []
+    append_ring_wedge(mut empty, 200.0, 200.0, 100.0, 100.0, 0.0, 1.0, false, ink)
+    append_ring_wedge(mut empty, 200.0, 200.0, 100.0, 120.0, 1.0, 1.0, false, ink)
+    append_ring_wedge(mut empty, 200.0, 200.0, 100.0, 120.0, 1.0, 0.5, false, ink)
+    append_ring_wedge(mut empty, 200.0, 200.0, 100.0, 120.0, 0.0, 1.0, false, ui.Color.clear())
+    assert empty.is_empty()
+
+    // Adaptive chord error holds from 250pt preview radius up to 4K display radius.
+    let radii: Vec<f32> = [30.0, 115.0, 250.0, 380.0, 750.0]
+    for r in radii {
+        let n = ring_segment_count(r, motion.TAU, true)
+        let da = motion.TAU / n.to_f32()
+        assert r * (1.0 - (da * 0.5).cos()) <= RING_CHORD_TOL + 0.001
+    }
+}
+
+test "ring_mesh handles fold, reveal, full rings, and clamped tiny slivers cleanly" {
+    // Fold transition with retiring + active marks
+    let s = chart_example()
+    s.scanning = true
+    let c = Chart {}
+    assert c.update(s, .Sunburst, .Folder, 800.0, 720.0, 100)
+    assert c.update(s, .Sunburst, .Folder, 800.0, 720.0, 1200)
+    s.scanning = false
+    s.revision += 1
+    assert c.update(s, .Sunburst, .Folder, 800.0, 720.0, 1300)
+    assert c.update(s, .Sunburst, .Folder, 800.0, 720.0, 1600)
+    assert c.phase == .Fold && !c.marks.is_empty()
+    let colors: Vec<Tint> = []
+    for m in c.marks { colors.push(m.tint) }
+    let fold_tris = ring_mesh(c, colors)
+    assert !fold_tris.is_empty()
+    for t in fold_tris { assert tri_area2(t) > 0.0 }
+
+    // Full 360° single-child ring + tiny sliver whose angular gap clamps cleanly
+    let t = Tree { root_path: "/ring", nodes: [
+        Node { name: "root", kind: .Dir, size: 1000, children: [1] },
+        Node { name: "only", kind: .Dir, size: 1000, parent: .Some(0), children: [2, 3] },
+        Node { name: "almost", kind: .File, size: 996, parent: .Some(1) },
+        Node { name: "sliver", kind: .File, size: 4, parent: .Some(1) },
+    ] }
+    let sf = Session { root: "/ring", tree: t, generation: 1, revision: 1 }
+    let cf = steady_chart(sf, .Sunburst)
+    let cf_colors: Vec<Tint> = []
+    for m in cf.marks { cf_colors.push(m.tint) }
+    let tris = ring_mesh(cf, cf_colors)
+    assert !tris.is_empty()
+    for tri in tris { assert tri_area2(tri) > 0.0 }
+}
+
+test "deep-focus display_tint matches full ancestor walk across all hit kinds" {
+    // Build a chain of depth 150 above the focused folder
+    let nodes: Vec<Node> = [Node { name: "root", kind: .Dir, size: 1000 }]
+    let cur: u64 = 0
+    for d in 0..150 {
+        let nxt = nodes.len()
+        nodes[cur].children.push(nxt)
+        nodes.push(Node { name: "p$d", kind: .Dir, size: 1000, parent: .Some(cur) })
+        cur = nxt
+    }
+    let focus = cur
+    let a = nodes.len()
+    let b = a + 1
+    let a1 = a + 2
+    let tiny1 = a + 3
+    let tiny2 = a + 4
+    nodes[focus].children = [a, b, tiny1, tiny2]
+    nodes.push(Node { name: "A", kind: .Dir, size: 590, parent: .Some(focus), children: [a1] })
+    nodes.push(Node { name: "B", kind: .File, size: 400, parent: .Some(focus) })
+    nodes.push(Node { name: "A1", kind: .File, size: 590, parent: .Some(a) })
+    nodes.push(Node { name: "t1", kind: .File, size: 5, parent: .Some(focus) })
+    nodes.push(Node { name: "t2", kind: .File, size: 5, parent: .Some(focus) })
+    let s = Session { root: "/deep", tree: Tree { root_path: "/deep", nodes }, focus, generation: 1, revision: 1 }
+    let c = Chart {}
+    assert c.update_focus(s, focus, .Sunburst, .Folder, 800.0, 720.0, 100)
+    assert c.update_focus(s, focus, .Sunburst, .Folder, 800.0, 720.0, 1200)
+
+    // Verify bounded is_ancestor_within agrees with full is_ancestor_or_self inside focus
+    assert s.tree.is_ancestor_within(a, a1, focus)
+    assert !s.tree.is_ancestor_within(b, a1, focus)
+    assert !s.tree.is_ancestor_within(a, focus, focus)
+    assert s.tree.is_ancestor_within(focus, a1, focus)
+    // Ancestor strictly above focus is caught by cover_all
+    assert !s.tree.is_ancestor_within(0, a1, focus)
+    assert s.tree.is_ancestor_or_self(0, focus)
+
+    // Check display_tint parity against reference is_ancestor_or_self for every hover target
+    let hovers: Vec<Option<ChartHit>> = [
+        .None, .Some(.Center), .Some(.Node(a)), .Some(.Node(b)), .Some(.Node(a1)),
+        .Some(.Node(focus)), .Some(.Node(0)), .Some(.Small { parent: focus, count: 2, size: 10 }),
+    ]
+    for hv in hovers {
+        let cover_all = if hv is .Some(.Node(p)) { s.tree.is_ancestor_or_self(p, focus) } else { false }
+        for m in c.marks {
+            let got = display_tint(m, s.tree, focus, .Folder, hv, .None, cover_all)
+            let expected = m.tint
+            if m.hit is .Some(hit) && hv is .Some(target) && target != .Center {
+                let lit = hit == target
+                if target is .Node(parent) {
+                    match hit {
+                        .Node(ix) => lit = s.tree.is_ancestor_or_self(parent, ix)
+                        .Small { parent: ix, .. } => lit = s.tree.is_ancestor_or_self(parent, ix)
+                        .Center => {}
+                    }
+                }
+                expected = highlighted(m.tint, .Folder, lit, false)
+            }
+            assert got.rgb() == expected.rgb() && approximate(got.alpha, expected.alpha)
+        }
+    }
+}
+
+priv struct ParityApp {
+    c: Chart
+    s: Session
+    hover: Option<ChartHit> = .None
+    use_arc: bool = false
+}
+
+priv fn draw_parity_app(app: ParityApp, mut v: ui.View<UiMsg>) {
+    let p = Palette {}
+    let bg: u32 = 0x191c23
+    v.stack("root", ui.Box { w: .Fixed(app.c.w), h: .Fixed(app.c.h),
+        style: v.style(ui.Style { bg: .Some(ui_rgb(bg)), clip_children: true }) }) { mut v =>
+        if !app.use_arc {
+            paint_chart(mut v, app.c, app.s, app.hover, .None, p, bg)
+            return
+        }
+        // Reference analytical ctx.arc renderer for Metal headless pixel-parity check.
+        let cover_all = if app.hover is .Some(.Node(parent)) { app.s.tree.is_ancestor_or_self(parent, app.c.focus) } else { false }
+        let mid = ui.canvas.Pt.new(app.c.w * 0.5, app.c.h * 0.5)
+        let inner = app.c.center_radius() - 0.6
+        mark(mut v, mid.x - inner, mid.y - inner, inner * 2.0, inner * 2.0, bg, inner)
+        v.canvas_static("ref", ui.Size { w: app.c.w, h: app.c.h }) { mut ctx =>
+            for m in app.c.marks {
+                let f = m.at
+                let radius = 0.5 * (f.y0 + f.y1)
+                let gap_px: f32 = if app.c.w < 300.0 { 1.0 } else { 1.9 }
+                let width = f.y1 - f.y0 - gap_px
+                let gap = if f.x1 - f.x0 >= 0.99999 { 0.0 } else { gap_px * 0.5 / radius }
+                let start = ring_angle(f.x0) + gap
+                let end = ring_angle(f.x1) - gap
+                if width <= 0.0 || end <= start { continue }
+                let tint = display_tint(m, app.s.tree, app.c.focus, app.c.by, app.hover, .None, cover_all)
+                let ink = ui.Color.from_rgb(tint.rgb(), tint.alpha)
+                ctx.arc(mid, radius, start, end, ui.canvas.StrokeStyle { width, ink })
+            }
+        }
+    }
+}
+
+test "headless Metal sunburst triangles match analytical ctx.arc with zero interior mismatch" {
+    provide { ui.WindowHost } {
+        if ui.host_capabilities().is_empty() { return }
+        let s = chart_example()
+        let c = Chart {}
+        assert c.update(s, .Sunburst, .Folder, 320.0, 320.0, 100)
+        assert c.update(s, .Sunburst, .Folder, 320.0, 320.0, 1200)
+
+        let sh = ui.Window.open(320.0, 320.0, "sunburst-parity", .Dark, .Headless { scale: .Scale1x })
+        assert sh.is_open()
+        defer sh.close()
+        let scene = ui.Scene.open<UiMsg>(512, 320.0, 320.0)
+        let sz = sh.pixel_size()
+        let n_bytes = sz.byte_len()
+
+        // 1. Render with new v.tris path (hovering Music to exercise semi-transparent dimming too)
+        let tris_app = ParityApp { c: c.clone(), s: s.clone(), hover: .Some(.Node(1)), use_arc: false }
+        scene.invalidate()
+        let f_tris = scene.step_host_text_with(tris_app, mut sh, sh.host_text(), draw_parity_app)
+        let _ = sh.present_offscreen(mut scene, f_tris, false)
+        assert sh.core.fb.tris.len() > 0 && sh.core.fb.strokes.len() == 0
+        let px_tris = Vec.filled<u8>(n_bytes, 0u8)
+        assert sh.read_pixels(mut px_tris.items.slice_mut(0, n_bytes)) == n_bytes
+
+        // 2. Render reference analytical ctx.arc path
+        let arc_app = ParityApp { c, s, hover: .Some(.Node(1)), use_arc: true }
+        scene.invalidate()
+        let f_arc = scene.step_host_text_with(arc_app, mut sh, sh.host_text(), draw_parity_app)
+        let _ = sh.present_offscreen(mut scene, f_arc, false)
+        assert sh.core.fb.strokes.len() > 0 && sh.core.fb.tris.len() == 0
+        let px_arc = Vec.filled<u8>(n_bytes, 0u8)
+        assert sh.read_pixels(mut px_arc.items.slice_mut(0, n_bytes)) == n_bytes
+
+        // 3. Verify pixel-level parity: zero 3x3 interior blocks differ by >16/255, mean error < 1.0
+        let w = sz.w.to_u64()
+        let h = sz.h.to_u64()
+        let big = Vec.filled<bool>(w * h, false)
+        let sum_err: u64 = 0
+        for p in 0..(w * h) {
+            let max_d: i64 = 0
+            for ch in 0..4 {
+                let a = px_tris[p * 4 + ch].to_i64()
+                let b = px_arc[p * 4 + ch].to_i64()
+                let d = (a - b).abs()
+                sum_err += d.to_u64()
+                if d > max_d { max_d = d }
+            }
+            if max_d > 16 { big[p] = true }
+        }
+        let interior: u64 = 0
+        for y in 1..(h - 1) {
+            for x in 1..(w - 1) {
+                if big[(y - 1) * w + x - 1] && big[(y - 1) * w + x] && big[(y - 1) * w + x + 1]
+                    && big[y * w + x - 1] && big[y * w + x] && big[y * w + x + 1]
+                    && big[(y + 1) * w + x - 1] && big[(y + 1) * w + x] && big[(y + 1) * w + x + 1] {
+                    interior += 1
+                }
+            }
+        }
+        let mean_err = sum_err.to_f64() / n_bytes.to_f64()
+        assert interior == 0 && mean_err < 1.0
+    }
+}
+
 priv fn assert_sectors_equal(a: Vec<Sector>, b: Vec<Sector>) {
     assert a.len() == b.len()
     for i in 0..a.len() {

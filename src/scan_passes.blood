@@ -1,19 +1,18 @@
 namespace petal
 
 priv fn outline(path: str, listing: Listing, parent: u64, rules: Rules, progress: std.sync.Mutex<Progress>) -> Vec<(str, u64)> {
-    let paths: Vec<str> = []
+    let children: Vec<str> = []
     for entry in listing.entries {
         if !entry.is_dir || entry.dataless { continue }
         let child = std.path.join(path, entry.name)
         if !admits(rules, child, entry.id.dev) { continue }
-        paths.push(move child)
+        children.push(move child)
     }
-    if paths.is_empty() { return [] }
     let jobs: Vec<(str, u64)> = []
+    if children.is_empty() { return jobs }
     progress.with { mut p =>
-        p.live[parent].children.reserve(paths.len())
-        for child in move paths {
-            let live = live_node(mut p, child, .Some(parent))
+        for child in move children {
+            let live = live_node(mut p, child, .Some(parent), true)
             if parent == 0 { jobs.push((move child, live)) }
         }
     }
@@ -37,7 +36,7 @@ priv fn hotspot(root: str, path: str, category: u64, rules: Rules,
         if !st.is_dir || st.dataless || !admits(rules, at, st.id.dev) { return .None }
         depth += 1
         if depth <= LIVE_DEPTH && live != NO_LIVE {
-            live = progress.with { mut p => live_node(mut p, at, .Some(live)) }
+            live = progress.with { mut p => live_node(mut p, at, .Some(live), true, depth > 2) }
         }
     }
     let bytes = allocation(path, false)
@@ -64,13 +63,13 @@ priv fn hotspots(root: str, bases: Bases, rules: Rules, progress: std.sync.Mutex
 }
 
 priv fn prescan(job: ScanJob, started: u64, rules: Rules, state: std.sync.Mutex<WalkState>,
-                progress: std.sync.Mutex<Progress>, cancelled: std.sync.Atomic<bool>) -> WalkResult
+                progress: std.sync.Mutex<Progress>, cancelled: std.sync.Atomic<bool>, buffers: BufferPool) -> WalkResult
     needs { ScanSys, Platform, std.tasks.Tasks } {
     // The live session can reuse a verified estimate. Workers in a hotspot can
     // invalidate it, after which ordinary scan attributes suffice again.
     let exclusive = std.sync.Atomic.new(job.verify)
-    let batch = walk_batch(job, rules, state, progress, cancelled, Bases {}, 0, exclusive)
-    if !cancelled.load(.Relaxed) {
+    let batch = walk_batch(job, rules, state, progress, cancelled, buffers, Bases {}, 0, exclusive)
+    if rules.mode == .Live && !cancelled.load(.Relaxed) {
         let at_ms = now_ms().saturating_sub(started)
         progress.with { mut p =>
             p.early_findings.push(Early {
@@ -83,7 +82,8 @@ priv fn prescan(job: ScanJob, started: u64, rules: Rules, state: std.sync.Mutex<
 }
 
 priv fn early_passes(root: str, listing: Listing, bases: Bases, started: u64, rules: Rules,
-                     state: std.sync.Mutex<WalkState>, progress: std.sync.Mutex<Progress>, cancelled: std.sync.Atomic<bool>)
+                     state: std.sync.Mutex<WalkState>, progress: std.sync.Mutex<Progress>,
+                     cancelled: std.sync.Atomic<bool>, buffers: BufferPool)
     -> Map<str, WalkResult> needs { ScanSys, Platform, std.tasks.Tasks } {
     let top = if rules.mode == .Live { outline(root, listing, 0, rules, progress) } else { [] }
     let jobs = hotspots(root, bases, rules, progress)
@@ -105,7 +105,7 @@ priv fn early_passes(root: str, listing: Listing, bases: Bases, started: u64, ru
     std.tasks.for_n_unordered(top.len(), rules.spare.load(.Relaxed) + 1) { i =>
         if !cancelled.load(.Relaxed) {
             gate()
-            if read_listing(top[i].0, .Outline) is .Some(child) {
+            if read_listing_with(top[i].0, .Outline, buffers) is .Some(child) {
                 let _ = outline(top[i].0, child, top[i].1, rules, progress)
             }
         }
@@ -115,7 +115,7 @@ priv fn early_passes(root: str, listing: Listing, bases: Bases, started: u64, ru
     let group = scan_group(rules.spare, jobs.len())
     let results = std.tasks.for_n_bounded<WalkResult>(jobs.len(), group.workers) { i =>
         defer finish_job(group, rules.spare)
-        prescan(jobs[i], started, rules, state, progress, cancelled)
+        prescan(jobs[i], started, rules, state, progress, cancelled, buffers)
     }
     let saved: Map<str, WalkResult> = Map.new()
     let i: u64 = 0
@@ -138,14 +138,17 @@ pub fn scan_with_bases(root: str, bases: Bases, progress: std.sync.Mutex<Progres
     if mode is .Report(depth) { rules.file_depth = depth }
     if mode == .Findings { rules.finding_names = finding_filenames() }
     let state = std.sync.Mutex.new(WalkState {})
+    let buffers = buffer_pool_new()
+    defer buffer_pool_release(move buffers)
     progress.with { mut p =>
-        if mode == .Live && p.live.is_empty() { let _ = live_node(mut p, root, .None) }
+        if mode == .Live && p.live_count == 0 { let _ = live_node(mut p, root, .None) }
     }
     let live: u64 = if mode == .Live { 0 } else { NO_LIVE }
     let job = ScanJob { path: root.clone(), name: display_name(root), own: 0, live, depth: 0 }
     if metadata(root) is .Some(st) { job.own = st.size; job.dataless = st.dataless }
-    let batch = walk_batch(job, rules, state, progress, cancelled, bases, started)
+    let batch = walk_batch(job, rules, state, progress, cancelled, buffers, bases, started)
     let (errors, cloud_only, unreadable) = progress.with { mut p =>
+        sync_counters(mut p, rules)
         (p.errors, p.cloud_only, std.mem.take(mut p.unreadable))
     }
     let result = std.sync.Mutex.into_inner(move state)
