@@ -27,6 +27,15 @@ pub struct VolumeAttrs {
     pub rest: [u32; 3] = [0; 3]
 }
 
+@repr(C) @derive(Copy)
+pub struct FsEventContext {
+    pub version: i64 = 0
+    pub info: u64 = 0
+    pub retain: u64 = 0
+    pub release: u64 = 0
+    pub copy_description: u64 = 0
+}
+
 pub shareable extern service Darwin {
     fn uid() -> u32 = "getuid"
     fn user_dir(key: i32, mut buf: [u8]) -> u64 = "confstr"
@@ -41,6 +50,28 @@ pub shareable extern service Darwin {
     fn property(url: u64, key: u64, mut result: u64, error: u64) -> u8 = "CFURLCopyResourcePropertyForKey"
     fn number(number: u64, kind: i64, mut value: i64) -> u8 = "CFNumberGetValue"
     fn release(object: u64) = "CFRelease"
+    fn array_create(allocator: u64, @ptr values: [u64], count: i64, callbacks: std.ffi.Ptr<u8>) -> u64 = "CFArrayCreate"
+    fn copy_flags(@ptr mut dst: [u32], src: u64, bytes: u64) -> u64 = "memcpy"
+    fn copy_ptrs(@ptr mut dst: [u64], src: u64, bytes: u64) -> u64 = "memcpy"
+    fn copy_bytes(@ptr mut dst: [u8], src: u64, bytes: u64) -> u64 = "memcpy"
+    fn cstr_len(src: u64, max_len: u64) -> u64 = "strnlen"
+    fn mem_cmp(a: u64, @ptr b: [u8], len: u64) -> i32 = "memcmp"
+    @c_symbol("kCFTypeArrayCallBacks")
+    fn array_callbacks() -> std.ffi.Ptr<u8>
+    @c_symbol("petal_fsevents_cb")
+    fn fs_event_cb() -> std.ffi.CFn<fn(u64, u64, u64, u64, u64, u64) -> ()>
+    @c_symbol("petal_fsevents_nop")
+    fn fs_event_nop() -> std.ffi.CFn<fn(u64) -> ()>
+    fn queue_create(label: std.ffi.CStr, attr: u64) -> u64 = "dispatch_queue_create"
+    fn queue_sync(queue: u64, ctx: u64, work: std.ffi.CFn<fn(u64) -> ()>) = "dispatch_sync_f"
+    fn queue_release(queue: u64) = "dispatch_release"
+    fn stream_create(allocator: u64, cb: std.ffi.CFn<fn(u64, u64, u64, u64, u64, u64) -> ()>,
+                     mut ctx: FsEventContext, paths: u64, since: u64, latency: f64, flags: u32) -> u64 = "FSEventStreamCreate"
+    fn stream_set_queue(stream: u64, queue: u64) = "FSEventStreamSetDispatchQueue"
+    fn stream_start(stream: u64) -> u8 = "FSEventStreamStart"
+    fn stream_stop(stream: u64) = "FSEventStreamStop"
+    fn stream_invalidate(stream: u64) = "FSEventStreamInvalidate"
+    fn stream_release(stream: u64) = "FSEventStreamRelease"
 }
 
 // Take a single environment snapshot at launch. Unlike process-wide getenv,

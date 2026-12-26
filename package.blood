@@ -15,12 +15,18 @@ Package {
             "realpath", "getuid", "geteuid", "setuid", "getpid", "getppid", "confstr", "stat", "lstat",
             "statfs", "getfsstat", "statvfs", "fs_snapshot_list", "open", "close", "localtime_r", "strftime",
             "CFURLCreateFromFileSystemRepresentation", "CFURLCopyResourcePropertyForKey", "CFNumberGetValue",
-            "calloc", "free", "memcpy", "CFRelease", "CFStringCreateWithCString", "mkstemp", "unlink", "write", "fread", "fclose", "waitpid",
+            "calloc", "free", "memcpy", "memcmp", "strnlen", "CFRelease", "CFStringCreateWithCString", "CFArrayCreate",
+            "kCFTypeArrayCallBacks",
+            "dispatch_queue_create", "dispatch_sync_f", "dispatch_release",
+            "FSEventStreamCreate", "FSEventStreamSetDispatchQueue", "FSEventStreamStart",
+            "FSEventStreamStop", "FSEventStreamInvalidate", "FSEventStreamRelease",
+            "petal_fsevents_cb", "petal_fsevents_nop",
+            "mkstemp", "unlink", "write", "fread", "fclose", "waitpid",
             "AuthorizationCreate", "AuthorizationCopyRights", "AuthorizationExecuteWithPrivileges", "AuthorizationFree",
             "NSApplication", "NSMenu", "NSMenuItem", "NSMutableArray", "NSString",
             "NSAlert", "NSFileManager", "NSURL", "objc_msgSend",
         ]
-        macos: Link { frameworks: ["AppKit", "CoreFoundation", "Foundation", "Security"] }
+        macos: Link { frameworks: ["AppKit", "CoreFoundation", "CoreServices", "Foundation", "Security"] }
     }
     toolchain: "0.0.19"
 }

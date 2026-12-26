@@ -182,3 +182,43 @@ test "verified savings skip the initial survey and expire on a same-size refresh
         assert w.surveys.try_recv().is_ok()
     }
 }
+
+test "directory watcher path normalization strips trailing slashes and preserves root spelling" {
+    assert strip_trailing_slashes("/") == "/"
+    assert strip_trailing_slashes("///") == "/"
+    assert strip_trailing_slashes("/tmp/petal/") == "/tmp/petal"
+    assert strip_trailing_slashes("/tmp/petal/sub///") == "/tmp/petal/sub"
+
+    // Symlinked roots like /tmp -> /private/tmp must keep the tree's spelling.
+    assert map_watched_folder("/private/tmp/scan/", "/tmp/scan", "/private/tmp/scan") == "/tmp/scan"
+    assert map_watched_folder("/private/tmp/scan/a/b/", "/tmp/scan", "/private/tmp/scan") == "/tmp/scan/a/b"
+    // Sibling prefix must not be rewritten into the watched root.
+    assert map_watched_folder("/private/tmp/scan2/a/", "/tmp/scan", "/private/tmp/scan") == "/private/tmp/scan2/a"
+    // Root volume and symlink pointing to root volume.
+    assert map_watched_folder("/", "/", "/") == "/"
+    assert map_watched_folder("/Users/alice/", "/", "/") == "/Users/alice"
+    assert map_watched_folder("/", "/link-root", "/") == "/link-root"
+    assert map_watched_folder("/Users/alice/", "/link-root", "/") == "/link-root/Users/alice"
+}
+
+test "session stop notifies watcher and watching active never clears a lost flag" {
+    provide { RealTime, Darwin, UserHome(REFRESH_HOME.clone()), std.sys.Host, std.os.Libc,
+              AppKit, objc.Runtime, objc.ArcRuntime, objc.TryRuntime, objc.DarwinArc, objc.DarwinAutoreleasePool } {
+        let w = Worker.new()
+        defer Worker.release(move w)
+        defer w.shutdown()
+        let s = refresh_session(MIN_SIZE)
+        s.generation = 1
+        w.generation.store(1, .Release)
+        s.receive(w, .Events { folders: ["$REFRESH_HOME/Downloads"], lost: true }, 500)
+        assert s.out_of_date
+        // A late Watching(true) must not clear out_of_date once lost was seen.
+        s.receive(w, .Watching(true), 510)
+        assert s.out_of_date
+        // Stopping a session sends an empty WatchRoot so watch_roots tears down immediately.
+        s.stop()
+        let _ = s.poll(w)
+        let stop_msg = w.roots.try_recv()
+        assert stop_msg is .Ok(root) && root.id == s.generation && root.path.is_empty()
+    }
+}

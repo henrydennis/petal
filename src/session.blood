@@ -239,7 +239,7 @@ pub fn Session.receive(mut s: Session, w: Worker, move result: Update, now: u64)
     needs { Platform, DialogServices } {
     match move result {
         .Watching(active) => {
-            s.out_of_date = !active
+            if !active { s.out_of_date = true }
             w.submit(s.generation, .Scan(s.root.clone()))
         }
         .Events { folders, lost } => {
@@ -295,6 +295,8 @@ pub fn Session.poll(mut s: Session, worker: Worker) -> bool needs { Platform, Di
         if s.scanning {
             mark_first_run_done()
             let _ = worker.roots.send(WatchRoot { id: s.generation, path: s.root.clone() })
+        } else {
+            let _ = worker.roots.send(WatchRoot { id: s.generation, path: "" })
         }
         changed = true
     }
