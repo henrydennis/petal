@@ -360,7 +360,7 @@ priv fn verified_finding(f: Finding, early: Vec<Early>) -> bool {
 priv fn findings_after_scan(tree: Tree, early: Vec<Early>) -> Vec<Finding> needs { Platform } {
     let found = from_tree(tree, Bases.for_root(tree.root_path))
     for f in mut found {
-        if f.pending && verified_finding(f, early) { f.pending = false }
+        if f.pending && (verified_finding(f, early) || nodes_exclusive(tree, f.nodes)) { f.pending = false }
     }
     found
 }

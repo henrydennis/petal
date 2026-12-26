@@ -122,6 +122,7 @@ priv fn patch(mut nodes: Vec<Node>, move change: Fresh) {
         if parent == ix && node.kind == Kind.File {
             if files.lookup(node.name) is .Some(existing) {
                 if !linked.contains(node.name) { nodes[existing].size = node.size }
+                nodes[existing].exclusive = false
                 nodes[existing].parent = .Some(ix)
                 nodes[ix].children.push(existing)
                 translated.push(existing)
@@ -131,6 +132,7 @@ priv fn patch(mut nodes: Vec<Node>, move change: Fresh) {
         let child = nodes.len()
         translated.push(child)
         node.parent = .Some(parent)
+        node.exclusive = false
         node.children.clear()
         nodes.push(move node)
         nodes[parent].children.push(child)
@@ -159,6 +161,7 @@ pub fn apply_changes(mut tree: Tree, move fresh: Vec<Fresh>) -> u64 {
         let size = tree.nodes[ix].size
         let items = tree.nodes[ix].items
         adjust_parents(mut edits, mut tree.nodes, parent, previous, old_items, size, items)
+        clear_exclusive_ancestors(mut tree.nodes, parent)
         changed += 1
     }
     finish_edits(edits, mut tree.nodes)

@@ -12,9 +12,13 @@ priv fn outline(path: str, listing: Listing, parent: u64, rules: Rules, progress
     jobs
 }
 
+priv fn track_exclusive(rules: Rules) -> bool {
+    rules.device == rules.data_device && (rules.mode == .Live || rules.mode == .Full)
+}
+
 /// Check every path component. A shortcut into a symlink, another mount
 /// or an evicted folder would evade the main walk's normal protections.
-priv fn hotspot(root: str, path: str, category: u64, rules: Rules,
+priv fn hotspot(root: str, path: str, category: u64, shared: bool, rules: Rules,
                 progress: std.sync.Mutex<Progress>) -> Option<ScanJob> needs { ScanSys, std.os.Libc } {
     if root == path || !within_scan(root, path) { return .None }
     let components = path[root.len()..path.len()].clone().split("/")
@@ -32,11 +36,16 @@ priv fn hotspot(root: str, path: str, category: u64, rules: Rules,
             live = progress.with { mut p => live_node(mut p, at, .Some(live)) }
         }
     }
-    let bytes = allocation(path, false)
+    // Skip extended sharing queries inside known-shared stores like pnpm.
+    let (own, verify, own_exclusive) = if !shared && track_exclusive(rules) {
+        if dir_ext_info(path, false) is .Some(alloc) { (alloc, true, true) }
+        else { (allocation(path, false) ?? 0, false, false) }
+    } else {
+        (allocation(path, false) ?? 0, false, false)
+    }
     .Some(ScanJob {
-        path: path.clone(), name: display_name(path), own: bytes ?? 0, depth, live,
-        category: .Some(category), verify: rules.mode == .Live &&
-            rules.device == rules.data_device && bytes.is_some()
+        path: path.clone(), name: display_name(path), own, depth, live,
+        category: .Some(category), verify, own_exclusive,
     })
 }
 
@@ -50,7 +59,9 @@ priv fn hotspots(root: str, bases: Bases, rules: Rules, progress: std.sync.Mutex
             if within_scan(path, job.path) || within_scan(job.path, path) { break true }
         } else { false }
         if nested { continue }
-        if hotspot(root, path, category, rules, progress) is .Some(job) { jobs.push(move job) }
+        if hotspot(root, path, category, entries[category].shared, rules, progress) is .Some(job) {
+            jobs.push(move job)
+        }
     }
     jobs
 }
@@ -58,16 +69,13 @@ priv fn hotspots(root: str, bases: Bases, rules: Rules, progress: std.sync.Mutex
 priv fn prescan(job: ScanJob, started: u64, rules: Rules, state: std.sync.Mutex<WalkState>,
                 progress: std.sync.Mutex<Progress>, cancelled: std.sync.Atomic<bool>) -> Vec<Node>
     needs { ScanSys, Platform, std.tasks.Tasks } {
-    // The live session can reuse a verified estimate. Workers in a hotspot can
-    // invalidate it, after which ordinary scan attributes suffice again.
-    let exclusive = std.sync.Atomic.new(job.verify)
-    let nodes = walk_batch(job, rules, state, progress, cancelled, Bases {}, 0, exclusive)
+    let nodes = walk_batch(job, rules, state, progress, cancelled)
     if !cancelled.load(.Relaxed) {
         let at_ms = now_ms().saturating_sub(started)
         progress.with { mut p =>
             p.early_findings.push(Early {
                 category: job.category ?? 0, path: job.path.clone(), size: nodes[0].size, at_ms,
-                exclusive: exclusive.load(.Relaxed)
+                exclusive: nodes[0].exclusive
             })
         }
     }
@@ -135,7 +143,23 @@ pub fn scan_with_bases(root: str, bases: Bases, progress: std.sync.Mutex<Progres
     }
     let live: u64 = if mode == .Live { 0 } else { NO_LIVE }
     let job = ScanJob { path: root.clone(), name: display_name(root), own: 0, live, depth: 0 }
-    if metadata(root) is .Some(st) { job.own = st.size; job.dataless = st.dataless }
+    if metadata(root) is .Some(st) {
+        job.own = st.size
+        job.dataless = st.dataless
+        if track_exclusive(rules) && !st.dataless {
+            if st.is_dir {
+                // Only adopt DIR_ALLOCSIZE when extended sharing flags confirm APFS;
+                // HFS+ root allocation stays identical to lstat.
+                if dir_ext_info(root, true) is .Some(alloc) {
+                    job.own = alloc
+                    job.own_exclusive = true
+                    job.verify = true
+                }
+            } else if canonical_path(root) is .Some(real) && dir_ext_info(real, true).is_some() {
+                job.verify = true
+            }
+        }
+    }
     let nodes = walk_batch(job, rules, state, progress, cancelled, bases, started)
     let (errors, cloud_only, unreadable) = progress.with { mut p =>
         (p.errors, p.cloud_only, std.mem.take(mut p.unreadable))

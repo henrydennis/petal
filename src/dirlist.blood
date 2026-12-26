@@ -40,7 +40,7 @@ pub struct Inode { dev: u64, ino: u64 }
 
 priv struct ScanEntry {
     name: str, is_dir: bool, id: Inode, nlink: u64, size: u64,
-    dataless: bool, shared: bool = false, clone_id: u64 = 0, refs: u64 = 1,
+    dataless: bool, exclusive: bool = false, shared: bool = false, clone_id: u64 = 0, refs: u64 = 1,
 }
 
 priv struct Listing {
@@ -93,6 +93,28 @@ priv fn clone_info(fd: i32, path: str, mut entry: ScanEntry) needs { ScanSys } {
 priv fn set_sharing(fd: i32, path: str, flags: u64, mut entry: ScanEntry) needs { ScanSys } {
     entry.shared = (flags & 1) != 0
     if entry.shared && (flags & 0x40) != 0 { clone_info(fd, path, mut entry) }
+}
+
+// Query a directory's allocation size and verify that the volume reports
+// extended sharing flags (APFS). Rejects symlinks, dataless folders, and
+// non-APFS volumes where ATTR_CMNEXT_EXT_FLAGS is omitted.
+priv fn dir_ext_info(path: str, allow_mountpoint: bool) -> Option<u64> needs { ScanSys } {
+    provide { std.mem.Arena } {
+        let name = std.ffi.CStr.from_str(path) ?? return .None
+        let attrs = ScanAttrs { common: 0x80040008, directory: 12, extended: 0x200 }
+        let buf: [u8; 52] = [0; 52]
+        if ScanSys.attrs(name, mut attrs, mut buf, 0x21) != 0 ||
+            std.bytes.load_u32_le(buf, 0) < 52 ||
+            std.bytes.load_u32_le(buf, 4) != 0x80040008 ||
+            std.bytes.load_u32_le(buf, 12) != 12 ||
+            (std.bytes.load_u32_le(buf, 20) & 0x200) == 0 { return .None }
+        let objtype = std.bytes.load_u32_le(buf, 24)
+        let st_fl = std.bytes.load_u32_le(buf, 28)
+        let mnt_status = std.bytes.load_u32_le(buf, 32)
+        if objtype != 2 || (st_fl & 0x40000000) != 0 { return .None }
+        if !allow_mountpoint && (mnt_status & 1) != 0 { return .None }
+        .Some(std.bytes.load_u64_le(buf, 36))
+    }
 }
 
 // A single file in the Collector should not require enumerating all its
@@ -156,17 +178,22 @@ priv fn decode_chunk(fd: std.os.DirFd, raw: [u8], count: u64, mode: ListingMode,
                     continue
                 }
                 let dataless = (st_fl & 0x40000000) != 0
-                if (mode == .Reclaim && !dir) || (mode == .Verify && !out.uncertain) {
+                let entry_exclusive = false
+                if (mode == .Reclaim && !dir) || mode == .Verify {
                     // The walk decoder defaults an absent link count to one.
                     // Require the actual attributes before trusting that value.
                     let known = (ret_cmn & 0x204000b) == 0x204000b && !dataless
                     if dir {
-                        out.uncertain = !known || (mnt_status & 1) != 0 || std.bytes.load_u32_le(raw, start + 12) != 12
+                        entry_exclusive = known && (mnt_status & 1) == 0 &&
+                            std.bytes.load_u32_le(raw, start + 12) == 12 &&
+                            (std.bytes.load_u32_le(raw, start + 20) & 0x200) != 0
+                        if !entry_exclusive { out.uncertain = true }
                     } else {
-                        let exclusive = known && ret_file == 5 && nlink == 1 &&
+                        entry_exclusive = known && ret_file == 5 && nlink == 1 &&
                             sharing_flags(raw, start, noff, ret_cmn, ret_file) is .Some(bits) && (bits & 1) == 0
-                        if mode == .Verify { out.uncertain = !exclusive }
-                        else if exclusive {
+                        if mode == .Verify {
+                            if !entry_exclusive { out.uncertain = true }
+                        } else if entry_exclusive {
                             // No name, inode or clone lookup is needed for this file.
                             out.direct += dsize
                             continue
@@ -189,7 +216,7 @@ priv fn decode_chunk(fd: std.os.DirFd, raw: [u8], count: u64, mode: ListingMode,
                     device = std.sys.stat_dev(st)
                 }
                 let entry = ScanEntry { name: "", is_dir: dir, id: Inode { dev: device, ino },
-                    nlink: nlink.to_u64(), size: dsize, dataless }
+                    nlink: nlink.to_u64(), size: dsize, dataless, exclusive: entry_exclusive }
                 if (mode == .Sharing || mode == .Reclaim) && !dir {
                     let flags = sharing_flags(raw, start, pos, ret_cmn, ret_file) ?? 0
                     set_sharing(fd.raw_fd(), name, flags, mut entry)

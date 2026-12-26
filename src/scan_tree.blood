@@ -5,7 +5,7 @@ pub enum Kind { Dir, File, Other }
 
 @derive(std.Json)
 pub struct Node {
-    name: str, size: u64, kind: Kind, parent: Option<u64> = .None,
+    name: str, size: u64, kind: Kind, exclusive: bool = false, parent: Option<u64> = .None,
     children: Vec<u64> = [], items: u64 = 0,
 }
 
@@ -149,6 +149,14 @@ priv fn adjust_parents(mut edits: TreeEdits, mut nodes: Vec<Node>, parent: Optio
     }
 }
 
+priv fn clear_exclusive_ancestors(mut nodes: Vec<Node>, parent: Option<u64>) {
+    let at = parent
+    while at is .Some(p) {
+        nodes[p].exclusive = false
+        at = nodes[p].parent
+    }
+}
+
 priv fn detach_node(mut edits: TreeEdits, mut nodes: Vec<Node>, ix: u64) {
     let .Some(parent) = nodes[ix].parent else { return }
     nodes[ix].parent = .None
@@ -156,6 +164,7 @@ priv fn detach_node(mut edits: TreeEdits, mut nodes: Vec<Node>, ix: u64) {
     let size = nodes[ix].size
     let items = nodes[ix].items
     adjust_parents(mut edits, mut nodes, .Some(parent), size, items, 0, 0)
+    clear_exclusive_ancestors(mut nodes, .Some(parent))
 }
 
 priv fn finish_edits(edits: TreeEdits, mut nodes: Vec<Node>) {
@@ -177,6 +186,7 @@ pub fn Tree.remove(mut tree: Tree, ix: u64) {
     let items = tree.nodes[ix].items
     let edits = TreeEdits {}
     adjust_parents(mut edits, mut tree.nodes, .Some(parent), size, items, 0, 0)
+    clear_exclusive_ancestors(mut tree.nodes, .Some(parent))
     finish_edits(edits, mut tree.nodes)
 }
 
@@ -237,6 +247,7 @@ pub fn add_volume_slices(mut tree: Tree, layout: DiskLayout) {
     }
     tree.nodes[0].name = layout.name.clone()
     tree.nodes[0].size = total
+    tree.nodes[0].exclusive = false
     tree.snapshots = layout.snapshots.clone()
     sort_children(mut tree.nodes, 0)
 }

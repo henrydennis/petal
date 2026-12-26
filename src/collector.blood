@@ -32,8 +32,13 @@ pub fn Session.is_collected(s: Session, ix: u64) -> bool {
 
 pub fn Session.selection_changed(mut s: Session) {
     s.collector_version += 1
-    s.collector_frees = .None
-    s.estimate_due = !s.collector.is_empty()
+    if !s.collector.is_empty() && !s.out_of_date && nodes_exclusive(s.tree, s.collector) {
+        s.collector_frees = .Some(s.collected_size())
+        s.estimate_due = false
+    } else {
+        s.collector_frees = .None
+        s.estimate_due = !s.collector.is_empty()
+    }
 }
 
 pub fn Session.collect(mut s: Session, ix: u64) {

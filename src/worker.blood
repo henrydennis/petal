@@ -7,8 +7,8 @@ priv struct WatchRoot { id: u64, path: str }
 priv struct Work { id: u64, action: Operation }
 priv enum Operation {
     Scan { path: str }
-    Estimate { version: u64, paths: Vec<str> }
-    Survey { title: str, nodes: Vec<u64>, allocated: u64, paths: Vec<str> }
+    Estimate { version: u64, plan: ReclaimPlan }
+    Survey { title: str, nodes: Vec<u64>, allocated: u64, plan: ReclaimPlan }
     Refresh { root: str, stale: Vec<Stale>, startup: bool }
     Admin { job: AdminJob, startup: bool }
     Trash { paths: Vec<str> }
@@ -106,8 +106,8 @@ pub fn Worker.perform(w: Worker, id: u64, move action: Operation) -> Update need
                 else { findings_after_scan(tree, early) }
             .Complete { tree, findings }
         }
-        .Estimate { version, paths } => .Estimate { version, bytes: frees_while_current(paths, w.selection, version) }
-        .Survey { title, nodes, allocated, paths } => .Survey { title, nodes, allocated, bytes: frees_while_current(paths, w.generation, id) }
+        .Estimate { version, plan } => .Estimate { version, bytes: frees_with_plan(plan, w.selection, version) }
+        .Survey { title, nodes, allocated, plan } => .Survey { title, nodes, allocated, bytes: frees_with_plan(plan, w.generation, id) }
         .Refresh { root, stale, startup } => {
             let changes = read_changes(root, stale)
             .Refreshed { changes, volumes: if startup { startup_volumes() } else { .None } }

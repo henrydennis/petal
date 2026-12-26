@@ -182,3 +182,71 @@ test "verified savings skip the initial survey and expire on a same-size refresh
         assert w.surveys.try_recv().is_ok()
     }
 }
+
+test "splice and patch clear exclusive on patched dir, retained files and ancestors" {
+    provide { RealTime, Darwin, UserHome(REFRESH_HOME.clone()), std.sys.Host, std.os.Libc } {
+        let tree = Tree { root_path: REFRESH_HOME.clone(), nodes: [
+            Node { name: "petal-refresh-fixture", kind: .Dir, exclusive: true, size: MIN_SIZE + 8192, children: [1, 5], items: 3 },
+            Node { name: "Downloads", kind: .Dir, exclusive: true, size: MIN_SIZE + 4096, parent: .Some(0), children: [2, 3], items: 2 },
+            Node { name: "archive.zip", kind: .File, exclusive: true, size: MIN_SIZE, parent: .Some(1), items: 1 },
+            Node { name: "untouched", kind: .Dir, exclusive: true, size: 4096, parent: .Some(1), children: [4], items: 1 },
+            Node { name: "keep.bin", kind: .File, exclusive: true, size: 4096, parent: .Some(3), items: 1 },
+            Node { name: "Other", kind: .Dir, exclusive: true, size: 4096, parent: .Some(0), children: [6], items: 1 },
+            Node { name: "other.bin", kind: .File, exclusive: true, size: 4096, parent: .Some(5), items: 1 },
+        ] }
+        let s = Session { root: REFRESH_HOME.clone(), tree }
+        s.rebuild_findings()
+        assert s.findings.len() == 1 && !s.findings[0].pending
+        // Exclusive file resolves immediately without a worker round-trip.
+        s.collect(2)
+        assert s.collector_frees == .Some(MIN_SIZE) && !s.estimate_due
+        // Same-size replacement of archive.zip inside Downloads (keeping untouched dir).
+        let read = FoldersRead { fresh: [Fresh {
+            ix: 1, known_dirs: ["untouched"], nodes: [
+                Node { name: "Downloads", kind: .Dir, size: 0, children: [1] },
+                Node { name: "archive.zip", kind: .File, size: MIN_SIZE, parent: .Some(0), items: 1 },
+            ]
+        }] }
+        s.splice(move read, .None)
+        assert !s.tree.nodes[0].exclusive
+        assert !s.tree.nodes[1].exclusive
+        assert !s.tree.nodes[2].exclusive
+        assert s.tree.nodes[3].exclusive && s.tree.nodes[4].exclusive
+        assert s.tree.nodes[5].exclusive && s.tree.nodes[6].exclusive
+        assert s.collector_frees.is_none() && s.estimate_due
+        assert s.findings.len() == 1 && s.findings[0].pending
+    }
+}
+
+test "out_of_date disables exclusive fast-path for estimates and finding surveys" {
+    provide { RealTime, Darwin, UserHome(REFRESH_HOME.clone()), std.sys.Host, std.os.Libc,
+              AppKit, objc.Runtime, objc.ArcRuntime, objc.TryRuntime, objc.DarwinArc, objc.DarwinAutoreleasePool } {
+        let w = Worker.new()
+        defer Worker.release(move w)
+        defer w.shutdown()
+        let tree = Tree { root_path: REFRESH_HOME.clone(), nodes: [
+            Node { name: "petal-refresh-fixture", kind: .Dir, exclusive: true, size: MIN_SIZE, children: [1], items: 1 },
+            Node { name: "Downloads", kind: .Dir, exclusive: true, size: MIN_SIZE, parent: .Some(0), children: [2], items: 1 },
+            Node { name: "archive.zip", kind: .File, exclusive: true, size: MIN_SIZE, parent: .Some(1), items: 1 },
+        ] }
+        let found = findings_after_scan(tree, [])
+        assert found.len() == 1 && !found[0].pending
+        let s = Session { root: REFRESH_HOME.clone(), out_of_date: true }
+        s.finish(move tree, move found, 100)
+        // Out-of-date scan must NOT trust exclusive flags on finish or queue_surveys.
+        assert s.findings.len() == 1 && s.findings[0].pending
+        s.queue_surveys(w)
+        let .Ok(survey_work) = w.surveys.try_recv() else { assert false; return }
+        let .Survey { plan: s_plan, .. } = survey_work.action else { assert false; return }
+        assert s_plan.known_freed == 0 && s_plan.paths == ["$REFRESH_HOME/Downloads"]
+        assert s_plan.pruned.dirs.is_empty()
+        // Out-of-date session must NOT fast-path exclusive collector selections.
+        s.collect(2)
+        assert s.collector_frees.is_none() && s.estimate_due
+        let _ = s.poll(w)
+        let .Ok(est_work) = w.requests.try_recv() else { assert false; return }
+        let .Estimate { plan: e_plan, .. } = est_work.action else { assert false; return }
+        assert e_plan.known_freed == 0 && e_plan.paths == ["$REFRESH_HOME/Downloads/archive.zip"]
+        assert e_plan.pruned.dirs.is_empty()
+    }
+}
