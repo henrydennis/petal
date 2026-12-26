@@ -13,6 +13,7 @@ priv struct Rules {
     mode: ScanMode = .Full, file_depth: u64 = std.u64.MAX, finding_names: Set<str> = Set.new(),
     files_per_dir: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64),
     bulk_spare: std.sync.Atomic<u64>,
+    active_hotspots: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64),
     files: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64),
     bytes: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64),
     dirs: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64),
@@ -87,6 +88,9 @@ priv struct WalkState {
     hardlinks: Set<Inode> = Set.new(),
 }
 
+@derive(Copy)
+priv struct PendingLink { id: Inode, slot: u64, size: u64, live: u64 }
+
 priv struct WalkResult { nodes: Vec<Node>, dir_own: Map<u64, u64> = Map.new() }
 
 // Each branch of a scan writes directly into one flat tree. Allocate sibling
@@ -94,11 +98,19 @@ priv struct WalkResult { nodes: Vec<Node>, dir_own: Map<u64, u64> = Map.new() }
 priv struct ScanTree {
     nodes: Vec<Node>, prescanned: Map<str, WalkResult> = Map.new(),
     dir_own: Map<u64, u64> = Map.new(),
+    hotspot_index: Map<str, u64> = Map.new(),
+    hotspot_ancestor_paths: Set<str> = Set.new(),
+    hotspot_ancestor_ixs: Set<u64> = Set.new(),
+    finished_ancestors: Set<u64> = Set.new(),
+    pending_slots: Map<u64, u64> = Map.new(),
+    ready_hotspots: Map<u64, WalkResult> = Map.new(),
+    pending_links: Vec<PendingLink> = [],
 }
 
 priv struct ScanJob {
     path: str, name: str, own: u64, depth: u64, live: u64,
     ix: u64 = 0, dataless: bool = false, verify: bool = false, category: Option<u64> = .None,
+    priority: bool = false, live_ancestors: Vec<u64> = [],
 }
 
 /// Move an entire flat subtree between workers, rebasing indices once.
@@ -120,10 +132,14 @@ priv fn graft(mut build: ScanTree, parent: u64, move batch: WalkResult) {
     batch.dir_own.for_each { k, v => build.dir_own.insert(k + base, v) }
 }
 
-priv fn record_failure(progress: std.sync.Mutex<Progress>, path: str, whole: bool, count: u64) {
+priv fn record_failure(progress: std.sync.Mutex<Progress>, path: str, whole: bool, count: u64,
+                       failed_live: u64 = NO_LIVE) {
     progress.with { mut p =>
         p.errors += count
         p.unreadable.push(Unreadable { path: path.clone(), whole, errors: count })
+        // walk_open still finishes this folder as an empty leaf. Only its
+        // unvisited descendants have lost a main-walk contribution.
+        if whole && failed_live != NO_LIVE { settle_live_descendants(mut p, failed_live) }
     }
 }
 
@@ -227,7 +243,7 @@ priv fn scan_listing(dir: std.os.DirFd, job: ScanJob, rules: Rules, progress: st
     let listing = scan_entries(dir, mode, mut buffer, rules.finding_names, job.path) catch {
         std.os.Errno { .. } => {
             exclusive.store(false, .Relaxed)
-            record_failure(progress, job.path, true, 1)
+            record_failure(progress, job.path, true, 1, if job.depth <= LIVE_DEPTH { job.live } else { NO_LIVE })
             Listing {}
         },
     }
@@ -236,10 +252,108 @@ priv fn scan_listing(dir: std.os.DirFd, job: ScanJob, rules: Rules, progress: st
     listing
 }
 
+/// Splice a completed hotspot subtree into its pre-allocated placeholder slot,
+/// rebasing child and parent indices once.
+priv fn graft_into(mut nodes: Vec<Node>, slot_ix: u64, move batch: Vec<Node>) {
+    if batch.is_empty() { return }
+    let start = nodes.len()
+    let offset = start - 1
+    let root_size = batch[0].size
+    let root_items = batch[0].items
+    let root_children = std.mem.take(mut batch[0].children)
+    for c in mut root_children { c += offset }
+    nodes[slot_ix].size = root_size
+    nodes[slot_ix].items = root_items
+    nodes[slot_ix].children = move root_children
+    if batch.len() <= 1 { return }
+    nodes.reserve(batch.len() - 1)
+    let i: u64 = 0
+    for node in move batch {
+        if i == 0 { i = 1; continue }
+        node.parent = if node.parent is .Some(p) {
+            if p == 0 { .Some(slot_ix) } else { .Some(p + offset) }
+        } else { .Some(slot_ix) }
+        for child in mut node.children { child += offset }
+        nodes.push(move node)
+    }
+}
+
+priv fn deliver_hotspot(tree: std.sync.Mutex<ScanTree>, h_idx: u64, move batch: WalkResult) {
+    if batch.nodes.is_empty() { return }
+    tree.with { mut build =>
+        if build.pending_slots.remove(h_idx) is .Some(slot_ix) {
+            let size = batch.nodes[0].size
+            let items = batch.nodes[0].items
+            let offset = build.nodes.len() - 1
+            batch.dir_own.for_each { k, v =>
+                build.dir_own.insert(if k == 0 { slot_ix } else { k + offset }, v)
+            }
+            graft_into(mut build.nodes, slot_ix, move batch.nodes)
+            let at = build.nodes[slot_ix].parent
+            while at is .Some(p) {
+                if !build.finished_ancestors.contains(p) { break }
+                build.nodes[p].size += size
+                build.nodes[p].items += items
+                if size > 0 && build.nodes[p].children.len() > 1 {
+                    sort_children(mut build.nodes, p)
+                }
+                at = build.nodes[p].parent
+            }
+        } else {
+            build.ready_hotspots.insert(h_idx, move batch)
+        }
+    }
+}
+
+// Ordinary folders can finish while hotspots are reading. They count all
+// file entries immediately, but leave shared file sizes at zero until this
+// join. Restore only the first unmatched link and sort each affected folder once.
+priv fn settle_ordinary_links(tree: std.sync.Mutex<ScanTree>, state: std.sync.Mutex<WalkState>,
+                             rules: Rules, progress: std.sync.Mutex<Progress>) {
+    let links = tree.with { mut build => std.mem.take(mut build.pending_links) }
+    if links.is_empty() { return }
+    let bytes: u64 = 0
+    state.with { mut shared =>
+        for link in mut links {
+            if !shared.hardlinks.insert(link.id) { link.size = 0 }
+            bytes += link.size
+        }
+    }
+    if bytes > 0 {
+        let _ = rules.bytes.fetch_add(bytes, .Relaxed)
+        tree.with { mut build =>
+            let affected: Set<u64> = Set.new()
+            for link in links {
+                if link.size == 0 { continue }
+                build.nodes[link.slot].size = link.size
+                let at = build.nodes[link.slot].parent
+                while at is .Some(parent) {
+                    if parent == 0 { break }
+                    build.nodes[parent].size += link.size
+                    let _ = affected.insert(parent)
+                    at = build.nodes[parent].parent
+                }
+            }
+            for ix in affected.items_view() {
+                if build.nodes[ix].children.len() > 1 { sort_children(mut build.nodes, ix) }
+            }
+        }
+    }
+    progress.with { mut p =>
+        sync_counters(mut p, rules)
+        for link in links {
+            if link.size > 0 { live_record(mut p, link.live, link.size, 0, false) }
+        }
+        let held = std.mem.replace(mut p.link_holds, Set.new())
+        for ix in held.items_view() { settle_live(mut p, ix) }
+    }
+}
+
 priv fn walk_open(tree: std.sync.Mutex<ScanTree>, mut buffer: std.bytes.Bytes, dir: std.os.DirFd, job: ScanJob,
                   rules: Rules, exclusive: std.sync.Atomic<bool>, state: std.sync.Mutex<WalkState>,
                   progress: std.sync.Mutex<Progress>, cancelled: std.sync.Atomic<bool>,
-                  buffers: BufferPool, mut accum: LiveAccum, move listing: Listing)
+                  buffers: BufferPool, mut accum: LiveAccum, move listing: Listing,
+                  move priority_jobs: Vec<ScanJob> = [], started: u64 = 0)
     needs { ScanSys, Platform, std.tasks.Tasks } {
     if cancelled.load(.Relaxed) { return }
     let retain_files = job.depth < rules.file_depth
@@ -248,6 +362,8 @@ priv fn walk_open(tree: std.sync.Mutex<ScanTree>, mut buffer: std.bytes.Bytes, d
     let subdirs: Vec<ScanJob> = []
     let linked: Vec<u64> = []
     let child_depth = job.depth + 1
+    let h_count = priority_jobs.len()
+    let deferred_files: Vec<ScanEntry> = []
     // Resolve hard links and publish live IDs outside the tree lock. No
     // directory I/O or other mutex acquisition happens while appending nodes.
     let ordered = true
@@ -259,9 +375,16 @@ priv fn walk_open(tree: std.sync.Mutex<ScanTree>, mut buffer: std.bytes.Bytes, d
                 subdirs.push(ScanJob {
                     path, name: std.mem.take(mut listing.entries[i].name),
                     own: listing.entries[i].size, depth: child_depth, live: job.live,
-                    dataless: listing.entries[i].dataless,
+                    dataless: listing.entries[i].dataless, priority: job.priority,
                 })
             } else { exclusive.store(false, .Relaxed) }
+        } else if h_count > 0 && listing.entries[i].nlink > 1 {
+            // Let catalog targets claim their hard links before loose root files.
+            deferred_files.push(ScanEntry {
+                name: std.mem.take(mut listing.entries[i].name), is_dir: false,
+                id: listing.entries[i].id, nlink: listing.entries[i].nlink,
+                size: listing.entries[i].size, dataless: listing.entries[i].dataless,
+            })
         } else {
             let size = listing.entries[i].size
             if listing.entries[i].nlink > 1 { linked.push(i) }
@@ -271,7 +394,12 @@ priv fn walk_open(tree: std.sync.Mutex<ScanTree>, mut buffer: std.bytes.Bytes, d
             bytes += size
         }
     }
-    if !linked.is_empty() {
+    let defer_links = !linked.is_empty() && !job.priority && rules.active_hotspots.load(.Acquire) > 0
+    if defer_links {
+        for idx in linked { bytes -= listing.entries[idx].size }
+        ordered = false
+        progress.with { mut p => hold_live_links(mut p, job.live) }
+    } else if !linked.is_empty() {
         let zeroed: u64 = 0
         state.with { mut s =>
             for idx in linked {
@@ -287,7 +415,7 @@ priv fn walk_open(tree: std.sync.Mutex<ScanTree>, mut buffer: std.bytes.Bytes, d
         }
     }
     let ix = job.ix
-    let leaf = subdirs.is_empty()
+    let leaf = subdirs.is_empty() && h_count == 0
     let dirs_done = rules.dirs.fetch_add(1, .Relaxed) + 1
     let files_total = rules.files.fetch_add(files, .Relaxed) + files
     let _ = rules.bytes.fetch_add(bytes, .Relaxed)
@@ -324,13 +452,21 @@ priv fn walk_open(tree: std.sync.Mutex<ScanTree>, mut buffer: std.bytes.Bytes, d
     }
     tree.with { mut build =>
         let named = if retain_files { files - listing.omitted } else { 0 }
-        let children = subdirs.len() + named
+        let children = subdirs.len() + named + deferred_files.len()
         build.nodes[ix].children.reserve(children)
         if build.nodes.len() == 1 { build.nodes.reserve(children) }
         let entries = std.mem.take(mut listing.entries)
         if named > 0 {
             for entry in move entries {
-                if !entry.is_dir { add_file(mut build.nodes, ix, move entry.name, entry.size) }
+                if entry.is_dir || (h_count > 0 && entry.nlink > 1) { continue }
+                if defer_links && entry.nlink > 1 {
+                    build.pending_links.push(PendingLink {
+                        id: entry.id, slot: build.nodes.len(), size: entry.size, live: job.live,
+                    })
+                    add_file(mut build.nodes, ix, move entry.name, 0)
+                } else {
+                    add_file(mut build.nodes, ix, move entry.name, entry.size)
+                }
             }
         }
         if leaf {
@@ -347,40 +483,118 @@ priv fn walk_open(tree: std.sync.Mutex<ScanTree>, mut buffer: std.bytes.Bytes, d
                     continue
                 }
             }
+            if !build.hotspot_index.is_empty() {
+                if build.hotspot_index.lookup(sub.path) is .Some(h_idx) {
+                    if h_count > 0 && priority_jobs[h_idx].depth == 1 {
+                        let slot = new_folder(mut build.nodes, .Some(ix), sub.name, sub.own)
+                        priority_jobs[h_idx].ix = slot
+                        priority_jobs[h_idx].own = sub.own
+                        continue
+                    }
+                    if build.ready_hotspots.remove(h_idx) is .Some(saved) {
+                        graft(mut build, ix, move saved)
+                        continue
+                    }
+                    let slot = new_folder(mut build.nodes, .Some(ix), sub.name, 0)
+                    build.pending_slots.insert(h_idx, slot)
+                    continue
+                }
+            }
             sub.ix = new_folder(mut build.nodes, .Some(ix), sub.name, sub.own)
+            if !build.hotspot_ancestor_paths.is_empty() && build.hotspot_ancestor_paths.contains(sub.path) {
+                let _ = build.hotspot_ancestor_ixs.insert(sub.ix)
+            }
         }
     }
     // Zero belongs to the root. A grafted folder needs no further work.
     if !leaf { subdirs.retain { sub => sub.ix != 0 } }
     if leaf { return }
     let child_accum = LiveAccum { live: if job.depth == LIVE_DEPTH { job.live } else { NO_LIVE } }
-    let next: u64 = 0
-    while next < subdirs.len() && !cancelled.load(.Relaxed) {
-        let remaining = subdirs.len() - next
-        let (group, bulk) = walk_group(rules, remaining)
+    if h_count == 0 {
+        let next: u64 = 0
+        while next < subdirs.len() && !cancelled.load(.Relaxed) {
+            let remaining = subdirs.len() - next
+            let (group, bulk) = walk_group(rules, remaining, job.priority)
+            if group.workers == 1 {
+                if job.depth > LIVE_DEPTH {
+                    walk_child(tree, mut buffer, dir, subdirs[next], rules, exclusive, state, progress, cancelled, buffers, mut accum)
+                } else {
+                    walk_child(tree, mut buffer, dir, subdirs[next], rules, exclusive, state, progress, cancelled, buffers, mut child_accum)
+                }
+                next += 1
+                continue
+            }
+            std.tasks.for_n_unordered(remaining, group.workers) { i =>
+                defer {
+                    if bulk { finish_job(group, rules.bulk_spare) }
+                    else { finish_job(group, rules.spare) }
+                }
+                let data = buffer_pool_take(buffers)
+                let sub_accum = LiveAccum { live: if job.depth >= LIVE_DEPTH { job.live } else { NO_LIVE } }
+                walk_child(tree, mut data, dir, subdirs[next + i], rules, exclusive, state, progress, cancelled, buffers, mut sub_accum)
+                flush_live(mut sub_accum, rules, progress, "", false)
+                buffer_pool_give(buffers, move data)
+            }
+            break
+        }
+    } else {
+        // Cap top-level fanout to 2 workers when priority hotspots exist so
+        // 3 spare slots stay free in rules.spare for large hotspots (like
+        // Library/Caches or Downloads) and large subtrees to parallelize
+        // internally while non-hotspot branches start concurrently with no barrier.
+        rules.active_hotspots.store(h_count, .Release)
+        let total = h_count + subdirs.len()
+        let group = scan_group(rules.spare, std.num.min(total, 2))
         if group.workers == 1 {
-            if job.depth > LIVE_DEPTH {
-                walk_child(tree, mut buffer, dir, subdirs[next], rules, exclusive, state, progress, cancelled, buffers, mut accum)
-            } else {
-                walk_child(tree, mut buffer, dir, subdirs[next], rules, exclusive, state, progress, cancelled, buffers, mut child_accum)
+            for idx in 0..total {
+                if cancelled.load(.Relaxed) { break }
+                if idx < h_count {
+                    prescan_hotspot(tree, dir, idx, priority_jobs[idx], started, rules, state, progress, cancelled, buffers)
+                } else {
+                    walk_child(tree, mut buffer, dir, subdirs[idx - h_count], rules, exclusive, state, progress, cancelled, buffers, mut child_accum)
+                }
             }
-            next += 1
-            continue
-        }
-        std.tasks.for_n_unordered(remaining, group.workers) { i =>
-            defer {
-                if bulk { finish_job(group, rules.bulk_spare) }
-                else { finish_job(group, rules.spare) }
+        } else {
+            group.left.store(total, .Relaxed)
+            std.tasks.for_n_unordered(total, group.workers) { idx =>
+                defer finish_job(group, rules.spare)
+                if idx < h_count {
+                    prescan_hotspot(tree, dir, idx, priority_jobs[idx], started, rules, state, progress, cancelled, buffers)
+                } else {
+                    let data = buffer_pool_take(buffers)
+                    let sub_accum = LiveAccum {}
+                    walk_child(tree, mut data, dir, subdirs[idx - h_count], rules, exclusive, state, progress, cancelled, buffers, mut sub_accum)
+                    flush_live(mut sub_accum, rules, progress, "", false)
+                    buffer_pool_give(buffers, move data)
+                }
             }
-            let data = buffer_pool_take(buffers)
-            let sub_accum = LiveAccum { live: if job.depth >= LIVE_DEPTH { job.live } else { NO_LIVE } }
-            walk_child(tree, mut data, dir, subdirs[next + i], rules, exclusive, state, progress, cancelled, buffers, mut sub_accum)
-            flush_live(mut sub_accum, rules, progress, "", false)
-            buffer_pool_give(buffers, move data)
         }
-        break
+        rules.active_hotspots.store(0, .Release)
+        if !cancelled.load(.Relaxed) { settle_ordinary_links(tree, state, rules, progress) }
+    }
+    let deferred_count = deferred_files.len()
+    let deferred_bytes: u64 = 0
+    if deferred_count > 0 && !cancelled.load(.Relaxed) {
+        state.with { mut shared =>
+            for entry in mut deferred_files {
+                if !shared.hardlinks.insert(entry.id) { entry.size = 0 }
+                deferred_bytes += entry.size
+            }
+        }
+        files += deferred_count
+        bytes += deferred_bytes
+        let _ = rules.files.fetch_add(deferred_count, .Relaxed)
+        let _ = rules.bytes.fetch_add(deferred_bytes, .Relaxed)
     }
     tree.with { mut build =>
+        if retain_files && deferred_count > 0 && !cancelled.load(.Relaxed) {
+            for entry in move deferred_files {
+                add_file(mut build.nodes, ix, move entry.name, entry.size)
+            }
+        }
+        if !build.hotspot_ancestor_ixs.is_empty() && build.hotspot_ancestor_ixs.contains(ix) {
+            let _ = build.finished_ancestors.insert(ix)
+        }
         let own = if retain_files { job.own + listing.direct } else { job.own + bytes }
         if retain_files { finish_folder(mut build.nodes, ix, own, listing.omitted) }
         else { finish_folder(mut build.nodes, ix, own, files) }
@@ -394,7 +608,7 @@ priv fn walk_open(tree: std.sync.Mutex<ScanTree>, mut buffer: std.bytes.Bytes, d
         child_accum.dirs = 0
         progress.with { mut p =>
             sync_counters(mut p, rules)
-            live_record(mut p, job.live, rem_bytes, rem_items, true)
+            live_record(mut p, job.live, rem_bytes + deferred_bytes, rem_items + deferred_count, true)
         }
     }
 }
@@ -431,14 +645,22 @@ priv fn walk_batch(job: ScanJob, rules: Rules, state: std.sync.Mutex<WalkState>,
     // Keep the original root descriptor and listing through both early passes.
     // A folder of files with no subdirectories needs just one enumeration.
     let build = ScanTree { nodes }
-    // The CLI visits catalog targets first. Give full scans the same
-    // hard-link precedence when a file also exists outside its target.
+    let priority_jobs: Vec<ScanJob> = []
     if job.depth == 0 && !cancelled.load(.Relaxed) {
-        build.prescanned = early_passes(job.path, listing, bases, started, rules, state, progress, cancelled, buffers)
+        if rules.mode == .Live {
+            let (jobs, ancestor_paths) = prepare_live_passes(job.path, listing, bases, started, rules, progress)
+            build.hotspot_ancestor_paths = move ancestor_paths
+            priority_jobs = move jobs
+            for i in 0..priority_jobs.len() {
+                build.hotspot_index.insert(priority_jobs[i].path.clone(), i)
+            }
+        } else {
+            build.prescanned = prescan_catalog(job.path, bases, rules, state, progress, cancelled, buffers)
+        }
     }
     let tree = std.sync.Mutex.new(move build)
     let accum = LiveAccum { live: if job.depth > LIVE_DEPTH { job.live } else { NO_LIVE } }
-    walk_open(tree, mut buffer, dir, job, rules, exclusive, state, progress, cancelled, buffers, mut accum, move listing)
+    walk_open(tree, mut buffer, dir, job, rules, exclusive, state, progress, cancelled, buffers, mut accum, move listing, move priority_jobs, started)
     flush_live(mut accum, rules, progress, "", false)
     buffer_pool_give(buffers, move buffer)
     let result = std.sync.Mutex.into_inner(move tree)
@@ -452,7 +674,8 @@ priv fn record_failed_dir(rules: Rules, progress: std.sync.Mutex<Progress>, job:
         p.unreadable.push(Unreadable { path: job.path.clone(), whole: true, errors: 1 })
         sync_counters(mut p, rules)
         if job.live != NO_LIVE {
-            live_record(mut p, job.live, job.own, 0, job.depth <= LIVE_DEPTH)
+            live_record(mut p, job.live, job.own, 0, false)
+            if job.depth <= LIVE_DEPTH { settle_failed_live(mut p, job.live) }
         }
     }
 }
