@@ -473,6 +473,54 @@ priv fn remove_any_path(path: str) needs { std.sys.Fs, std.os.Libc } {
     }
 }
 
+priv fn assert_tree_matches_scan(got: Tree, want: Tree) needs { std.os.Libc } {
+    assert got.errors == want.errors
+    assert got.cloud_only == want.cloud_only
+    let got_dirs: Vec<str> = []
+    let want_dirs: Vec<str> = []
+    let got_files: Map<str, u64> = Map.new()
+    let want_files: Map<str, u64> = Map.new()
+    for ix in 0..got.nodes.len() {
+        if !got.is_attached(ix) { continue }
+        let node = got.nodes[ix]
+        let last = std.u64.MAX
+        for c in node.children {
+            assert got.nodes[c].size <= last
+            last = got.nodes[c].size
+        }
+        let path = got.path_of(ix)
+        if node.kind == .Dir { got_dirs.push("$path ${node.size} ${node.items}") }
+        else if node.kind == .File { got_files.insert(move path, node.size) }
+    }
+    for ix in 0..want.nodes.len() {
+        if !want.is_attached(ix) { continue }
+        let node = want.nodes[ix]
+        let path = want.path_of(ix)
+        if node.kind == .Dir { want_dirs.push("$path ${node.size} ${node.items}") }
+        else if node.kind == .File { want_files.insert(move path, node.size) }
+    }
+    got_dirs.sort()
+    want_dirs.sort()
+    assert got_dirs == want_dirs
+    assert got_files.len() == want_files.len()
+    let got_inodes: Map<Inode, u64> = Map.new()
+    let want_inodes: Map<Inode, u64> = Map.new()
+    for path in want_files.keys_view() {
+        let .Some(g_sz) = got_files.lookup(path) else { assert false; return }
+        let w_sz = want_files.lookup(path) ?? 0
+        if (try std.os.lstat(path)) is .Ok(st) && std.sys.stat_nlink(st) > 1 {
+            let id = Inode { dev: std.sys.stat_dev(st), ino: std.sys.stat_ino(st) }
+            got_inodes.insert(id, (got_inodes.lookup(id) ?? 0) + g_sz)
+            want_inodes.insert(id, (want_inodes.lookup(id) ?? 0) + w_sz)
+        } else {
+            assert g_sz == w_sz
+        }
+    }
+    for id in want_inodes.keys_view() {
+        assert got_inodes.lookup(id) == want_inodes.lookup(id)
+    }
+}
+
 test "chaos fuzz of 120 random filesystem mutations agrees exactly with fresh scan" {
     provide { RealTime, Darwin, UserHome("/tmp"), std.sys.Host, std.os.Libc, ScanSys, std.tasks.PoolTasks } {
         let temp = std.r#test.TempDir.with_prefix("petal-chaos")?
@@ -577,11 +625,75 @@ test "chaos fuzz of 120 random filesystem mutations agrees exactly with fresh sc
                 s.splice(move read, .None)
             }
             let expected = scan(root)
-            assert fingerprint(s.tree) == fingerprint(expected)
-            assert s.tree.errors == expected.errors
-            assert s.tree.cloud_only == expected.cloud_only
+            assert_tree_matches_scan(s.tree, expected)
         }
         assert total_ops >= 120
         assert targeted_hits > 0 && fallback_hits > 0
+    }
+}
+
+test "hardlink refresh preserves counted allocation across reversed batch order and handles 0-byte truncation" {
+    provide { RealTime, Darwin, UserHome("/tmp"), std.sys.Host, std.os.Libc, ScanSys, std.tasks.Tasks = std.tasks.Tasks.Deterministic } {
+        let temp = std.r#test.TempDir.with_prefix("petal-hl-order")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = temp.path()
+        scan_file("$root/dir_a/a.bin", 16384)?
+        std.sys.Fs.make_dir_all("$root/dir_b")?
+        std.os.link_bytes("$root/dir_a/a.bin", "$root/dir_b/b.bin")?
+
+        let tree = scan(root)
+        let dir_a = tree.find("$root/dir_a") ?? 0
+        let dir_b = tree.find("$root/dir_b") ?? 0
+        let a_ix = tree.find("$root/dir_a/a.bin") ?? 0
+        let b_ix = tree.find("$root/dir_b/b.bin") ?? 0
+        assert dir_a != 0 && dir_b != 0 && a_ix != 0 && b_ix != 0
+        let alloc = tree.nodes[0].size
+        assert alloc >= 16384
+        assert tree.nodes[a_ix].size + tree.nodes[b_ix].size == alloc
+
+        // Put whichever directory currently holds the 0-sized link FIRST in the batch
+        // so read_folders encounters it before the previously-counted link.
+        let (zero_dir, counted_dir, zero_ix) = if tree.nodes[a_ix].size == 0 {
+            (dir_a, dir_b, a_ix)
+        } else {
+            (dir_b, dir_a, b_ix)
+        }
+
+        // 1. Refreshing ONLY zero_dir must NOT double-count the cross-folder hardlink.
+        let r_single = read_changes(root, [tree.stale(zero_dir, false)])
+        assert apply_changes(mut tree, move r_single.fresh) == 1
+        assert tree.nodes[zero_ix].size == 0
+        assert tree.nodes[0].size == alloc
+
+        // 2. Refreshing [zero_dir, counted_dir] in reversed order must NOT drop both links to 0!
+        let r_both = read_changes(root, [tree.stale(zero_dir, false), tree.stale(counted_dir, false)])
+        assert apply_changes(mut tree, move r_both.fresh) == 2
+        assert tree.nodes[a_ix].size + tree.nodes[b_ix].size == alloc
+        assert tree.nodes[0].size == alloc
+
+        // 3. Genuine in-place truncation of the hardlinked file to 0 bytes (preserving nlink == 2)
+        //    must reduce the tree's total allocation to 0!
+        let f = std.sys.Fs.open("$root/dir_a/a.bin", .Truncate)?
+        std.sys.Fs.close_quiet(move f)
+        let .Some(st_a) = metadata("$root/dir_a/a.bin") else { assert false; return }
+        assert st_a.nlink == 2 && st_a.size == 0
+        let r_trunc = read_changes(root, [tree.stale(zero_dir, false), tree.stale(counted_dir, false)])
+        assert apply_changes(mut tree, move r_trunc.fresh) == 2
+        assert tree.nodes[a_ix].size == 0 && tree.nodes[b_ix].size == 0
+        assert tree.nodes[0].size == 0
+
+        // 4. Regrowing the truncated hardlinked file in place (preserving nlink == 2)
+        //    and refreshing both folders restores the allocation exactly once.
+        let rw = std.sys.Fs.open("$root/dir_a/a.bin", .ReadWrite)?
+        defer std.sys.Fs.close_quiet(move rw)
+        let payload = Vec.zeroed_u8(8192)
+        for i in 0..8192 { payload[i] = (i % 251).to_u8() }
+        std.sys.Fs.write_all(rw, payload)?
+        let .Some(st_grow) = metadata("$root/dir_a/a.bin") else { assert false; return }
+        assert st_grow.nlink == 2 && st_grow.size >= 8192
+        let r_grow = read_changes(root, [tree.stale(zero_dir, false), tree.stale(counted_dir, false)])
+        assert apply_changes(mut tree, move r_grow.fresh) == 2
+        assert tree.nodes[a_ix].size + tree.nodes[b_ix].size == st_grow.size
+        assert tree.nodes[0].size == st_grow.size
     }
 }
