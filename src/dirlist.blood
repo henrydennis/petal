@@ -414,7 +414,6 @@ priv fn decode_chunk(fd: std.os.DirFd, raw: [u8], count: u64, mode: ListingMode,
                      finding_names: Set<str>, dir_path: str = "")
     needs { std.os.Libc, ScanSys } fails { std.os.Errno } {
     if (mode == .Scan || mode == .Verify || mode == .Sharing) && out.entries.is_empty() { out.entries.reserve(count) }
-    let reclaim = mode == .Reclaim || mode == .ReclaimMarkers
     let pos: u64 = 0
     for _ in 0..count {
         match walk.bulk_decode_rec(raw, pos, 0) {
@@ -436,9 +435,6 @@ priv fn decode_chunk(fd: std.os.DirFd, raw: [u8], count: u64, mode: ListingMode,
                     }
                     if raw_len > 0 && raw[noff] == '.' && !raw_eq(raw, noff, raw_len, ".git") { continue }
                     if raw_eq(raw, noff, raw_len, "Library") || raw_eq(raw, noff, raw_len, "Applications") { continue }
-                }
-                if mode == .ReclaimMarkers && !dir {
-                    mark_project_file(raw, noff, raw_len, mut out)
                 }
                 // Filesystems like msdosfs (FAT32) omit ATTR_FILE_ALLOCSIZE (bit 4)
                 // in getattrlistbulk. Recover the real size via fstatat without
@@ -464,7 +460,7 @@ priv fn decode_chunk(fd: std.os.DirFd, raw: [u8], count: u64, mode: ListingMode,
                 }
                 let dataless = (st_fl & 0x40000000) != 0
                 let entry_exclusive = false
-                if (reclaim && !dir) || mode == .Verify {
+                if mode == .Verify {
                     // The walk decoder defaults an absent link count to one.
                     // Require the actual attributes before trusting that value.
                     let known = (ret_cmn & 0x204000b) == 0x204000b && !dataless
@@ -476,13 +472,7 @@ priv fn decode_chunk(fd: std.os.DirFd, raw: [u8], count: u64, mode: ListingMode,
                     } else {
                         entry_exclusive = known && ret_file == 5 && nlink == 1 &&
                             sharing_flags(raw, start, noff, ret_cmn, ret_file) is .Some(bits) && (bits & 1) == 0
-                        if mode == .Verify {
-                            if !entry_exclusive { out.uncertain = true }
-                        } else if entry_exclusive {
-                            // No name, inode or clone lookup is needed for this file.
-                            out.direct += size
-                            continue
-                        }
+                        if !entry_exclusive { out.uncertain = true }
                     }
                 }
                 if !has_name && !(mode == .Totals && !dir) {
@@ -509,7 +499,7 @@ priv fn decode_chunk(fd: std.os.DirFd, raw: [u8], count: u64, mode: ListingMode,
                 }
                 let entry = ScanEntry { name: "", is_dir: dir, id: Inode { dev: device, ino },
                     nlink: nlink.to_u64(), size, dataless, exclusive: entry_exclusive }
-                if (mode == .Sharing || reclaim) && !dir {
+                if mode == .Sharing && !dir {
                     let flags = sharing_flags(raw, start, noff, ret_cmn, ret_file) ?? 0
                     set_sharing(fd.raw_fd(), name, flags, mut entry)
                 }
@@ -553,6 +543,9 @@ priv fn decode_reclaim_chunk(fd: std.os.DirFd, raw: [u8], count: u64, mode: List
                         nlink: nlink.to_u64(), size: dsize, dataless })
                     continue
                 }
+                if mode == .ReclaimMarkers {
+                    mark_project_file(raw, noff, raw_len, mut out)
+                }
                 let size = dsize
                 if objtype == 1 && (ret_file & 4) == 0 {
                     let filename = std.text.from_utf8_lossy(raw[noff..noff + raw_len])
@@ -563,7 +556,7 @@ priv fn decode_reclaim_chunk(fd: std.os.DirFd, raw: [u8], count: u64, mode: List
                 }
                 let sharing = bulk_sharing(raw, start, noff, ret_cmn, ret_file)
                 let shared = sharing.has_flags && (sharing.flags & 1) != 0
-                if mode == .Reclaim {
+                if mode == .Reclaim || mode == .ReclaimMarkers {
                     let known = (ret_cmn & 0x204000b) == 0x204000b && !dataless
                     // Volumes without EXT_FLAGS (HFS+, ExFAT, network) have no
                     // APFS clones; fold single-link ordinary files directly.
@@ -617,14 +610,15 @@ priv fn list_directory_reclaim(fd: std.os.DirFd, mode: ListingMode, mut data: st
                                token: std.sync.Atomic<u64>, expected: u64, bulk_clones: std.sync.Atomic<bool>, dir_path: str = "") -> Listing
     needs { std.os.Libc, ScanSys } fails { std.os.Errno } {
     let listing = Listing {}
+    let reclaim = mode == .Reclaim || mode == .ReclaimMarkers
     // Request bulk clone IDs/refcounts only after a clone is encountered.
-    let ext: u32 = if mode == .Reclaim && bulk_clones.load(.Relaxed) { 0x1300 } else { 0x200 }
+    let ext: u32 = if reclaim && bulk_clones.load(.Relaxed) { 0x1300 } else { 0x200 }
     let attrs = ScanAttrs { common: 0xa204000b, directory: 12, file: 5, extended: ext }
     if data.len() < BULK_BUF_SIZE { data = std.bytes.Bytes.zeroed(BULK_BUF_SIZE) }
     let got_chunk = false
     loop {
         if token.load(.Relaxed) != expected { return listing }
-        if mode == .Reclaim && attrs.extended == 0x200 && bulk_clones.load(.Relaxed) {
+        if reclaim && attrs.extended == 0x200 && bulk_clones.load(.Relaxed) {
             attrs.extended = 0x1300
         }
         let buf = data.slice_mut(0, BULK_BUF_SIZE)
@@ -739,10 +733,10 @@ priv fn list_directory_impl(fd: std.os.DirFd, mode: ListingMode, mut data: std.b
         }
         fail std.os.Errno { code: simulated_bulk_err }
     }
-    if mode == .Reclaim {
+    if mode == .Reclaim || mode == .ReclaimMarkers {
         let token = std.sync.Atomic.new(0u64)
         let bulk_clones = std.sync.Atomic.new(false)
-        return list_directory_reclaim(fd, .Reclaim, mut data, token, 0, bulk_clones, dir_path)?
+        return list_directory_reclaim(fd, mode, mut data, token, 0, bulk_clones, dir_path)?
     }
     let listing = Listing {}
     // The outline only needs directory names, devices, mount status and
