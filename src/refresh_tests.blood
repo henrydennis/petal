@@ -381,3 +381,207 @@ test "repeated subtree replacements recycle node slots without stale UI ID alias
         assert app.session.tree.path_of(hit) == "$REFRESH_HOME/Downloads/dl_0.bin"
     }
 }
+
+test "in-flight surveys and UI state cannot alias recycled node slots across refresh cycles" {
+    provide { RealTime, Darwin, UserHome(REFRESH_HOME.clone()), std.sys.Host, std.os.Libc,
+              AppKit, objc.Runtime, objc.ArcRuntime, objc.TryRuntime, objc.DarwinArc, objc.DarwinAutoreleasePool } {
+        let w = Worker.new()
+        defer Worker.release(move w)
+        defer w.shutdown()
+        let app = Petal { session: refresh_session(MIN_SIZE), capture: true }
+        app.show_layout(.Split)
+        app.session.rebuild_findings()
+        app.session.queue_surveys(w)
+        let .Ok(first_work) = w.surveys.try_recv() else { assert false; return }
+        let .Survey { seq: old_seq, title: old_title, nodes: old_nodes, allocated: old_alloc, .. } = first_work.action else { assert false; return }
+        assert old_seq == 1 && old_nodes == [1]
+
+        // Populate every UI node-ID holder pointing at node 1 / node 2 before replacement.
+        app.session.focus = 1
+        app.session.collect(2)
+        app.nav.selected = 2
+        app.nav.scope = 1
+        app.nav.panel = .Details(2)
+        let _ = app.nav.expanded.insert(1)
+        app.nav.back.push(Location { focus: 1, selected: 2, scroll: 0.0, scope: 1, finding: .Some(1) })
+        app.nav.forward.push(Location { focus: 1, selected: 2, scroll: 0.0, scope: 1, finding: .Some(1) })
+        app.hover = .Some(.Small { parent: 1, count: 1, size: MIN_SIZE })
+
+        // Run 4 recursive replacements so original slot 1 is quarantined, moved to free_list, and reused.
+        let template: Vec<Node> = [
+            Node { name: "petal-refresh-fixture", kind: .Dir, size: MIN_SIZE, children: [1], items: 1 },
+            Node { name: "Downloads", kind: .Dir, size: MIN_SIZE, parent: .Some(0), children: [2], items: 1 },
+            Node { name: "archive.zip", kind: .File, size: MIN_SIZE, parent: .Some(1), items: 1 },
+        ]
+        let saw_reuse = false
+        for _ in 0..4 {
+            let rev = app.session.revision
+            let read = FoldersRead { fresh: [Fresh { ix: 0, recursive: true, nodes: template.clone() }] }
+            app.session.splice(move read, .None)
+            assert app.session.revision != rev
+            // Simulate Petal.tick UI cleanup on revision change.
+            match app.hover {
+                .Some(.Node(ix)) if !app.session.tree.is_attached(ix) => app.hover = .None
+                .Some(.Small { .. }) => app.hover = .None
+                _ => {}
+            }
+            app.sync_selection()
+            let dl_ix = app.session.tree.find("$REFRESH_HOME/Downloads") ?? 0
+            if dl_ix == 1 || dl_ix == 2 { saw_reuse = true }
+        }
+        assert saw_reuse
+        assert app.session.tree.nodes.len() <= 7
+        assert app.hover.is_none()
+        assert app.nav.panel == .Closed
+        assert app.nav.back.is_empty() && app.nav.forward.is_empty()
+        assert app.session.collector.is_empty()
+
+        // Queue fresh survey for the recycled node 1, then deliver the stale old_seq reply first.
+        let current = app.session.tree.find("$REFRESH_HOME/Downloads") ?? 0
+        assert current != 0
+        app.session.queue_surveys(w)
+        let .Ok(new_work) = w.surveys.try_recv() else { assert false; return }
+        let .Survey { seq: new_seq, nodes: new_nodes, .. } = new_work.action else { assert false; return }
+        assert new_seq > old_seq && new_nodes == [current]
+
+        // Late reply from old_seq (even with matching node ID and allocated bytes!) must be discarded.
+        app.session.receive(w, .Survey {
+            seq: old_seq, title: old_title.clone(), nodes: [current], allocated: old_alloc, bytes: 123
+        }, 2000)
+        assert app.session.findings.len() == 1 && app.session.findings[0].pending
+
+        // Current reply with new_seq applies cleanly.
+        app.session.receive(w, .Survey {
+            seq: new_seq, title: old_title, nodes: [current], allocated: old_alloc, bytes: MIN_SIZE
+        }, 2100)
+        assert !app.session.findings[0].pending && app.session.findings[0].size == MIN_SIZE
+    }
+}
+
+priv fn lcg_next(mut seed: u64) -> u64 {
+    seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+    seed
+}
+
+priv fn remove_any_path(path: str) needs { std.sys.Fs, std.os.Libc } {
+    if (try std.os.lstat(path)) is .Ok(st) {
+        if (std.sys.stat_mode(st) & 0xf000) == 0x4000 {
+            let _ = try std.sys.Fs.remove_tree(path)
+        } else {
+            let _ = try std.sys.Fs.remove(path)
+        }
+    }
+}
+
+test "chaos fuzz of 120 random filesystem mutations agrees exactly with fresh scan" {
+    provide { RealTime, Darwin, UserHome("/tmp"), std.sys.Host, std.os.Libc, ScanSys, std.tasks.PoolTasks } {
+        let temp = std.r#test.TempDir.with_prefix("petal-chaos")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = temp.path()
+        let sub_a = "$root/alpha"
+        let sub_b = "$root/beta"
+        std.sys.Fs.make_dir_all(sub_a)?
+        std.sys.Fs.make_dir_all(sub_b)?
+        for i in 0..24 {
+            scan_file("$sub_a/f_$i.dat", (i + 1) * 512)?
+            scan_file("$sub_b/g_$i.dat", (i + 1) * 256)?
+        }
+        scan_file("$sub_a/CaseTarget.txt", 4096)?
+        scan_file("$sub_a/café.txt", 4096)?
+
+        let w = Worker.new()
+        defer Worker.release(move w)
+        defer w.shutdown()
+        let s = Session { root: root.clone(), tree: scan(root) }
+        let seed: u64 = 0x5EED_1048_CAFE_BABE
+        let total_ops: u64 = 0
+        let targeted_hits: u64 = 0
+        let fallback_hits: u64 = 0
+
+        for batch in 0..30 {
+            let ops_in_batch = 1 + (lcg_next(mut seed) % 6)
+            // Occasionally inject a >16 event burst to exercise burst fallback too.
+            if batch == 10 || batch == 22 { ops_in_batch = 18 }
+            for _ in 0..ops_in_batch {
+                total_ops += 1
+                let dir = if (lcg_next(mut seed) % 2) == 0 { sub_a } else { sub_b }
+                let slot = lcg_next(mut seed) % 28
+                let name = if slot == 24 { "CaseTarget.txt" }
+                    else if slot == 25 { "casetarget.txt" }
+                    else if slot == 26 { "café.txt" }
+                    else if slot == 27 { "CAFÉ.txt" }
+                    else { "f_$slot.dat" }
+                let path = "$dir/$name"
+                let action = lcg_next(mut seed) % 10
+                if action <= 2 {
+                    // Create or overwrite regular file with new size (including 0-byte truncate).
+                    let sz = if action == 0 { 0 } else { (1 + (lcg_next(mut seed) % 16)) * 1024 }
+                    remove_any_path(path)
+                    scan_file(path, sz)?
+                    let _ = s.file_changes.insert(path)
+                } else if action == 3 {
+                    // Delete entry.
+                    remove_any_path(path)
+                    let _ = s.file_changes.insert(path)
+                } else if action == 4 {
+                    // Rename to a fresh slot (including case-only single-event rename).
+                    let dst_slot = lcg_next(mut seed) % 28
+                    let dst_name = if dst_slot == 25 { "casetarget.txt" } else { "f_$dst_slot.dat" }
+                    let dst = "$dir/$dst_name"
+                    if path != dst && (try std.os.lstat(path)).is_ok() {
+                        remove_any_path(dst)
+                        let _ = try std.sys.Fs.rename(path, dst)
+                        // Deliberately test single-event delivery on case renames too!
+                        if !(slot == 24 && dst_slot == 25) { let _ = s.file_changes.insert(path) }
+                        let _ = s.file_changes.insert(dst)
+                    }
+                } else if action == 5 {
+                    // File <-> symlink to file/dir transition.
+                    remove_any_path(path)
+                    let target = if (lcg_next(mut seed) % 2) == 0 { sub_b } else { "$sub_a/f_0.dat" }
+                    let _ = try std.os.symlink(target, path)
+                    let _ = s.file_changes.insert(path)
+                } else if action == 6 {
+                    // File <-> directory with nested file transition.
+                    remove_any_path(path)
+                    scan_file("$path/nested.bin", 4096)?
+                    let _ = s.file_changes.insert(path)
+                } else if action == 7 {
+                    // Hardlink creation (nlink 1 -> 2) inside dir.
+                    let src = "$dir/f_0.dat"
+                    if src != path && (try std.os.lstat(src)) is .Ok(st) && (std.sys.stat_mode(st) & 0xf000) == 0x8000 {
+                        remove_any_path(path)
+                        let _ = try std.os.link_bytes(src, path)
+                        let _ = s.file_changes.insert(path)
+                    }
+                } else if action == 8 {
+                    // Delete hardlink source (nlink 2 -> 1).
+                    let src = "$dir/f_0.dat"
+                    remove_any_path(src)
+                    let _ = s.file_changes.insert(src)
+                } else {
+                    // Replace directory with regular file.
+                    remove_any_path(path)
+                    scan_file(path, 8192)?
+                    let _ = s.file_changes.insert(path)
+                }
+            }
+            s.refreshing = false
+            s.refresh(w, (batch + 1) * 2000)
+            while w.requests.try_recv() is .Ok(req) {
+                let .Refresh { root: r, stale, .. } = req.action else { continue }
+                let read = read_changes(r, stale)
+                for f in read.fresh {
+                    if f.targeted { targeted_hits += 1 } else { fallback_hits += 1 }
+                }
+                s.splice(move read, .None)
+            }
+            let expected = scan(root)
+            assert fingerprint(s.tree) == fingerprint(expected)
+            assert s.tree.errors == expected.errors
+            assert s.tree.cloud_only == expected.cloud_only
+        }
+        assert total_ops >= 120
+        assert targeted_hits > 0 && fallback_hits > 0
+    }
+}

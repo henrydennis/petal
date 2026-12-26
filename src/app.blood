@@ -429,14 +429,19 @@ pub fn Petal.tick(mut a: Petal, worker: Worker, sh: ui.Window) -> bool needs { U
     if a.session.revision != revision {
         if !a.session.scanning {
             // Keep a stationary pointer live while the watcher updates the tree.
-            // A detached row must never remain a drag or navigation target.
-            if a.hover is .Some(.Node(ix)) && !a.session.tree.is_attached(ix) { a.hover = .None }
+            // A detached row or stale small-slice group must never remain live.
+            match a.hover {
+                .Some(.Node(ix)) if !a.session.tree.is_attached(ix) => a.hover = .None
+                .Some(.Small { .. }) => a.hover = .None
+                _ => {}
+            }
             if a.grab is .Some(g) && !a.session.tree.is_attached(g.ix) { a.grab = .None }
             a.snapshots()
             a.refresh_places()
             if scanning { a.initial_disclosure() }
             a.sync_selection()
             a.nav.last_click = .None
+            if a.nav.panel != .Search { a.nav.search = Search {} }
         }
         changed = true
     }

@@ -8,7 +8,7 @@ priv struct Work { id: u64, action: Operation }
 priv enum Operation {
     Scan { path: str }
     Estimate { version: u64, paths: Vec<str> }
-    Survey { title: str, nodes: Vec<u64>, allocated: u64, paths: Vec<str> }
+    Survey { seq: u64 = 0, title: str, nodes: Vec<u64>, allocated: u64, paths: Vec<str> }
     Refresh { root: str, stale: Vec<Stale>, startup: bool }
     Admin { job: AdminJob, startup: bool }
     Trash { paths: Vec<str> }
@@ -21,7 +21,7 @@ priv enum Update {
     Events { folders: Vec<str>, files: Vec<str> = [], lost: bool }
     Complete { tree: Tree, findings: Vec<Finding> }
     Estimate { version: u64, bytes: u64 }
-    Survey { title: str, nodes: Vec<u64>, allocated: u64, bytes: u64 }
+    Survey { seq: u64 = 0, title: str, nodes: Vec<u64>, allocated: u64, bytes: u64 }
     Refreshed { changes: FoldersRead, volumes: Option<StartupVolumes> }
     Admin { reply: AdminReply, volumes: Option<StartupVolumes> }
     Trashed { error: str }
@@ -91,9 +91,12 @@ pub fn Worker.perform(w: Worker, id: u64, move action: Operation) -> Update need
     match move action {
         .Scan(path) => {
             w.progress.with { mut p => p = Progress {} }
-            w.cancelled.store(false, .Release)
+            w.cancelled.store(false, .SeqCst)
             // A new generation may have cancelled us between dequeue and reset.
-            if w.generation.load(.Acquire) != id { return .Complete { tree: Tree {}, findings: [] } }
+            if w.generation.load(.SeqCst) != id {
+                w.cancelled.store(true, .SeqCst)
+                return .Complete { tree: Tree {}, findings: [] }
+            }
             w.active.store(id, .Release)
             let tree = scan_progress(path, w.progress, w.cancelled)
             w.active.store(0, .Release)
@@ -107,18 +110,18 @@ pub fn Worker.perform(w: Worker, id: u64, move action: Operation) -> Update need
             .Complete { tree, findings }
         }
         .Estimate { version, paths } => .Estimate { version, bytes: frees_while_current(paths, w.selection, version) }
-        .Survey { title, nodes, allocated, paths } => .Survey { title, nodes, allocated, bytes: frees_while_current(paths, w.generation, id) }
+        .Survey { seq, title, nodes, allocated, paths } => .Survey { seq, title, nodes, allocated, bytes: frees_while_current(paths, w.generation, id) }
         .Refresh { root, stale, startup } => {
-            if w.generation.load(.Acquire) != id {
+            if w.generation.load(.SeqCst) != id {
                 return .Refreshed { changes: FoldersRead {}, volumes: .None }
             }
-            w.cancelled.store(false, .Release)
-            if w.generation.load(.Acquire) != id {
-                w.cancelled.store(true, .Release)
+            w.cancelled.store(false, .SeqCst)
+            if w.generation.load(.SeqCst) != id {
+                w.cancelled.store(true, .SeqCst)
                 return .Refreshed { changes: FoldersRead {}, volumes: .None }
             }
             let changes = read_changes(root, stale, w.cancelled)
-            if w.cancelled.load(.Acquire) || w.generation.load(.Acquire) != id {
+            if w.cancelled.load(.SeqCst) || w.generation.load(.SeqCst) != id {
                 return .Refreshed { changes: FoldersRead {}, volumes: .None }
             }
             .Refreshed { changes, volumes: if startup { startup_volumes() } else { .None } }
@@ -162,6 +165,7 @@ priv fn follow_root(w: Worker, root: WatchRoot) needs { Platform } {
     defer watch.Watch.close(move stream)
     let canonical = canonical_path(root.path) ?? root.path.clone()
     let started = stream.attach(canonical).is_some()
+    if root.id != w.generation.load(.Acquire) { return }
     w.send_update(root.id, .Watching(started))
     if !started { return }
     while root.id == w.generation.load(.Acquire) {

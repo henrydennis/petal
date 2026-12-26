@@ -18,7 +18,10 @@ pub struct Fresh {
 }
 
 @derive(std.Json)
-pub struct FoldersRead { fresh: Vec<Fresh> = [], errors: u64 = 0, unreadable: Vec<Unreadable> = [] }
+pub struct FoldersRead {
+    fresh: Vec<Fresh> = [], errors: u64 = 0, unreadable: Vec<Unreadable> = [],
+    hardlink_dirs: Vec<str> = [],
+}
 
 pub fn Tree.stale(tree: Tree, ix: u64, recursive: bool) -> Stale {
     let known_dirs: Vec<str> = []
@@ -109,7 +112,7 @@ priv fn read_one(root: str, stale: Stale, rules: Rules, state: std.sync.Mutex<Wa
     for entry in move listing.entries {
         if cancelled.load(.Relaxed) { return Fresh { ix: stale.ix } }
         if !entry.is_dir {
-            let size = counted_bytes(entry, state)
+            let size = counted_bytes(entry, state, stale.path)
             if entry.nlink > 1 { result.linked.push(entry.name.clone()) }
             add_file(mut result.nodes, 0, move entry.name, size)
             continue
@@ -143,10 +146,12 @@ pub fn read_folders(root: str, stale: Vec<Stale>, hardlinks: Vec<Inode>,
         if cancelled.load(.Relaxed) { return Fresh { ix: stale[i].ix } }
         read_one(root, stale[i], rules, state, progress, cancelled)
     }
-    let _ = std.sync.Mutex.into_inner(move state)
+    let w = std.sync.Mutex.into_inner(move state)
     let p = std.sync.Mutex.into_inner(move progress)
     if cancelled.load(.Acquire) { return FoldersRead {} }
-    FoldersRead { fresh, errors: p.errors, unreadable: p.unreadable }
+    let hardlink_dirs: Vec<str> = []
+    for path in w.hardlink_dirs.items_view() { hardlink_dirs.push(path.clone()) }
+    FoldersRead { fresh, errors: p.errors, unreadable: p.unreadable, hardlink_dirs }
 }
 
 pub fn read_changes(root: str, stale: Vec<Stale>,
@@ -309,7 +314,9 @@ priv fn patch(mut tree: Tree, move change: Fresh, mut newly_freed: Vec<u64>) {
         let parent = translated[local]
         if parent == ix && node.kind == Kind.File {
             if files.lookup(node.name) is .Some(existing) {
-                if !linked.contains(node.name) { tree.nodes[existing].size = node.size }
+                if !linked.contains(node.name) || node.size == 0 || tree.nodes[existing].size != 0 {
+                    tree.nodes[existing].size = node.size
+                }
                 tree.nodes[existing].parent = .Some(ix)
                 tree.nodes[ix].children.push(existing)
                 translated.push(existing)
@@ -334,6 +341,16 @@ priv fn patch(mut tree: Tree, move change: Fresh, mut newly_freed: Vec<u64>) {
         if tree.nodes[at].kind == Kind.Dir { sort_children(mut tree.nodes, at) }
     }
     finish_folder(mut tree.nodes, ix, change.own)
+}
+
+pub fn record_hardlink_dirs(mut tree: Tree, paths: Vec<str>) {
+    if paths.is_empty() { return }
+    let lookup = FolderLookup { batch: paths.len() >= 8 }
+    for path in paths {
+        if lookup.find(tree, path) is .Some(ix) && tree.nodes[ix].kind == Kind.Dir {
+            let _ = tree.hardlink_dirs.insert(ix)
+        }
+    }
 }
 
 pub fn apply_changes(mut tree: Tree, move fresh: Vec<Fresh>) -> u64 {

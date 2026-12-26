@@ -1,5 +1,8 @@
 namespace petal
 
+@derive(Copy)
+priv struct SurveyTrack { seq: u64, stale: bool }
+
 // All mutations of the visible tree and the Collector happen here, on the UI
 // thread. The scanner publishes progress snapshots, then transfers the tree.
 pub struct Session {
@@ -46,8 +49,9 @@ pub struct Session {
     collector_version: u64 = 0
     estimate_due: bool = false
     surveys_due: bool = false
-    // One walk per finding. A true value means its files changed in flight.
-    surveying: Map<u64, bool> = Map.new()
+    // One walk per finding. A monotonic seq rejects replies from detached IDs.
+    survey_seq: u64 = 0
+    surveying: Map<u64, SurveyTrack> = Map.new()
     admin_due: bool = false
     trash_due: bool = false
     reload_at: Vec<u64> = []
@@ -133,11 +137,13 @@ pub fn Session.queue_surveys(mut s: Session, w: Worker) {
     s.surveys_due = false
     for f in s.findings {
         if !f.pending || f.nodes.is_empty() || s.surveying.lookup(f.nodes[0]).is_some() { continue }
-        s.surveying.insert(f.nodes[0], false)
+        s.survey_seq += 1
+        let seq = s.survey_seq
+        s.surveying.insert(f.nodes[0], SurveyTrack { seq, stale: false })
         let paths: Vec<str> = []
         for ix in f.nodes { paths.push(s.tree.path_of(ix)) }
         w.submit(s.generation, .Survey {
-            title: f.title.clone(), nodes: f.nodes.clone(), allocated: f.allocated, paths
+            seq, title: f.title.clone(), nodes: f.nodes.clone(), allocated: f.allocated, paths
         })
     }
 }
@@ -204,7 +210,7 @@ pub fn Session.refresh(mut s: Session, w: Worker, now: u64) {
             }
         }
         if full_folders.contains(parent_ix) { continue }
-        if s.tree.hardlink_dirs.contains(parent_ix) || lookup.has_non_file_child(s.tree, parent_ix, name) {
+        if s.tree.hardlink_dirs.contains(parent_ix) || lookup.needs_full_refresh_for_file(s.tree, parent_ix, name) {
             let _ = full_folders.insert(parent_ix)
             let _ = targeted.remove(parent_ix)
             continue
@@ -262,7 +268,9 @@ pub fn Session.splice(mut s: Session, move read: FoldersRead, volumes: Option<St
         for ix in f.nodes {
             if affected.contains(ix) || (s.tree.nodes[ix].kind == .File && listed.contains(s.tree.nodes[ix].parent ?? 0)) {
                 f.pending = true
-                if s.surveying.lookup(f.nodes[0]).is_some() { s.surveying.insert(f.nodes[0], true) }
+                if s.surveying.lookup(f.nodes[0]) is .Some(track) {
+                    s.surveying.insert(f.nodes[0], SurveyTrack { seq: track.seq, stale: true })
+                }
                 break
             }
         }
@@ -272,6 +280,7 @@ pub fn Session.splice(mut s: Session, move read: FoldersRead, volumes: Option<St
         if !s.tree.unreadable.contains(issue) { s.tree.unreadable.push(move issue) }
     }
     let changed = apply_changes(mut s.tree, move read.fresh)
+    record_hardlink_dirs(mut s.tree, read.hardlink_dirs)
     if volumes is .Some(current) { refresh_volume_slices(mut s.tree, current) }
     if changed == 0 && volumes.is_none() { return }
     if !s.tree.is_attached(s.focus) {
@@ -319,10 +328,20 @@ pub fn Session.receive(mut s: Session, w: Worker, move result: Update, now: u64)
         .Estimate { version, bytes } => {
             if s.collector_version == version { s.collector_frees = .Some(bytes) }
         }
-        .Survey { title, nodes, allocated, bytes } => {
-            if !nodes.is_empty() && (s.surveying.remove(nodes[0]) ?? false) {
-                s.surveys_due = true
-                return
+        .Survey { seq, title, nodes, allocated, bytes } => {
+            if !nodes.is_empty() {
+                if seq != 0 {
+                    let .Some(track) = s.surveying.lookup(nodes[0]) else { return }
+                    if track.seq != seq { return }
+                    let _ = s.surveying.remove(nodes[0])
+                    if track.stale {
+                        s.surveys_due = true
+                        return
+                    }
+                } else if s.surveying.remove(nodes[0]) is .Some(track) && track.stale {
+                    s.surveys_due = true
+                    return
+                }
             }
             for f in mut s.findings {
                 if f.pending && f.title == title && f.nodes == nodes && f.allocated == allocated {
@@ -355,9 +374,9 @@ pub fn Session.poll(mut s: Session, worker: Worker) -> bool needs { Platform, Di
     let now = now_ms()
     let changed = false
     worker.selection.store(s.collector_version, .Release)
-    if worker.generation.load(.Acquire) != s.generation {
-        worker.generation.store(s.generation, .Release)
-        worker.cancelled.store(true, .Release)
+    if worker.generation.load(.SeqCst) != s.generation {
+        worker.generation.store(s.generation, .SeqCst)
+        worker.cancelled.store(true, .SeqCst)
         if s.scanning {
             mark_first_run_done()
             let _ = worker.roots.send(WatchRoot { id: s.generation, path: s.root.clone() })

@@ -112,15 +112,51 @@ pub fn FolderLookup.map_path(tree: Tree, path: str) -> Option<str> {
     .None
 }
 
-pub fn FolderLookup.has_non_file_child(lookup: FolderLookup, tree: Tree, parent: u64, name: str) -> bool {
+priv fn ascii_differs_only_in_case(a: str, b: str) -> bool {
+    if a.len() != b.len() { return false }
+    let diff = false
+    for i in 0..a.len() {
+        let x = a.byte(i)
+        let y = b.byte(i)
+        if x == y { continue }
+        let lx = x | 32
+        let ly = y | 32
+        if lx == ly && lx >= 'a' && lx <= 'z' { diff = true; continue }
+        return false
+    }
+    diff
+}
+
+priv fn is_ascii_str(s: str) -> bool {
+    for i in 0..s.len() {
+        if s.byte(i) >= 128 { return false }
+    }
+    true
+}
+
+// Return true if `name` cannot safely use a targeted file patch in `parent`:
+// - matches an existing directory or Other slice
+// - differs only in ASCII case from an existing sibling (guards single-event
+//   case-only renames on case-insensitive APFS)
+// - is a newly-appearing non-ASCII name (guards Unicode case-fold / NFC-NFD renames)
+pub fn FolderLookup.needs_full_refresh_for_file(lookup: FolderLookup, tree: Tree, parent: u64, name: str) -> bool {
     if lookup.folders.get_view(parent) is .Some(index) {
         if index.lookup_str(name).is_some() { return true }
-        if parent != 0 { return false }
     }
+    let ascii = is_ascii_str(name)
+    let exact_file = false
     for c in tree.nodes[parent].children {
-        if tree.nodes[c].kind != .File && tree.nodes[c].name == name { return true }
+        let child = tree.nodes[c]
+        if child.name.len() == name.len() {
+            if child.name == name {
+                if child.kind != .File { return true }
+                exact_file = true
+            } else if ascii_differs_only_in_case(child.name, name) {
+                return true
+            }
+        }
     }
-    false
+    !ascii && !exact_file
 }
 
 /// FSEvents reports /Users even when the tree lives on the Data volume.
