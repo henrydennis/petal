@@ -4,7 +4,12 @@ namespace petal
 priv fn dispatch(args: Vec<str>) -> u8 needs { UiServices, AdminServices } {
     let first = args.get_cloned(0) ?? ""
     match first {
-        "scan" | "findings" | "--help" | "-h" | "help" => return cli(args)
+        "scan" | "findings" | "--help" | "-h" | "help" => {
+            // Let write_out_or_broken_pipe handle EPIPE even when the shell
+            // started this command with the default SIGPIPE disposition.
+            std.sys.Process.ignore_sigpipe()
+            return cli(args)
+        }
         "--version" => {
             std.sys.Stdio.write_out("petal $PETAL_VERSION\n") ?? return 1
             return 0

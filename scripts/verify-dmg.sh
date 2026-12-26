@@ -39,8 +39,8 @@ cli_version=$("$cli" --version)
 echo fixture > "$work/fixture/documents/hello.txt"
 "$cli" scan "$work/fixture" --json > "$work/scan.json"
 "$cli" findings "$work/fixture" --json > "$work/findings.json"
-python3 - "$work" "$version" <<'PY'
-import json, pathlib, sys
+python3 - "$work" "$version" "$cli" <<'PY'
+import json, os, pathlib, subprocess, sys
 temp = pathlib.Path(sys.argv[1])
 scan = json.loads((temp / "scan.json").read_text())
 found = json.loads((temp / "findings.json").read_text())
@@ -49,5 +49,11 @@ assert scan["petal_version"] == found["petal_version"] == sys.argv[2]
 assert scan["files"] == scan["folders"] == 1 and scan["errors"] == 0
 assert scan["tree"]["children"][0]["children"][0]["name"] == "hello.txt"
 assert found["findings"] == []
+
+# Start with no reader so the write always sees EPIPE, even on a small scan.
+reader, writer = os.pipe()
+os.close(reader)
+with os.fdopen(writer, "wb") as pipe:
+    subprocess.run([sys.argv[3], "scan", temp / "fixture", "--json"], stdout=pipe, check=True)
 PY
 echo "Packaged app and CLI smoke tests passed for Petal $version in $image"

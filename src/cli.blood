@@ -85,7 +85,7 @@ priv fn parse_cli(args: Vec<str>) -> Result<CliOptions, str> {
     .Ok(opts)
 }
 
-priv fn folder_error(kind: std.sys.IoKind) -> str {
+priv fn io_message(kind: std.sys.IoKind) -> str {
     let message = kind.message()
     let code: i32 = match kind {
         .NotFound => std.os.ENOENT,
@@ -102,7 +102,7 @@ priv fn folder_error(kind: std.sys.IoKind) -> str {
 pub fn absolute_folder(path: str) -> Result<str, str> needs { Platform } {
     if path.is_empty() { return .Err("cannot make an empty path absolute") }
     let absolute = if path.starts_with("/") { "/" } else {
-        std.sys.Fs.resolve(".") catch { std.sys.IoError { kind, .. } => return .Err("$path: ${folder_error(kind)}") }
+        std.sys.Fs.resolve(".") catch { std.sys.IoError { kind, .. } => return .Err("$path: ${io_message(kind)}") }
     }
     for part in path.split("/") {
         if part.is_empty() || part == "." { continue }
@@ -110,11 +110,11 @@ pub fn absolute_folder(path: str) -> Result<str, str> needs { Platform } {
         absolute.push(part)
     }
     let stat = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(absolute)) catch {
-        std.sys.IoError { kind, .. } => return .Err("$absolute: ${folder_error(kind)}"),
+        std.sys.IoError { kind, .. } => return .Err("$absolute: ${io_message(kind)}"),
     }
     if stat.kind != .Dir { return .Err("$absolute: not a folder") }
     let fd = std.sys.Fs.open(absolute, .ReadNonBlock) catch {
-        std.sys.IoError { kind, .. } => return .Err("couldn't read $absolute: ${folder_error(kind)}"),
+        std.sys.IoError { kind, .. } => return .Err("couldn't read $absolute: ${io_message(kind)}"),
     }
     std.sys.Fs.close_quiet(move fd)
     .Ok(absolute)
@@ -224,7 +224,12 @@ pub fn cli(args: Vec<str>) -> u8 needs { Platform, ScanSys, std.tasks.Tasks, std
     }
     match cli_output(opts) {
         .Ok(text) => {
-            let _ = std.sys.Stdio.write_out_or_broken_pipe(text) ?? false
+            let _ = std.sys.Stdio.write_out_or_broken_pipe(text) catch {
+                std.sys.IoError { kind, .. } => {
+                    std.sys.Stdio.eprintln("petal: could not write to stdout: ${io_message(kind)}")
+                    return 1
+                },
+            }
             0
         },
         .Err(message) => {
