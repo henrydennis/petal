@@ -84,7 +84,7 @@ priv fn dispatch_fsevents_batch(info: u64, num_events: u64, event_paths: u64, ev
                     lost = true
                     continue
                 }
-                if flag == FSEVENTS_FLAG_HISTORY_DONE { continue }
+                if (flag & FSEVENTS_FLAG_HISTORY_DONE) != 0 { continue }
                 let cstr_ptr = ptr_chunk[j]
                 if cstr_ptr == 0 { lost = true; continue }
                 if cstr_ptr == prev_ptr { continue }
