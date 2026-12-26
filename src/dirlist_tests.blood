@@ -84,3 +84,43 @@ test "plain retry after an optional sharing query starts from the beginning and 
         assert compact.entries[0].is_dir && compact.direct == file.size
     }
 }
+
+test "buffer pool reuses 32 KiB buffers and bounds cached entries" {
+    let pool = buffer_pool_new()
+    defer buffer_pool_release(move pool)
+    let a = buffer_pool_take(pool)
+    assert a.len() == BULK_BUF_SIZE
+    let head = a.slice_mut(0, 4)
+    head[0] = 0x5a
+    buffer_pool_give(pool, move a)
+    let b = buffer_pool_take(pool)
+    assert b.len() == BULK_BUF_SIZE && b.view_of()[0] == 0x5a
+    buffer_pool_give(pool, move b)
+    // Giving more than MAX_POOLED_BUFFERS stays bounded.
+    for _ in 0..(MAX_POOLED_BUFFERS + 8) {
+        buffer_pool_give(pool, std.bytes.Bytes.zeroed(BULK_BUF_SIZE))
+    }
+    let cached = pool.free.with { mut list => list.len() }
+    assert cached == MAX_POOLED_BUFFERS
+}
+
+test "stack NUL getattrlist helpers reject embedded NUL and handle paths over 256 bytes" {
+    provide { ScanSys, std.os.Libc, std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("petal-long-cstr")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = temp.path()
+        // Build a valid path longer than 256 bytes so the 1024-byte stack path is exercised.
+        let deep = "$root/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb/cccccccccccccccccccccccccccccccccccccccccccccccccccc/dddddddddddddddddddddddddddddddddddddddddddddddddddd/eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+        let file = "$deep/payload.bin"
+        assert file.len() > 256
+        scan_file(file, 16384)?
+        assert allocation(deep, false).is_some()
+        let .Some(meta) = metadata(file) else { assert false; return }
+        assert selected_file(file, mut meta)
+        assert meta.size >= 16384
+        // Embedded NUL bytes must be rejected without calling the syscall on a truncated path.
+        assert allocation("$file\u{0}ignored", false).is_none()
+        let bad = meta.clone()
+        assert !selected_file("$file\u{0}ignored", mut bad)
+    }
+}

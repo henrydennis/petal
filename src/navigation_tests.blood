@@ -23,6 +23,37 @@ test "the outline follows chart selections and expands just the ancestor chain" 
     assert a.nav.selected == 4 && a.nav.rows.is_empty()
 }
 
+test "opening Details from Collector caches folder summaries and invalidates on updates" {
+    let a = Petal { session: chart_example() }
+    a.session.findings.push(Finding {
+        title: "Temporary files", blurb: "", size: 400, allocated: 400,
+        nodes: [4], safety: .Safe, pending: true, fix: .Trash
+    })
+    a.session.sync_findings()
+    a.sync_selection()
+    a.refresh_workspace()
+    assert a.nav.summary.for_node == .Some(1)
+    a.session.collect(1)
+    a.show_page(.Collector)
+    a.nav.panel = .Details(1)
+    a.refresh_workspace()
+    assert a.summary_for(1).pending
+    // Open Details on a different node (2) while on Collector; detail_summary caches it without clobbering summary.
+    a.nav.panel = .Details(2)
+    a.refresh_workspace()
+    assert a.nav.detail_summary.for_node == .Some(2) && a.summary_for(2).indices.is_empty()
+    assert a.nav.summary.for_node == .Some(1)
+    // Survey completion invalidates detail_summary and finding_selection caches.
+    a.nav.panel = .Details(4)
+    a.refresh_workspace()
+    assert a.nav.detail_summary.for_node == .Some(4) && a.summary_for(4).pending
+    a.session.findings[0].pending = false
+    a.session.findings[0].size = 250
+    a.session.finding_order += 1
+    a.refresh_workspace()
+    assert !a.summary_for(4).pending && a.summary_for(4).safe == 250
+}
+
 test "outline sorting does not disturb map order or history" {
     let a = Petal { session: chart_example() }
     a.show_layout(.Split)
@@ -154,14 +185,179 @@ test "search stays bounded for common names and cancels an incomplete pass" {
         a.session.tree.nodes.push(Node { name: "café-$i", kind: .File, size: 1, parent: .Some(0) })
     }
     a.nav.search.start(a.session, "CAFÉ-16099")
-    assert a.nav.search.advance(a.session)
-    assert a.nav.search.hits.is_empty() && a.nav.search.next == 16000
-    assert a.nav.search.advance(a.session) && a.nav.search.hits == [.Item(16109)]
+    assert !a.nav.search.advance(a.session, 16000)
+    assert a.nav.search.searching(a.session) && a.nav.search.hits.is_empty() && a.nav.search.next == 16000
+    assert a.nav.search.advance(a.session, 16000) && !a.nav.search.searching(a.session)
+    assert a.nav.search.hits == [.Item(16109)]
+    assert !a.nav.search.advance(a.session)
     a.nav.search.start(a.session, "  café ")
     assert a.nav.search.advance(a.session)
-    assert a.nav.search.hits.len() == 100 && a.nav.search.limited
+    assert a.nav.search.hits.len() == 100 && a.nav.search.limited && !a.nav.search.searching(a.session)
     a.nav.search.start(a.session, "   ")
     assert a.nav.search.hits.is_empty() && !a.nav.search.limited && !a.nav.search.advance(a.session)
+}
+
+test "search ASCII case-insensitive matching handles edges, symbols and repeats" {
+    let names: Vec<str> = [
+        "README.md",
+        "Project-Component_Module.swift",
+        "v2.0-rc_1+build@home",
+        "v2.0-rc_1+build`home",
+        "bracket[test]",
+        "bracket{test}",
+        "aaaaab",
+        "aaaaa",
+        "ababaab",
+        "hi",
+        "Z",
+        "7-zip.tar.gz",
+    ]
+    let nodes: Vec<Node> = [Node { name: "RootDir", size: 1, kind: .Dir }]
+    for i in 0..names.len() {
+        nodes[0].children.push(i + 1)
+        nodes.push(Node { name: names[i].clone(), kind: .File, size: 1, parent: .Some(0) })
+    }
+    let s = Session { root: "/test", tree: Tree { root_path: "/test", nodes: move nodes } }
+    s.findings.push(Finding {
+        title: "Xcode DerivedData Cache", blurb: "", safety: .Safe, size: 10, allocated: 10, nodes: [1], fix: .Trash
+    })
+
+    let queries: Vec<str> = [
+        "readme.md", "README.MD", "proj", ".SWIFT", "comp_mod",
+        "@home", "`home", "[TEST]", "{TEST}",
+        "AAAB", "ABAAB", "very-long-query-string",
+        "z", "7-ZIP", "rootdir", "deriveddata", "", "   ",
+    ]
+    for query in queries {
+        let q = Search {}
+        q.start(s, query)
+        let _ = q.advance(s)
+        let needle = std.text.lower(query.trim())
+        let expected: Vec<Match> = []
+        if !needle.is_empty() {
+            for f in 0..s.findings.len() {
+                if std.text.lower(s.findings[f].title).contains(needle) { expected.push(.Finding(f)) }
+            }
+            for ix in 0..s.tree.nodes.len() {
+                if std.text.lower(s.tree.nodes[ix].name).contains(needle) { expected.push(.Item(ix)) }
+            }
+        }
+        assert q.hits == expected
+    }
+}
+
+test "search Unicode matching agrees with std.text.lower across accents, emoji and special cases" {
+    let names: Vec<str> = [
+        "Café-Résumé.pdf",
+        "ÜBER_Daten.txt",
+        "Maßnahme_straße.doc",
+        "🚀_Launch_Notes.md",
+        "Notes_🚀_Final.md",
+        "300K.txt",
+        "abccKdef",
+        "aİb",
+        "Ωmega_αlpha.log",
+        "plain_ascii.txt",
+    ]
+    let nodes: Vec<Node> = [Node { name: "root", size: 1, kind: .Dir }]
+    for i in 0..names.len() {
+        nodes[0].children.push(i + 1)
+        nodes.push(Node { name: names[i].clone(), kind: .File, size: 1, parent: .Some(0) })
+    }
+    let s = Session { root: "/uni", tree: Tree { root_path: "/uni", nodes: move nodes } }
+    let queries: Vec<str> = [
+        "CAFÉ", "café", "É", "é", "Ü", "ü", "über", "straße",
+        "🚀", "launch", "notes_🚀", "final", "k", "abcckdef",
+        "ai", "i", "ωmega", "ALPHA", "plain", "missing",
+    ]
+    for query in queries {
+        let q = Search {}
+        q.start(s, query)
+        let _ = q.advance(s)
+        let needle = std.text.lower(query.trim())
+        let expected: Vec<Match> = []
+        for ix in 0..s.tree.nodes.len() {
+            if std.text.lower(s.tree.nodes[ix].name).contains(needle) { expected.push(.Item(ix)) }
+        }
+        assert q.hits == expected
+    }
+}
+
+test "search skips tombstones, detached subtrees and virtual slices while keeping root" {
+    let tree = Tree { root_path: "/root", nodes: [
+        Node { name: "TargetRoot", size: 100, kind: .Dir, children: [1, 2, 4], items: 4 },
+        Node { name: "TargetDir", size: 50, kind: .Dir, parent: .Some(0), children: [3], items: 1 },
+        Node { name: "TargetLive.txt", size: 20, kind: .File, parent: .Some(0) },
+        Node { name: "TargetChild.txt", size: 50, kind: .File, parent: .Some(1) },
+        Node { name: "TargetOther", size: 30, kind: .Other, parent: .Some(0) },
+        Node { name: "TargetTombstone.txt", size: 10, kind: .File, parent: .None },
+    ] }
+    let s = Session { root: "/root", tree }
+    // Detach folder 1 so node 1 becomes a tombstone and node 3 becomes a detached descendant.
+    s.tree.remove(1)
+    let q = Search {}
+    q.start(s, "target")
+    assert q.advance(s)
+    assert q.hits == [.Item(0), .Item(2)]
+}
+
+test "search redraw gating suppresses zero-hit intermediate chunks and fires on hits and completion" {
+    let nodes: Vec<Node> = [Node { name: "root", size: 100, kind: .Dir }]
+    for i in 0..10000 {
+        let name = if i == 4500 { "Target_Mid.txt" } else { "file-$i.dat" }
+        nodes.push(Node { name: move name, kind: .File, size: 1, parent: .Some(0) })
+    }
+    let s = Session { root: "/gate", tree: Tree { root_path: "/gate", nodes: move nodes } }
+
+    // 0-hit intermediate chunk -> false; hit chunk -> true; 0-hit intermediate -> false; final completion -> true.
+    let q = Search {}
+    q.start(s, "target_mid")
+    assert !q.advance(s, 3000) && q.searching(s) && q.hits.is_empty()
+    assert q.advance(s, 3000) && q.searching(s) && q.hits == [.Item(4501)]
+    assert !q.advance(s, 3000) && q.searching(s) && q.hits == [.Item(4501)]
+    assert q.advance(s, 3000) && !q.searching(s) && q.hits == [.Item(4501)]
+    assert !q.advance(s, 3000)
+
+    // No-match search: intermediate chunks return false, final chunk returns true to clear "Searching…".
+    q.start(s, "zzzz_never")
+    assert !q.advance(s, 4000) && q.searching(s)
+    assert !q.advance(s, 4000) && q.searching(s)
+    assert q.advance(s, 4000) && !q.searching(s) && q.hits.is_empty()
+    assert !q.advance(s, 4000)
+
+    // Time-budgeted stepping stops after one sub-batch when budget is 0 ns.
+    provide { std.sys.Host } {
+        q.start(s, "target_mid")
+        assert !q.advance_budget(s, 0) && q.searching(s) && q.next == SEARCH_SUB_BATCH
+        assert q.advance_budget(s, 0) && q.searching(s) && q.hits == [.Item(4501)]
+        assert q.advance_budget(s, 0) && !q.searching(s) && q.hits == [.Item(4501)]
+        assert !q.advance_budget(s, 0)
+    }
+}
+
+test "mid-search interruption discards partial hits and starts the new query from zero" {
+    let nodes: Vec<Node> = [Node { name: "root", size: 100, kind: .Dir }]
+    for i in 0..9000 {
+        let name = if i == 100 { "alpha_early.txt" }
+            else if i == 7500 { "alpha_late.txt" }
+            else if i == 200 { "beta_early.txt" }
+            else if i == 8000 { "beta_late.txt" }
+            else { "item-$i.bin" }
+        nodes.push(Node { name: move name, kind: .File, size: 1, parent: .Some(0) })
+    }
+    let s = Session { root: "/int", tree: Tree { root_path: "/int", nodes: move nodes } }
+
+    let q = Search {}
+    q.start(s, "alpha")
+    assert q.advance(s, 3000) && q.searching(s)
+    assert q.hits == [.Item(101)]
+    q.cursor = 0
+
+    // User types a new query mid-scan before alpha finishes.
+    q.start(s, "beta")
+    assert q.next == 0 && q.hits.is_empty() && !q.limited && q.cursor == 0 && q.searching(s)
+    assert q.advance(s) && !q.searching(s)
+    assert q.hits == [.Item(201), .Item(8001)]
 }
 
 test "an inspector chart can resize and switch folders without moving the main chart" {
@@ -241,33 +437,246 @@ test "details use the scan root when a collected item is outside the open folder
     assert elapsed_text(0) == "<1 ms" && elapsed_text(41) == "41 ms" && elapsed_text(1306) == "1.3 s"
 }
 
-test "opening Details from Collector caches folder summaries and invalidates on updates" {
-    let a = Petal { session: chart_example() }
-    a.session.findings.push(Finding {
-        title: "Temporary files", blurb: "", size: 400, allocated: 400,
-        nodes: [4], safety: .Safe, pending: true, fix: .Trash
-    })
-    a.session.sync_findings()
-    a.sync_selection()
-    a.refresh_workspace()
-    assert a.nav.summary.for_node == .Some(1)
-    a.session.collect(1)
-    a.show_page(.Collector)
-    a.nav.panel = .Details(1)
-    a.refresh_workspace()
-    assert a.summary_for(1).pending
-    // Open Details on a different node (2) while on Collector; detail_summary caches it without clobbering summary.
-    a.nav.panel = .Details(2)
-    a.refresh_workspace()
-    assert a.nav.detail_summary.for_node == .Some(2) && a.summary_for(2).indices.is_empty()
-    assert a.nav.summary.for_node == .Some(1)
-    // Survey completion invalidates detail_summary and finding_selection caches.
-    a.nav.panel = .Details(4)
-    a.refresh_workspace()
-    assert a.nav.detail_summary.for_node == .Some(4) && a.summary_for(4).pending
-    a.session.findings[0].pending = false
-    a.session.findings[0].size = 250
-    a.session.finding_order += 1
-    a.refresh_workspace()
-    assert !a.summary_for(4).pending && a.summary_for(4).safe == 250
+priv fn assert_rows_match_rebuild(mut a: Petal) {
+    let got_rows = a.nav.rows.clone()
+    let got_pos = a.nav.position
+    let got_sel = a.nav.selected
+    let got_scroll = a.scroll
+    a.rebuild_rows()
+    assert got_rows.len() == a.nav.rows.len()
+    for i in 0..got_rows.len() {
+        assert got_rows[i].ix == a.nav.rows[i].ix
+        assert got_rows[i].depth == a.nav.rows[i].depth
+        assert got_rows[i].group == a.nav.rows[i].group
+    }
+    assert got_pos == a.nav.position
+    assert got_sel == a.nav.selected
+    assert got_scroll == a.scroll
+}
+
+priv fn deep_nav_tree() -> Session {
+    // Root 0 -> [1 (Dir "Beta"), 2 (Dir "Alpha"), 3 (File "Gamma"), 4 (Dir "Delta")]
+    // 1 -> [5 (Dir "Sub1"), 6 (File "f1"), 7 (Dir "Sub2")]
+    // 5 -> [8 (File "deep_a"), 9 (Dir "Level3")]
+    // 9 -> [10 (File "leaf_z"), 11 (File "leaf_a")]
+    // 7 -> [12 (File "s2_b"), 13 (File "s2_a")]
+    // 2 -> [14 (File "a1"), 15 (File "a2")]
+    // 4 -> [16 (File "d1"), 17 (File "d2"), 18 (File "d3")]
+    let nodes: Vec<Node> = [
+        Node { name: "root", size: 1000, kind: .Dir, children: [1, 2, 3, 4], items: 11 },
+        Node { name: "Beta", size: 500, kind: .Dir, parent: .Some(0), children: [5, 6, 7], items: 5 },
+        Node { name: "Alpha", size: 250, kind: .Dir, parent: .Some(0), children: [14, 15], items: 2 },
+        Node { name: "Gamma", size: 150, kind: .File, parent: .Some(0) },
+        Node { name: "Delta", size: 100, kind: .Dir, parent: .Some(0), children: [16, 17, 18], items: 3 },
+        Node { name: "Sub1", size: 300, kind: .Dir, parent: .Some(1), children: [8, 9], items: 3 },
+        Node { name: "f1", size: 100, kind: .File, parent: .Some(1) },
+        Node { name: "Sub2", size: 100, kind: .Dir, parent: .Some(1), children: [12, 13], items: 2 },
+        Node { name: "deep_a", size: 200, kind: .File, parent: .Some(5) },
+        Node { name: "Level3", size: 100, kind: .Dir, parent: .Some(5), children: [10, 11], items: 2 },
+        Node { name: "leaf_z", size: 60, kind: .File, parent: .Some(9) },
+        Node { name: "leaf_a", size: 40, kind: .File, parent: .Some(9) },
+        Node { name: "s2_b", size: 60, kind: .File, parent: .Some(7) },
+        Node { name: "s2_a", size: 40, kind: .File, parent: .Some(7) },
+        Node { name: "a1", size: 150, kind: .File, parent: .Some(2) },
+        Node { name: "a2", size: 100, kind: .File, parent: .Some(2) },
+        Node { name: "d1", size: 40, kind: .File, parent: .Some(4) },
+        Node { name: "d2", size: 35, kind: .File, parent: .Some(4) },
+        Node { name: "d3", size: 25, kind: .File, parent: .Some(4) },
+    ]
+    Session { root: "/deep", tree: Tree { root_path: "/deep", nodes } }
+}
+
+test "incremental toggle_branch matches rebuild_rows across all sorts and positions" {
+    let orders = [Sort.Size, .Smallest, .Name, .ReverseName, .Files, .Fewest]
+    for order in orders {
+        let a = Petal { session: deep_nav_tree(), width: 860.0, height: 320.0 }
+        a.show_layout(.Outline)
+        a.nav.order = order
+        a.rebuild_rows()
+
+        // Expand first, middle, and last top-level folders.
+        a.toggle_branch(1)
+        assert_rows_match_rebuild(mut a)
+        a.toggle_branch(4)
+        assert_rows_match_rebuild(mut a)
+        a.toggle_branch(2)
+        assert_rows_match_rebuild(mut a)
+
+        // Expand nested folders (depth 1 -> 2 -> 3) while selecting a deep leaf.
+        a.toggle_branch(5)
+        assert_rows_match_rebuild(mut a)
+        a.toggle_branch(9)
+        assert_rows_match_rebuild(mut a)
+        a.toggle_branch(7)
+        assert_rows_match_rebuild(mut a)
+        a.select_item(11)
+        a.scroll = a.scroll_max()
+
+        // Collapse top-level ancestor of selection: selection moves to 1, scroll clamps.
+        a.toggle_branch(1)
+        assert a.nav.selected == 1
+        assert_rows_match_rebuild(mut a)
+
+        // Re-expand 1: nested 5, 9, 7 stay expanded and splice back in exact order.
+        a.toggle_branch(1)
+        assert_rows_match_rebuild(mut a)
+
+        // Select row after 2, toggle 2 collapse & expand -> position tracks shift.
+        a.select_item(18)
+        a.toggle_branch(2)
+        assert a.nav.selected == 18 && a.nav.rows[a.nav.position].ix == 18
+        assert_rows_match_rebuild(mut a)
+        a.toggle_branch(2)
+        assert a.nav.selected == 18 && a.nav.rows[a.nav.position].ix == 18
+        assert_rows_match_rebuild(mut a)
+
+        // Select row before 4, toggle 4 collapse & expand -> position stays put.
+        a.select_item(14)
+        a.toggle_branch(4)
+        assert a.nav.selected == 14 && a.nav.rows[a.nav.position].ix == 14
+        assert_rows_match_rebuild(mut a)
+        a.toggle_branch(4)
+        assert a.nav.selected == 14 && a.nav.rows[a.nav.position].ix == 14
+        assert_rows_match_rebuild(mut a)
+    }
+}
+
+test "incremental toggle_branch handles large expansion before small tail and edge states" {
+    let nodes: Vec<Node> = [
+        Node { name: "root", size: 1000, kind: .Dir, children: [1, 2], items: 65 },
+        Node { name: "Big", size: 900, kind: .Dir, parent: .Some(0), children: [], items: 64 },
+        Node { name: "Tail", size: 100, kind: .File, parent: .Some(0) },
+    ]
+    for i in 0..64 {
+        let ix = nodes.len()
+        nodes[1].children.push(ix)
+        nodes.push(Node { name: "child_$i", size: 64 - i, kind: .File, parent: .Some(1) })
+    }
+    let a = Petal { session: Session { root: "/edge", tree: Tree { root_path: "/edge", nodes } } }
+    a.show_layout(.Outline)
+    a.select_item(2)
+    // Expand 64 rows ahead of 1-row tail (added > tail).
+    a.toggle_branch(1)
+    assert a.nav.rows.len() == 66 && a.nav.selected == 2 && a.nav.position == 65
+    assert_rows_match_rebuild(mut a)
+    a.toggle_branch(1)
+    assert a.nav.rows.len() == 2 && a.nav.selected == 2 && a.nav.position == 1
+    assert_rows_match_rebuild(mut a)
+
+    // Hidden selection inside collapsed folder gets revealed on expand.
+    a.nav.selected = 10
+    a.rebuild_rows()
+    assert a.nav.position == 0
+    a.toggle_branch(1)
+    assert a.nav.rows[a.nav.position].ix == 10
+    assert_rows_match_rebuild(mut a)
+
+    // Toggling a folder hidden inside a collapsed parent falls back safely.
+    let b = Petal { session: deep_nav_tree() }
+    b.show_layout(.Outline)
+    b.toggle_branch(5)
+    assert b.nav.expanded.contains(5)
+    assert_rows_match_rebuild(mut b)
+    // Toggling focus itself falls back safely.
+    b.toggle_branch(0)
+    assert_rows_match_rebuild(mut b)
+    // Toggling in Orbit leaves rows empty.
+    b.show_layout(.Orbit)
+    b.toggle_branch(1)
+    assert b.nav.rows.is_empty() && b.nav.position == 0 && b.nav.expanded.contains(1)
+}
+
+priv fn naive_sorted_children(tree: Tree, parent: u64, order: Sort) -> Vec<(u64, u64)> {
+    let children = tree.nodes[parent].children
+    let items: Vec<(u64, u64)> = []
+    for i in 0..children.len() { items.push((children[i], i)) }
+    if order != .Size {
+        items.sort_by { a, b =>
+            let left = tree.nodes[a.0]
+            let right = tree.nodes[b.0]
+            match order {
+                .Name => left.name.cmp(right.name)
+                .ReverseName => right.name.cmp(left.name)
+                .Smallest => left.size.cmp(right.size)
+                .Files => listed_files(right).cmp(listed_files(left))
+                .Fewest => listed_files(left).cmp(listed_files(right))
+                .Size => right.size.cmp(left.size)
+            }
+        }
+    }
+    items
+}
+
+priv fn assert_sort_matches_naive(tree: Tree) {
+    let orders = [Sort.Size, .Smallest, .Name, .ReverseName, .Files, .Fewest]
+    for order in orders {
+        let a = Petal { session: Session { root: "/sort", tree: Tree { root_path: tree.root_path.clone(), nodes: tree.nodes.clone() } } }
+        a.show_layout(.Outline)
+        a.nav.order = order
+        a.rebuild_rows()
+        let expected = naive_sorted_children(a.session.tree, 0, order)
+        assert a.nav.rows.len() == expected.len()
+        for i in 0..expected.len() {
+            assert a.nav.rows[i].ix == expected[i].0
+            assert a.nav.rows[i].group == expected[i].1
+        }
+    }
+}
+
+test "fast outline sorting matches naive comparator on tricky names, prefixes, ties, and UTF-8" {
+    let nul = std.text.from_scalar(0)
+    let names: Vec<str> = [
+        "", "a", "ab", "abc", "abcd", "abcde", "abcdef", "abcdefg", "abcdefgh", "abcdefghi",
+        "aaaaaaaa", "aaaaaaaa1", "aaaaaaaa2", "aaaaaaaa0", "aaaaaaaa", "aaaaaaa",
+        "ab${nul}", "ab${nul}c", "abcdefgh${nul}", "abcdefgh${nul}x",
+        "Zebra", "apple", "Apple", "!bang", "~tilde",
+        "café", "cafe", "café-1", "Über", "zebra", "日本語", "😀", "😀a",
+    ]
+    let nodes: Vec<Node> = [Node { name: "root", size: 10000, kind: .Dir, children: [], items: names.len() }]
+    // Give sizes with duplicates AND an out-of-order remainder at the end to exercise .Smallest fallback too.
+    for i in 0..names.len() {
+        let ix = nodes.len()
+        let sz: u64 = if i == names.len() - 1 { 9999 } else { (names.len() - (i / 3) * 3) * 10 }
+        let kind: Kind = if i % 3 == 0 { .Dir } else if i == names.len() - 1 { .Other } else { .File }
+        let items: u64 = if kind == .Dir { (i % 4) } else { 0 }
+        nodes[0].children.push(ix)
+        nodes.push(Node { name: names[i].clone(), size: sz, kind, parent: .Some(0), items })
+    }
+    assert_sort_matches_naive(Tree { root_path: "/sort", nodes })
+}
+
+test "fast outline sorting matches naive comparator on large shared-prefix and identical-name runs" {
+    let nodes: Vec<Node> = [Node { name: "root", size: 0, kind: .Dir, children: [], items: 0 }]
+    // 1. 48 files sharing a 24-byte prefix (>32 triggers multi-word iterative refinement).
+    for i in 0..48 {
+        let ix = nodes.len()
+        let rev = 47 - i
+        let suffix = if rev < 10 { "0$rev" } else { "$rev" }
+        nodes[0].children.push(ix)
+        nodes.push(Node { name: "shared_prefix_0123456789_$suffix", size: 5000 - i * 10, kind: .File, parent: .Some(0) })
+    }
+    // 2. 40 identical short names (>32 triggers identical-string stability path).
+    for i in 0..40 {
+        let ix = nodes.len()
+        nodes[0].children.push(ix)
+        nodes.push(Node { name: "same", size: 2000, kind: .File, parent: .Some(0) })
+    }
+    // 3. 40 identical 20-byte names.
+    for i in 0..40 {
+        let ix = nodes.len()
+        nodes[0].children.push(ix)
+        nodes.push(Node { name: "identical_twenty_chr", size: 1000, kind: .Dir, parent: .Some(0), items: 7 })
+    }
+    // 4. 40 mixed NUL-padded prefix collisions (>32 triggers NUL-fallback path).
+    let nul = std.text.from_scalar(0)
+    for i in 0..40 {
+        let ix = nodes.len()
+        let nm = if i % 2 == 0 { "pad0" } else { "pad0${nul}" }
+        nodes[0].children.push(ix)
+        nodes.push(Node { name: nm, size: 500 - i, kind: .File, parent: .Some(0) })
+    }
+    // Notice sizes above are strictly non-increasing (5000..4530, 2000, 1000, 500..461),
+    // exercising the O(N) .Smallest fast path with long equal-size runs too!
+    nodes[0].items = nodes.len() - 1
+    assert_sort_matches_naive(Tree { root_path: "/sort-runs", nodes })
 }

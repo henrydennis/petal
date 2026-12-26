@@ -3,39 +3,150 @@ namespace petal
 @derive(Copy, Eq)
 pub enum Match { Item(u64), Finding(u64) }
 
+priv const SEARCH_SUB_BATCH: u64 = 4096
+priv const SEARCH_CHUNK: u64 = 524288
+priv const SEARCH_BUDGET_NS: u64 = 6_000_000
+
 pub struct Search {
     text: str = ""
     needle: str = ""
+    ascii: bool = false
+    first: u8 = 0
+    first_mask: u8 = 0
+    last: u8 = 0
+    last_mask: u8 = 0
     hits: Vec<Match> = []
     cursor: u64 = 0
     next: u64 = 0
     limited: bool = false
 }
 
+priv fn is_ascii(s: str) -> bool {
+    for i in 0..s.len() {
+        if s.byte(i) >= 0x80 { return false }
+    }
+    true
+}
+
+// Returns 1 on ASCII match, 0 on pure-ASCII non-match, -1 if non-ASCII byte seen.
+priv fn ascii_contains_ci(hay: [u8], needle: [u8], first: u8, first_mask: u8, last: u8, last_mask: u8) -> i8 {
+    let hlen = hay.len()
+    let nlen = needle.len()
+    if hlen < nlen { return 0 }
+    let limit = hlen - nlen + 1
+    let last_off = nlen - 1
+    let i: u64 = 0
+    while i < limit {
+        let b = hay[i]
+        if b >= 0x80 { return -1 }
+        if (b | first_mask) == first {
+            if last_off == 0 { return 1 }
+            let lb = hay[i + last_off]
+            if (lb | last_mask) == last {
+                let matched = true
+                let j: u64 = 1
+                while j < last_off {
+                    let hb = hay[i + j]
+                    let nb = needle[j]
+                    if hb != nb {
+                        if hb >= 'A' && hb <= 'Z' && hb + 32 == nb {
+                            j += 1
+                            continue
+                        }
+                        matched = false
+                        break
+                    }
+                    j += 1
+                }
+                if matched { return 1 }
+            }
+        }
+        i += 1
+    }
+    let seen: u8 = 0
+    while i < hlen {
+        seen = seen | hay[i]
+        i += 1
+    }
+    if (seen & 0x80) != 0 { return -1 }
+    0
+}
+
+priv fn name_matches(name: str, needle: str, ascii: bool, first: u8, first_mask: u8, last: u8, last_mask: u8) -> bool {
+    if ascii {
+        let r = ascii_contains_ci(name, needle, first, first_mask, last, last_mask)
+        if r >= 0 { return r == 1 }
+    }
+    std.text.lower(name).contains(needle)
+}
+
+pub fn Search.searching(q: Search, s: Session) -> bool {
+    !q.needle.is_empty() && !q.limited && q.next < s.tree.nodes.len()
+}
+
 // Scan the in-memory names incrementally. A rare name on a multi-million
 // node volume must not block typing or redraw. Edits discard unfinished work.
 pub fn Search.start(mut q: Search, s: Session, text: str) {
-    q = Search { text: text.clone(), needle: std.text.lower(text.trim()) }
+    let needle = std.text.lower(text.trim())
+    let ascii = !needle.is_empty() && is_ascii(needle)
+    let first: u8 = if ascii { needle.byte(0) } else { 0 }
+    let first_mask: u8 = if ascii && first >= 'a' && first <= 'z' { 0x20 } else { 0 }
+    let last: u8 = if ascii { needle.byte(needle.len() - 1) } else { 0 }
+    let last_mask: u8 = if ascii && last >= 'a' && last <= 'z' { 0x20 } else { 0 }
+    q = Search { text: text.clone(), needle: move needle, ascii, first, first_mask, last, last_mask }
     if q.needle.is_empty() { return }
     for i in 0..s.findings.len() {
-        if !std.text.lower(s.findings[i].title).contains(q.needle) { continue }
+        if !name_matches(s.findings[i].title, q.needle, q.ascii, q.first, q.first_mask, q.last, q.last_mask) { continue }
         if q.hits.len() >= 100 { q.limited = true; break }
         q.hits.push(.Finding(i))
     }
 }
 
-pub fn Search.advance(mut q: Search, s: Session) -> bool {
+// Advance by at most `limit` nodes. Returns true only when visible results or
+// completion status changed, so zero-hit intermediate chunks avoid redraws.
+pub fn Search.advance(mut q: Search, s: Session, limit: u64 = SEARCH_CHUNK) -> bool {
     let t = s.tree
-    if q.needle.is_empty() || q.limited || q.next >= t.nodes.len() { return false }
-    let end = std.num.min(q.next + 16000, t.nodes.len())
-    for i in q.next..end {
-        let node = t.nodes[i]
-        if node.kind == .Other || !std.text.lower(node.name).contains(q.needle) || !t.is_attached(i) { continue }
-        if q.hits.len() >= 100 { q.limited = true; break }
-        q.hits.push(.Item(i))
+    if !q.searching(s) || limit == 0 { return false }
+    let hits_before = q.hits.len()
+    let nodes = t.nodes
+    let end = std.num.min(q.next + limit, nodes.len())
+    let ascii = q.ascii
+    let needle = q.needle
+    let first = q.first
+    let first_mask = q.first_mask
+    let last = q.last
+    let last_mask = q.last_mask
+    let i = q.next
+    while i < end {
+        if nodes[i].kind != .Other && (i == 0 || nodes[i].parent.is_some()) {
+            if name_matches(nodes[i].name, needle, ascii, first, first_mask, last, last_mask) && t.is_attached(i) {
+                if q.hits.len() >= 100 {
+                    q.limited = true
+                    break
+                }
+                q.hits.push(.Item(i))
+            }
+        }
+        i += 1
     }
-    q.next = end
-    true
+    q.next = i
+    q.hits.len() != hits_before || !q.searching(s)
+}
+
+pub fn Search.advance_budget(mut q: Search, s: Session, budget_ns: u64) -> bool needs { std.sys.Clock } {
+    if !q.searching(s) { return false }
+    let hits_before = q.hits.len()
+    let start = std.sys.Clock.now()
+    let scanned: u64 = 0
+    while q.searching(s) && scanned < SEARCH_CHUNK {
+        let batch = std.num.min(SEARCH_SUB_BATCH, SEARCH_CHUNK - scanned)
+        let before = q.next
+        let _ = q.advance(s, batch)
+        scanned += q.next.saturating_sub(before)
+        if !q.searching(s) { break }
+        if std.sys.Clock.now().saturating_sub(start) >= budget_ns { break }
+    }
+    q.hits.len() != hits_before || !q.searching(s)
 }
 
 pub fn Petal.show_finding(mut a: Petal, scope: u64, filter: Option<Safety>, index: Option<u64>) {
