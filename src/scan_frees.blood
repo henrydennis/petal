@@ -39,19 +39,19 @@ priv fn reclaim_file(entry: ScanEntry, fd: i32, path: str, shares: std.sync.Mute
 
 // Keep the parent open while its children are in flight. Each descendant
 // open resolves just one component, without following a substituted symlink.
-priv fn reclaim_child(parent: std.os.DirFd, name: str, device: u64, shares: std.sync.Mutex<Shares>,
+priv fn reclaim_child(parent: std.os.DirFd, dir_path: str, name: str, device: u64, shares: std.sync.Mutex<Shares>,
                       token: std.sync.Atomic<u64>, expected: u64, spare: std.sync.Atomic<u64>, mut data: std.bytes.Bytes) -> u64
     needs { ScanSys, std.os.Libc, std.tasks.Tasks } {
     if token.load(.Relaxed) != expected { return 0 }
     let dir = parent.open_dir_at_nofollow(name) ?? return 0
     defer std.os.DirFd.close_quiet(move dir)
-    reclaim_dir(dir, device, shares, token, expected, spare, mut data)
+    reclaim_dir(dir, std.path.join(dir_path, name), device, shares, token, expected, spare, mut data)
 }
 
-priv fn reclaim_dir(dir: std.os.DirFd, device: u64, shares: std.sync.Mutex<Shares>,
+priv fn reclaim_dir(dir: std.os.DirFd, dir_path: str, device: u64, shares: std.sync.Mutex<Shares>,
                     token: std.sync.Atomic<u64>, expected: u64, spare: std.sync.Atomic<u64>, mut data: std.bytes.Bytes) -> u64
     needs { ScanSys, std.os.Libc, std.tasks.Tasks } {
-    let listing = list_directory(dir, .Reclaim, mut data) ?? return 0
+    let listing = list_directory(dir, .Reclaim, mut data, Set.new(), dir_path) ?? return 0
     let folders: Vec<str> = []
     let freed = listing.direct
     for entry in move listing.entries {
@@ -67,14 +67,14 @@ priv fn reclaim_dir(dir: std.os.DirFd, device: u64, shares: std.sync.Mutex<Share
         let remaining = folders.len() - next
         let group = scan_group(spare, remaining)
         if group.workers == 1 {
-            freed += reclaim_child(dir, folders[next], device, shares, token, expected, spare, mut data)
+            freed += reclaim_child(dir, dir_path, folders[next], device, shares, token, expected, spare, mut data)
             next += 1
             continue
         }
         let totals = std.tasks.for_n_bounded<u64>(remaining, group.workers) { i =>
             defer finish_job(group, spare)
             let buffer = std.bytes.Bytes.new()
-            reclaim_child(dir, folders[next + i], device, shares, token, expected, spare, mut buffer)
+            reclaim_child(dir, dir_path, folders[next + i], device, shares, token, expected, spare, mut buffer)
         }
         for size in totals { freed += size }
         break
@@ -92,7 +92,7 @@ priv fn reclaim_path(path: str, shares: std.sync.Mutex<Shares>, spare: std.sync.
         let dir = std.os.DirFd.open_dir_nofollow(path) ?? return own
         defer std.os.DirFd.close_quiet(move dir)
         let data = std.bytes.Bytes.new()
-        return own + reclaim_dir(dir, meta.id.dev, shares, token, expected, spare, mut data)
+        return own + reclaim_dir(dir, path, meta.id.dev, shares, token, expected, spare, mut data)
     }
     if selected_file(path, mut meta) { return reclaim_file(meta, std.os.AT_FDCWD, path, shares) }
     let parent = std.path.parent(path) ?? "."

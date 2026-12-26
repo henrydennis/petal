@@ -130,8 +130,50 @@ priv fn sharing_flags(raw: [u8], start: u64, end: u64, common: u32, file: u32) -
     .Some(std.bytes.load_u64_le(raw, at))
 }
 
+priv const DARWIN_EOPNOTSUPP: i32 = 102
+priv const EXCLUDED_MOUNT_DEV: u64 = std.u64.MAX - 1
+
+// Prefer allocated blocks (matching macOS du/stat); fall back to logical size
+// when a filesystem omits block allocation counts.
+priv fn stat_file_size(st: std.sys.CStat) -> u64 {
+    let blocks = std.sys.stat_blocks(st)
+    if blocks > 0 { return blocks.to_u64() * 512 }
+    let logical = std.sys.stat_size(st)
+    if logical > 0 { logical.to_u64() } else { 0 }
+}
+
+priv fn is_excluded_dir(path: str) -> bool {
+    path == "/dev" || path == "/Volumes" || path == "/System/Volumes" ||
+        path == "/net" || path == "/home" ||
+        path == "/System/Volumes/Data/dev" ||
+        path == "/System/Volumes/Data/Volumes" ||
+        path == "/System/Volumes/Data/net" ||
+        path == "/System/Volumes/Data/home"
+}
+
+priv fn is_excluded_mount_dir(dir_path: str, name: str) -> bool {
+    if dir_path.is_empty() { return false }
+    if dir_path == "/Volumes" || dir_path == "/net" || dir_path == "/home" ||
+        dir_path == "/System/Volumes/Data/Volumes" ||
+        dir_path == "/System/Volumes/Data/net" ||
+        dir_path == "/System/Volumes/Data/home" {
+        return true
+    }
+    is_excluded_dir(std.path.join(dir_path, name))
+}
+
+priv fn skip_mount_stat(dir_path: str, name: str, mnt_status: u32) -> bool {
+    // DIR_MNTSTATUS_TRIGGER (0x2): never fstatat an autofs trigger mountpoint.
+    if (mnt_status & 2) != 0 { return true }
+    is_excluded_mount_dir(dir_path, name)
+}
+
+priv fn bulk_unsupported(code: i32) -> bool {
+    code == std.os.ENOTSUP || code == DARWIN_EOPNOTSUPP || code == std.os.EINVAL
+}
+
 priv fn decode_chunk(fd: std.os.DirFd, raw: [u8], count: u64, mode: ListingMode, mut out: Listing,
-                     finding_names: Set<str>)
+                     finding_names: Set<str>, dir_path: str = "")
     needs { std.os.Libc, ScanSys } fails { std.os.Errno } {
     if (mode == .Scan || mode == .Verify || mode == .Sharing) && out.entries.is_empty() { out.entries.reserve(count) }
     let pos: u64 = 0
@@ -147,11 +189,25 @@ priv fn decode_chunk(fd: std.os.DirFd, raw: [u8], count: u64, mode: ListingMode,
                 if entry_err != 0 { out.errors += 1; continue }
                 let dir = objtype == 2
                 if mode == .Outline && !dir { continue }
+                // Filesystems like msdosfs (FAT32) omit ATTR_FILE_ALLOCSIZE (bit 4)
+                // in getattrlistbulk. Recover the real size via fstatat without
+                // slowing down APFS/HFS+/ExFAT where bit 4 is always returned.
+                let size = dsize
+                let name = ""
+                let has_name = false
+                if objtype == 1 && (ret_file & 4) == 0 {
+                    name = std.text.from_utf8_lossy(raw[noff..noff + raw_len])
+                    has_name = true
+                    let st = fd.fstatat(name, std.os.AT_SYMLINK_NOFOLLOW) catch {
+                        std.os.Errno { .. } => { out.errors += 1; continue },
+                    }
+                    size = stat_file_size(st)
+                }
                 // Files beyond the report depth contribute their bytes and
                 // count, without allocating names or nodes. Hard links still
                 // pass through the scan-wide inode set.
                 if mode == .Totals && !dir && nlink == 1 {
-                    out.direct += dsize
+                    out.direct += size
                     out.omitted += 1
                     continue
                 }
@@ -168,28 +224,34 @@ priv fn decode_chunk(fd: std.os.DirFd, raw: [u8], count: u64, mode: ListingMode,
                         if mode == .Verify { out.uncertain = !exclusive }
                         else if exclusive {
                             // No name, inode or clone lookup is needed for this file.
-                            out.direct += dsize
+                            out.direct += size
                             continue
                         }
                     }
                 }
-                let name = if mode == .Totals && !dir { "" } else { std.text.from_utf8_lossy(raw[noff..noff + raw_len]) }
+                if !has_name && !(mode == .Totals && !dir) {
+                    name = std.text.from_utf8_lossy(raw[noff..noff + raw_len])
+                }
                 // Check sharing above for every file, including ones the
                 // findings command can fold directly into the folder total.
                 if !dir && nlink == 1 && !finding_names.is_empty() && !keep_finding_file(finding_names, name) {
-                    out.direct += dsize
+                    out.direct += size
                     out.omitted += 1
                     continue
                 }
                 let device = dev
                 if dir && (mnt_status & 1) != 0 {
-                    let st = fd.fstatat(name, std.os.AT_SYMLINK_NOFOLLOW) catch {
-                        std.os.Errno { .. } => { out.errors += 1; continue },
+                    if skip_mount_stat(dir_path, name, mnt_status) {
+                        device = EXCLUDED_MOUNT_DEV
+                    } else {
+                        let st = fd.fstatat(name, std.os.AT_SYMLINK_NOFOLLOW) catch {
+                            std.os.Errno { .. } => { out.errors += 1; continue },
+                        }
+                        device = std.sys.stat_dev(st)
                     }
-                    device = std.sys.stat_dev(st)
                 }
                 let entry = ScanEntry { name: "", is_dir: dir, id: Inode { dev: device, ino },
-                    nlink: nlink.to_u64(), size: dsize, dataless }
+                    nlink: nlink.to_u64(), size, dataless }
                 if (mode == .Sharing || mode == .Reclaim) && !dir {
                     let flags = sharing_flags(raw, start, pos, ret_cmn, ret_file) ?? 0
                     set_sharing(fd.raw_fd(), name, flags, mut entry)
@@ -204,9 +266,86 @@ priv fn decode_chunk(fd: std.os.DirFd, raw: [u8], count: u64, mode: ListingMode,
 @derive(Copy, Eq)
 priv enum ListingMode { Outline, Scan, Totals, Sharing, Verify, Reclaim }
 
-priv fn list_directory(fd: std.os.DirFd, mode: ListingMode, mut data: std.bytes.Bytes,
-                       finding_names: Set<str> = Set.new()) -> Listing
+priv fn list_directory_fallback(fd: std.os.DirFd, mode: ListingMode, finding_names: Set<str>, dir_path: str) -> Listing
+    needs { std.os.Libc } fails { std.os.Errno } {
+    let out = Listing {}
+    if mode == .Verify { out.uncertain = true }
+    let raw_entries = try {
+        let fresh = fd.open_dir_at_nofollow(".")?
+        defer std.os.DirFd.close_quiet(move fresh)
+        fresh.list_dir()?
+    } catch {
+        std.os.Errno { .. } => fd.list_dir()?,
+    }
+    if mode == .Scan || mode == .Verify || mode == .Sharing { out.entries.reserve(raw_entries.len()) }
+    for de in move raw_entries {
+        if mode == .Outline && de.kind != .Dir { continue }
+        if de.kind == .Dir && is_excluded_mount_dir(dir_path, de.name) {
+            out.entries.push(ScanEntry {
+                name: move de.name,
+                is_dir: true,
+                id: Inode { dev: EXCLUDED_MOUNT_DEV, ino: 0 },
+                nlink: 1,
+                size: 0,
+                dataless: false,
+            })
+            continue
+        }
+        let st = fd.fstatat(de.name, std.os.AT_SYMLINK_NOFOLLOW) catch {
+            std.os.Errno { .. } => { out.errors += 1; continue },
+        }
+        let fmode = std.sys.stat_mode(st) & 0xf000
+        let dir = fmode == 0x4000
+        if mode == .Outline && !dir { continue }
+        let reg = fmode == 0x8000
+        let nlink: u64 = if dir {
+            1
+        } else {
+            let l = std.sys.stat_nlink(st)
+            if l == 0 { 1 } else { l }
+        }
+        let size = if reg {
+            stat_file_size(st)
+        } else {
+            std.num.max(std.sys.stat_blocks(st), 0).to_u64() * 512
+        }
+        let dataless = (std.sys.stat_flags(st) & 0x40000000) != 0
+        if mode == .Totals && !dir && nlink == 1 {
+            out.direct += size
+            out.omitted += 1
+            continue
+        }
+        if mode == .Reclaim && !dir && nlink == 1 {
+            out.direct += size
+            continue
+        }
+        if !dir && nlink == 1 && !finding_names.is_empty() && !keep_finding_file(finding_names, de.name) {
+            out.direct += size
+            out.omitted += 1
+            continue
+        }
+        let name = if mode == .Totals && !dir { "" } else { move de.name }
+        out.entries.push(ScanEntry {
+            name,
+            is_dir: dir,
+            id: Inode { dev: std.sys.stat_dev(st), ino: std.sys.stat_ino(st) },
+            nlink,
+            size,
+            dataless,
+        })
+    }
+    out
+}
+
+priv fn list_directory_impl(fd: std.os.DirFd, mode: ListingMode, mut data: std.bytes.Bytes,
+                            finding_names: Set<str>, dir_path: str, simulated_bulk_err: i32) -> Listing
     needs { std.os.Libc, ScanSys } fails { std.os.Errno } {
+    if simulated_bulk_err != 0 {
+        if bulk_unsupported(simulated_bulk_err) {
+            return list_directory_fallback(fd, mode, finding_names, dir_path)?
+        }
+        fail std.os.Errno { code: simulated_bulk_err }
+    }
     let listing = Listing {}
     // The outline only needs directory names, devices, mount status and
     // dataless flags. Do not fetch allocation or inode data for this pass.
@@ -217,21 +356,35 @@ priv fn list_directory(fd: std.os.DirFd, mode: ListingMode, mut data: std.bytes.
     }
     let flags: u64 = if attrs.extended != 0 { 0x20 } else { 0 }
     if data.len() < 32768 { data = std.bytes.Bytes.zeroed(32768) }
+    let got_chunk = false
     loop {
         let buf = data.slice_mut(0, 32768)
         let n = ScanSys.bulk(fd.raw_fd(), mut attrs, mut buf, flags) catch {
-            std.os.Errno { code } => if code == std.os.EINTR { continue } else { fail std.os.Errno { code } },
+            std.os.Errno { code } => {
+                if code == std.os.EINTR { continue }
+                if !got_chunk && bulk_unsupported(code) {
+                    return list_directory_fallback(fd, mode, finding_names, dir_path)?
+                }
+                fail std.os.Errno { code }
+            },
         }
         if n == 0 { break }
-        decode_chunk(fd, buf, n.to_u64(), mode, mut listing, finding_names)?
+        got_chunk = true
+        decode_chunk(fd, buf, n.to_u64(), mode, mut listing, finding_names, dir_path)?
     }
     listing
+}
+
+priv fn list_directory(fd: std.os.DirFd, mode: ListingMode, mut data: std.bytes.Bytes,
+                       finding_names: Set<str> = Set.new(), dir_path: str = "") -> Listing
+    needs { std.os.Libc, ScanSys } fails { std.os.Errno } {
+    list_directory_impl(fd, mode, mut data, finding_names, dir_path, 0)?
 }
 
 priv fn read_listing(path: str, mode: ListingMode) -> Option<Listing> needs { std.os.Libc, ScanSys } {
     let dir = std.os.DirFd.open_dir_nofollow(path) catch { std.os.Errno { .. } => return .None }
     defer std.os.DirFd.close_quiet(move dir)
     let data = std.bytes.Bytes.new()
-    let listing = list_directory(dir, mode, mut data) catch { std.os.Errno { .. } => return .None }
+    let listing = list_directory(dir, mode, mut data, Set.new(), path) catch { std.os.Errno { .. } => return .None }
     .Some(move listing)
 }
