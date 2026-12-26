@@ -174,7 +174,7 @@ priv fn reclaim_entry(entry: ScanEntry, fd: i32, accs: ActiveSet,
         let id = accs.get(i).id
         if entry.nlink > 1 {
             let complete = buckets.with { mut b => complete_family(mut b[id].shares.links, entry.id, entry.nlink, entry.size) }
-            if !complete { continue }
+            if complete.is_none() { continue }
         }
         if !entry.shared {
             local_freed[i] += entry.size
@@ -183,10 +183,7 @@ priv fn reclaim_entry(entry: ScanEntry, fd: i32, accs: ActiveSet,
         if entry.refs > 1 {
             let clone_key = Inode { dev: entry.id.dev, ino: entry.clone_id }
             let size = buckets.with { mut b =>
-                if complete_family(mut b[id].shares.clones, clone_key, entry.refs, entry.size) {
-                    let family = b[id].shares.clones.lookup(clone_key) ?? Family { total: entry.refs, size: entry.size }
-                    family.size
-                } else { 0 }
+                complete_family(mut b[id].shares.clones, clone_key, entry.refs, entry.size) ?? 0
             }
             local_freed[i] += size
             continue

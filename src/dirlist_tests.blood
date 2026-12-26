@@ -64,6 +64,64 @@ test "absent and truncated sharing flags are distinct from a returned zero" {
     assert sharing_flags(record, 0, 40, 1, 0) == .Some(1)
 }
 
+test "bulk_sharing decodes 0x1300 clone fields in bit order and guards truncation" {
+    // Header (24) + ATTR_CMN_NAME ref (8) + CLONEID (8) + EXT_FLAGS (8) + REFCNT (4) = 52
+    let record: [u8; 52] = [0; 52]
+    record[21] = 0x13 // ret_ext = 0x1300
+    // clone_id = 0x0102030405060708 at offset 32 (LE)
+    record[32] = 0x08; record[33] = 0x07; record[34] = 0x06; record[35] = 0x05
+    record[36] = 0x04; record[37] = 0x03; record[38] = 0x02; record[39] = 0x01
+    // ext_flags = 0x41 at offset 40 (LE)
+    record[40] = 0x41
+    // clone_refcnt = 7 at offset 48 (LE)
+    record[48] = 7
+    let full = bulk_sharing(record, 0, 52, 1, 0)
+    assert full.has_flags && full.flags == 0x41
+    assert full.has_clone && full.clone_id == 0x0102030405060708 && full.refs == 7
+    let trunc_ref = bulk_sharing(record, 0, 51, 1, 0)
+    assert trunc_ref.has_flags && trunc_ref.flags == 0x41 && !trunc_ref.has_clone
+    let trunc_flags = bulk_sharing(record, 0, 47, 1, 0)
+    assert !trunc_flags.has_flags && !trunc_flags.has_clone
+    let trunc_id = bulk_sharing(record, 0, 39, 1, 0)
+    assert !trunc_id.has_flags && !trunc_id.has_clone
+    // Non-APFS reply with ext == 0 returns empty sharing info.
+    record[21] = 0
+    let absent = bulk_sharing(record, 0, 52, 1, 0)
+    assert !absent.has_flags && !absent.has_clone && absent.refs == 1
+}
+
+test "selected_entry matches metadata and selected_file across files, folders, symlinks and missing paths" {
+    provide { ScanSys, std.os.Libc, std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("petal-selentry")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = temp.path()
+        scan_file("$root/dir/file", 16384)?
+        std.os.link_bytes("$root/dir/file", "$root/hardlink")?
+        std.os.symlink("$root/dir/file", "$root/sym_file")?
+        std.os.symlink("$root/dir", "$root/sym_dir")?
+        std.os.symlink("$root/does-not-exist", "$root/sym_dangling")?
+        assert selected_entry("$root/missing").is_none()
+        let checks: Vec<str> = [
+            "$root/dir/file", "$root/hardlink", "$root/sym_file",
+            "$root/sym_dir", "$root/sym_dangling", "$root/dir",
+        ]
+        for path in checks {
+            let .Some(entry) = selected_entry(path) else { assert false; return }
+            let .Some(meta) = metadata(path) else { assert false; return }
+            assert entry.is_dir == meta.is_dir
+            assert entry.id == meta.id
+            assert entry.dataless == meta.dataless
+            if entry.is_dir {
+                assert entry.size == (allocation(path, false) ?? meta.size)
+            } else {
+                assert selected_file(path, mut meta)
+                assert entry.size == meta.size && entry.nlink == meta.nlink
+                assert entry.shared == meta.shared && entry.clone_id == meta.clone_id && entry.refs == meta.refs
+            }
+        }
+    }
+}
+
 test "plain retry after an optional sharing query starts from the beginning and cannot certify savings" {
     provide { ScanSys, std.os.Libc, std.sys.Host } {
         let temp = std.r#test.TempDir.with_prefix("petal-retry")?

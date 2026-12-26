@@ -141,3 +141,192 @@ test "batched reclaim accounts for multiple hardlinks and clones in the same dir
         assert frees_of(["$root/box", "$root/ext_clone"]) == box_own + 65536 + (1 << 20) + (512 << 10)
     }
 }
+
+test "fallback grouping matches direct attributes across folders, clones, hard links and missing files" {
+    provide { std.sys.Host, std.os.Libc, ScanSys, std.tasks.PoolTasks } {
+        let temp = std.r#test.TempDir.with_prefix("petal-fbgroup")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = temp.path()
+        let a = "$root/a"
+        let b = "$root/b"
+        std.sys.Fs.make_dir_all(a)?
+        std.sys.Fs.make_dir_all(b)?
+        let selected: Vec<str> = []
+        for i in 0..40 {
+            scan_file("$a/p_$i", 4096)?
+            scan_file("$b/q_$i", 8192)?
+            if i < 20 {
+                selected.push("$a/p_$i")
+                selected.push("$b/q_$i")
+            }
+        }
+        scan_file("$a/hl_one", 16384)?
+        std.os.link_bytes("$a/hl_one", "$b/hl_two")?
+        scan_file("$a/cl_orig", 262144)?
+        let copy = std.sys.command("/bin/cp")
+        copy.args = ["-c", "$a/cl_orig", "$b/cl_copy"]
+        let _ = std.sys.Process.run(copy)?
+        let token = std.sync.Atomic.new(0u64)
+        let spare = scan_slots()
+
+        // Partial link/clone selection plus missing entries.
+        let partial = selected.clone()
+        partial.push("$a/hl_one")
+        partial.push("$a/cl_orig")
+        partial.push("$a/does-not-exist")
+        partial.push("$b/also-missing")
+        let expected_partial = 20 * 4096 + 20 * 8192
+        assert frees_of(partial) == expected_partial
+        assert estimate_paths_mode(partial, token, 0, spare, false) == expected_partial
+
+        // Complete link + clone family across both fallback parent groups.
+        let complete = selected
+        complete.push("$a/hl_one")
+        complete.push("$b/hl_two")
+        complete.push("$a/cl_orig")
+        complete.push("$b/cl_copy")
+        let expected_complete = expected_partial + 16384 + 262144
+        assert frees_of(complete) == expected_complete
+        assert estimate_paths_mode(complete, token, 0, spare, false) == expected_complete
+
+        // Stale token cancels grouped fallback before listing.
+        let stale = std.sync.Atomic.new(9u64)
+        assert estimate_paths_mode(["$a/p_0", "$b/q_0"], stale, 1, spare, false) == 0
+    }
+}
+
+test "adaptive bulk clone attributes trigger on multi-chunk clones and stay off for ordinary and hard links" {
+    provide { std.sys.Host, std.os.Libc, ScanSys, std.tasks.PoolTasks } {
+        let temp = std.r#test.TempDir.with_prefix("petal-adaptive")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = temp.path()
+        let plain_dir = "$root/plain_hl"
+        let clone_dir = "$root/clones"
+        std.sys.Fs.make_dir_all(plain_dir)?
+        std.sys.Fs.make_dir_all(clone_dir)?
+        for i in 0..100 {
+            scan_file("$plain_dir/f_$i", 4096)?
+            std.os.link_bytes("$plain_dir/f_$i", "$plain_dir/l_$i")?
+        }
+        // Without clones, bulk_clones must remain false so ordinary/hardlink walks stay on 0x200.
+        let d_plain = std.os.DirFd.open_dir_nofollow(plain_dir)?
+        defer std.os.DirFd.close_quiet(move d_plain)
+        let buf = std.bytes.Bytes.new()
+        let tok = std.sync.Atomic.new(0u64)
+        let flag_plain = std.sync.Atomic.new(false)
+        let _ = list_directory_reclaim(d_plain, .Reclaim, mut buf, tok, 0, flag_plain)?
+        assert !flag_plain.load(.Relaxed)
+        assert frees_of([plain_dir.clone()]) == (allocation(plain_dir, false) ?? 0) + 100 * 4096
+
+        // Create >500 pure clones across multiple 32KB getattrlistbulk chunks (20 families x 26 files = 520).
+        for g in 0..20 {
+            scan_file("$clone_dir/src_$g", 8192)?
+            for k in 1..26 {
+                let cp = std.sys.command("/bin/cp")
+                cp.args = ["-c", "$clone_dir/src_$g", "$clone_dir/c_${g}_$k"]
+                let _ = std.sys.Process.run(cp)?
+            }
+        }
+        let d_clone = std.os.DirFd.open_dir_nofollow(clone_dir)?
+        defer std.os.DirFd.close_quiet(move d_clone)
+        let flag_clone = std.sync.Atomic.new(false)
+        let listing = list_directory_reclaim(d_clone, .Reclaim, mut buf, tok, 0, flag_clone)?
+        assert flag_clone.load(.Relaxed)
+        assert listing.entries.len() == 520
+        assert frees_of([clone_dir.clone()]) == (allocation(clone_dir, false) ?? 0) + 20 * 8192
+    }
+}
+
+test "hard links of pure and partial clones are accounted accurately in batched directories" {
+    provide { std.sys.Host, std.os.Libc, ScanSys, std.tasks.PoolTasks } {
+        let temp = std.r#test.TempDir.with_prefix("petal-hlclone")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = temp.path()
+        let box_dir = "$root/box"
+        std.sys.Fs.make_dir_all(box_dir)?
+        scan_file("$box_dir/orig", 1 << 20)?
+        let cp1 = std.sys.command("/bin/cp")
+        cp1.args = ["-c", "$box_dir/orig", "$box_dir/pure"]
+        let _ = std.sys.Process.run(cp1)?
+        std.os.link_bytes("$box_dir/pure", "$box_dir/pure_hl")?
+
+        assert frees_of(["$box_dir/pure"]) == 0
+        assert frees_of(["$box_dir/pure", "$box_dir/pure_hl"]) == 0
+        assert frees_of(["$box_dir/orig", "$box_dir/pure"]) == 0
+        assert frees_of(["$box_dir/orig", "$box_dir/pure", "$box_dir/pure_hl"]) == (1 << 20)
+
+        // Add a hard-linked partly edited clone (outside original stays alive).
+        scan_file("$root/ext_orig", 2 << 20)?
+        let cp2 = std.sys.command("/bin/cp")
+        cp2.args = ["-c", "$root/ext_orig", "$box_dir/part"]
+        let _ = std.sys.Process.run(cp2)?
+        let fd = std.sys.Fs.open("$box_dir/part", .ReadWriteNoFollow)?
+        let _ = fd.pwrite(Vec.filled(512 << 10, 5u8), 512 << 10) catch {
+            std.os.Errno { .. } => { std.sys.Fs.close_quiet(move fd); assert false; return },
+        }
+        std.sys.Fs.close(move fd)?
+        std.os.link_bytes("$box_dir/part", "$box_dir/part_hl")?
+        let priv_bytes = allocation("$box_dir/part", true) ?? 0
+        assert priv_bytes >= (512 << 10) && priv_bytes < (2 << 20)
+        assert frees_of(["$box_dir/part"]) == 0
+        assert frees_of(["$box_dir/part", "$box_dir/part_hl"]) == priv_bytes
+        assert frees_of([box_dir.clone()]) == (allocation(box_dir, false) ?? 0) + (1 << 20) + priv_bytes
+    }
+}
+
+test "symlinks and non-existent paths never follow targets or fail estimates" {
+    provide { std.sys.Host, std.os.Libc, ScanSys, std.tasks.PoolTasks } {
+        let temp = std.r#test.TempDir.with_prefix("petal-syms")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = temp.path()
+        scan_file("$root/target_dir/big", 262144)?
+        scan_file("$root/target_file", 65536)?
+        std.sys.Fs.make_dir_all("$root/links")?
+        std.os.symlink("$root/target_dir", "$root/links/to_dir")?
+        std.os.symlink("$root/target_file", "$root/links/to_file")?
+        std.os.symlink("$root/no_such_target", "$root/links/dangling")?
+        std.os.symlink("$root/links", "$root/links/loop")?
+
+        let .Some(s_dir) = metadata("$root/links/to_dir") else { assert false; return }
+        let .Some(s_file) = metadata("$root/links/to_file") else { assert false; return }
+        let .Some(s_dang) = metadata("$root/links/dangling") else { assert false; return }
+        let .Some(s_loop) = metadata("$root/links/loop") else { assert false; return }
+        assert frees_of(["$root/links/to_dir"]) == s_dir.size
+        assert frees_of(["$root/links/to_file"]) == s_file.size
+        assert frees_of(["$root/links/dangling"]) == s_dang.size
+        assert frees_of(["$root/links"]) == (allocation("$root/links", false) ?? 0) + s_dir.size + s_file.size + s_dang.size + s_loop.size
+        assert frees_of(["$root/nonexistent"]) == 0
+        assert frees_of(["$root/nonexistent", "$root/target_file", "$root/gone/file"]) == 65536
+    }
+}
+
+test "intra-directory cancellation aborts mid-walk cleanly" {
+    provide { std.sys.Host, std.os.Libc, ScanSys, std.tasks.PoolTasks } {
+        let temp = std.r#test.TempDir.with_prefix("petal-cancel")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = temp.path()
+        let wide = "$root/wide"
+        std.sys.Fs.make_dir_all(wide)?
+        for i in 0..1000 {
+            scan_file("$wide/f_$i", 4096)?
+        }
+        let dir = std.os.DirFd.open_dir_nofollow(wide)?
+        defer std.os.DirFd.close_quiet(move dir)
+        let buf = std.bytes.Bytes.new()
+        let tok = std.sync.Atomic.new(5u64)
+        let bc = std.sync.Atomic.new(false)
+        // Cancelled token exits before reading any chunks.
+        let empty = list_directory_reclaim(dir, .Reclaim, mut buf, tok, 4, bc)?
+        assert empty.direct == 0 && empty.entries.is_empty()
+        // Concurrent cancellation while walking completes cleanly without hanging.
+        let live_tok = std.sync.Atomic.new(1u64)
+        let _ = scope {
+            let walk = fork {
+                let _ = frees_while_current([wide.clone()], live_tok, 1)
+            }
+            live_tok.store(2, .Release)
+            std.tasks.Task.join_ok(move walk)
+        }
+        assert frees_of([wide.clone()]) == (allocation(wide, false) ?? 0) + 1000 * 4096
+    }
+}
