@@ -1006,3 +1006,90 @@ test "FastTree fallback_admin prefix matching handles root, trailing slash, sibl
         assert s4.admin_paths == ["/scan/foo", "/scan/bar"]
     }
 }
+
+test "can_collect reuses cached root bundle check on dot-containing roots and rejects bundle interiors" {
+    // 1. Dot-containing ordinary root (after finish): cached root_bundle_path avoids reparsing and allows collection.
+    let dot_tree = Tree { root_path: "/Users/dev.user/v1.2/project", nodes: [
+        Node { name: "project", kind: .Dir, size: 8192, children: [1, 2], items: 2 },
+        Node { name: "main.blood", kind: .File, size: 4096, parent: .Some(0), items: 1 },
+        Node { name: "Helper.app", kind: .Dir, size: 4096, parent: .Some(0), children: [3], items: 1 },
+        Node { name: "Info.plist", kind: .File, size: 4096, parent: .Some(2), items: 1 },
+    ] }
+    let s1 = Session { root: "/Users/dev.user/v1.2/project" }
+    s1.finish(move dot_tree, [], 100)
+    assert !s1.root_in_bundle && s1.root_bundle_path == "/Users/dev.user/v1.2/project"
+    assert s1.can_collect(1) && s1.can_collect(2) && !s1.can_collect(3)
+
+    // Mutating tree.root_path into a bundle interior invalidates the cached path check.
+    s1.tree.root_path = "/Users/dev.user/Editor.app/Contents/Resources"
+    assert !s1.can_collect(1)
+
+    // 2. Root already inside a bundle (via finish): sets root_in_bundle = true.
+    let bundle_tree = Tree { root_path: "/Users/dev.user/Editor.app/Contents/MacOS", nodes: [
+        Node { name: "MacOS", kind: .Dir, size: 4096, children: [1], items: 1 },
+        Node { name: "binary", kind: .File, size: 4096, parent: .Some(0), items: 1 },
+    ] }
+    let s2 = Session { root: "/Users/dev.user/Editor.app/Contents/MacOS" }
+    s2.finish(move bundle_tree, [], 200)
+    assert s2.root_in_bundle && !s2.can_collect(1)
+
+    // 3. Synthetic Session without finish still rejects bundle-interior root_path.
+    let s3 = Session { root: "/tmp/App.app/Contents", tree: Tree { root_path: "/tmp/App.app/Contents", nodes: [
+        Node { name: "Contents", kind: .Dir, size: 4096, children: [1], items: 1 },
+        Node { name: "Info.plist", kind: .File, size: 4096, parent: .Some(0), items: 1 },
+    ] } }
+    assert !s3.can_collect(1)
+}
+
+test "splice quarantine owner_cache cleanup evicts detached entries in both small and large quarantine paths" {
+    provide { RealTime, Darwin, UserHome("/qhome"), std.sys.Host, std.os.Libc } {
+        // Branch A: quarantine.len() <= owner_cache.len() (1 detached dir, 6 cached dirs).
+        let nodes_a: Vec<Node> = [Node { name: "root", kind: .Dir, size: 0 }]
+        let cache_a: Map<u64, bool> = Map.new()
+        for i in 0..6 {
+            let ix = nodes_a.len()
+            nodes_a[0].children.push(ix)
+            nodes_a.push(Node { name: "d$i", kind: .Dir, size: 0, parent: .Some(0) })
+            cache_a.insert(ix, true)
+        }
+        let sa = Session { root: "/qroot", tree: Tree { root_path: "/qroot", nodes: nodes_a } }
+        sa.findings_index = FindingsIndex { valid: true, root: "/qroot", home: "/qhome", owner_cache: move cache_a }
+        sa.splice(FoldersRead { fresh: [Fresh { ix: 1, gone: true }] }, .None)
+        assert sa.tree.quarantine.len() == 1
+        assert sa.findings_index.owner_cache.lookup(1).is_none()
+        for ix in 2..=6 { assert sa.findings_index.owner_cache.lookup(ix) == .Some(true) }
+
+        // Branch B: quarantine.len() > owner_cache.len() (120 quarantined nodes, 5 cached dirs where 2 are detached).
+        let nodes_b: Vec<Node> = [
+            Node { name: "root", kind: .Dir, size: 0, children: [1] },
+            Node { name: "drop", kind: .Dir, size: 0, parent: .Some(0) },
+        ]
+        let cache_b: Map<u64, bool> = Map.new()
+        cache_b.insert(1, true)
+        // Nested dir inside drop (will also be detached & quarantined).
+        let nested_ix = nodes_b.len()
+        nodes_b[1].children.push(nested_ix)
+        nodes_b.push(Node { name: "nested", kind: .Dir, size: 0, parent: .Some(1) })
+        cache_b.insert(nested_ix, true)
+        for i in 0..118 {
+            let fx = nodes_b.len()
+            nodes_b[1].children.push(fx)
+            nodes_b.push(Node { name: "f$i", kind: .File, size: 0, parent: .Some(1), items: 1 })
+        }
+        let kept_ids: Vec<u64> = []
+        for i in 0..3 {
+            let kx = nodes_b.len()
+            nodes_b[0].children.push(kx)
+            nodes_b.push(Node { name: "keep$i", kind: .Dir, size: 0, parent: .Some(0) })
+            cache_b.insert(kx, true)
+            kept_ids.push(kx)
+        }
+        let sb = Session { root: "/qroot", tree: Tree { root_path: "/qroot", nodes: nodes_b } }
+        sb.findings_index = FindingsIndex { valid: true, root: "/qroot", home: "/qhome", owner_cache: move cache_b }
+        sb.splice(FoldersRead { fresh: [Fresh { ix: 1, gone: true }] }, .None)
+        assert sb.tree.quarantine.len() == 120
+        assert sb.findings_index.owner_cache.lookup(1).is_none()
+        assert sb.findings_index.owner_cache.lookup(nested_ix).is_none()
+        for kx in kept_ids { assert sb.findings_index.owner_cache.lookup(kx) == .Some(true) }
+    }
+}

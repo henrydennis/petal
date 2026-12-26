@@ -271,7 +271,14 @@ pub fn is_bundle(name: str) -> bool {
 }
 
 priv fn path_in_bundle(path: str) -> bool {
-    for name in path.split("/") { if is_bundle(name) { return true } }
+    let i: u64 = 0
+    let n = path.len()
+    while i < n {
+        let start = i
+        while i < n && path.byte(i) != '/' { i += 1 }
+        if i > start && is_bundle(path[start..i]) { return true }
+        i += 1
+    }
     false
 }
 
