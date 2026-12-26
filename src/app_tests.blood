@@ -398,3 +398,96 @@ test "the membership index tracks inherited collection and resets on a new scan"
     a.nav.reset()
     assert a.nav.members.is_empty() && a.nav.summary.for_node.is_none()
 }
+
+test "outline preview skips files and empty folders without phantom animation" {
+    let a = ui_fixture()
+    a.session.tree.nodes.push(Node { name: "Empty", size: 0, kind: .Dir, parent: .Some(0) })
+    a.session.tree.nodes[0].children.push(4)
+    a.show_layout(.Outline)
+    a.select_item(1)
+    a.now = 100
+    assert a.sync_preview() && a.preview.moving && a.needs_frame()
+    a.now = 1200
+    assert a.sync_preview() && !a.preview.moving && !a.needs_frame()
+    assert !a.preview.parts.is_empty()
+
+    // Selecting a file clears the hidden preview immediately with zero wasted frames.
+    a.select_item(2)
+    a.now = 1300
+    assert !a.sync_preview()
+    assert !a.preview.moving && a.preview.retiring.is_empty() && a.preview.parts.is_empty()
+    assert !a.needs_frame()
+    for step in 1..61 {
+        a.now = 1300 + step * 12
+        assert !a.sync_preview() && !a.preview.moving && !a.needs_frame()
+    }
+
+    // Selecting a non-empty folder again reveals normally, then selecting an empty dir resets cleanly.
+    a.select_item(1)
+    a.now = 2100
+    assert a.sync_preview() && a.preview.moving && a.needs_frame()
+    a.select_item(4)
+    a.now = 2116
+    assert !a.sync_preview() && !a.preview.moving && a.preview.retiring.is_empty() && !a.needs_frame()
+}
+
+test "needs_frame tracks visible chart animations and disarms at idle or off-explore" {
+    let a = Petal { session: chart_example() }
+    a.sync_selection()
+    assert !a.needs_frame()
+    // Reveal
+    assert a.chart.update(a.session, a.mode, a.by, a.chart_width(), a.chart_height(), 100)
+    assert a.chart.moving && a.needs_frame()
+    // Switching away from Explore or into Outline hides the main chart from needs_frame.
+    a.show_page(.Findings)
+    assert !a.needs_frame()
+    a.show_page(.Explore)
+    assert a.needs_frame()
+    a.show_layout(.Outline)
+    assert !a.preview.moving && !a.needs_frame()
+    // Settle main chart back in Orbit -> needs_frame returns false immediately.
+    a.show_layout(.Orbit)
+    assert a.chart.update(a.session, a.mode, a.by, a.chart_width(), a.chart_height(), 1200)
+    assert !a.chart.moving && !a.needs_frame()
+    // Zoom arms needs_frame and disarms when settled.
+    a.navigate(1, false)
+    assert a.chart.update(a.session, a.mode, a.by, a.chart_width(), a.chart_height(), 1300)
+    assert a.chart.moving && a.needs_frame()
+    assert a.chart.update(a.session, a.mode, a.by, a.chart_width(), a.chart_height(), 3000)
+    assert !a.chart.moving && !a.needs_frame()
+    // Fold arms needs_frame and disarms when settled.
+    a.session.scanning = true
+    assert a.chart.update(a.session, a.mode, a.by, a.chart_width(), a.chart_height(), 3100)
+    a.session.scanning = false
+    a.session.revision += 1
+    assert a.chart.update(a.session, a.mode, a.by, a.chart_width(), a.chart_height(), 3200)
+    assert a.chart.phase == .Fold && a.chart.moving && a.needs_frame()
+    assert a.chart.update(a.session, a.mode, a.by, a.chart_width(), a.chart_height(), 4500)
+    assert !a.chart.moving && !a.needs_frame()
+}
+
+test "snapshots finds NOT_READABLE at tail, arbitrary index, or absent" {
+    provide { std.sys.Host, std.os.Libc, Darwin, UserHome(""), RealTime } {
+        let a = ui_fixture()
+        a.snapshots()
+        assert a.unreadable_size == 0
+
+        // Tail position (normal sorted order).
+        a.session.tree.nodes.push(Node { name: NOT_READABLE.clone(), size: 420, kind: .Other, parent: .Some(0) })
+        a.session.tree.nodes[0].children.push(4)
+        a.snapshots()
+        assert a.unreadable_size == 420
+
+        // Colliding `.Other` NOT_READABLE slices at tail: forward-first (largest) wins.
+        a.session.tree.nodes.push(Node { name: NOT_READABLE.clone(), size: 100, kind: .Other, parent: .Some(0) })
+        a.session.tree.nodes[0].children.push(5)
+        a.snapshots()
+        assert a.unreadable_size == 420
+
+        // Arbitrary earlier position (unsorted fallback).
+        a.session.tree.nodes[0].children = [4, 1, 2]
+        a.session.tree.nodes[4].size = 777
+        a.snapshots()
+        assert a.unreadable_size == 777
+    }
+}
