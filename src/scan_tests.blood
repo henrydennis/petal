@@ -136,14 +136,17 @@ test "incremental listings, subtree replacements and removals agree with fresh s
 }
 
 test "cloud-only children deeper than the live chart never settle their ancestor" {
-    let progress = std.sync.Mutex.new(Progress {})
-    progress.with { mut p => let _ = live_node(mut p, "/Data", .None) }
-    let job = ScanJob { path: "/Data/cloud", name: "cloud", own: 4096, depth: LIVE_DEPTH + 1, live: 0, dataless: true }
-    mark_cloud(progress, job)
-    let p = std.sync.Mutex.into_inner(move progress)
-    assert p.cloud_only == 1
-    assert p.live[0].size == 4096
-    assert !p.done[0]
+    provide { RealTime, std.sys.Clock.Fixed } {
+        let progress = std.sync.Mutex.new(Progress {})
+        progress.with { mut p => let _ = live_node(mut p, "/Data", .None) }
+        let job = ScanJob { path: "/Data/cloud", name: "cloud", own: 4096, depth: LIVE_DEPTH + 1, live: 0, dataless: true }
+        mark_cloud(progress, job)
+        let p = std.sync.Mutex.into_inner(move progress)
+        assert p.cloud_only == 1
+        let snap = live_snapshot(mut p, "/Data")
+        assert snap.tree.nodes[0].size == 4096
+        assert !snap.done[0]
+    }
 }
 
 test "a deep single-child chain still visits every parallel branch" {
@@ -258,5 +261,37 @@ test "very wide walks lend a bounded set of slots and return them across density
         rules.files_per_dir.store(0, .Relaxed)
         let (sparse, other) = walk_group(rules, 10)
         assert !other && sparse.workers == 1
+    }
+}
+
+test "batched hardlinks inside the same directory and across directories count each inode once" {
+    provide { RealTime, Darwin, UserHome("/tmp"), std.sys.Host, std.os.Libc, ScanSys, std.tasks.PoolTasks } {
+        let temp = std.r#test.TempDir.with_prefix("petal-batch-links")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = temp.path()
+        scan_file("$root/same/orig1.bin", 131072)?
+        scan_file("$root/same/orig2.bin", 65536)?
+        // Multiple hardlinks to the same inode in the SAME directory.
+        std.os.link_bytes("$root/same/orig1.bin", "$root/same/dup1a.bin")?
+        std.os.link_bytes("$root/same/orig1.bin", "$root/same/dup1b.bin")?
+        std.os.link_bytes("$root/same/orig2.bin", "$root/same/dup2a.bin")?
+        // Hardlinks to those same inodes across DIFFERENT sibling directories.
+        std.sys.Fs.make_dir_all("$root/other1")?
+        std.sys.Fs.make_dir_all("$root/other2")?
+        std.os.link_bytes("$root/same/orig1.bin", "$root/other1/cross1.bin")?
+        std.os.link_bytes("$root/same/orig2.bin", "$root/other2/cross2.bin")?
+        let .Some(s1) = metadata("$root/same/orig1.bin") else { assert false; return }
+        let .Some(s2) = metadata("$root/same/orig2.bin") else { assert false; return }
+        let d_root = allocation(root, false) ?? 0
+        let d_same = allocation("$root/same", false) ?? 0
+        let d_o1 = allocation("$root/other1", false) ?? 0
+        let d_o2 = allocation("$root/other2", false) ?? 0
+        let expected_bytes = s1.size + s2.size + d_root + d_same + d_o1 + d_o2
+        let tree = scan(root)
+        assert tree.nodes[0].items == 7
+        assert tree.nodes[0].size == expected_bytes
+        let serial = provide { std.tasks.Tasks = std.tasks.Tasks.Deterministic } { scan(root) }
+        assert serial.nodes[0].size == expected_bytes
+        assert serial.nodes[0].items == 7
     }
 }
