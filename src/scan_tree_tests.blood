@@ -66,6 +66,7 @@ test "event batches index repeated wide parents and keep exact file and firmlink
             assert batch.changed_folder(tree, path) == scalar.changed_folder(tree, path)
         }
         assert tree.find("$root$name") == .Some(i + 1)
+        assert batch.find(tree, "$root$name") == .Some(i + 1)
         if i % 2 == 0 { assert batch.changed_folder(tree, name) == .Some(i + 1) }
         else { assert batch.changed_folder(tree, name) == .Some(0) }
     }
@@ -257,6 +258,8 @@ test "FolderLookup.changed_folder single-pass dir walk handles wide dirs and pre
         tree.nodes[0].children.push(c)
         tree.nodes.push(Node { name: "file_$i", kind: .File, size: 1, parent: .Some(0) })
     }
+    tree.nodes[0].children.push(4202)
+    tree.nodes.push(Node { name: "other", kind: .Other, size: 1, parent: .Some(0) })
     // Single-pass dir-only lookup indexes wide dirs even when batch == false.
     let scalar = FolderLookup { batch: false }
     assert scalar.changed_folder(tree, "/wide/file_4199") == .Some(0)
@@ -269,4 +272,14 @@ test "FolderLookup.changed_folder single-pass dir walk handles wide dirs and pre
     assert scalar.folders.len() == 1
     // Tree.find (batch == false) must still locate files inside wide directories.
     assert tree.find("/wide/file_4199") == .Some(4201)
+    // A directory-only index must not hide regular files or Other entries.
+    let batched = FolderLookup { batch: true }
+    assert batched.find(tree, "/wide/file_4199") == .Some(4201)
+    assert batched.folders.len() == 1
+    assert batched.find(tree, "/wide/file_0") == .Some(2)
+    assert batched.find(tree, "/wide/other") == .Some(4202)
+    assert batched.find(tree, "/wide/keep_dir") == .Some(1)
+    assert batched.find(tree, "/wide/missing").is_none()
+    assert batched.find(tree, "/wide/file_0/nested").is_none()
+    assert batched.changed_folder(tree, "/wide/file_4199") == .Some(0)
 }

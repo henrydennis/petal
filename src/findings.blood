@@ -424,21 +424,6 @@ pub struct FindingsIndex {
     owner_cache: Map<u64, bool> = Map.new()
 }
 
-priv fn resolve_catalog_node(mut lookup: FolderLookup, tree: Tree, path: str) -> Option<u64> {
-    if lookup.find(tree, path) is .Some(ix) { return .Some(ix) }
-    // FolderLookup's dir index intentionally skips .File children. If a catalog
-    // target is a file (e.g. Docker.raw) inside an indexed wide parent, resolve
-    // its parent directory via the cached index and scan that folder for the file.
-    let parent_path = std.path.parent(path) catch { NotFound { .. } => return .None }
-    let leaf = std.path.file_name(path) catch { NotFound { .. } => return .None }
-    let .Some(parent_ix) = lookup.find(tree, parent_path) else { return .None }
-    if lookup.folders.get_view(parent_ix).is_none() { return .None }
-    for child in tree.nodes[parent_ix].children {
-        if tree.nodes[child].name == leaf { return .Some(child) }
-    }
-    .None
-}
-
 pub fn FindingsIndex.build(tree: Tree, bases: Bases, home: str, move owner_cache: Map<u64, bool>) -> FindingsIndex needs { Platform } {
     let root_in_bundle = tree.nodes.is_empty() || path_in_bundle(visible_root(tree.root_path))
     if root_in_bundle {
@@ -453,7 +438,7 @@ pub fn FindingsIndex.build(tree: Tree, bases: Bases, home: str, move owner_cache
     for c in categories {
         let entry: Option<(u64, str)> = if bases.locate(c) is .Some(path) {
             if (try std.path.file_name(path)).ok() is .Some(leaf) { let _ = catalog_names.insert(move leaf) }
-            if resolve_catalog_node(mut lookup, tree, path) is .Some(ix) &&
+            if lookup.find(tree, path) is .Some(ix) &&
                 !is_bundle(tree.nodes[ix].name) && !is_inside_bundle(tree, ix) {
                 .Some((ix, move path))
             } else { .None }
