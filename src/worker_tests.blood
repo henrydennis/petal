@@ -119,19 +119,18 @@ priv fn drain_burst_dirs(w: Worker, id: u64, expected: u64, timeout_ms: u64) -> 
     (seen, lost)
 }
 
-priv fn populate_burst_tree(root: str, dirs: u64, files_per_dir: u64) -> Vec<str> needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError } {
-    let files: Vec<str> = Vec.with_capacity(dirs * files_per_dir)
-    for d in 0..dirs {
-        let dir = "$root/d$d"
-        std.sys.Fs.make_dir_all(dir)?
-        for f in 0..files_per_dir {
-            let path = "$dir/f$f"
-            let fd = std.os.open(path, std.os.O_WRONLY | std.os.O_CREAT | std.os.O_TRUNC, 420u32) catch {
-                std.os.Errno { .. } => fail std.sys.io_of(std.os.EIO, "create burst file")
-            }
-            let _ = std.sys.Fs.close(move fd) ?? ()
-            files.push(move path)
+priv fn populate_burst_folder(root: str, d: u64, count: u64) -> Vec<str>
+    needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError } {
+    let files: Vec<str> = Vec.with_capacity(count)
+    let dir = "$root/d$d"
+    std.sys.Fs.make_dir_all(dir)?
+    for f in 0..count {
+        let path = "$dir/f$f"
+        let fd = std.os.open(path, std.os.O_WRONLY | std.os.O_CREAT | std.os.O_TRUNC, 420u32) catch {
+            std.os.Errno { .. } => fail std.sys.io_of(std.os.EIO, "create burst file")
         }
+        let _ = std.sys.Fs.close(move fd) ?? ()
+        files.push(move path)
     }
     files
 }
@@ -208,6 +207,20 @@ test "fsevents callback deduplicates 10000 interleaved events across 100 dirs wi
                 }
             }
 
+            // File-level bursts collapse to one scan of the parent. A later
+            // isolated edit on the same stream still uses the narrow path.
+            let file_word = FSEVENTS_ITEM_FILE.to_u64()
+            let pairs = Vec.filled(5000, file_word | (file_word << 32))
+            let _ = AdminSys.copy(flags_mem, pairs.view_of(), 10000 * 4)
+            dispatch_fsevents_batch(box_id, 10000, ptrs_mem, flags_mem)
+            let burst = w.updates.try_recv()
+            assert burst is .Ok(r) && r.id == 7 && (r.result is .Events { folders, files, lost } &&
+                !lost && files.is_empty() && folders.len() == 1 && folders[0] == "/tmp/scan")
+            dispatch_fsevents_batch(box_id, 1, ptrs_mem, flags_mem)
+            let edit = w.updates.try_recv()
+            assert edit is .Ok(r) && r.id == 7 && (r.result is .Events { folders, files, lost } &&
+                !lost && folders.is_empty() && files.len() == 1 && files[0] == "/tmp/scan/d0")
+
             // HistoryDone (0x10) must be ignored without marking lost or emitting folders.
             let hist_flags = AdminSys.alloc(1, 8)
             assert hist_flags != 0
@@ -229,71 +242,71 @@ test "fsevents callback deduplicates 10000 interleaved events across 100 dirs wi
     }
 }
 
-test "fsevents handles 10000-file and 50000-file bursts without ring overflows or unbounded state" {
-    provide { RealTime, Darwin, std.sys.Host, std.os.Libc, ScanSys, AdminSys, TrashSys, std.tasks.PoolTasks,
-              AppKit, objc.Runtime, objc.ArcRuntime, objc.TryRuntime, objc.DarwinArc, objc.DarwinAutoreleasePool } {
-        // Phase 1: 10,000-file live burst across 100 dirs -> fast drain and full delivery
-        // (while handling OS-level fseventsd MustScanSubDirs/UserDropped cleanly on busy VMs).
-        let temp10k = std.r#test.TempDir.with_prefix("petal-burst10k")?
-        defer std.r#test.TempDir.close_quiet(move temp10k)
-        let root10k = temp10k.path()
-        let files10k = populate_burst_tree(root10k, 100, 100)?
-        std.sys.Clock.sleep(std.time.millis(500))
-        provide { UserHome(root10k.clone()) } {
-            let w = Worker.new()
-            defer Worker.release(move w)
-            let (seen, lost, drain_ms) = scope {
-                let events = fork { watch_roots(w) }
-                w.generation.store(1, .Release)
-                let _ = w.roots.send(WatchRoot { id: 1, path: root10k.clone() })
-                assert wait_watching_reply(w, 1, 5000)
-                std.sys.Clock.sleep(std.time.millis(50))
-                touch_all_files(files10k, 1_800_000_000i64)
-                let t0 = now_ms()
-                let (s, l) = drain_burst_dirs(w, 1, 100, 8000)
-                let dt = now_ms().saturating_sub(t0)
-                w.shutdown()
-                std.tasks.Task.join_ok(move events)
-                (s, l, dt)
-            }
-            assert drain_ms < 5000
-            if !lost {
-                for d in 0..100 {
-                    assert seen.contains("$root10k/d$d")
-                }
-            }
+priv fn exercise_watcher_burst(dirs: u64, timeout_ms: u64, stamp: i64) -> (bool, bool, u64)
+    needs { Darwin, TimeControl, std.sys.Fs, std.sys.Env, std.sys.Clock, std.os.Libc, std.tasks.Tasks }
+    fails { std.sys.IoError } {
+    // A real fseventsd overflow can signal loss under heavy load. Otherwise
+    // every directory must arrive within the original drain budget.
+    let temp = std.r#test.TempDir.with_prefix("petal-burst-$dirs")?
+    defer std.r#test.TempDir.close_quiet(move temp)
+    let root = temp.path()
+    // Bound setup and teardown concurrency by directory. Keep the single
+    // stream of modifications, the file count and the drain deadline intact.
+    let per_dir: u64 = 100
+    let groups = std.tasks.for_n_bounded<Result<Vec<str>, std.sys.IoError>>(dirs, 4) { d =>
+        try populate_burst_folder(root, d, per_dir)
+    }
+    let files: Vec<str> = Vec.with_capacity(dirs * per_dir)
+    for group in move groups {
+        match move group {
+            .Ok(paths) => { for path in move paths { files.push(move path) } },
+            .Err(e) => fail e,
         }
+    }
+    defer {
+        std.tasks.for_n_unordered(dirs, 4) { d =>
+            for i in 0..per_dir { let _ = std.os.unlink(files[d * per_dir + i]) ?? () }
+        }
+    }
+    std.sys.Clock.sleep(std.time.millis(500))
+    provide { UserHome(root.clone()) } {
+        let w = Worker.new()
+        defer Worker.release(move w)
+        let (watching, seen, lost, drain_ms) = scope {
+            let events = fork { watch_roots(w) }
+            w.generation.store(1, .Release)
+            let _ = w.roots.send(WatchRoot { id: 1, path: root.clone() })
+            let active = wait_watching_reply(w, 1, 5000)
+            std.sys.Clock.sleep(std.time.millis(50))
+            touch_all_files(files, stamp)
+            let t0 = now_ms()
+            let (s, l) = drain_burst_dirs(w, 1, dirs, timeout_ms)
+            let dt = now_ms().saturating_sub(t0)
+            w.shutdown()
+            std.tasks.Task.join_ok(move events)
+            (active, s, l, dt)
+        }
+        let complete = for d in 0..dirs {
+            if !seen.contains("$root/d$d") { break false }
+        } else { true }
+        (watching, lost || complete, drain_ms)
+    }
+}
 
-        // Phase 2: 50,000-file live burst across 500 dirs -> bounded memory and fast drain.
-        let temp50k = std.r#test.TempDir.with_prefix("petal-burst50k")?
-        defer std.r#test.TempDir.close_quiet(move temp50k)
-        let root50k = temp50k.path()
-        let files50k = populate_burst_tree(root50k, 500, 100)?
-        std.sys.Clock.sleep(std.time.millis(500))
-        provide { UserHome(root50k.clone()) } {
-            let w = Worker.new()
-            defer Worker.release(move w)
-            let (seen, lost, drain_ms) = scope {
-                let events = fork { watch_roots(w) }
-                w.generation.store(1, .Release)
-                let _ = w.roots.send(WatchRoot { id: 1, path: root50k.clone() })
-                assert wait_watching_reply(w, 1, 5000)
-                std.sys.Clock.sleep(std.time.millis(50))
-                touch_all_files(files50k, 1_800_000_010i64)
-                let t0 = now_ms()
-                let (s, l) = drain_burst_dirs(w, 1, 500, 10000)
-                let dt = now_ms().saturating_sub(t0)
-                w.shutdown()
-                std.tasks.Task.join_ok(move events)
-                (s, l, dt)
-            }
-            assert drain_ms < 5000
-            if !lost {
-                for d in 0..500 {
-                    assert seen.contains("$root50k/d$d")
-                }
-            }
-        }
+// Give each real filesystem fixture its own setup and teardown budget.
+test "fsevents handles a 10000-file burst across 100 folders" {
+    provide { RealTime, Darwin, std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        let (watching, delivered, drain_ms) = exercise_watcher_burst(100, 8000, 1_800_000_000i64)?
+        assert watching && delivered
+        assert drain_ms < 5000
+    }
+}
+
+test "fsevents handles a 50000-file burst across 500 folders" {
+    provide { RealTime, Darwin, std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        let (watching, delivered, drain_ms) = exercise_watcher_burst(500, 10000, 1_800_000_010i64)?
+        assert watching && delivered
+        assert drain_ms < 5000
     }
 }
 
@@ -663,15 +676,16 @@ test "out-of-order survey replies re-sort findings, clear surveying state and re
             Finding { title: "Small", blurb: "", safety: .Safe, size: 300, allocated: 300, nodes: [3], fix: .Trash, pending: true },
         ]
         s.queue_surveys(w)
-        assert s.surveying.lookup(1) == .Some(false)
-        assert s.surveying.lookup(2) == .Some(false)
-        assert s.surveying.lookup(3) == .Some(false)
+        assert s.surveying.lookup(1) is .Some(active) && !active.stale
+        assert s.surveying.lookup(2) is .Some(active) && !active.stale
+        assert s.surveying.lookup(3) is .Some(active) && !active.stale
         // Drain the 3 queued work items.
         for _ in 0..3 { assert w.surveys.try_recv().is_ok() }
         assert !w.surveys.try_recv().is_ok()
 
         // Mark Medium stale while in flight, then deliver replies out of order.
-        s.surveying.insert(2, true)
+        let .Some(current) = s.surveying.lookup(2) else { assert false; return }
+        s.surveying.insert(2, SurveyTrack { seq: current.seq, stale: true })
         let order0 = s.finding_order
         s.receive(w, .Survey { title: "Small", nodes: [3], allocated: 300, bytes: 300 }, 1000)
         assert s.surveying.lookup(3).is_none()
@@ -694,7 +708,7 @@ test "out-of-order survey replies re-sort findings, clear surveying state and re
 
         // Re-queuing submits only the stale Medium finding.
         s.queue_surveys(w)
-        assert s.surveying.lookup(2) == .Some(false)
+        assert s.surveying.lookup(2) is .Some(active) && !active.stale
         assert w.surveys.try_recv().is_ok()
         assert !w.surveys.try_recv().is_ok()
 
@@ -1012,5 +1026,226 @@ test "interactive requests do not stall behind an in-flight estimate and estimat
             saw_scan && saw_volumes && saw_live_est && !saw_stale_est && !saw_v2 && saw_v3
         }
         assert ok
+    }
+}
+
+test "cancelled refresh aborts immediately without blocking a new scan" {
+    provide { RealTime, Darwin, std.sys.Host, std.os.Libc, ScanSys, AdminSys, TrashSys, std.tasks.PoolTasks,
+              AppKit, objc.Runtime, objc.ArcRuntime, objc.TryRuntime, objc.DarwinArc, objc.DarwinAutoreleasePool } {
+        let temp = std.r#test.TempDir.with_prefix("petal-cancel-refresh")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = temp.path()
+        let big = "$root/big"
+        let small = "$root/small"
+        for i in 0..400 { scan_file("$big/f_$i.dat", 64)? }
+        scan_file("$small/one.txt", 4096)?
+
+        let env = std.sys.EnvMap.from([("PETAL_STATE_DIR", "$root/state")])?
+        provide { UserHome(root.clone()), std.sys.Env.Fixed(move env) } {
+            // Direct unit check: pre-cancelled read_changes returns immediately with empty result.
+            let pre_cancel = std.sync.Atomic.new(true)
+            let empty = read_changes(big, [Stale { ix: 0, path: big.clone(), recursive: false }], pre_cancel)
+            assert empty.fresh.is_empty()
+
+            // Integration check: switching to small while a heavy Refresh is queued/in-flight completes quickly.
+            let w = Worker.new()
+            defer Worker.release(move w)
+            let elapsed_ms = scope {
+                let scan_t = fork { process_requests(w) }
+                let surveys_t = fork { process_surveys(w) }
+                let events_t = fork { watch_roots(w) }
+                let s = Session {}
+                s.start(small)
+                let _ = s.poll(w)
+                let deadline = now_ms() + 8000
+                while s.scanning && now_ms() < deadline {
+                    std.sys.Clock.sleep(std.time.millis(2))
+                    let _ = s.poll(w)
+                }
+                assert !s.scanning && s.files == 1
+                let stale: Vec<Stale> = []
+                for _ in 0..40 { stale.push(Stale { ix: 0, path: big.clone(), recursive: false }) }
+                w.submit(s.generation, .Refresh { root: big.clone(), stale, startup: false })
+                std.sys.Clock.sleep(std.time.millis(5))
+                let t0 = now_ms()
+                s.start(small)
+                let _ = s.poll(w)
+                while s.scanning && now_ms() < deadline {
+                    std.sys.Clock.sleep(std.time.millis(2))
+                    let _ = s.poll(w)
+                }
+                let ms = now_ms().saturating_sub(t0)
+                assert !s.scanning && s.files == 1
+                w.shutdown()
+                std.tasks.Task.join_ok(move events_t)
+                std.tasks.Task.join_ok(move surveys_t)
+                std.tasks.Task.join_ok(move scan_t)
+                ms
+            }
+            assert elapsed_ms < 2000
+        }
+    }
+}
+
+test "switching roots does not stall behind the watch batch timeout" {
+    provide { RealTime, Darwin, std.sys.Host, std.os.Libc, ScanSys, AdminSys, TrashSys, std.tasks.PoolTasks,
+              AppKit, objc.Runtime, objc.ArcRuntime, objc.TryRuntime, objc.DarwinArc, objc.DarwinAutoreleasePool } {
+        let temp = std.r#test.TempDir.with_prefix("petal-rescan-fast")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = temp.path()
+        let first = "$root/first"
+        let second = "$root/second"
+        scan_file("$first/a.txt", 4096)?
+        scan_file("$second/b.txt", 8192)?
+        let env = std.sys.EnvMap.from([("PETAL_STATE_DIR", "$root/state")])?
+        provide { UserHome(root.clone()), std.sys.Env.Fixed(move env) } {
+            let w = Worker.new()
+            defer Worker.release(move w)
+            let total_ms = scope {
+                let scan_t = fork { process_requests(w) }
+                let surveys_t = fork { process_surveys(w) }
+                let events_t = fork { watch_roots(w) }
+                let s = Session {}
+                s.start(first)
+                let _ = s.poll(w)
+                let deadline = now_ms() + 8000
+                while s.scanning && now_ms() < deadline {
+                    std.sys.Clock.sleep(std.time.millis(2))
+                    let _ = s.poll(w)
+                }
+                assert !s.scanning && s.files == 1
+                // Let the active watch lane park inside next_batch.
+                std.sys.Clock.sleep(std.time.millis(20))
+                let sum: u64 = 0
+                for run in 0..5 {
+                    let target = if run % 2 == 0 { second } else { first }
+                    let t0 = now_ms()
+                    s.start(target)
+                    let _ = s.poll(w)
+                    while s.scanning && now_ms() < deadline {
+                        std.sys.Clock.sleep(std.time.millis(2))
+                        let _ = s.poll(w)
+                    }
+                    assert !s.scanning && s.files == 1
+                    sum += now_ms().saturating_sub(t0)
+                    std.sys.Clock.sleep(std.time.millis(20))
+                }
+                w.shutdown()
+                std.tasks.Task.join_ok(move events_t)
+                std.tasks.Task.join_ok(move surveys_t)
+                std.tasks.Task.join_ok(move scan_t)
+                sum
+            }
+            // Previously 5 switches stalled ~600+ ms behind next_batch(150).
+            assert total_ms < 300
+        }
+    }
+}
+
+test "rapid root switches and concurrent refreshes converge cleanly without leaking watchers" {
+    provide { RealTime, Darwin, std.sys.Host, std.os.Libc, ScanSys, AdminSys, TrashSys, std.tasks.PoolTasks,
+              AppKit, objc.Runtime, objc.ArcRuntime, objc.TryRuntime, objc.DarwinArc, objc.DarwinAutoreleasePool } {
+        let temp = std.r#test.TempDir.with_prefix("petal-rapid-switch")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = temp.path()
+        let dirs: Vec<str> = []
+        for i in 0..4 {
+            let d = "$root/dir_$i"
+            for j in 0..(i + 1) { scan_file("$d/file_$j.bin", 4096)? }
+            dirs.push(move d)
+        }
+        let env = std.sys.EnvMap.from([("PETAL_STATE_DIR", "$root/state")])?
+        provide { UserHome(root.clone()), std.sys.Env.Fixed(move env) } {
+            let w = Worker.new()
+            defer Worker.release(move w)
+            let ok = scope {
+                let scan_t = fork { process_requests(w) }
+                let surveys_t = fork { process_surveys(w) }
+                let events_t = fork { watch_roots(w) }
+                let s = Session {}
+                // Fire 12 rapid root switches back-to-back with queued refreshes in between.
+                for i in 0..12 {
+                    let target = dirs[i % dirs.len()]
+                    s.start(target)
+                    let _ = s.poll(w)
+                    w.submit(s.generation, .Refresh {
+                        root: target.clone(),
+                        stale: [Stale { ix: 0, path: target.clone(), recursive: false }],
+                        startup: false,
+                    })
+                    if i % 3 == 0 { std.sys.Clock.sleep(std.time.millis(3)) }
+                }
+                let final_dir = dirs[3]
+                s.start(final_dir)
+                let _ = s.poll(w)
+                let deadline = now_ms() + 8000
+                while s.scanning && now_ms() < deadline {
+                    std.sys.Clock.sleep(std.time.millis(2))
+                    let _ = s.poll(w)
+                }
+                let converged = !s.scanning && s.root == final_dir && s.files == 4
+                w.shutdown()
+                std.tasks.Task.join_ok(move events_t)
+                std.tasks.Task.join_ok(move surveys_t)
+                std.tasks.Task.join_ok(move scan_t)
+                converged
+            }
+            assert ok
+        }
+    }
+}
+
+test "wide live scans switch to file notifications and refresh only the changed sibling" {
+    provide { RealTime, Darwin, std.sys.Host, std.os.Libc, ScanSys, AdminSys, TrashSys, std.tasks.PoolTasks,
+              AppKit, objc.Runtime, objc.ArcRuntime, objc.TryRuntime, objc.DarwinArc, objc.DarwinAutoreleasePool } {
+        let tmp = std.r#test.TempDir.with_prefix("petal-watch-wide")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+        let _ = populate_burst_folder(root, 0, WIDE_WATCH_THRESHOLD)?
+        let dir = "$root/d0"
+        let path = "$dir/f0"
+        let env = std.sys.EnvMap.from([("PETAL_STATE_DIR", "$root/state")])?
+        provide { UserHome(root.clone()), std.sys.Env.Fixed(move env) } {
+            let w = Worker.new()
+            defer Worker.release(move w)
+            let ok = scope {
+                let events = fork { watch_roots(w) }
+                let scanner = fork { process_requests(w) }
+                let s = Session {}
+                s.start(dir)
+                let _ = s.poll(w)
+                let deadline = now_ms() + 8000
+                while s.scanning && now_ms() < deadline {
+                    std.sys.Clock.sleep(std.time.millis(5))
+                    let _ = s.poll(w)
+                }
+                let ready = !s.scanning && !s.out_of_date && s.tree.wide_folders
+                s.last_refresh = now_ms() + 60_000
+                // An edit during the stream handover is still covered by
+                // the original directory stream. Wait for precise delivery.
+                let until = now_ms() + 4000
+                while ready && !s.file_changes.contains(path) && now_ms() < until {
+                    let _ = scan_file(path, 8192) ?? ()
+                    std.sys.Clock.sleep(std.time.millis(150))
+                    let _ = s.poll(w)
+                }
+                let delivered = s.file_changes.contains(path)
+                s.last_refresh = 0
+                let _ = s.poll(w)
+                let done = now_ms() + 5000
+                while s.refreshing && now_ms() < done {
+                    std.sys.Clock.sleep(std.time.millis(5))
+                    let _ = s.poll(w)
+                }
+                let changed = s.tree.find(path) ?? 0
+                let applied = changed != 0 && s.tree.nodes[changed].size == 8192 &&
+                    !s.tree.nodes[changed].exclusive && !s.refreshing && !s.out_of_date
+                w.shutdown()
+                std.tasks.Task.join_ok(move events)
+                std.tasks.Task.join_ok(move scanner)
+                ready && delivered && applied
+            }
+            assert ok
+        }
     }
 }

@@ -211,7 +211,15 @@ pub fn scan_with_bases(root: str, bases: Bases, progress: std.sync.Mutex<Progres
     if !unreadable.is_empty() {
         for id in result.hardlinks.items_view() { hardlinks.push(id) }
     }
-    Tree { root_path: root.clone(), nodes: batch.nodes, errors, cloud_only, unreadable, hardlinks, sorted: true, dir_own: batch.dir_own }
+    let tree = Tree { root_path: root.clone(), nodes: batch.nodes, errors, cloud_only, unreadable, hardlinks, sorted: true,
+                      dir_own: batch.dir_own, wide_folders: rules.wide_folders.load(.Relaxed) }
+    if !result.hardlink_dirs.is_empty() {
+        let lookup = FolderLookup { batch: result.hardlink_dirs.len() >= 8 }
+        for path in result.hardlink_dirs.items_view() {
+            if lookup.find(tree, path) is .Some(ix) { let _ = tree.hardlink_dirs.insert(ix) }
+        }
+    }
+    tree
 }
 
 pub fn scan_progress(root: str, progress: std.sync.Mutex<Progress>, cancelled: std.sync.Atomic<bool>,

@@ -12,6 +12,7 @@ priv struct Rules {
     device: u64, data_device: u64, spare: std.sync.Atomic<u64>,
     mode: ScanMode = .Full, file_depth: u64 = std.u64.MAX, finding_names: Set<str> = Set.new(),
     files_per_dir: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64),
+    wide_folders: std.sync.Atomic<bool> = std.sync.Atomic.new(false),
     bulk_spare: std.sync.Atomic<u64>,
     active_hotspots: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64),
     files: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64),
@@ -86,6 +87,7 @@ priv fn admits(rules: Rules, path: str, dev: u64) -> bool {
 
 priv struct WalkState {
     hardlinks: Set<Inode> = Set.new(),
+    hardlink_dirs: Set<str> = Set.new(),
 }
 
 @derive(Copy)
@@ -201,7 +203,7 @@ priv fn walk_child(tree: std.sync.Mutex<ScanTree>, mut buffer: std.bytes.Bytes, 
         },
     }
     defer std.os.DirFd.close_quiet(move child)
-    let listing = scan_listing(child, job, rules, progress, mut buffer)
+    let listing = scan_listing(child, job, rules, progress, mut buffer, cancelled)
     if reopened { listing.uncertain = true }
     walk_open(tree, mut buffer, child, job, rules, state, progress, cancelled, buffers, mut accum, move listing)
 }
@@ -218,23 +220,25 @@ priv fn mark_cloud(progress: std.sync.Mutex<Progress>, job: ScanJob) {
 // An optional sharing query must never hide a readable folder. Restart
 // from the same open directory, even if the first request advanced its
 // cursor. Ordinary metadata cannot establish exclusive ownership.
-priv fn retry_listing(dir: std.os.DirFd, mut buffer: std.bytes.Bytes, names: Set<str>, dir_path: str = "") -> Listing
+priv fn retry_listing(dir: std.os.DirFd, mut buffer: std.bytes.Bytes, names: Set<str>, dir_path: str = "",
+                      cancelled: std.sync.Atomic<bool> = std.sync.Atomic.new(false)) -> Listing
     needs { ScanSys, std.os.Libc } fails { std.os.Errno } {
     let fresh = dir.open_dir_at_nofollow(".")?
     defer std.os.DirFd.close_quiet(move fresh)
-    let listing = list_directory(fresh, .Scan, mut buffer, names, dir_path)?
+    let listing = list_directory(fresh, .Scan, mut buffer, names, dir_path, cancelled)?
     listing.uncertain = true
     listing
 }
 
-priv fn scan_entries(dir: std.os.DirFd, mode: ListingMode, mut buffer: std.bytes.Bytes, names: Set<str>, dir_path: str = "") -> Listing
+priv fn scan_entries(dir: std.os.DirFd, mode: ListingMode, mut buffer: std.bytes.Bytes, names: Set<str>, dir_path: str = "",
+                      cancelled: std.sync.Atomic<bool> = std.sync.Atomic.new(false)) -> Listing
     needs { ScanSys, std.os.Libc } fails { std.os.Errno } {
-    if mode != .Verify { return list_directory(dir, mode, mut buffer, names, dir_path)? }
-    let first = list_directory(dir, .Verify, mut buffer, names, dir_path) catch {
-        std.os.Errno { .. } => return retry_listing(dir, mut buffer, names, dir_path)?,
+    if mode != .Verify { return list_directory(dir, mode, mut buffer, names, dir_path, cancelled)? }
+    let first = list_directory(dir, .Verify, mut buffer, names, dir_path, cancelled) catch {
+        std.os.Errno { .. } => return retry_listing(dir, mut buffer, names, dir_path, cancelled)?,
     }
     if first.errors > 0 {
-        if (try retry_listing(dir, mut buffer, names, dir_path)).ok() is .Some(retry) && retry.errors < first.errors {
+        if (try retry_listing(dir, mut buffer, names, dir_path, cancelled)).ok() is .Some(retry) && retry.errors < first.errors {
             return move retry
         }
     }
@@ -242,11 +246,11 @@ priv fn scan_entries(dir: std.os.DirFd, mode: ListingMode, mut buffer: std.bytes
 }
 
 priv fn scan_listing(dir: std.os.DirFd, job: ScanJob, rules: Rules, progress: std.sync.Mutex<Progress>,
-                     mut buffer: std.bytes.Bytes) -> Listing needs { ScanSys, Platform } {
+                     mut buffer: std.bytes.Bytes, cancelled: std.sync.Atomic<bool>) -> Listing needs { ScanSys, Platform } {
     gate()
     let mode = if job.depth >= rules.file_depth { ListingMode.Totals }
         else if job.verify { ListingMode.Verify } else { ListingMode.Scan }
-    let listing = scan_entries(dir, mode, mut buffer, rules.finding_names, job.path) catch {
+    let listing = scan_entries(dir, mode, mut buffer, rules.finding_names, job.path, cancelled) catch {
         std.os.Errno { .. } => {
             record_failure(progress, job.path, true, 1, if job.depth <= LIVE_DEPTH { job.live } else { NO_LIVE })
             Listing { uncertain: true }
@@ -361,6 +365,10 @@ priv fn walk_open(tree: std.sync.Mutex<ScanTree>, mut buffer: std.bytes.Bytes, d
                   move priority_jobs: Vec<ScanJob> = [], started: u64 = 0)
     needs { ScanSys, Platform, std.tasks.Tasks } {
     if cancelled.load(.Relaxed) { return }
+    // A large listing is where individual file edits save the most work.
+    if rules.mode == .Live && listing.entries.len() >= WIDE_WATCH_THRESHOLD {
+        rules.wide_folders.store(true, .Relaxed)
+    }
     let retain_files = job.depth < rules.file_depth
     let dir_exclusive = job.own_exclusive && !listing.uncertain && listing.errors == 0 && retain_files
     let files = listing.omitted
@@ -411,6 +419,7 @@ priv fn walk_open(tree: std.sync.Mutex<ScanTree>, mut buffer: std.bytes.Bytes, d
     } else if !linked.is_empty() {
         let zeroed: u64 = 0
         state.with { mut s =>
+            let _ = s.hardlink_dirs.insert(job.path.clone())
             for idx in linked {
                 if !s.hardlinks.insert(listing.entries[idx].id) {
                     zeroed += listing.entries[idx].size
@@ -587,6 +596,7 @@ priv fn walk_open(tree: std.sync.Mutex<ScanTree>, mut buffer: std.bytes.Bytes, d
     let deferred_bytes: u64 = 0
     if deferred_count > 0 && !cancelled.load(.Relaxed) {
         state.with { mut shared =>
+            let _ = shared.hardlink_dirs.insert(job.path.clone())
             for entry in mut deferred_files {
                 if !shared.hardlinks.insert(entry.id) { entry.size = 0 }
                 deferred_bytes += entry.size
@@ -651,7 +661,7 @@ priv fn walk_batch(job: ScanJob, rules: Rules, state: std.sync.Mutex<WalkState>,
     }
     defer std.os.DirFd.close_quiet(move dir)
     let buffer = buffer_pool_take(buffers)
-    let listing = scan_listing(dir, job, rules, progress, mut buffer)
+    let listing = scan_listing(dir, job, rules, progress, mut buffer, cancelled)
     // Keep the original root descriptor and listing through both early passes.
     // A folder of files with no subdirectories needs just one enumeration.
     let build = ScanTree { nodes }
