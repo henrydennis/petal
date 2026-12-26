@@ -70,7 +70,10 @@ priv fn reclaim_dir(dir: std.os.DirFd, dir_path: str, device: u64, shares: std.s
     let folders: Vec<str> = []
     let partials: Vec<PartialClone> = []
     let freed = listing.direct
+    let checked_entries: u64 = 0
     let has_shared = for entry in listing.entries {
+        if (checked_entries & 63) == 0 && token.load(.Relaxed) != expected { return 0 }
+        checked_entries += 1
         if !entry.is_dir && (entry.nlink > 1 || (entry.shared && entry.refs > 1)) {
             break true
         }
@@ -80,7 +83,10 @@ priv fn reclaim_dir(dir: std.os.DirFd, dir_path: str, device: u64, shares: std.s
         // acquisition per directory; defer PRIVATESIZE syscalls until unlock.
         freed += shares.with { mut s =>
             let sub: u64 = 0
+            let batched_entries: u64 = 0
             for entry in move listing.entries {
+                if (batched_entries & 63) == 0 && token.load(.Relaxed) != expected { break }
+                batched_entries += 1
                 if entry.is_dir {
                     if entry.id.dev == device {
                         sub += entry.size
@@ -99,7 +105,10 @@ priv fn reclaim_dir(dir: std.os.DirFd, dir_path: str, device: u64, shares: std.s
             sub
         }
     } else {
+        let direct_entries: u64 = 0
         for entry in move listing.entries {
+            if (direct_entries & 63) == 0 && token.load(.Relaxed) != expected { return 0 }
+            direct_entries += 1
             if entry.is_dir {
                 if entry.id.dev == device {
                     freed += entry.size
@@ -112,6 +121,7 @@ priv fn reclaim_dir(dir: std.os.DirFd, dir_path: str, device: u64, shares: std.s
             }
         }
     }
+    if token.load(.Relaxed) != expected { return 0 }
     for p in partials {
         if token.load(.Relaxed) != expected { return 0 }
         let private_bytes = allocation_at(dir.raw_fd(), p.name, true) ?? p.size

@@ -185,7 +185,7 @@ test "fast volume discovery skips purgeable and async updates merge cleanly" {
 }
 
 test "worker DiskPurgeable updates session asynchronously and startup refresh throttles purgeable" {
-    provide { Darwin, RealTime, UserHome("/tmp"), std.sys.Host, std.os.Libc, ScanSys, AdminSys, std.tasks.PoolTasks,
+    provide { Darwin, RealTime, UserHome("/tmp"), std.sys.Host, std.os.Libc, ScanSys, AdminSys, TrashSys, std.tasks.PoolTasks,
               AppKit, objc.Runtime, objc.ArcRuntime, objc.TryRuntime, objc.DarwinArc, objc.DarwinAutoreleasePool } {
         let w = Worker.new()
         defer Worker.release(move w)

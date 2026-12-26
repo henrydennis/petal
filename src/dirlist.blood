@@ -470,7 +470,8 @@ priv fn decode_reclaim_chunk(fd: std.os.DirFd, raw: [u8], count: u64, mode: List
     needs { std.os.Libc, ScanSys } fails { std.os.Errno } {
     if mode == .Sharing && out.entries.is_empty() { out.entries.reserve(count) }
     let pos: u64 = 0
-    for _ in 0..count {
+    for i in 0..count {
+        if (i & 63) == 0 && token.load(.Relaxed) != expected { return }
         match walk.bulk_decode_rec(raw, pos, 0) {
             .Truncated => fail std.os.Errno { code: std.os.EINVAL },
             .DotSkip { rec_end } => { pos = rec_end },

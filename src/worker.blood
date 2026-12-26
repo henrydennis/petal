@@ -11,7 +11,7 @@ priv enum Operation {
     Survey { title: str, nodes: Vec<u64>, allocated: u64, paths: Vec<str> }
     Refresh { root: str, stale: Vec<Stale>, startup: bool, refresh_purgeable: bool = false }
     Admin { job: AdminJob, startup: bool }
-    Trash { paths: Vec<str> }
+    Trash { items: Vec<TrashItem> }
     Volumes
     DiskPurgeable { paths: Vec<str> }
 }
@@ -25,16 +25,20 @@ priv enum Update {
     Survey { title: str, nodes: Vec<u64>, allocated: u64, bytes: u64 }
     Refreshed { changes: FoldersRead, volumes: Option<StartupVolumes> }
     Admin { reply: AdminReply, volumes: Option<StartupVolumes> }
-    Trashed { error: str }
+    Trashed { reply: TrashReply }
     Volumes { current: Option<StartupVolumes> }
     DiskPurgeable { entries: Vec<(str, Option<u64>)> }
 }
 
 priv const DISPOSE_THRESHOLD: u64 = 4096
 
+@derive(Copy, Eq)
+priv enum Lane { Requests, Estimates }
+
 pub struct Worker {
     roots: std.sync.Channel<WatchRoot>
     requests: std.sync.Channel<Work>
+    estimates: std.sync.Channel<Work>
     surveys: std.sync.Channel<Work>
     updates: std.sync.Channel<Reply>
     disposals: std.sync.Channel<Tree>
@@ -49,6 +53,7 @@ pub fn Worker.new() -> Worker {
     Worker {
         roots: std.sync.Channel.new(0),
         requests: std.sync.Channel.new(0),
+        estimates: std.sync.Channel.new(0),
         surveys: std.sync.Channel.new(0),
         updates: std.sync.Channel.new(0),
         disposals: std.sync.Channel.new(0),
@@ -66,15 +71,17 @@ pub fn Worker.shutdown(w: Worker) {
     w.roots.close()
     w.selection.store(std.u64.MAX, .Release)
     w.surveys.close()
+    w.estimates.close()
     w.requests.close()
     w.updates.close()
     w.disposals.close()
 }
 
 pub fn Worker.release(move w: Worker) {
-    let Worker { roots, requests, surveys, updates, disposals, progress, selection: _, cancelled: _, generation: _, active: _ } = move w
+    let Worker { roots, requests, estimates, surveys, updates, disposals, progress, selection: _, cancelled: _, generation: _, active: _ } = move w
     std.sync.Channel.release(move roots)
     std.sync.Channel.release(move requests)
+    std.sync.Channel.release(move estimates)
     std.sync.Channel.release(move surveys)
     std.sync.Channel.release(move updates)
     std.sync.Channel.release(move disposals)
@@ -93,6 +100,8 @@ pub fn Worker.submit(w: Worker, id: u64, move action: Operation) {
     // between a user action and the scanner.
     if action is .Survey || action is .DiskPurgeable {
         let _ = w.surveys.send(Work { id, action })
+    } else if action is .Estimate {
+        let _ = w.estimates.send(Work { id, action })
     } else {
         let _ = w.requests.send(Work { id, action })
     }
@@ -102,7 +111,7 @@ pub fn Worker.send_update(w: Worker, id: u64, move result: Update) {
     let _ = w.updates.send(Reply { id, result })
 }
 
-pub fn Worker.perform(w: Worker, id: u64, move action: Operation) -> Update needs { AdminServices } {
+pub fn Worker.perform(w: Worker, id: u64, move action: Operation) -> Update needs { AdminServices, TrashSys } {
     match move action {
         .Scan(path) => {
             w.progress.with { mut p => p = Progress {} }
@@ -136,7 +145,7 @@ pub fn Worker.perform(w: Worker, id: u64, move action: Operation) -> Update need
             let volumes: Option<StartupVolumes> = if startup && !result.cancelled { startup_volumes() } else { .None }
             .Admin { reply: result, volumes }
         }
-        .Trash(paths) => .Trashed(via_finder(paths))
+        .Trash(items) => .Trashed(trash_batch(items))
         .Volumes => .Volumes(startup_volumes())
         .DiskPurgeable { paths } => {
             let entries: Vec<(str, Option<u64>)> = []
@@ -167,10 +176,14 @@ priv fn survey_worker_count() -> u64 needs { std.tasks.Tasks } {
     std.num.min(SURVEY_WORKERS, std.num.max(2, std.tasks.Tasks.width()))
 }
 
-priv fn process_requests(w: Worker) needs { AdminServices } {
+priv fn process_requests(w: Worker, lane: Lane = .Requests) needs { AdminServices, TrashSys } {
     loop {
-        let work = w.requests.recv() ?? break
+        let work = match lane {
+            .Requests => w.requests.recv() ?? break
+            .Estimates => w.estimates.recv() ?? break
+        }
         if work.id != w.generation.load(.Acquire) { continue }
+        if work.action is .Estimate { version, .. } && version != w.selection.load(.Acquire) { continue }
         let id = work.id
         let result = w.perform(id, move work.action)
         if id != w.generation.load(.Acquire) {
@@ -180,6 +193,7 @@ priv fn process_requests(w: Worker) needs { AdminServices } {
             }
             continue
         }
+        if result is .Estimate { version, .. } && version != w.selection.load(.Acquire) { continue }
         w.send_update(id, move result)
     }
 }
@@ -194,7 +208,7 @@ priv fn dispose_trees(w: Worker) {
 }
 
 priv fn run_survey_item(w: Worker, id: u64, move action: Operation, spare: std.sync.Atomic<u64>)
-    needs { AdminServices, SurveyHook } {
+    needs { AdminServices, TrashSys, SurveyHook } {
     match move action {
         .Survey { title, nodes, allocated, paths } => {
             {
@@ -215,7 +229,7 @@ priv fn run_survey_item(w: Worker, id: u64, move action: Operation, spare: std.s
     }
 }
 
-priv fn survey_worker(w: Worker, spare: std.sync.Atomic<u64>) needs { AdminServices, SurveyHook } {
+priv fn survey_worker(w: Worker, spare: std.sync.Atomic<u64>) needs { AdminServices, TrashSys, SurveyHook } {
     loop {
         let work = w.surveys.recv() ?? break
         if work.id != w.generation.load(.Acquire) { continue }
@@ -226,7 +240,7 @@ priv fn survey_worker(w: Worker, spare: std.sync.Atomic<u64>) needs { AdminServi
 }
 
 priv fn run_survey_workers(w: Worker, spare: std.sync.Atomic<u64>, workers: u64)
-    needs { AdminServices, SurveyHook } {
+    needs { AdminServices, TrashSys, SurveyHook } {
     if workers <= 1 {
         survey_worker(w, spare)
         return
@@ -242,16 +256,16 @@ priv fn run_survey_workers(w: Worker, spare: std.sync.Atomic<u64>, workers: u64)
 // one bounded APFS I/O budget. Each active survey acquires one slot on demand
 // and returns it on completion, so idle workers lend their slots to a solo
 // large walk while total outer + nested walkers stay <= survey_budget().
-priv fn run_survey_pool(w: Worker, spare: std.sync.Atomic<u64>) needs { AdminServices, SurveyHook } {
+priv fn run_survey_pool(w: Worker, spare: std.sync.Atomic<u64>) needs { AdminServices, TrashSys, SurveyHook } {
     run_survey_workers(w, spare, survey_worker_count())
 }
 
-priv fn process_surveys_hooked(w: Worker) needs { AdminServices, SurveyHook } {
+priv fn process_surveys_hooked(w: Worker) needs { AdminServices, TrashSys, SurveyHook } {
     let spare = std.sync.Atomic.new(survey_budget())
     run_survey_pool(w, spare)
 }
 
-priv fn process_surveys(w: Worker) needs { AdminServices } {
+priv fn process_surveys(w: Worker) needs { AdminServices, TrashSys } {
     provide { NoSurveyHook } { process_surveys_hooked(w) }
 }
 
@@ -273,10 +287,11 @@ priv fn watch_roots(w: Worker) needs { Platform } {
     }
 }
 
-pub fn run_app(initial: Option<str>) -> u8 needs { UiServices, AdminServices } {
+pub fn run_app(initial: Option<str>) -> u8 needs { UiServices, AdminServices, TrashSys } {
     let w = Worker.new()
     let status = scope {
-        let scanner = fork { process_requests(w) }
+        let scanner = fork { process_requests(w, .Requests) }
+        let estimates = fork { process_requests(w, .Estimates) }
         let surveys = fork { process_surveys(w) }
         let events = fork { watch_roots(w) }
         let disposer = fork { dispose_trees(w) }
@@ -285,6 +300,7 @@ pub fn run_app(initial: Option<str>) -> u8 needs { UiServices, AdminServices } {
         w.shutdown()
         std.tasks.Task.join_ok(move events)
         std.tasks.Task.join_ok(move surveys)
+        std.tasks.Task.join_ok(move estimates)
         std.tasks.Task.join_ok(move scanner)
         std.tasks.Task.join_ok(move disposer)
         code
