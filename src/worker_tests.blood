@@ -88,6 +88,7 @@ priv layer SurveyPoolBarrier(slow_title: str, slow_entered: std.sync.Atomic<bool
             std.sys.Clock.sleep(std.time.millis(1))
         }
     }
+    fn on_dir() {}
 }
 
 priv fn survey_pool_run_barrier(w: Worker, slow_title: str, slow_entered: std.sync.Atomic<bool>,
@@ -97,20 +98,21 @@ priv fn survey_pool_run_barrier(w: Worker, slow_title: str, slow_entered: std.sy
     }
 }
 
-priv layer SurveyPoolEnterGate(entered: std.sync.Atomic<u64>,
-                               target: u64): SurveyHook needs { std.sys.Clock } {
-    fn before(_title: str) {
-        let _ = entered.fetch_add(1, .Release)
+priv layer SurveyPoolDirCancelGate(dirs_seen: std.sync.Atomic<u64>,
+                                   resume: std.sync.Atomic<bool>): SurveyHook needs { std.sys.Clock } {
+    fn before(_title: str) {}
+    fn on_dir() {
+        let _ = dirs_seen.fetch_add(1, .AcqRel)
         let deadline = std.sys.Clock.now() + 5_000_000_000
-        while entered.load(.Acquire) < target && std.sys.Clock.now() < deadline {
+        while !resume.load(.Acquire) && std.sys.Clock.now() < deadline {
             std.sys.Clock.sleep(std.time.millis(1))
         }
     }
 }
 
-priv fn survey_pool_run_enter_gate(w: Worker, entered: std.sync.Atomic<u64>,
-                                   target: u64) needs { AdminServices } {
-    provide { SurveyPoolEnterGate(entered, target) } {
+priv fn survey_pool_run_dir_cancel_gate(w: Worker, dirs_seen: std.sync.Atomic<u64>,
+                                        resume: std.sync.Atomic<bool>) needs { AdminServices } {
+    provide { SurveyPoolDirCancelGate(dirs_seen, resume) } {
         process_surveys_hooked(w)
     }
 }
@@ -229,7 +231,8 @@ test "generation cancellation aborts concurrent in-flight surveys and shutdown j
         let temp = std.r#test.TempDir.with_prefix("petal-survey-cancel")?
         defer std.r#test.TempDir.close_quiet(move temp)
         let root = temp.path()
-        for d in 0..40 {
+        let subdirs: u64 = 40
+        for d in 0..subdirs {
             scan_file("$root/heavy/d_$d/a.bin", 4096)?
             scan_file("$root/heavy/d_$d/b.bin", 4096)?
         }
@@ -237,26 +240,33 @@ test "generation cancellation aborts concurrent in-flight surveys and shutdown j
         defer Worker.release(move w)
         w.generation.store(1, .Release)
         let target = survey_worker_count()
-        let entered = std.sync.Atomic.new(0u64)
-        let (active, cancel_ms) = scope {
-            let surveys = fork { survey_pool_run_enter_gate(w, entered, target) }
+        let dirs_seen = std.sync.Atomic.new(0u64)
+        let resume = std.sync.Atomic.new(false)
+        let (entered, total_dirs, cancel_ms, leaked_reply) = scope {
+            let surveys = fork { survey_pool_run_dir_cancel_gate(w, dirs_seen, resume) }
             for i in 0..(target + 4) {
                 w.submit(1, .Survey {
                     title: "heavy_$i", nodes: [i + 1], allocated: 327680, paths: ["$root/heavy"]
                 })
             }
             let deadline = std.sys.Clock.now() + 5_000_000_000
-            while entered.load(.Acquire) < target && std.sys.Clock.now() < deadline {
+            while dirs_seen.load(.Acquire) < target && std.sys.Clock.now() < deadline {
                 std.sys.Clock.sleep(std.time.millis(1))
             }
-            let seen = entered.load(.Acquire)
+            let seen_before_cancel = dirs_seen.load(.Acquire)
             let start = std.sys.Clock.now()
             w.generation.store(2, .Release)
+            resume.store(true, .Release)
             w.shutdown()
             std.tasks.Task.join_ok(move surveys)
             let elapsed = std.sys.Clock.now().saturating_sub(start) / 1_000_000
-            (seen, elapsed)
+            let after_dirs = dirs_seen.load(.Acquire)
+            let leaked = w.updates.try_recv().is_ok()
+            (seen_before_cancel, after_dirs, elapsed, leaked)
         }
-        assert active >= target && cancel_ms < 500
+        // Every active worker entered reclaim_dir on "$root/heavy" (which has 40
+        // subdirectories), then stopped before opening any subdirectory once
+        // w.generation changed.
+        assert entered == target && total_dirs == target && total_dirs < subdirs && cancel_ms < 500 && !leaked_reply
     }
 }
