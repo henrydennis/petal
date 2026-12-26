@@ -21,7 +21,7 @@ Package {
             "FSEventStreamCreate", "FSEventStreamSetDispatchQueue", "FSEventStreamStart",
             "FSEventStreamStop", "FSEventStreamInvalidate", "FSEventStreamRelease",
             "petal_fsevents_cb", "petal_fsevents_nop",
-            "mkstemp", "unlink", "write", "fread", "fclose", "waitpid",
+            "mkstemp", "unlink", "fileno", "fclose", "waitpid",
             "AuthorizationCreate", "AuthorizationCopyRights", "AuthorizationExecuteWithPrivileges", "AuthorizationFree",
             "NSApplication", "NSMenu", "NSMenuItem", "NSMutableArray", "NSString",
             "NSAlert", "NSFileManager", "NSURL", "objc_msgSend",

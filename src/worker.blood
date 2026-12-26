@@ -113,7 +113,7 @@ pub fn Worker.perform(w: Worker, id: u64, move action: Operation) -> Update need
             .Refreshed { changes, volumes: if startup { startup_volumes() } else { .None } }
         }
         .Admin { job, startup } => {
-            let result = run_admin(job)
+            let result = run_admin_current(job, w.generation, id)
             let volumes: Option<StartupVolumes> = if startup && !result.cancelled { startup_volumes() } else { .None }
             .Admin { reply: result, volumes }
         }
