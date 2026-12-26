@@ -15,7 +15,7 @@ pub enum UiMsg {
     Tip(Tooltip, f32, f32), LeaveTip,
     Layout(Layout), Page(Workspace), ToggleSidebar, Theme, Back, Forward, Panel(Panel),
     Toggle(u64), Sort(Sort), Move(Direction),
-    Review(u64, Option<Safety>, Option<u64>), Filter(Option<Safety>), CollectorScroll(f32),
+    Review(u64, Option<Safety>, Option<u64>), Filter(Option<Safety>), CollectorScroll(f32), PathScroll(f32),
     Query(str), Choose(u64), SearchStep(bool), Shortcut(u64)
 }
 
@@ -69,6 +69,10 @@ pub struct Petal {
 
 pub fn Petal.results(a: Petal) -> bool {
     !a.session.scanning && !a.session.root.is_empty() && a.session.focus < a.session.tree.nodes.len()
+}
+
+pub fn Petal.searching(a: Petal) -> bool {
+    a.nav.panel == .Search && a.results() && a.nav.search.searching(a.session)
 }
 
 pub fn Petal.reset_hover(mut a: Petal) {
@@ -208,6 +212,7 @@ pub fn Petal.action(mut a: Petal, sh: ui.Window, msg: UiMsg) needs { UiServices 
         .Panel(panel) => {
             a.reset_hover()
             if panel == .Search { a.nav.search = Search {} }
+            if panel == .Path { a.nav.path_scroll = 0.0 }
             a.nav.panel = panel
         }
         .Toggle(ix) => a.toggle_branch(ix)
@@ -220,6 +225,7 @@ pub fn Petal.action(mut a: Petal, sh: ui.Window, msg: UiMsg) needs { UiServices 
         .Review(scope, filter, i) => a.show_finding(scope, filter, i)
         .Filter(filter) => { a.nav.filter = filter; a.nav.finding = .None }
         .CollectorScroll(dy) => a.nav.collector_scroll = std.num.clamp(a.nav.collector_scroll + dy, 0.0, a.collector_max())
+        .PathScroll(dy) => a.scroll_path(dy)
         .Query(value) => { if a.nav.panel == .Search { a.nav.search.start(a.session, value) } }
         .Choose(i) => a.choose_hit(i)
         .SearchStep(down) => {
@@ -506,7 +512,7 @@ pub fn Petal.tick(mut a: Petal, worker: Worker, sh: ui.Window) -> bool needs { U
             changed = true
         }
     }
-    if a.nav.panel == .Search && a.results() && a.nav.search.advance(a.session) { changed = true }
+    if a.nav.panel == .Search && a.results() && a.nav.search.advance_budget(a.session, SEARCH_BUDGET_NS) { changed = true }
     a.refresh_workspace()
     if !a.session.root.is_empty() && a.nav.page == .Explore {
         if a.results() && a.nav.layout == .Outline {
@@ -531,9 +537,38 @@ pub fn Petal.tick(mut a: Petal, worker: Worker, sh: ui.Window) -> bool needs { U
     changed
 }
 
+priv fn Petal.scroll_path(mut a: Petal, dy: f32) {
+    let max = a.path_scroll_max()
+    let cur = std.num.clamp(a.nav.path_scroll, 0.0, max)
+    a.nav.path_scroll = std.num.clamp(cur + dy, 0.0, max)
+}
+
 impl ui.App<UiMsg> for Petal {
     fn draw(a: Petal, mut v: ui.View<UiMsg>) { a.draw_window(mut v) }
     fn on(mut a: Petal, msg: UiMsg, mut _cmds: ui.Cmds<UiMsg>) {
         a.messages.push(msg.clone())
     }
+}
+
+test "scroll_path clamps stale offset after ancestry shrinks before applying dy" {
+    let nodes: Vec<Node> = [Node { name: "root", size: 100, kind: .Dir, children: [], items: 1 }]
+    for d in 1..60 {
+        nodes[d - 1].children.push(d)
+        nodes.push(Node { name: "dir_$d", size: 100, kind: .Dir, parent: .Some(d - 1), children: [], items: 1 })
+    }
+    let a = Petal { session: Session { root: "/root", tree: Tree { root_path: "/root", nodes }, focus: 59 }, capture: true }
+    let deep_max = a.path_scroll_max()
+    assert deep_max > 2000.0
+    a.nav.path_scroll = deep_max
+
+    // Live update shrinks the focused ancestry depth from 60 to 15.
+    a.session.focus = 14
+    let shrunk_max = a.path_scroll_max()
+    assert shrunk_max > 100.0 && shrunk_max < deep_max
+
+    // First upward scroll must move immediately below shrunk_max instead of clamping back to shrunk_max.
+    a.scroll_path(-40.0)
+    assert a.nav.path_scroll == shrunk_max - 40.0
+    a.scroll_path(-10000.0)
+    assert a.nav.path_scroll == 0.0
 }

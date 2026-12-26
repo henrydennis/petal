@@ -50,6 +50,10 @@ pub struct Session {
     admin_due: bool = false
     trash_due: bool = false
     reload_at: Vec<u64> = []
+    live: LiveState = LiveState {}
+    live_layout: Option<DiskLayout> = .None
+    current_seq: u64 = 0
+    early_count: u64 = 0
 }
 
 pub fn Session.stop(mut s: Session) {
@@ -81,34 +85,67 @@ pub fn Session.shown_path(s: Session, ix: u64) -> str {
     path
 }
 
-pub fn Session.snapshot(mut s: Session, mut p: Progress, now: u64) needs { Platform } {
-    s.files = p.files
-    s.bytes = p.bytes
-    s.dirs = p.dirs
-    s.current = p.current.clone()
-    s.expected_items = p.expected_items
+priv struct ProgressPoll {
+    files: u64, dirs: u64, bytes: u64, errors: u64, cloud_only: u64,
+    expected_items: Option<u64>,
+    current: Option<str>, current_seq: u64,
+    layout: Option<DiskLayout>,
+    early: Option<Vec<Early>>,
+    batch: Option<LiveBatch>,
+}
+
+priv fn Session.poll_progress(mut s: Session, worker: Worker, now: u64) needs { Platform } {
+    let due = s.last_frame == 0 || now >= s.last_frame + 160
+    let need_layout = s.live_layout.is_none()
+    let prev_seq = s.current_seq
+    let prev_early = s.early_count
+    let polled = worker.progress.try_with { mut p =>
+        if p.live_count == 0 { Option<ProgressPoll>.None } else {
+            let current = if p.current_seq != prev_seq { Option<str>.Some(p.current.clone()) } else { Option<str>.None }
+            let layout = if need_layout { p.layout.clone() } else { Option<DiskLayout>.None }
+            let early = if due && p.early_findings.len() != prev_early { Option<Vec<Early>>.Some(p.early_findings.clone()) } else { Option<Vec<Early>>.None }
+            let batch = if due { Option<LiveBatch>.Some(live_drain(mut p)) } else { Option<LiveBatch>.None }
+            Option<ProgressPoll>.Some(ProgressPoll {
+                files: p.files, dirs: p.dirs, bytes: p.bytes, errors: p.errors, cloud_only: p.cloud_only,
+                expected_items: p.expected_items, current, current_seq: p.current_seq,
+                layout, early, batch,
+            })
+        }
+    }
+    let .Some(.Some(snap)) = move polled else { return }
+    s.files = snap.files
+    s.bytes = snap.bytes
+    s.dirs = snap.dirs
+    if snap.current is .Some(cur) {
+        s.current = move cur
+        s.current_seq = snap.current_seq
+    }
+    s.expected_items = snap.expected_items
     let t = s.elapsed.to_f64() / 1000.0
-    let count = p.dirs + p.files
+    let count = snap.dirs + snap.files
     s.eta.update(t, count)
-    if p.layout is .Some(layout) { s.expected = .Some(layout.container_used) }
+    if snap.layout is .Some(layout) {
+        s.expected = .Some(layout.container_used)
+        s.live_layout = .Some(move layout)
+    }
     if s.expected_items is .Some(total) {
         s.fraction = fraction(count, total).to_f32()
         if s.eta.remaining(t, count, total) is .Some(seconds) { s.eta_text = describe(seconds) }
     } else if s.expected is .Some(total) {
         s.fraction = fraction(s.bytes, total).to_f32()
     }
-    if s.last_frame == 0 || now >= s.last_frame + 160 {
-        let path = if p.layout is .Some(layout) { layout.data_root.clone() } else { s.root.clone() }
-        let live = live_snapshot(mut p, path)
-        s.tree = move live.tree
-        s.done = move live.done
-        s.settled = move live.settled
-        s.findings = early_findings(p.early_findings)
+    if snap.batch is .Some(batch) {
+        let path = if s.live_layout is .Some(layout) { layout.data_root.clone() } else { s.root.clone() }
+        apply_live_batch(mut s.tree, mut s.done, mut s.settled, mut s.live, move batch, path, s.live_layout, now)
+        if snap.early is .Some(early) {
+            s.early_count = early.len()
+            s.findings = early_findings(early)
+        }
         s.revision += 1
         s.last_frame = now
     }
-    s.tree.errors = p.errors
-    s.tree.cloud_only = p.cloud_only
+    s.tree.errors = snap.errors
+    s.tree.cloud_only = snap.cloud_only
 }
 
 pub fn Session.finish(mut s: Session, move tree: Tree, move findings: Vec<Finding>, now: u64) {
@@ -117,6 +154,10 @@ pub fn Session.finish(mut s: Session, move tree: Tree, move findings: Vec<Findin
     s.scanning = false
     s.done.clear()
     s.settled.clear()
+    s.live = LiveState {}
+    s.live_layout = .None
+    s.current_seq = 0
+    s.early_count = 0
     s.files = s.tree.nodes[0].items
     s.bytes = s.tree.nodes[0].size
     s.elapsed = now.saturating_sub(s.started)
@@ -307,9 +348,7 @@ pub fn Session.poll(mut s: Session, worker: Worker) -> bool needs { Platform, Di
     if s.scanning {
         s.elapsed = now.saturating_sub(s.started)
         if worker.active.load(.Acquire) == s.generation {
-            let _ = worker.progress.try_with { mut p =>
-                if !p.live.is_empty() { s.snapshot(mut p, now) }
-            }
+            s.poll_progress(worker, now)
         }
         return true
     }
