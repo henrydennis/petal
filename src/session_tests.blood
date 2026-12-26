@@ -157,7 +157,7 @@ test "trash completion detaches selections and moves focus to the surviving pare
         s.collect(1)
         s.collect(3)
         s.trashing = true
-        s.trash_result("")
+        s.trash_result(TrashReply {})
         assert s.focus == 0 && s.tree.nodes[0].size == 300
         assert s.collector.is_empty() && !s.trashing && !s.tree.is_attached(7)
         assert s.notice.contains("Moved 2")
@@ -235,4 +235,185 @@ test "batch detach updates ancestor sizes once and ignores detached descendants"
     assert tree.nodes[1].children == [5] && tree.nodes[1].size == 100
     assert tree.nodes[2].children.is_empty() && tree.nodes[2].size == 0
     assert !tree.is_attached(4) && !tree.is_attached(8) && tree.is_attached(5)
+}
+
+test "parent-cached trash validation matches security checks for siblings, symlinks, bundles and bad names" {
+    provide { RealTime, Darwin, UserHome(""), std.sys.Host, std.os.Libc, ScanSys, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("petal-trash-cache")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+        scan_file("$root/sub/a.txt", 4096)?
+        scan_file("$root/sub/b.txt", 4096)?
+        scan_file("$root/sub/nested/c.txt", 4096)?
+        scan_file("$root/App.app/Contents/Info.plist", 4096)?
+        scan_file("$root/other/target", 4096)?
+
+        let s = Session {}
+        s.start(root)
+        s.finish(scan(root), [], 0)
+
+        let a = s.tree.find("$root/sub/a.txt") ?? 0
+        let b = s.tree.find("$root/sub/b.txt") ?? 0
+        let c = s.tree.find("$root/sub/nested/c.txt") ?? 0
+        let app = s.tree.find("$root/App.app") ?? 0
+        let plist = s.tree.find("$root/App.app/Contents/Info.plist") ?? 0
+        assert a != 0 && b != 0 && c != 0 && app != 0 && plist != 0
+
+        // Valid sibling files + nested file + whole app bundle resolve cleanly in one batch.
+        s.collect(a)
+        s.collect(b)
+        s.collect(c)
+        s.collect(app)
+        let .Some(paths) = s.trash_paths() else { assert false; return }
+        assert paths.len() == 4
+        assert paths[0] == (canonical_path("$root/sub/a.txt") ?? "")
+        assert paths[1] == (canonical_path("$root/sub/b.txt") ?? "")
+        assert paths[2] == (canonical_path("$root/sub/nested/c.txt") ?? "")
+        assert paths[3] == (canonical_path("$root/App.app") ?? "")
+        assert prepare_trash_items(s, true).is_some()
+
+        // Non-collectable findings reject descendants in prepare_trash_items(s, true).
+        let sub = s.tree.find("$root/sub") ?? 0
+        s.findings.push(Finding {
+            title: "Managed", blurb: "", safety: .ManageInApp, size: 12288, allocated: 12288,
+            nodes: [sub], fix: .InApp
+        })
+        assert prepare_trash_items(s, true).is_none()
+        s.findings.clear()
+
+        // Bundle interior is rejected.
+        s.collector.push(plist)
+        assert s.trash_path(plist).is_none()
+        assert s.trash_paths().is_none()
+        let _ = s.collector.pop()?
+
+        // Invalid names (dot, parent-dot, slash, lossy UTF-8) are rejected.
+        let orig_name = s.tree.nodes[b].name.clone()
+        for bad in [".", "..", "", "x/y", "bad\u{fffd}"] {
+            s.tree.nodes[b].name = bad.clone()
+            assert s.trash_path(b).is_none()
+            assert s.trash_paths().is_none()
+        }
+        s.tree.nodes[b].name = orig_name
+
+        // Redirecting an intermediate directory to a symlink must be rejected even with caching.
+        std.sys.Fs.remove("$root/sub/nested/c.txt")?
+        std.sys.Fs.remove("$root/sub/nested")?
+        std.sys.Fs.symlink("$root/other", "$root/sub/nested")?
+        assert s.trash_path(c).is_none()
+        assert s.trash_paths().is_none()
+        assert prepare_trash_items(s, true).is_none()
+
+        // Siblings under untouched parent still resolve once redirected item is removed.
+        s.uncollect(c)
+        assert s.trash_paths().is_some()
+    }
+}
+
+test "off-UI trash fallback preserves partial Finder moves and keeps failures in collector" {
+    provide { RealTime, Darwin, UserHome("/fixture"), std.sys.Host, std.os.Libc } {
+        let tmp = std.r#test.TempDir.with_prefix("petal-trash-fallback")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+        std.sys.write_text("$root/manager_ok", "ok")?
+        std.sys.write_text("$root/manager_fail", "fail")?
+
+        let tree = Tree { root_path: root.clone(), nodes: [
+            Node { name: "root", kind: .Dir, size: 300, children: [1, 2, 3], items: 3 },
+            Node { name: "finder_moved", kind: .File, size: 100, parent: .Some(0), items: 1 },
+            Node { name: "manager_ok", kind: .File, size: 100, parent: .Some(0), items: 1 },
+            Node { name: "manager_fail", kind: .File, size: 100, parent: .Some(0), items: 1 },
+        ] }
+        let s = Session { root: root.clone(), resolved_root: canonical_path(root) ?? root.clone(), tree }
+        s.focus = 2
+        s.collect(1)
+        s.collect(2)
+        s.collect(3)
+        s.trashing = true
+
+        // Item 1 is already missing on disk (Finder moved it before failing).
+        // Item 2 succeeds via manager fallback. Item 3 fails via manager fallback.
+        let items: Vec<TrashItem> = [
+            TrashItem { ix: 1, path: "$root/finder_moved" },
+            TrashItem { ix: 2, path: "$root/manager_ok" },
+            TrashItem { ix: 3, path: "$root/manager_fail" },
+        ]
+        let manager_calls: Vec<str> = []
+        let reply = trash_fallback_with(items, "Finder error") { path, is_dir =>
+            assert !is_dir
+            manager_calls.push(path.clone())
+            path.ends_with("manager_ok")
+        }
+        // Item 1 was already gone, so manager was only called for items 2 and 3.
+        assert manager_calls.len() == 2
+        assert reply.failed == [3]
+        assert reply.reason.contains("manager_fail") && reply.reason.contains("Finder error")
+
+        s.trash_result(reply)
+        assert !s.trashing
+        assert s.collector == [3]
+        assert !s.tree.is_attached(1) && !s.tree.is_attached(2) && s.tree.is_attached(3)
+        assert s.focus == 0 && s.tree.nodes[0].size == 100
+        assert s.notice.contains("Couldn’t move to Trash:")
+        assert s.estimate_due
+    }
+}
+
+test "pending trash cache is reused when unchanged and revalidated after events" {
+    provide { RealTime, Darwin, UserHome(""), std.sys.Host, std.os.Libc, ScanSys, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("petal-pending-trash")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+        scan_file("$root/a", 4096)?
+        let s = Session {}
+        s.start(root)
+        s.finish(scan(root), [], 0)
+        let ix = s.tree.find("$root/a") ?? 0
+        s.collect(ix)
+        let .Some(items) = prepare_trash_items(s, true) else { assert false; return }
+
+        let w = Worker.new()
+        defer Worker.release(move w)
+        defer w.shutdown()
+
+        // Matching revision, version, and empty changes reuses cached items and cancels estimate.
+        s.pending_trash = .Some(PendingTrash {
+            revision: s.revision, collector_version: s.collector_version, items: move items,
+        })
+        let before_ver = s.collector_version
+        s.trashing = true
+        s.trash_due = true
+        let _ = s.poll(w)
+        assert s.pending_trash.is_none() && !s.estimate_due
+        assert s.collector_version > before_ver && w.selection.load(.Acquire) == s.collector_version
+        let .Ok(work) = w.requests.try_recv() else { assert false; return }
+        let .Trash(sent) = work.action else { assert false; return }
+        assert sent.len() == 1 && sent[0].ix == ix
+
+        // When pending FSEvents exist, cache is ignored and re-validation catches a swapped root.
+        s.trashing = false
+        let link = "$root/link"
+        std.sys.Fs.make_dir_all("$root/real")?
+        scan_file("$root/real/f", 4096)?
+        std.sys.Fs.symlink("$root/real", link)?
+        s.start(link)
+        s.finish(scan(link), [], 0)
+        let fix = s.tree.find("$link/f") ?? 0
+        s.collect(fix)
+        let .Some(cached) = prepare_trash_items(s, true) else { assert false; return }
+        s.pending_trash = .Some(PendingTrash {
+            revision: s.revision, collector_version: s.collector_version, items: move cached,
+        })
+        // Simulate an FSEvent arriving while the confirmation dialog was open and link changed.
+        std.sys.Fs.remove(link)?
+        std.sys.Fs.symlink(root, link)?
+        let _ = s.changes.insert(link.clone())
+        s.trashing = true
+        s.trash_due = true
+        let _ = s.poll(w)
+        assert !s.trashing && s.notice.contains("Rescan")
+        if w.requests.try_recv() is .Ok(req) {
+            assert req.action is .Refresh
+        }
+    }
 }

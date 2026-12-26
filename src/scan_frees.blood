@@ -51,11 +51,16 @@ priv fn reclaim_child(parent: std.os.DirFd, name: str, device: u64, shares: std.
 priv fn reclaim_dir(dir: std.os.DirFd, device: u64, shares: std.sync.Mutex<Shares>,
                     token: std.sync.Atomic<u64>, expected: u64, spare: std.sync.Atomic<u64>, mut data: std.bytes.Bytes) -> u64
     needs { ScanSys, std.os.Libc, std.tasks.Tasks } {
-    let listing = list_directory(dir, .Reclaim, mut data) ?? return 0
+    let listing = list_reclaim_directory(dir, mut data, token, expected) ?? return 0
+    if token.load(.Relaxed) != expected { return 0 }
     let folders: Vec<str> = []
     let freed = listing.direct
+    let seen: u64 = 0
     for entry in move listing.entries {
+        if (seen & 63) == 0 && token.load(.Relaxed) != expected { return 0 }
+        seen += 1
         if !entry.is_dir {
+            if entry.shared && entry.refs <= 1 && token.load(.Relaxed) != expected { return 0 }
             freed += reclaim_file(entry, dir.raw_fd(), entry.name, shares)
         } else if entry.id.dev == device {
             freed += entry.size
@@ -95,6 +100,7 @@ priv fn reclaim_path(path: str, shares: std.sync.Mutex<Shares>, spare: std.sync.
         return own + reclaim_dir(dir, meta.id.dev, shares, token, expected, spare, mut data)
     }
     if selected_file(path, mut meta) { return reclaim_file(meta, std.os.AT_FDCWD, path, shares) }
+    if token.load(.Relaxed) != expected { return 0 }
     let parent = std.path.parent(path) ?? "."
     if read_listing(parent, .Sharing) is .Some(listing) {
         for entry in listing.entries {

@@ -1,7 +1,7 @@
 namespace petal
 
 // No window, AppKit initialization, or first-run writes for CLI or helper jobs.
-priv fn dispatch(args: Vec<str>) -> u8 needs { UiServices, AdminServices } {
+priv fn dispatch(args: Vec<str>) -> u8 needs { UiServices, AdminServices, TrashSys } {
     let first = args.get_cloned(0) ?? ""
     match first {
         "scan" | "findings" | "--help" | "-h" | "help" => return cli(args)
@@ -42,7 +42,7 @@ priv fn dispatch(args: Vec<str>) -> u8 needs { UiServices, AdminServices } {
 
 pub fn main() -> u8 {
     provide {
-        std.sys.Host, std.os.Libc, std.tasks.PoolTasks, Darwin, ScanSys, AdminSys,
+        std.sys.Host, std.os.Libc, std.tasks.PoolTasks, Darwin, ScanSys, AdminSys, TrashSys,
         ui.WindowHost, ui.desktop.DesktopSys, ui.desktop.Host.Live, AppKit,
         objc.Runtime, objc.ArcRuntime, objc.TryRuntime, objc.DarwinArc, objc.DarwinAutoreleasePool
     } {

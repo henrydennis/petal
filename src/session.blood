@@ -1,5 +1,11 @@
 namespace petal
 
+priv struct PendingTrash {
+    revision: u64 = 0
+    collector_version: u64 = 0
+    items: Vec<TrashItem> = []
+}
+
 // All mutations of the visible tree and the Collector happen here, on the UI
 // thread. The scanner publishes progress snapshots, then transfers the tree.
 pub struct Session {
@@ -49,6 +55,7 @@ pub struct Session {
     surveying: Map<u64, bool> = Map.new()
     admin_due: bool = false
     trash_due: bool = false
+    pending_trash: Option<PendingTrash> = .None
     reload_at: Vec<u64> = []
 }
 
@@ -236,7 +243,7 @@ pub fn Session.splice(mut s: Session, move read: FoldersRead, volumes: Option<St
 }
 
 pub fn Session.receive(mut s: Session, w: Worker, move result: Update, now: u64)
-    needs { Platform, DialogServices } {
+    needs { Platform } {
     match move result {
         .Watching(active) => {
             s.out_of_date = !active
@@ -275,7 +282,7 @@ pub fn Session.receive(mut s: Session, w: Worker, move result: Update, now: u64)
             s.splice(move changes, volumes)
         }
         .Admin { reply, volumes } => s.admin_result(move reply, volumes, now)
-        .Trashed(error) => s.trash_result(error)
+        .Trashed(reply) => s.trash_result(reply)
         .Volumes(current) => {
             if current is .Some(volumes) {
                 refresh_volume_slices(mut s.tree, volumes)
@@ -285,7 +292,7 @@ pub fn Session.receive(mut s: Session, w: Worker, move result: Update, now: u64)
     }
 }
 
-pub fn Session.poll(mut s: Session, worker: Worker) -> bool needs { Platform, DialogServices, std.sys.Env } {
+pub fn Session.poll(mut s: Session, worker: Worker) -> bool needs { Platform, std.sys.Env } {
     let now = now_ms()
     let changed = false
     worker.selection.store(s.collector_version, .Release)
@@ -316,15 +323,34 @@ pub fn Session.poll(mut s: Session, worker: Worker) -> bool needs { Platform, Di
     if s.root.is_empty() { return changed }
     if s.trash_due {
         s.trash_due = false
-        if s.trash_paths() is .Some(paths) {
-            worker.submit(s.generation, .Trash(move paths))
+        let pending = std.mem.replace(mut s.pending_trash, .None)
+        let items: Option<Vec<TrashItem>> = if pending is .Some(cached) &&
+            cached.revision == s.revision && cached.collector_version == s.collector_version &&
+            s.changes.is_empty() && cached.items.len() == s.collector.len() {
+            .Some(move cached.items)
+        } else {
+            prepare_trash_items(s, false)
+        }
+        if items is .Some(batch) {
+            // Cancel any in-flight savings estimate before moving items to Trash.
+            s.collector_version += 1
+            s.estimate_due = false
+            worker.selection.store(s.collector_version, .Release)
+            worker.submit(s.generation, .Trash(move batch))
         } else {
             s.trashing = false
             s.notice = "The selection has changed. Rescan before moving it to the Trash."
         }
     }
-    if s.admin_due && !s.refreshing { s.send_admin(worker) }
-    if s.estimate_due {
+    if s.admin_due && !s.refreshing {
+        if !s.collector.is_empty() && s.collector_frees.is_none() {
+            s.collector_version += 1
+            s.estimate_due = false
+            worker.selection.store(s.collector_version, .Release)
+        }
+        s.send_admin(worker)
+    }
+    if s.estimate_due && !s.trashing && !s.admin_reading && !s.deleting_snapshots {
         worker.selection.store(s.collector_version, .Release)
         s.estimate_due = false
         worker.submit(s.generation, .Estimate { version: s.collector_version, paths: s.selection_paths() })

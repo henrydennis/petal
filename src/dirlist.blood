@@ -201,6 +201,54 @@ priv fn decode_chunk(fd: std.os.DirFd, raw: [u8], count: u64, mode: ListingMode,
     }
 }
 
+priv fn decode_reclaim_chunk(fd: std.os.DirFd, raw: [u8], count: u64, mut out: Listing,
+                             token: std.sync.Atomic<u64>, expected: u64)
+    needs { std.os.Libc, ScanSys } fails { std.os.Errno } {
+    let pos: u64 = 0
+    for i in 0..count {
+        if (i & 63) == 0 && token.load(.Relaxed) != expected { return }
+        match walk.bulk_decode_rec(raw, pos, 0) {
+            .Truncated => fail std.os.Errno { code: std.os.EINVAL },
+            .DotSkip { rec_end } => { pos = rec_end },
+            .Malformed { rec_end } => { pos = rec_end; out.errors += 1 },
+            .Entry { rec_end, noff, raw_len, entry_err, ret_cmn, ret_file, objtype,
+                     dev, ino, nlink, st_fl, mnt_status, dsize, .. } => {
+                let start = pos
+                pos = rec_end
+                if entry_err != 0 { out.errors += 1; continue }
+                let dir = objtype == 2
+                let dataless = (st_fl & 0x40000000) != 0
+                if !dir {
+                    let known = (ret_cmn & 0x204000b) == 0x204000b && !dataless
+                    let exclusive = known && ret_file == 5 && nlink == 1 &&
+                        sharing_flags(raw, start, noff, ret_cmn, ret_file) is .Some(bits) && (bits & 1) == 0
+                    if exclusive {
+                        out.direct += dsize
+                        continue
+                    }
+                }
+                let name = std.text.from_utf8_lossy(raw[noff..noff + raw_len])
+                let device = dev
+                if dir && (mnt_status & 1) != 0 {
+                    let st = fd.fstatat(name, std.os.AT_SYMLINK_NOFOLLOW) catch {
+                        std.os.Errno { .. } => { out.errors += 1; continue },
+                    }
+                    device = std.sys.stat_dev(st)
+                }
+                let entry = ScanEntry { name: "", is_dir: dir, id: Inode { dev: device, ino },
+                    nlink: nlink.to_u64(), size: dsize, dataless }
+                if !dir {
+                    let flags = sharing_flags(raw, start, pos, ret_cmn, ret_file) ?? 0
+                    if (flags & 0x41) == 0x41 && token.load(.Relaxed) != expected { return }
+                    set_sharing(fd.raw_fd(), name, flags, mut entry)
+                }
+                entry.name = move name
+                out.entries.push(move entry)
+            },
+        }
+    }
+}
+
 @derive(Copy, Eq)
 priv enum ListingMode { Outline, Scan, Totals, Sharing, Verify, Reclaim }
 
@@ -224,6 +272,24 @@ priv fn list_directory(fd: std.os.DirFd, mode: ListingMode, mut data: std.bytes.
         }
         if n == 0 { break }
         decode_chunk(fd, buf, n.to_u64(), mode, mut listing, finding_names)?
+    }
+    listing
+}
+
+priv fn list_reclaim_directory(fd: std.os.DirFd, mut data: std.bytes.Bytes,
+                               token: std.sync.Atomic<u64>, expected: u64) -> Listing
+    needs { std.os.Libc, ScanSys } fails { std.os.Errno } {
+    let listing = Listing {}
+    let attrs = ScanAttrs { common: 0xa204000b, directory: 12, file: 5, extended: 0x200 }
+    if data.len() < 32768 { data = std.bytes.Bytes.zeroed(32768) }
+    loop {
+        if token.load(.Relaxed) != expected { break }
+        let buf = data.slice_mut(0, 32768)
+        let n = ScanSys.bulk(fd.raw_fd(), mut attrs, mut buf, 0x20) catch {
+            std.os.Errno { code } => if code == std.os.EINTR { continue } else { fail std.os.Errno { code } },
+        }
+        if n == 0 { break }
+        decode_reclaim_chunk(fd, buf, n.to_u64(), mut listing, token, expected)?
     }
     listing
 }

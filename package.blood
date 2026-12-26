@@ -19,6 +19,7 @@ Package {
             "AuthorizationCreate", "AuthorizationCopyRights", "AuthorizationExecuteWithPrivileges", "AuthorizationFree",
             "NSApplication", "NSMenu", "NSMenuItem", "NSMutableArray", "NSString",
             "NSAlert", "NSFileManager", "NSURL", "objc_msgSend",
+            "sel_registerName", "objc_autoreleasePoolPush", "objc_autoreleasePoolPop",
         ]
         macos: Link { frameworks: ["AppKit", "CoreFoundation", "Foundation", "Security"] }
     }

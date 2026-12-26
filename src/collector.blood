@@ -6,10 +6,7 @@ pub fn Session.can_collect(s: Session, ix: u64) -> bool {
     // A lossy name must never address a different, valid UTF-8 sibling.
     let at = ix
     while at != 0 {
-        let name = s.tree.nodes[at].name
-        if name == "." || name == ".." || name.is_empty() || name.contains("/") || name.contains("�") {
-            return false
-        }
+        if !valid_trash_name(s.tree.nodes[at].name) { return false }
         at = s.tree.nodes[at].parent ?? return false
     }
     // Findings managed by their own app or cleanup command cannot enter the
@@ -33,6 +30,7 @@ pub fn Session.is_collected(s: Session, ix: u64) -> bool {
 pub fn Session.selection_changed(mut s: Session) {
     s.collector_version += 1
     s.collector_frees = .None
+    s.pending_trash = .None
     s.estimate_due = !s.collector.is_empty()
 }
 
@@ -150,35 +148,139 @@ pub fn Session.selection_paths(s: Session) -> Vec<str> {
     paths
 }
 
+priv fn valid_trash_name(name: str) -> bool {
+    !name.is_empty() && name != "." && name != ".." && !name.contains("/") && !name.contains("�")
+}
+
 // The scan root can be an alias. Pin its destination at scan time, then
 // reject a redirected root or parent before calling either Trash API.
-pub fn Session.trash_path(s: Session, ix: u64) -> Option<str> needs { Platform } {
-    if s.resolved_root.is_empty() || s.root_in_bundle { return .None }
-    let parent = s.tree.nodes[ix].parent?
-    let path = s.tree.path_of(parent)
-    let expected = if s.root == "/" { path.clone() } else {
-        let tail = path[s.tree.root_path.len()..path.len()]
-        if tail.is_empty() { s.resolved_root.clone() }
-        else { std.path.join(s.resolved_root, tail[1..tail.len()].clone()) }
+// Resolve each ancestor directory at most once per batch via lstat so
+// thousands of siblings or deep trees avoid redundant realpath walks.
+priv fn Session.resolve_trash_dir(s: Session, dir_ix: u64, mut cache: Map<u64, Option<str>>) -> Option<str>
+    needs { Platform } {
+    if s.resolved_root.is_empty() || s.root_in_bundle || dir_ix >= s.tree.nodes.len() { return .None }
+    if cache.lookup(dir_ix) is .Some(cached) { return cached }
+    let chain: Vec<u64> = []
+    let at = dir_ix
+    loop {
+        if cache.get_view(at) is .Some(_) { break }
+        chain.push(at)
+        if at == 0 { break }
+        let .Some(parent) = s.tree.nodes[at].parent else {
+            for ix in chain { cache.insert(ix, .None) }
+            return .None
+        }
+        at = parent
     }
-    if canonical_path(path)? != expected || path_in_bundle(expected) { return .None }
-    .Some(std.path.join(expected, s.tree.nodes[ix].name))
+    let current = if cache.lookup(at) is .Some(cached) {
+        if cached is .Some(path) { path } else {
+            for ix in chain { cache.insert(ix, .None) }
+            return .None
+        }
+    } else { "" }
+    let i = chain.len()
+    while i > 0 {
+        i -= 1
+        let ix = chain[i]
+        let resolved: Option<str> = if ix == 0 {
+            let expected = if s.root == "/" { s.tree.root_path.clone() } else { s.resolved_root.clone() }
+            if canonical_path(s.tree.root_path) == .Some(expected.clone()) && !path_in_bundle(expected) {
+                .Some(expected)
+            } else { .None }
+        } else {
+            let name = s.tree.nodes[ix].name
+            if !valid_trash_name(name) || is_bundle(name) { .None } else {
+                let expected = std.path.join(current, name)
+                let stat = try std.sys.Fs.lstat(expected)
+                if stat is .Ok(st) && st.kind == .Dir {
+                    .Some(expected)
+                } else { .None }
+            }
+        }
+        if resolved is .Some(path) {
+            current = path.clone()
+            cache.insert(ix, .Some(path))
+        } else {
+            let j = i + 1
+            while j > 0 {
+                j -= 1
+                cache.insert(chain[j], .None)
+            }
+            return .None
+        }
+    }
+    .Some(current)
+}
+
+priv fn Session.trash_path_cached(s: Session, ix: u64, mut cache: Map<u64, Option<str>>) -> Option<str>
+    needs { Platform } {
+    if ix == 0 || ix >= s.tree.nodes.len() { return .None }
+    let name = s.tree.nodes[ix].name
+    if !valid_trash_name(name) { return .None }
+    let parent = s.tree.nodes[ix].parent?
+    let dir = s.resolve_trash_dir(parent, mut cache)?
+    .Some(std.path.join(dir, name))
+}
+
+pub fn Session.trash_path(s: Session, ix: u64) -> Option<str> needs { Platform } {
+    let cache: Map<u64, Option<str>> = Map.new()
+    s.trash_path_cached(ix, mut cache)
 }
 
 pub fn Session.trash_paths(s: Session) -> Option<Vec<str>> needs { Platform } {
-    let paths: Vec<str> = []
-    for ix in s.collector { paths.push(s.trash_path(ix)?) }
+    if s.collector.len() == 1 { return .Some([s.trash_path(s.collector[0])?]) }
+    let cache: Map<u64, Option<str>> = Map.new()
+    let paths = Vec.with_capacity<str>(s.collector.len())
+    for ix in s.collector { paths.push(s.trash_path_cached(ix, mut cache)?) }
     .Some(paths)
+}
+
+priv fn blocked_by_finding(tree: Tree, blocked: Set<u64>, mut clear: Set<u64>, ix: u64) -> bool {
+    let chain: Vec<u64> = []
+    let at = ix
+    while at < tree.nodes.len() {
+        if blocked.contains(at) { return true }
+        if clear.contains(at) { break }
+        chain.push(at)
+        at = tree.nodes[at].parent ?? break
+    }
+    for node in chain { let _ = clear.insert(node) }
+    false
+}
+
+priv fn prepare_trash_items(s: Session, check_collectable: bool) -> Option<Vec<TrashItem>>
+    needs { Platform } {
+    if !check_collectable {
+        let paths = s.trash_paths()?
+        let items = Vec.with_capacity<TrashItem>(s.collector.len())
+        for i in 0..s.collector.len() { items.push(TrashItem { ix: s.collector[i], path: paths[i].clone() }) }
+        return .Some(items)
+    }
+    if s.scanning || s.trashing || s.root_in_bundle { return .None }
+    if path_in_bundle(std.path.parent(s.tree.root_path) ?? "") { return .None }
+    let blocked: Set<u64> = Set.new()
+    let clear: Set<u64> = Set.new()
+    for finding in s.findings {
+        if finding.collectable() { continue }
+        for root in finding.nodes { let _ = blocked.insert(root) }
+    }
+    let cache: Map<u64, Option<str>> = Map.new()
+    let items = Vec.with_capacity<TrashItem>(s.collector.len())
+    for ix in s.collector {
+        if ix == 0 || ix >= s.tree.nodes.len() || s.tree.nodes[ix].kind == .Other { return .None }
+        if !blocked.is_empty() && blocked_by_finding(s.tree, blocked, mut clear, ix) { return .None }
+        let path = s.trash_path_cached(ix, mut cache)?
+        items.push(TrashItem { ix, path })
+    }
+    .Some(items)
 }
 
 pub fn Session.trash_collector(mut s: Session) needs { Platform, DialogServices } {
     if s.trashing || s.collector.is_empty() || s.admin_reading || s.deleting_snapshots { return }
     if s.refreshing { s.notice = "The folder is changing. Review the selection again."; return }
-    for ix in s.collector {
-        if !s.can_collect(ix) || s.trash_path(ix).is_none() {
-            s.notice = "The selection has changed. Review it again."
-            return
-        }
+    let .Some(items) = prepare_trash_items(s, true) else {
+        s.notice = "The selection has changed. Review it again."
+        return
     }
     let what = if s.collector.len() == 1 { "“${s.tree.nodes[s.collector[0]].name}”" }
         else { "${format_count(s.collector.len())} items" }
@@ -186,32 +288,25 @@ pub fn Session.trash_collector(mut s: Session) needs { Platform, DialogServices 
         else { "up to ${format_size(s.collected_size())} (still checking shared blocks)" }
     let detail = "Emptying the Trash will free $amount. You can put items back in Finder before then."
     if confirm_action("Move $what to the Trash?", detail, "Move to Trash") {
+        s.pending_trash = .Some(PendingTrash {
+            revision: s.revision,
+            collector_version: s.collector_version,
+            items: move items,
+        })
         s.trashing = true
         s.trash_due = true
     }
 }
 
-priv fn trash_remaining(path: str, finder_error: str) -> str needs { std.sys.Fs, DialogServices } {
-    match still_there(path) {
-        .Ok(false) => ""
-        .Ok(true) => if trash_via_manager(path) { "" } else { "Finder and macOS couldn’t move $path. $finder_error" }
-        .Err(error) => error.clone()
-    }
-}
-
-pub fn Session.trash_result(mut s: Session, finder_error: str) needs { Platform, DialogServices } {
+pub fn Session.trash_result(mut s: Session, reply: TrashReply) needs { Platform } {
+    let failed_set = Set.with_capacity<u64>(reply.failed.len())
+    for ix in reply.failed { let _ = failed_set.insert(ix) }
     let failed: Vec<u64> = []
     let removed: Vec<u64> = []
-    let reason = ""
     for ix in s.collector {
-        if !finder_error.is_empty() {
-            let error = if s.trash_path(ix) is .Some(path) { trash_remaining(path, finder_error) }
-                else { "The folder changed. Rescan before trying again." }
-            if !error.is_empty() {
-                failed.push(ix)
-                reason = move error
-                continue
-            }
+        if failed_set.contains(ix) {
+            failed.push(ix)
+            continue
         }
         if s.tree.is_ancestor_or_self(ix, s.focus) { s.focus = s.tree.nodes[ix].parent ?? 0 }
         removed.push(ix)
@@ -223,7 +318,7 @@ pub fn Session.trash_result(mut s: Session, finder_error: str) needs { Platform,
     s.selection_changed()
     s.rebuild_findings()
     s.revision += 1
-    s.notice = if !reason.is_empty() { "Couldn’t move to Trash: $reason" }
+    s.notice = if !reply.reason.is_empty() { "Couldn’t move to Trash: ${reply.reason}" }
         else if moved == 1 { "Moved 1 item to the Trash." }
         else { "Moved $moved items to the Trash." }
 }

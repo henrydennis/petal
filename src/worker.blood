@@ -11,7 +11,7 @@ priv enum Operation {
     Survey { title: str, nodes: Vec<u64>, allocated: u64, paths: Vec<str> }
     Refresh { root: str, stale: Vec<Stale>, startup: bool }
     Admin { job: AdminJob, startup: bool }
-    Trash { paths: Vec<str> }
+    Trash { items: Vec<TrashItem> }
     Volumes
 }
 
@@ -24,13 +24,17 @@ priv enum Update {
     Survey { title: str, nodes: Vec<u64>, allocated: u64, bytes: u64 }
     Refreshed { changes: FoldersRead, volumes: Option<StartupVolumes> }
     Admin { reply: AdminReply, volumes: Option<StartupVolumes> }
-    Trashed { error: str }
+    Trashed { reply: TrashReply }
     Volumes { current: Option<StartupVolumes> }
 }
+
+@derive(Copy, Eq)
+priv enum Lane { Requests, Estimates, Surveys }
 
 pub struct Worker {
     roots: std.sync.Channel<WatchRoot>
     requests: std.sync.Channel<Work>
+    estimates: std.sync.Channel<Work>
     surveys: std.sync.Channel<Work>
     updates: std.sync.Channel<Reply>
     selection: std.sync.Atomic<u64>
@@ -44,6 +48,7 @@ pub fn Worker.new() -> Worker {
     Worker {
         roots: std.sync.Channel.new(0),
         requests: std.sync.Channel.new(0),
+        estimates: std.sync.Channel.new(0),
         surveys: std.sync.Channel.new(0),
         updates: std.sync.Channel.new(0),
         selection: std.sync.Atomic.new(0),
@@ -60,26 +65,28 @@ pub fn Worker.shutdown(w: Worker) {
     w.roots.close()
     w.selection.store(std.u64.MAX, .Release)
     w.surveys.close()
+    w.estimates.close()
     w.requests.close()
     w.updates.close()
 }
 
 pub fn Worker.release(move w: Worker) {
-    let Worker { roots, requests, surveys, updates, progress, selection: _, cancelled: _, generation: _, active: _ } = move w
+    let Worker { roots, requests, estimates, surveys, updates, progress, selection: _, cancelled: _, generation: _, active: _ } = move w
     std.sync.Channel.release(move roots)
     std.sync.Channel.release(move requests)
+    std.sync.Channel.release(move estimates)
     std.sync.Channel.release(move surveys)
     std.sync.Channel.release(move updates)
     let _ = std.sync.Mutex.into_inner(move progress)
 }
 
 pub fn Worker.submit(w: Worker, id: u64, move action: Operation) {
-    // Automatic finding surveys never stand between a user action and the
-    // scanner, in particular while counting large clone families.
-    if action is .Survey {
-        let _ = w.surveys.send(Work { id, action })
-    } else {
-        let _ = w.requests.send(Work { id, action })
+    // Keep interactive requests (Scan, Refresh, Admin, Trash, Volumes) isolated
+    // from savings walks so large APFS clone families never cause head-of-line blocking.
+    match action {
+        .Survey { .. } => { let _ = w.surveys.send(Work { id, action }) }
+        .Estimate { .. } => { let _ = w.estimates.send(Work { id, action }) }
+        _ => { let _ = w.requests.send(Work { id, action }) }
     }
 }
 
@@ -87,7 +94,7 @@ pub fn Worker.send_update(w: Worker, id: u64, move result: Update) {
     let _ = w.updates.send(Reply { id, result })
 }
 
-pub fn Worker.perform(w: Worker, id: u64, move action: Operation) -> Update needs { AdminServices } {
+pub fn Worker.perform(w: Worker, id: u64, move action: Operation) -> Update needs { AdminServices, TrashSys } {
     match move action {
         .Scan(path) => {
             w.progress.with { mut p => p = Progress {} }
@@ -117,17 +124,23 @@ pub fn Worker.perform(w: Worker, id: u64, move action: Operation) -> Update need
             let volumes: Option<StartupVolumes> = if startup && !result.cancelled { startup_volumes() } else { .None }
             .Admin { reply: result, volumes }
         }
-        .Trash(paths) => .Trashed(via_finder(paths))
+        .Trash(items) => .Trashed(trash_batch(items))
         .Volumes => .Volumes(startup_volumes())
     }
 }
 
-priv fn process_requests(w: Worker, background: bool) needs { AdminServices } {
+priv fn process_requests(w: Worker, lane: Lane) needs { AdminServices, TrashSys } {
     loop {
-        let work = if background { w.surveys.recv() ?? break } else { w.requests.recv() ?? break }
+        let work = match lane {
+            .Requests => w.requests.recv() ?? break
+            .Estimates => w.estimates.recv() ?? break
+            .Surveys => w.surveys.recv() ?? break
+        }
         if work.id != w.generation.load(.Acquire) { continue }
+        if work.action is .Estimate { version, .. } && version != w.selection.load(.Acquire) { continue }
         let id = work.id
         let result = w.perform(id, move work.action)
+        if result is .Estimate { version, .. } && version != w.selection.load(.Acquire) { continue }
         w.send_update(id, move result)
     }
 }
@@ -176,17 +189,19 @@ priv fn watch_roots(w: Worker) needs { Platform } {
     }
 }
 
-pub fn run_app(initial: Option<str>) -> u8 needs { UiServices, AdminServices } {
+pub fn run_app(initial: Option<str>) -> u8 needs { UiServices, AdminServices, TrashSys } {
     let w = Worker.new()
     let status = scope {
-        let scanner = fork { process_requests(w, false) }
-        let surveys = fork { process_requests(w, true) }
+        let scanner = fork { process_requests(w, .Requests) }
+        let estimates = fork { process_requests(w, .Estimates) }
+        let surveys = fork { process_requests(w, .Surveys) }
         let events = fork { watch_roots(w) }
         let code = run_app_loop(initial, w)
         start_clock()
         w.shutdown()
         std.tasks.Task.join_ok(move events)
         std.tasks.Task.join_ok(move surveys)
+        std.tasks.Task.join_ok(move estimates)
         std.tasks.Task.join_ok(move scanner)
         code
     }

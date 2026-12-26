@@ -37,7 +37,7 @@ priv fn worker_cycle(w: Worker, first: str, second: str) -> bool needs { Platfor
 }
 
 test "worker switches roots, refreshes files and estimates selected space" {
-    provide { RealTime, Darwin, std.sys.Host, std.os.Libc, ScanSys, AdminSys, std.tasks.PoolTasks,
+    provide { RealTime, Darwin, std.sys.Host, std.os.Libc, ScanSys, AdminSys, TrashSys, std.tasks.PoolTasks,
               AppKit, objc.Runtime, objc.ArcRuntime, objc.TryRuntime, objc.DarwinArc, objc.DarwinAutoreleasePool } {
         let temp = std.r#test.TempDir.with_prefix("petal-worker")?
         defer std.r#test.TempDir.close_quiet(move temp)
@@ -51,13 +51,15 @@ test "worker switches roots, refreshes files and estimates selected space" {
             let w = Worker.new()
             defer Worker.release(move w)
             let ok = scope {
-                let scan = fork { process_requests(w, false) }
-                let surveys = fork { process_requests(w, true) }
+                let scan = fork { process_requests(w, .Requests) }
+                let estimates = fork { process_requests(w, .Estimates) }
+                let surveys = fork { process_requests(w, .Surveys) }
                 let events = fork { watch_roots(w) }
                 let result = worker_cycle(w, first, second)
                 w.shutdown()
                 std.tasks.Task.join_ok(move events)
                 std.tasks.Task.join_ok(move surveys)
+                std.tasks.Task.join_ok(move estimates)
                 std.tasks.Task.join_ok(move scan)
                 result
             }
@@ -75,5 +77,91 @@ test "obsolete estimates skip their walks before opening the selected root" {
         let token = std.sync.Atomic.new(4u64)
         assert frees_while_current([root.clone()], token, 3) == 0
         assert frees_while_current([root.clone()], token, 4) >= 65536
+    }
+}
+
+test "interactive requests do not stall behind an in-flight estimate and estimates cancel promptly" {
+    provide { RealTime, Darwin, UserHome(""), std.sys.Host, std.os.Libc, ScanSys, AdminSys, TrashSys, std.tasks.PoolTasks } {
+        let temp = std.r#test.TempDir.with_prefix("petal-hol")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = temp.path()
+        let big = "$root/clones"
+        let small = "$root/small"
+        std.sys.Fs.make_dir_all(big)?
+        std.sys.Fs.make_dir_all(small)?
+        scan_file("$root/src.bin", 65536)?
+        scan_file("$small/one", 4096)?
+        // Create 400 clones across 4 dirs so the estimate takes measurable time on APFS.
+        for d in 0..4 {
+            std.sys.Fs.make_dir_all("$big/d$d")?
+            for i in 0..100 {
+                let copy = std.sys.command("/bin/cp")
+                copy.args = ["-c", "$root/src.bin", "$big/d$d/c_$i"]
+                let _ = std.sys.Process.run(copy)?
+            }
+        }
+        let w = Worker.new()
+        defer Worker.release(move w)
+        let ok = scope {
+            let scan = fork { process_requests(w, .Requests) }
+            let estimates = fork { process_requests(w, .Estimates) }
+            let surveys = fork { process_requests(w, .Surveys) }
+            w.generation.store(1, .Release)
+            w.selection.store(1, .Release)
+
+            // Queue an obsolete estimate followed by a live estimate on the estimate lane,
+            // and verify interactive .Scan and .Volumes run independently on .Requests.
+            w.submit(1, .Estimate { version: 0, paths: [big.clone()] })
+            w.submit(1, .Estimate { version: 1, paths: [big.clone()] })
+            w.submit(1, .Scan(small.clone()))
+            w.submit(1, .Volumes)
+
+            let saw_scan = false
+            let saw_volumes = false
+            let saw_live_est = false
+            let saw_stale_est = false
+            let deadline = now_ms() + 10000
+            while (!saw_scan || !saw_volumes || !saw_live_est) && now_ms() < deadline {
+                if w.updates.try_recv() is .Ok(reply) {
+                    match reply.result {
+                        .Complete { tree, .. } => { saw_scan = tree.nodes.len() == 2 }
+                        .Volumes(_) => { saw_volumes = true }
+                        .Estimate { version, .. } => {
+                            if version == 0 { saw_stale_est = true }
+                            if version == 1 { saw_live_est = true }
+                        }
+                        _ => {}
+                    }
+                } else {
+                    std.sys.Clock.sleep(std.time.millis(5))
+                }
+            }
+
+            // Now submit a live estimate and immediately cancel it via w.selection;
+            // the estimate worker must abort and suppress the cancelled reply.
+            w.selection.store(2, .Release)
+            w.submit(1, .Estimate { version: 2, paths: [big.clone()] })
+            w.selection.store(3, .Release)
+            w.submit(1, .Estimate { version: 3, paths: [small.clone()] })
+            let saw_v2 = false
+            let saw_v3 = false
+            let cancel_deadline = now_ms() + 10000
+            while !saw_v3 && now_ms() < cancel_deadline {
+                if w.updates.try_recv() is .Ok(reply) {
+                    if reply.result is .Estimate { version, bytes } {
+                        if version == 2 { saw_v2 = true }
+                        if version == 3 && bytes >= 4096 { saw_v3 = true }
+                    }
+                } else {
+                    std.sys.Clock.sleep(std.time.millis(5))
+                }
+            }
+            w.shutdown()
+            std.tasks.Task.join_ok(move surveys)
+            std.tasks.Task.join_ok(move estimates)
+            std.tasks.Task.join_ok(move scan)
+            saw_scan && saw_volumes && saw_live_est && !saw_stale_est && !saw_v2 && saw_v3
+        }
+        assert ok
     }
 }
