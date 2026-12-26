@@ -10,16 +10,21 @@ priv fn scan_slots() -> std.sync.Atomic<u64> needs { std.tasks.Tasks } {
 
 // The caller already owns one worker. Never wait for a slot while descending
 // a tree: another branch may need this one to finish before it can return one.
-priv fn claim_workers(spare: std.sync.Atomic<u64>, count: u64) -> u64 {
+// `reserve` keeps that many slots free for higher-priority active hotspots.
+priv fn claim_workers_reserve(spare: std.sync.Atomic<u64>, count: u64, reserve: u64) -> u64 {
     if count < 2 { return 1 }
     let free = spare.load(.Relaxed)
-    while free > 0 {
-        let extra = std.num.min(count - 1, free)
+    while free > reserve {
+        let extra = std.num.min(count - 1, free - reserve)
         let (found, ok) = spare.compare_exchange(free, free - extra, .Relaxed, .Relaxed)
         if ok { return extra + 1 }
         free = found
     }
     1
+}
+
+priv fn claim_workers(spare: std.sync.Atomic<u64>, count: u64) -> u64 {
+    claim_workers_reserve(spare, count, 0)
 }
 
 // Release slots as the last few jobs finish, so a large remaining subtree can
@@ -34,6 +39,10 @@ priv fn scan_group(spare: std.sync.Atomic<u64>, count: u64) -> ScanGroup {
     ScanGroup { workers: claim_workers(spare, count), left: std.sync.Atomic.new(count) }
 }
 
+priv fn scan_group_reserve(spare: std.sync.Atomic<u64>, count: u64, reserve: u64) -> ScanGroup {
+    ScanGroup { workers: claim_workers_reserve(spare, count, reserve), left: std.sync.Atomic.new(count) }
+}
+
 priv fn finish_job(group: ScanGroup, spare: std.sync.Atomic<u64>) {
     if !group.uses_slots || group.workers == 1 { return }
     let before = group.left.fetch_sub(1, .Relaxed)
@@ -44,11 +53,12 @@ priv fn finish_job(group: ScanGroup, spare: std.sync.Atomic<u64>) {
 // spend most of their time in bulk reads, where more concurrency can make
 // the kernel do substantially more work. Lend at most three extra slots to
 // those branches and remember which counter must receive them back.
-priv fn walk_group(rules: Rules, count: u64) -> (ScanGroup, bool) needs { std.tasks.Tasks } {
+priv fn walk_group(rules: Rules, count: u64, priority: bool = false) -> (ScanGroup, bool) needs { std.tasks.Tasks } {
     let density = rules.files_per_dir.load(.Relaxed)
     if count > 1 && density >= 48 && density < 512 { return (pool_group(count), false) }
-    if count > 1 && density >= 512 && rules.spare.load(.Relaxed) == 0 {
+    let reserve: u64 = if !priority && rules.active_hotspots.load(.Relaxed) > 0 { 1 } else { 0 }
+    if count > 1 && density >= 512 && rules.spare.load(.Relaxed) <= reserve {
         return (scan_group(rules.bulk_spare, count), true)
     }
-    (scan_group(rules.spare, count), false)
+    (scan_group_reserve(rules.spare, count, reserve), false)
 }

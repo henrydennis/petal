@@ -1,5 +1,60 @@
 namespace petal
 
+priv struct CliCaptureState {
+    out: std.bytes.Bytes = std.bytes.Bytes.new(),
+    chunks: u64 = 0,
+    max_chunk: u64 = 0,
+    fail_after: Option<u64> = .None,
+    fail_kind: std.sys.IoKind = .BrokenPipe,
+}
+
+priv fn drop_cli_capture(move buf: std.sync.Shared<std.sync.Mutex<CliCaptureState>>) {
+    std.sync.Shared.release_mutex(move buf)
+}
+
+priv layer CliCaptureStdio(move buf: std.sync.Shared<std.sync.Mutex<CliCaptureState>>): std.sys.Stdio {
+    defer drop_cli_capture(move buf)
+    fn read_in(mut _into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } { 0 }
+    fn write_out(bytes: [u8]) fails { std.sys.IoError } {
+        let err: Option<std.sys.IoKind> = buf.with_mutex { mut c =>
+            if c.fail_after is .Some(limit) && c.chunks >= limit {
+                return .Some(c.fail_kind)
+            }
+            c.out.push_bytes(bytes)
+            c.chunks += 1
+            if bytes.len > c.max_chunk { c.max_chunk = bytes.len }
+            .None
+        }
+        if err is .Some(kind) { fail std.sys.IoError { kind, path: "" } }
+    }
+    fn write_err_bytes(_bytes: [u8]) fails { std.sys.IoError } {}
+    fn eprintln(_s: str) {}
+    fn is_tty(_fd: i32) -> bool { false }
+    fn read_in_max(mut _into: std.bytes.Bytes, _max_bytes: u64) -> u64 fails { std.sys.IoError } { 0 }
+    fn write_err_bytes_no_sigpipe(_bytes: [u8]) fails { std.sys.IoError } {}
+}
+
+priv fn cli_output(opts: CliOptions) -> Result<str, str> needs { Platform, ScanSys, std.tasks.Tasks } {
+    let cap = std.sync.Shared.new(std.sync.Mutex.new(CliCaptureState {}))
+    defer std.sync.Shared.release_mutex(move cap)
+    let res = provide { CliCaptureStdio(std.sync.Shared.share(cap)) } { cli_run(opts) }
+    let text = cap.with_mutex { mut c => std.bytes.Bytes.into_str_lossy(std.mem.take(mut c.out)) }
+    match res {
+        .Ok(()) => .Ok(text),
+        .Err(e) => .Err(e),
+    }
+}
+
+priv fn cli_stream_scan_json(tree: Tree, depth: u64, top: u64) -> (Result<(), str>, str, u64, u64) {
+    let cap = std.sync.Shared.new(std.sync.Mutex.new(CliCaptureState {}))
+    defer std.sync.Shared.release_mutex(move cap)
+    let res = provide { CliCaptureStdio(std.sync.Shared.share(cap)) } { write_scan_json(tree, depth, top) }
+    let (text, chunks, max_chunk) = cap.with_mutex { mut c =>
+        (std.bytes.Bytes.into_str_lossy(std.mem.take(mut c.out)), c.chunks, c.max_chunk)
+    }
+    (res, text, chunks, max_chunk)
+}
+
 test "scan options support inline values and a literal dash" {
     let .Ok(o) = parse_cli(["scan", "--depth", "4", "--top=5", "--json", "--", "-odd"]) else { assert false; return }
     assert o.depth == 4 && o.top == 5 && o.path == .Some("-odd") && o.json
@@ -236,4 +291,81 @@ test "CLI savings notice an external hard link created after scanning Downloads"
             assert (resolved[0].frees ?? std.u64.MAX) < resolved[0].finding.allocated
         }
     }
+}
+
+test "streaming JSON matches in-memory JSON byte-for-byte across escapes, multi-chunk, deep and broken pipe" {
+    // 1. All control characters 0x00..0x1f, 0x7f, quotes, backslashes, Unicode, header escapes, slices and remainder.
+    let weird = "a\"b\\c\u{0}\u{1}\u{8}\u{9}\u{a}\u{c}\u{d}\u{1f}\u{7f}é🌸"
+    let tree = Tree {
+        root_path: "/root/$weird",
+        nodes: [
+            Node { name: weird.clone(), size: 1000, items: 5, kind: .Dir, children: [1, 2, 3, 4, 5, 6] },
+            Node { name: "sub_$weird", size: 500, items: 2, kind: .Dir, parent: .Some(0), children: [7, 8] },
+            Node { name: "empty", size: 0, items: 0, kind: .Dir, parent: .Some(0) },
+            Node { name: "slice", size: 100, items: 0, kind: .Other, parent: .Some(0) },
+            Node { name: "f1.bin", size: 50, items: 1, kind: .File, parent: .Some(0) },
+            Node { name: "f2.bin", size: 40, items: 1, kind: .File, parent: .Some(0) },
+            Node { name: "f3.bin", size: 30, items: 1, kind: .File, parent: .Some(0) },
+            Node { name: "leaf_$weird", size: 300, items: 1, kind: .File, parent: .Some(1) },
+            Node { name: "leaf2", size: 150, items: 1, kind: .File, parent: .Some(1) },
+        ],
+        unreadable: [Unreadable { path: "/bad/$weird", whole: true, errors: 1 }],
+        snapshots: [Snapshot { name: "snap_$weird", created: 123 }],
+        errors: 1, cloud_only: 1, purgeable: .Some(99),
+    }
+    let mem = scan_json(tree, 4, 4)
+    let (res, streamed, chunks, _) = cli_stream_scan_json(tree, 4, 4)
+    assert res.is_ok() && chunks == 1
+    assert streamed == mem
+    assert mem.contains(r"\u007f") && !mem.contains("\u{7f}")
+    assert mem == render_cli_json(mem.clone())
+    // Pretty-limit accounting counts DEL (0x7f) as 1 byte pre-expansion (matching
+    // legacy ScanJson.document) while emitted output still expands it to \u007f.
+    let del_count = mem.split(r"\u007f").len() - 1
+    assert del_count >= 6
+    let (pretty, _, pre_del_len) = scan_json_plan(tree, 4, 4)
+    assert pretty && pre_del_len == mem.len() - 1 - 5 * del_count
+    // Exact pretty/compact cutoff at pre-DEL length (even though post-DEL length exceeds it).
+    let (at_boundary, _, at_len) = scan_json_plan(tree, 4, 4, pre_del_len)
+    assert at_boundary && at_len == pre_del_len && mem.len() - 1 > pre_del_len
+    let (below_boundary, _, _) = scan_json_plan(tree, 4, 4, pre_del_len - 1)
+    assert !below_boundary
+
+    // 2. Wide tree (> 100 KiB pretty output) flushes multiple <= ~64 KiB chunks with exact parity.
+    let wide = Tree { root_path: "/wide", nodes: [Node { name: "wide", size: 1000 * 600, items: 600, kind: .Dir }] }
+    for i in 0..600 {
+        let ix = wide.nodes.len()
+        wide.nodes[0].children.push(ix)
+        wide.nodes.push(Node { name: "item-number-$i-with-a-moderately-long-name.dat", size: 1000, items: 1, kind: .File, parent: .Some(0) })
+    }
+    let wide_mem = scan_json(wide, 2, 1000)
+    let (wide_res, wide_stream, wide_chunks, max_chunk) = cli_stream_scan_json(wide, 2, 1000)
+    assert wide_res.is_ok()
+    assert wide_stream == wide_mem
+    assert wide_chunks >= 2 && max_chunk < JSON_FLUSH_BYTES + 4096
+    let (wide_pretty, _, wide_exact) = scan_json_plan(wide, 2, 1000)
+    assert wide_pretty && wide_exact == wide_mem.len() - 1
+
+    // 3. Deep tree (> MAX_DEPTH) falls back to compact mode without a pretty pass, matching byte-for-byte.
+    let deep = Tree { root_path: "/deep", nodes: [Node { name: "deep", size: 0, kind: .Dir }] }
+    for i in 0..200 {
+        deep.nodes[i].children.push(i + 1)
+        deep.nodes.push(Node { name: "d$i", size: 0, kind: .Dir, parent: .Some(i) })
+    }
+    let deep_mem = scan_json(deep, 500, 10)
+    let (deep_res, deep_stream, _, _) = cli_stream_scan_json(deep, 500, 10)
+    assert deep_res.is_ok() && deep_stream == deep_mem
+    assert !deep_mem.contains("\n  ") && deep_mem.ends_with("}\n")
+
+    // 4. Broken pipe stops streaming cleanly with Ok(()); real I/O errors propagate as Err(_).
+    let pipe_cap = std.sync.Shared.new(std.sync.Mutex.new(CliCaptureState { fail_after: .Some(1), fail_kind: .BrokenPipe }))
+    defer std.sync.Shared.release_mutex(move pipe_cap)
+    let pipe_res = provide { CliCaptureStdio(std.sync.Shared.share(pipe_cap)) } { write_scan_json(wide, 2, 1000) }
+    let pipe_chunks = pipe_cap.with_mutex { mut c => c.chunks }
+    assert pipe_res.is_ok() && pipe_chunks == 1
+
+    let err_cap = std.sync.Shared.new(std.sync.Mutex.new(CliCaptureState { fail_after: .Some(1), fail_kind: .Other(28) }))
+    defer std.sync.Shared.release_mutex(move err_cap)
+    let err_res = provide { CliCaptureStdio(std.sync.Shared.share(err_cap)) } { write_scan_json(wide, 2, 1000) }
+    assert err_res.is_err()
 }

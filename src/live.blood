@@ -11,6 +11,7 @@ pub struct Progress {
     early_findings: Vec<Early> = [], unreadable: Vec<Unreadable> = [],
     live: Vec<Node> = [], done: Vec<bool> = [], settled: Vec<Option<u64>> = [],
     index: Map<str, u64> = Map.new(), visible_children: Vec<u64> = [],
+    pending_parts: Vec<u64> = [], hotspot_root: Vec<bool> = [],
 }
 
 pub struct LiveSnapshot {
@@ -25,8 +26,36 @@ priv fn live_node(mut p: Progress, path: str, parent: Option<u64>) -> u64 {
     p.done.push(false)
     p.settled.push(.None)
     p.visible_children.push(0)
+    p.pending_parts.push(1)
+    p.hotspot_root.push(false)
     if parent is .Some(at) { p.live[at].children.push(ix) }
     ix
+}
+
+priv fn settle_live(mut p: Progress, ix: u64) {
+    if ix >= p.done.len() { return }
+    if p.pending_parts[ix] > 1 {
+        p.pending_parts[ix] -= 1
+    } else {
+        p.pending_parts[ix] = 0
+        p.done[ix] = true
+    }
+}
+
+priv fn settle_failed_live(mut p: Progress, ix: u64) {
+    if ix >= p.done.len() { return }
+    settle_live(mut p, ix)
+    // Non-hotspot live descendants already registered under an unreadable
+    // parent (such as strict ancestors of a nested hotspot) will never be
+    // opened by the main walk. Settle their main-walk part while skipping
+    // hotspot roots, which run and settle independently.
+    let stack: Vec<u64> = []
+    for child in p.live[ix].children { stack.push(child) }
+    while (try stack.pop()).ok() is .Some(node) {
+        if node >= p.done.len() || p.hotspot_root[node] { continue }
+        settle_live(mut p, node)
+        for child in p.live[node].children { stack.push(child) }
+    }
 }
 
 priv fn live_volume(mut snap: LiveSnapshot, name: str, size: u64, exact: bool) {

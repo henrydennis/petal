@@ -38,9 +38,155 @@ priv fn folder_count(tree: Tree) -> u64 {
 
 // Write the tree once, extending the parent path in place. Emit whitespace
 // while the nesting level is known so large scans need no second full copy.
+priv const JSON_FLUSH_BYTES: u64 = 65_536
+
 @derive(Copy)
 priv struct CliFrame {
     ix: u64, depth: u64, path_len: u64, next: u64 = 0,
+}
+
+@derive(Copy)
+priv struct SizeFrame {
+    ix: u64, depth: u64, path_len: u64, ends_slash: bool, next: u64 = 0,
+}
+
+priv fn escape_del(move text: str) -> str {
+    if text.contains("\u{7f}") { text.replace("\u{7f}", r"\u007f") } else { move text }
+}
+
+priv fn push_json_bytes(mut out: std.bytes.Bytes, bytes: [u8]) {
+    if std.bytes.find_byte(bytes, 0, bytes.len, 0x7fu8) == bytes.len {
+        std.json.push_str_bytes(mut out, bytes)
+        return
+    }
+    let tmp = std.bytes.Bytes.new()
+    std.json.push_str_bytes(mut tmp, bytes)
+    let view = tmp.view_of()
+    let i: u64 = 0
+    while i < view.len {
+        let hit = std.bytes.find_byte(view, i, view.len, 0x7fu8)
+        if hit > i { out.push_bytes(view[i..hit]) }
+        if hit < view.len { out.push_str(r"\u007f") }
+        i = hit + 1
+    }
+}
+
+priv fn u64_len(n: u64) -> u64 {
+    if n < 10 { return 1 }
+    if n < 100 { return 2 }
+    if n < 1000 { return 3 }
+    if n < 10_000 { return 4 }
+    if n < 100_000 { return 5 }
+    if n < 1_000_000 { return 6 }
+    if n < 10_000_000 { return 7 }
+    if n < 100_000_000 { return 8 }
+    if n < 1_000_000_000 { return 9 }
+    let digits: u64 = 10
+    let v = n / 1_000_000_000
+    while v >= 10 {
+        v /= 10
+        digits += 1
+    }
+    digits
+}
+
+priv fn smaller_items_len(n: u64) -> u64 {
+    if n == 1 { return 14 }
+    let d = u64_len(n)
+    d + (d - 1) / 3 + 14
+}
+
+priv fn json_escaped_inner_len(bytes: [u8]) -> u64 {
+    if std.json.find_escape(bytes, 0) == bytes.len { return bytes.len }
+    let n: u64 = 0
+    for i in 0..bytes.len {
+        let b = bytes[i]
+        if b == 0x22u8 || b == 0x5cu8 || b == 0x08u8 || b == 0x0cu8 ||
+            b == 0x0au8 || b == 0x0du8 || b == 0x09u8 {
+            n += 2
+        } else if b < 0x20u8 {
+            n += 6
+        } else {
+            n += 1
+        }
+    }
+    n
+}
+
+priv fn pretty_entry_len(level: u64, name_len: u64, path_val_len: u64, kind_len: u64, size: u64, files: u64) -> u64 {
+    61 + 10 * level + name_len + path_val_len + kind_len + u64_len(size) + u64_len(files)
+}
+
+// Compute the pre-DEL pretty-printed byte length without allocating an output
+// buffer, aborting immediately when depth or `limit` is exceeded. Counting 0x7f
+// as 1 byte preserves the exact legacy pretty/compact cutoff (which checked
+// DEFAULT_MAX_PRETTY_OUTPUT before finish_cli_json expanded 0x7f to \u007f)
+// while large exports stream compact JSON directly without a 64 MiB dry run.
+priv fn pretty_size(head: str, tree: Tree, depth: u64, top: u64, limit: u64 = std.json.DEFAULT_MAX_PRETTY_OUTPUT) -> Option<u64> {
+    let bytes = head.len().saturating_sub(2) + 12
+    if bytes > limit { return .None }
+    let root_len = json_escaped_inner_len(tree.root_path)
+    let root_slash = tree.root_path.ends_with("/")
+    let stack: Vec<SizeFrame> = [SizeFrame { ix: 0, depth, path_len: root_len, ends_slash: root_slash }]
+    while (try stack.pop()).ok() is .Some(frame) {
+        let level = 2 + stack.len() * 2
+        if level > std.json.MAX_DEPTH || bytes > limit { return .None }
+        let node = tree.nodes[frame.ix]
+        let n = node.children.len()
+        let shown = std.num.min(n, top)
+        let path_len = frame.path_len
+        let ends_slash = frame.ends_slash
+        if frame.next == 0 {
+            let name_len = json_escaped_inner_len(node.name)
+            if frame.ix != 0 && node.kind != .Other {
+                if path_len > 0 && !ends_slash { path_len += 1 }
+                path_len += name_len
+                ends_slash = node.name.ends_with("/")
+            }
+            let (kind_len, path_val_len): (u64, u64) = match node.kind {
+                .Dir => (6, path_len + 2),
+                .File => (4, path_len + 2),
+                .Other => (5, 4),
+            }
+            bytes += pretty_entry_len(level, name_len, path_val_len, kind_len, node.size, node.items)
+            if node.kind != .Dir || frame.depth == 0 {
+                bytes += 2 * level
+                if bytes > limit { return .None }
+                continue
+            }
+            if level == std.json.MAX_DEPTH { return .None }
+            let children: u64 = 0
+            for child in node.children { children += tree.nodes[child].size }
+            bytes += (15 + 2 * level) + u64_len(node.size.saturating_sub(children)) + (15 + 2 * level)
+            if bytes > limit { return .None }
+        }
+        if frame.next < shown {
+            if frame.next > 0 { bytes += 1 }
+            bytes += 1 + 2 * (level + 1)
+            if bytes > limit { return .None }
+            stack.push(SizeFrame { ix: frame.ix, depth: frame.depth, path_len, ends_slash, next: frame.next + 1 })
+            stack.push(SizeFrame { ix: node.children[frame.next], depth: frame.depth - 1, path_len, ends_slash })
+            continue
+        }
+        if shown < n {
+            if shown > 0 { bytes += 1 }
+            let size: u64 = 0
+            let files: u64 = 0
+            for i in shown..n {
+                size += tree.nodes[node.children[i]].size
+                files += tree.nodes[node.children[i]].items
+            }
+            let rem = n - shown
+            bytes += 1 + 2 * (level + 1)
+            bytes += pretty_entry_len(level + 2, smaller_items_len(rem), 4, 5, size, files)
+            bytes += (11 + 2 * (level + 2)) + u64_len(rem) + 2 * (level + 2)
+        }
+        if n > 0 { bytes += 1 + 2 * level }
+        bytes += 1 + 2 * level
+        if bytes > limit { return .None }
+    }
+    bytes += 2
+    if bytes <= limit { .Some(bytes) } else { .None }
 }
 
 priv struct ScanJson {
@@ -66,10 +212,10 @@ priv fn ScanJson.entry(mut w: ScanJson, level: u64, name: str, path: std.bytes.B
     w.line(level)
     w.out.push_str("\"name\":")
     if w.pretty { w.out.push_byte(' ') }
-    std.json.push_str(mut w.out, name)
+    push_json_bytes(mut w.out, name)
     w.field(level, "\"path\":")
     if kind == "slice" || kind == "other" { w.out.push_str("null") }
-    else { std.json.push_str_bytes(mut w.out, path.view_of()) }
+    else { push_json_bytes(mut w.out, path.view_of()) }
     w.field(level, "\"kind\":")
     std.json.push_str(mut w.out, kind)
     w.field(level, "\"size_bytes\":")
@@ -83,88 +229,80 @@ priv fn ScanJson.close_entry(mut w: ScanJson, level: u64) {
     w.out.push_byte('}')
 }
 
-// Stop at the same nesting and output limits as std.json.format_pretty.
-// Extremely deep or large scans are re-emitted compactly, without recursion.
-priv fn ScanJson.tree(mut w: ScanJson, tree: Tree, depth: u64, top: u64) -> bool {
-    let path = std.bytes.Bytes.new()
-    path.push_str(tree.root_path)
-    let stack: Vec<CliFrame> = [CliFrame { ix: 0, depth, path_len: path.len() }]
-    while (try stack.pop()).ok() is .Some(frame) {
-        let level = 2 + stack.len() * 2
-        if w.pretty && (level > std.json.MAX_DEPTH || w.out.len() > std.json.DEFAULT_MAX_PRETTY_OUTPUT) { return false }
-        path.truncate(frame.path_len)
-        let node = tree.nodes[frame.ix]
-        let n = node.children.len()
-        let shown = std.num.min(n, top)
-        if frame.next == 0 {
-            if frame.ix != 0 && node.kind != .Other {
-                if path.len() > 0 && path.view_of()[path.len() - 1] != '/' { path.push_byte('/') }
-                path.push_str(node.name)
-            }
-            let kind = match node.kind { .Dir => "folder", .File => "file", .Other => "slice" }
-            w.entry(level, node.name, path, kind, node.size, node.items)
-            if node.kind != .Dir || frame.depth == 0 {
-                w.close_entry(level)
-                continue
-            }
-            if w.pretty && level == std.json.MAX_DEPTH { return false }
-            let children: u64 = 0
-            for child in node.children { children += tree.nodes[child].size }
-            w.field(level, "\"own_bytes\":")
-            w.out.push_u64(node.size.saturating_sub(children))
-            w.field(level, "\"children\":")
-            w.out.push_byte('[')
+priv fn ScanJson.begin(mut w: ScanJson, prefix: str) {
+    w.out.push_str(prefix)
+    w.field(1, "\"tree\":")
+}
+
+priv fn ScanJson.step(mut w: ScanJson, tree: Tree, mut path: std.bytes.Bytes, mut stack: Vec<CliFrame>, top: u64) -> bool {
+    let .Some(frame) = (try stack.pop()).ok() else { return false }
+    let level = 2 + stack.len() * 2
+    path.truncate(frame.path_len)
+    let node = tree.nodes[frame.ix]
+    let n = node.children.len()
+    let shown = std.num.min(n, top)
+    if frame.next == 0 {
+        if frame.ix != 0 && node.kind != .Other {
+            if path.len() > 0 && path.view_of()[path.len() - 1] != '/' { path.push_byte('/') }
+            path.push_str(node.name)
         }
-        if frame.next < shown {
-            if frame.next > 0 { w.out.push_byte(',') }
-            w.line(level + 1)
-            stack.push(CliFrame { ix: frame.ix, depth: frame.depth, path_len: path.len(), next: frame.next + 1 })
-            stack.push(CliFrame { ix: node.children[frame.next], depth: frame.depth - 1, path_len: path.len() })
-            continue
+        let kind = match node.kind { .Dir => "folder", .File => "file", .Other => "slice" }
+        w.entry(level, node.name, path, kind, node.size, node.items)
+        if node.kind != .Dir || frame.depth == 0 {
+            w.close_entry(level)
+            return true
         }
-        if shown < n {
-            if shown > 0 { w.out.push_byte(',') }
-            let size: u64 = 0
-            let files: u64 = 0
-            for i in shown..n {
-                size += tree.nodes[node.children[i]].size
-                files += tree.nodes[node.children[i]].items
-            }
-            w.line(level + 1)
-            w.entry(level + 2, smaller_items(n - shown), path, "other", size, files)
-            w.field(level + 2, "\"count\":")
-            w.out.push_u64(n - shown)
-            w.close_entry(level + 2)
-        }
-        if n > 0 { w.line(level) }
-        w.out.push_byte(']')
-        w.close_entry(level)
+        let children: u64 = 0
+        for child in node.children { children += tree.nodes[child].size }
+        w.field(level, "\"own_bytes\":")
+        w.out.push_u64(node.size.saturating_sub(children))
+        w.field(level, "\"children\":")
+        w.out.push_byte('[')
     }
+    if frame.next < shown {
+        if frame.next > 0 { w.out.push_byte(',') }
+        w.line(level + 1)
+        stack.push(CliFrame { ix: frame.ix, depth: frame.depth, path_len: path.len(), next: frame.next + 1 })
+        stack.push(CliFrame { ix: node.children[frame.next], depth: frame.depth - 1, path_len: path.len() })
+        return true
+    }
+    if shown < n {
+        if shown > 0 { w.out.push_byte(',') }
+        let size: u64 = 0
+        let files: u64 = 0
+        for i in shown..n {
+            size += tree.nodes[node.children[i]].size
+            files += tree.nodes[node.children[i]].items
+        }
+        w.line(level + 1)
+        w.entry(level + 2, smaller_items(n - shown), path, "other", size, files)
+        w.field(level + 2, "\"count\":")
+        w.out.push_u64(n - shown)
+        w.close_entry(level + 2)
+    }
+    if n > 0 { w.line(level) }
+    w.out.push_byte(']')
+    w.close_entry(level)
     true
 }
 
-priv fn ScanJson.document(mut w: ScanJson, header: str, tree: Tree, depth: u64, top: u64) -> bool {
-    if w.pretty {
-        let head = std.json.format_pretty(header) ?? return false
-        w.out.push_str(head[0..head.len() - 2])
-    } else { w.out.push_str(header[0..header.len() - 1]) }
-    w.field(1, "\"tree\":")
-    if !w.tree(tree, depth, top) { return false }
+priv fn ScanJson.end(mut w: ScanJson) {
     w.line(0)
     w.out.push_byte('}')
-    !w.pretty || w.out.len() <= std.json.DEFAULT_MAX_PRETTY_OUTPUT
+    w.out.push_byte('\n')
 }
 
 priv fn finish_cli_json(move text: str) -> str {
     text.push("\n")
-    if text.contains("\u{7f}") { text.replace("\u{7f}", r"\u007f") } else { move text }
+    escape_del(move text)
 }
 
 priv fn render_cli_json(move raw: str) -> str {
     finish_cli_json(std.json.format_pretty(raw) ?? raw)
 }
 
-pub fn scan_json(tree: Tree, depth: u64, top: u64) -> str {
+priv fn scan_json_plan(tree: Tree, depth: u64, top: u64,
+                       pretty_limit: u64 = std.json.DEFAULT_MAX_PRETTY_OUTPUT) -> (bool, str, u64) {
     let unreadable: Vec<CliUnreadable> = []
     for u in tree.unreadable { unreadable.push(CliUnreadable { path: u.path.clone(), whole: u.whole }) }
     let snapshots: Vec<CliSnapshot> = []
@@ -176,15 +314,56 @@ pub fn scan_json(tree: Tree, depth: u64, top: u64) -> str {
         folders: folder_count(tree), errors: tree.errors, unreadable, cloud_only_folders: tree.cloud_only,
         purgeable_bytes: tree.purgeable, snapshots, depth, top
     }
-    let encoded = std.json.encode(header)
-    let writer = ScanJson { pretty: true }
-    if !writer.document(encoded, tree, depth, top) {
-        // Only pretty output has limits. Reuse its buffer for the compact pass.
-        writer.out.clear()
-        writer.pretty = false
-        let _ = writer.document(encoded, tree, depth, top)
+    let raw_encoded = std.json.encode(header)
+    if (try std.json.format_pretty(raw_encoded)).ok() is .Some(raw_head) {
+        if pretty_size(raw_head, tree, depth, top, pretty_limit) is .Some(pre_del_len) {
+            return (true, escape_del(raw_head[0..raw_head.len() - 2].clone()), pre_del_len)
+        }
     }
-    finish_cli_json(std.bytes.Bytes.into_str_lossy(move writer.out))
+    let encoded = escape_del(move raw_encoded)
+    (false, encoded[0..encoded.len() - 1].clone(), 0)
+}
+
+priv fn flush_json_chunk(mut out: std.bytes.Bytes) -> Result<bool, str> needs { std.sys.Stdio } {
+    let ok = std.sys.Stdio.write_out_or_broken_pipe(out.view_of()) catch {
+        std.sys.IoError { kind, .. } => {
+            out.clear()
+            return .Err(folder_error(kind))
+        },
+    }
+    out.clear()
+    .Ok(ok)
+}
+
+priv fn write_scan_json(tree: Tree, depth: u64, top: u64) -> Result<(), str> needs { std.sys.Stdio } {
+    let (pretty, prefix, _) = scan_json_plan(tree, depth, top)
+    let writer = ScanJson { pretty }
+    writer.out.reserve(JSON_FLUSH_BYTES + 4096)
+    let path = std.bytes.Bytes.new()
+    path.push_str(tree.root_path)
+    let stack: Vec<CliFrame> = [CliFrame { ix: 0, depth, path_len: path.len() }]
+    writer.begin(prefix)
+    while writer.step(tree, mut path, mut stack, top) {
+        if writer.out.len() >= JSON_FLUSH_BYTES {
+            if !(flush_json_chunk(mut writer.out)?) { return .Ok(()) }
+        }
+    }
+    writer.end()
+    if !writer.out.is_empty() { let _ = flush_json_chunk(mut writer.out)? }
+    .Ok(())
+}
+
+priv fn scan_json(tree: Tree, depth: u64, top: u64) -> str {
+    let (pretty, prefix, exact) = scan_json_plan(tree, depth, top)
+    let writer = ScanJson { pretty }
+    if exact > 0 { writer.out.reserve(exact + 1) }
+    let path = std.bytes.Bytes.new()
+    path.push_str(tree.root_path)
+    let stack: Vec<CliFrame> = [CliFrame { ix: 0, depth, path_len: path.len() }]
+    writer.begin(prefix)
+    while writer.step(tree, mut path, mut stack, top) {}
+    writer.end()
+    std.bytes.Bytes.into_str_lossy(move writer.out)
 }
 
 pub fn finding_id(title: str) -> str {
