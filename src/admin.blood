@@ -24,7 +24,7 @@ pub shareable extern service AdminSys {
     fn parent_pid() -> i32 = "getppid"
     fn temp_file(@ptr mut path: [u8]) -> i32 = "mkstemp"
     fn write(fd: i32, data: [u8]) -> i64 = "write"
-    fn read(@ptr mut buf: [u8], size: u64, count: u64, stream: u64) -> u64 = "fread"
+    fn fileno(stream: u64) -> i32 = "fileno"
     fn close(stream: u64) -> i32 = "fclose"
     fn wait(pid: i32, mut status: i32, flags: i32) -> i32 = "waitpid"
     fn alloc(count: u64, size: u64) -> u64 = "calloc"
@@ -66,8 +66,9 @@ priv fn save_job(job: AdminJob) -> Option<str> needs { Darwin, AdminSys, std.os.
     let fd = AdminSys.temp_file(mut bytes.items.slice_mut(0, length))
     if fd < 0 { return .None }
     let path = nul_text(bytes)
-    let text = std.json.encode(job)
-    let ok = text.len() + 4 <= MAX_JOB_BYTES && write_job_bytes(fd, "PTLJ") && write_job_bytes(fd, text)
+    let ok = if encode_admin_job(job) is .Some(encoded) {
+        encoded.len() <= MAX_JOB_BYTES && write_job_bytes(fd, encoded.view_of())
+    } else { false }
     let status = Darwin.close(fd)
     if !ok || status != 0 { remove_job(path); return .None }
     .Some(path)
@@ -80,13 +81,10 @@ priv fn load_job(path: str) -> Option<AdminJob> needs { Darwin, std.sys.Fs, std.
     let mode = std.sys.stat_mode(st)
     let size = std.sys.stat_size(st)
     if (mode & 0xf000) != 0x8000 || (mode & 0x3f) != 0 || std.sys.stat_nlink(st) != 1 ||
-        size <= 4 || size > MAX_JOB_BYTES.to_i64() { return .None }
+        size < 5 || size > MAX_JOB_BYTES.to_i64() { return .None }
     if Darwin.uid() != 0 && std.sys.stat_uid(st) != Darwin.uid() { return .None }
     let data = std.sys.Fs.read_exact_at(fd, 0, size.to_u64()) ?? return .None
-    let text = std.text.from_utf8(data) ?? return .None
-    if !text.starts_with("PTLJ") { return .None }
-    let job = std.json.decode<AdminJob>(text[4..text.len()]) ?? return .None
-    .Some(job)
+    decode_admin_job(data)
 }
 
 priv fn valid_volume_id(device: str) -> bool {
@@ -128,23 +126,41 @@ priv fn validate_job(job: AdminJob) -> str {
     ""
 }
 
-priv fn read_admin(job: AdminJob) -> AdminReply needs { Platform, ScanSys, std.tasks.Tasks } {
-    let read = read_folders(job.root, job.stale, job.hardlinks)
+priv fn filter_blocked_gone(stale: Vec<Stale>, mut read: FoldersRead) needs { std.sys.Fs } {
     let fresh = std.mem.take(mut read.fresh)
+    let by_ix: Map<u64, u64> = Map.new()
+    let indexed = false
+    let i: u64 = 0
     for patch in move fresh {
         let blocked = false
         if patch.gone {
-            for st in job.stale {
-                if st.ix == patch.ix && (std.sys.Fs.exists(st.path) ?? false) {
+            let match_ix: Option<u64> = if i < stale.len() && stale[i].ix == patch.ix {
+                .Some(i)
+            } else {
+                if !indexed {
+                    indexed = true
+                    for k in 0..stale.len() {
+                        if !by_ix.contains(stale[k].ix) { by_ix.insert(stale[k].ix, k) }
+                    }
+                }
+                by_ix.lookup(patch.ix)
+            }
+            if match_ix is .Some(k) {
+                if std.sys.Fs.exists(stale[k].path) ?? false {
                     read.errors += 1
-                    read.unreadable.push(Unreadable { path: st.path.clone(), whole: st.recursive, errors: 1 })
+                    read.unreadable.push(Unreadable { path: stale[k].path.clone(), whole: stale[k].recursive, errors: 1 })
                     blocked = true
-                    break
                 }
             }
         }
         if !blocked { read.fresh.push(move patch) }
+        i += 1
     }
+}
+
+priv fn read_admin(job: AdminJob) -> AdminReply needs { Platform, ScanSys, std.tasks.Tasks } {
+    let read = read_folders(job.root, job.stale, job.hardlinks)
+    filter_blocked_gone(job.stale, mut read)
     AdminReply { read }
 }
 
@@ -190,13 +206,17 @@ priv fn perform_job(path: str) -> AdminReply needs { AdminServices } {
 }
 
 pub fn helper_main(path: str) -> u8 needs { AdminServices, std.sys.Stdio } {
-    // Emit the process IDs before scanning so the caller can reap a child
-    // even after a short response. The trailing marker detects truncation.
-    std.sys.Stdio.write_out("PTLR\n${std.sys.Process.pid()}\n${AdminSys.parent_pid()}\n") catch {
+    // Emit the binary header with process IDs before scanning so the caller
+    // can reap a child even after a short response. The length prefix and
+    // trailing marker detect truncation.
+    let ppid = AdminSys.parent_pid()
+    let parent_pid: u64 = if ppid > 0 { ppid.to_u64() } else { 0 }
+    let header = encode_admin_header(std.sys.Process.pid().to_u64(), parent_pid)
+    std.sys.Stdio.write_out(header.view_of()) catch {
         std.sys.IoError { .. } => return 1,
     }
     let reply = perform_job(path)
-    std.sys.Stdio.write_out(std.json.encode(reply)) catch { std.sys.IoError { .. } => return 1 }
-    std.sys.Stdio.write_out("\nEND!") catch { std.sys.IoError { .. } => return 1 }
+    let frame = encode_admin_reply_frame(reply) ?? (encode_admin_reply_frame(AdminReply { error: "couldn’t encode the administrator reply" }) ?? return 1)
+    std.sys.Stdio.write_out(frame.view_of()) catch { std.sys.IoError { .. } => return 1 }
     0
 }

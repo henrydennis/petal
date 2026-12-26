@@ -15,7 +15,7 @@ Package {
             "realpath", "getuid", "geteuid", "setuid", "getpid", "getppid", "confstr", "stat", "lstat",
             "statfs", "getfsstat", "statvfs", "fs_snapshot_list", "open", "close", "localtime_r", "strftime",
             "CFURLCreateFromFileSystemRepresentation", "CFURLCopyResourcePropertyForKey", "CFNumberGetValue",
-            "calloc", "free", "memcpy", "CFRelease", "CFStringCreateWithCString", "mkstemp", "unlink", "write", "fread", "fclose", "waitpid",
+            "calloc", "free", "memcpy", "CFRelease", "CFStringCreateWithCString", "mkstemp", "unlink", "write", "fileno", "fclose", "waitpid",
             "AuthorizationCreate", "AuthorizationCopyRights", "AuthorizationExecuteWithPrivileges", "AuthorizationFree",
             "NSApplication", "NSMenu", "NSMenuItem", "NSMutableArray", "NSString",
             "NSAlert", "NSFileManager", "NSURL", "objc_msgSend",

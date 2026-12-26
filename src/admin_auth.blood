@@ -1,41 +1,189 @@
 namespace petal
 
-priv fn admin_header(text: str) -> Option<(u64, u64, u64)> {
-    if !text.starts_with("PTLR\n") { return .None }
-    let a = text.find_from("\n", 5) ?? return .None
-    let b = text.find_from("\n", a + 1) ?? return .None
-    let helper = std.num.parse_u64(text[5..a]) ?? return .None
-    let parent = std.num.parse_u64(text[a + 1..b]) ?? return .None
-    if helper == 0 || parent == 0 || helper > 2147483647 || parent > 2147483647 { return .None }
-    .Some((helper, parent, b + 1))
+priv const ADMIN_POLL_SLICE_MS: u64 = 100
+priv const ADMIN_HEADER_TIMEOUT_MS: u64 = 30_000
+priv const ADMIN_IDLE_TIMEOUT_MS: u64 = 600_000
+priv const ADMIN_PREALLOC_CAP: u64 = 4 * 1024 * 1024
+priv const POLLNVAL_BIT: i16 = 32
+priv const WNOHANG_FLAG: i32 = 1
+priv const SIGTERM_NUM: i32 = 15
+
+@derive(Copy, Eq)
+priv enum StreamStatus {
+    Complete
+    Cancelled
+    TimedOut
+    TooLarge
+    IoFailed
 }
 
-priv fn parse_admin_reply(text: str) -> AdminReply {
-    let .Some(header) = admin_header(text) else { return AdminReply { error: "the administrator helper didn’t start" } }
-    if text.len() < header.2 + 5 || !text.ends_with("\nEND!") {
-        return AdminReply { error: "the administrator helper stopped early" }
-    }
-    std.json.decode<AdminReply>(text[header.2..text.len() - 5]) ?? AdminReply { error: "unexpected administrator reply" }
+priv struct AdminStreamRead {
+    bytes: std.bytes.Bytes
+    header: Option<AdminHeader>
+    status: StreamStatus
 }
 
-priv fn receive_admin_reply(pipe: u64) -> AdminReply needs { AdminSys, std.sys.Process } {
+priv fn stream_now_ms() -> u64 needs { std.sys.Clock } {
+    std.sys.Clock.now() / 1_000_000
+}
+
+/// Reads a framed binary reply from a pipe/stream descriptor with non-blocking
+/// I/O, periodic cancellation checks, header/idle timeouts, and size limits.
+priv fn read_admin_fd(fd: i32, generation: std.sync.Atomic<u64>, expected: u64,
+                      header_timeout_ms: u64, idle_timeout_ms: u64) -> AdminStreamRead
+    needs { std.os.Libc, std.sys.Clock } {
     let all = std.bytes.Bytes.new()
+    if fd < 0 { return AdminStreamRead { bytes: all, header: .None, status: .IoFailed } }
+    if (try std.os.Libc.fcntl(fd, std.os.F_GETFL, 0)).ok() is .Some(flags) {
+        let _ = try std.os.Libc.fcntl(fd, std.os.F_SETFL, flags | std.os.O_NONBLOCK)
+    }
     let chunk = std.bytes.Bytes.zeroed(65536)
+    let header: Option<AdminHeader> = .None
+    let expected_total: Option<u64> = .None
+    let started_ms = stream_now_ms()
+    let last_activity_ms = started_ms
+
     loop {
-        let buf = chunk.slice_mut(0, 65536)
-        let got = AdminSys.read(mut buf, 1, 65536, pipe)
-        if got == 0 { break }
-        all.push_bytes(buf[0..got])
+        if generation.load(.Acquire) != expected {
+            return AdminStreamRead { bytes: all, header, status: .Cancelled }
+        }
+        let now = stream_now_ms()
+        let remaining_ms = if header.is_none() {
+            let elapsed = now.saturating_sub(started_ms)
+            if elapsed >= header_timeout_ms {
+                return AdminStreamRead { bytes: all, header, status: .TimedOut }
+            }
+            header_timeout_ms - elapsed
+        } else {
+            let idle = now.saturating_sub(last_activity_ms)
+            if idle >= idle_timeout_ms {
+                return AdminStreamRead { bytes: all, header, status: .TimedOut }
+            }
+            idle_timeout_ms - idle
+        }
+        let slice_ms = std.num.max(1, std.num.min(ADMIN_POLL_SLICE_MS, remaining_ms))
+        let batch = std.os.poll_batch(fd, std.os.POLLIN)
+        let ready = std.os.Libc.poll(mut batch, std.ffi.CNfds.from_u64(1), slice_ms.to_i32()) catch {
+            std.os.Errno { code } => {
+                if code == std.os.EINTR { continue }
+                return AdminStreamRead { bytes: all, header, status: .IoFailed }
+            }
+        }
+        if ready == 0 { continue }
+        let revents = batch.items[0].revents
+        if (revents & POLLNVAL_BIT) != 0 {
+            return AdminStreamRead { bytes: all, header, status: .IoFailed }
+        }
+        if (revents & (std.os.POLLIN | std.os.POLLHUP)) != 0 {
+            loop {
+                let buf = chunk.slice_mut(0, 65536)
+                let got = std.os.Libc.read(fd, mut buf) catch {
+                    std.os.Errno { code } => {
+                        if code == std.os.EINTR { continue }
+                        if code == std.os.EAGAIN { break }
+                        return AdminStreamRead { bytes: all, header, status: .IoFailed }
+                    }
+                }
+                if got == 0 {
+                    return AdminStreamRead { bytes: all, header, status: .Complete }
+                }
+                let n = got.to_u64()
+                if all.len() + n > MAX_REPLY_BYTES + ADMIN_FRAME_OVERHEAD {
+                    return AdminStreamRead { bytes: all, header, status: .TooLarge }
+                }
+                all.push_bytes(chunk.view_of()[0..n])
+                last_activity_ms = stream_now_ms()
+                if header.is_none() && all.len() >= ADMIN_HEADER_BYTES {
+                    header = parse_admin_header(all.view_of())
+                    // Stop reading immediately if the startup header is invalid.
+                    if header.is_none() {
+                        return AdminStreamRead { bytes: all, header, status: .Complete }
+                    }
+                }
+                if header.is_some() && expected_total.is_none() && all.len() >= ADMIN_HEADER_BYTES + 8 {
+                    let payload_len = std.bytes.load_u64_le(all.view_of(), ADMIN_HEADER_BYTES)
+                    if payload_len > MAX_REPLY_BYTES {
+                        return AdminStreamRead { bytes: all, header, status: .TooLarge }
+                    }
+                    let total = ADMIN_FRAME_OVERHEAD + payload_len
+                    expected_total = .Some(total)
+                    let want = std.num.min(total, ADMIN_PREALLOC_CAP)
+                    if want > all.len() { all.reserve(want - all.len()) }
+                }
+                if expected_total is .Some(total) && all.len() > total {
+                    return AdminStreamRead { bytes: all, header, status: .Complete }
+                }
+                if generation.load(.Acquire) != expected {
+                    return AdminStreamRead { bytes: all, header, status: .Cancelled }
+                }
+            }
+        }
+        if (revents & std.os.POLLERR) != 0 {
+            return AdminStreamRead { bytes: all, header, status: .IoFailed }
+        }
     }
-    let _ = AdminSys.close(pipe)
-    let text = all.to_str() ?? return AdminReply { error: "invalid administrator reply" }
-    if admin_header(text) is .Some(header) {
+}
+
+priv fn decode_stream_result(stream: AdminStreamRead) -> AdminReply {
+    match stream.status {
+        .Cancelled => AdminReply { cancelled: true }
+        .TimedOut => {
+            if stream.header.is_none() { AdminReply { error: "the administrator helper didn’t start" } }
+            else { AdminReply { error: "the administrator helper timed out" } }
+        }
+        .TooLarge => AdminReply { error: "the administrator reply exceeded the size limit" }
+        .IoFailed => AdminReply { error: "couldn’t read from the administrator helper" }
+        .Complete => parse_admin_reply_bytes(stream.bytes.view_of())
+    }
+}
+
+priv fn reap_pid_with(pid: i32, max_wait_ms: u64, wait_fn: |i32, i32| -> i32) -> bool needs { std.sys.Clock } {
+    let deadline = std.sys.Clock.now() + max_wait_ms * 1_000_000
+    loop {
+        let rc = wait_fn(pid, WNOHANG_FLAG)
+        if rc > 0 { return true }
+        if rc < 0 { return false }
+        if std.sys.Clock.now() >= deadline { return false }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+}
+
+priv fn reap_target_pid(header: Option<AdminHeader>, self_pid: u64) -> i32 {
+    if header is .Some(h) {
         // Authorization Services may launch a trampoline as our direct child.
-        let child = if header.1 == std.sys.Process.pid().to_u64() { header.0 } else { header.1 }
-        let status: i32 = 0
-        let _ = AdminSys.wait(child.to_i32(), mut status, 0)
+        let child = if h.parent_pid == self_pid { h.helper_pid } else { h.parent_pid }
+        child.to_i32()
+    } else {
+        // Reap a direct child that crashed before emitting the startup header.
+        -1
     }
-    parse_admin_reply(text)
+}
+
+priv fn reap_admin_child(header: Option<AdminHeader>, status: StreamStatus)
+    needs { AdminSys, std.sys.Process, std.sys.Clock } {
+    let target = reap_target_pid(header, std.sys.Process.pid().to_u64())
+    let wait_ms: u64 = if target < 0 {
+        150
+    } else if status == .Cancelled || status == .TimedOut || status == .TooLarge {
+        let _ = try std.sys.Process.kill(target.to_u64(), SIGTERM_NUM)
+        200
+    } else {
+        1000
+    }
+    let _ = reap_pid_with(target, wait_ms) { p, flags =>
+        let st: i32 = 0
+        AdminSys.wait(p, mut st, flags)
+    }
+}
+
+priv fn receive_admin_reply(pipe: u64, generation: std.sync.Atomic<u64>, expected: u64) -> AdminReply
+    needs { AdminSys, std.sys.Process, std.os.Libc, std.sys.Clock } {
+    let fd = AdminSys.fileno(pipe)
+    let stream = read_admin_fd(fd, generation, expected, ADMIN_HEADER_TIMEOUT_MS, ADMIN_IDLE_TIMEOUT_MS)
+    // Close our pipe end before reaping so any stalled helper sees EPIPE.
+    let _ = AdminSys.close(pipe)
+    reap_admin_child(stream.header, stream.status)
+    decode_stream_result(stream)
 }
 
 priv fn authorization_error(status: i32, failure: str) -> AdminReply {
@@ -77,7 +225,7 @@ priv fn launch_admin(handle: u64, exe: str, path: str, mut pipe: u64) -> i32 nee
     }
 }
 
-pub fn run_admin(job: AdminJob) -> AdminReply needs { AdminServices } {
+pub fn run_admin_current(job: AdminJob, generation: std.sync.Atomic<u64>, expected: u64) -> AdminReply needs { AdminServices } {
     let error = validate_job(job)
     if !error.is_empty() { return AdminReply { error } }
     let exe = std.sys.Process.self_path() ?? return AdminReply { error: "couldn’t locate Petal" }
@@ -92,8 +240,14 @@ pub fn run_admin(job: AdminJob) -> AdminReply needs { AdminServices } {
     let status = authorize_admin(prompt, mut handle)
     if status != 0 || handle == 0 { return authorization_error(status, "macOS didn’t grant administrator rights") }
     defer release_authorization(handle)
+    if generation.load(.Acquire) != expected { return AdminReply { cancelled: true } }
     let pipe: u64 = 0
     let result = launch_admin(handle, exe, path, mut pipe)
     if result != 0 || pipe == 0 { return authorization_error(result, "couldn’t start the administrator helper") }
-    receive_admin_reply(pipe)
+    receive_admin_reply(pipe, generation, expected)
+}
+
+pub fn run_admin(job: AdminJob) -> AdminReply needs { AdminServices } {
+    let token = std.sync.Atomic.new(0u64)
+    run_admin_current(job, token, 0)
 }
