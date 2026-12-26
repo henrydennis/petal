@@ -157,7 +157,7 @@ test "a parent refresh cannot reattach a child already removed in the same batch
             Node { name: "new", size: 80, items: 1, kind: .File, parent: .Some(0) },
         ] },
     ]
-    assert apply_changes(mut tree, move changes) == 3
+    assert apply_changes_detailed(mut tree, move changes).changed == 3
     assert !tree.is_attached(4) && tree.nodes[1].children == [5]
     assert tree.nodes[0].children == [3, 2, 1]
     assert tree.nodes[0].size == 330 && tree.nodes[0].items == 3

@@ -56,7 +56,7 @@ test "mounted startup volumes report real capacity and APFS totals" {
 
 test "fast volume discovery skips purgeable and async updates merge cleanly" {
     provide { Darwin, RealTime, UserHome("/tmp"), std.sys.Host, std.os.Libc } {
-        let fast = volumes_fast()
+        let fast = volumes(false)
         assert !fast.is_empty()
         assert fast[0].path == "/" && fast[0].total > fast[0].free
         for d in fast { assert d.purgeable.is_none() }

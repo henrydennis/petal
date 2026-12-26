@@ -187,7 +187,3 @@ pub fn apply_changes_detailed(mut tree: Tree, move fresh: Vec<Fresh>) -> ChangeS
     finish_edits(edits, mut tree.nodes)
     summary
 }
-
-pub fn apply_changes(mut tree: Tree, move fresh: Vec<Fresh>) -> u64 {
-    apply_changes_detailed(mut tree, move fresh).changed
-}

@@ -254,10 +254,6 @@ priv fn discover_volumes(include_purgeable: bool) -> Vec<Volume> needs { Platfor
     all_volumes
 }
 
-pub fn volumes_fast() -> Vec<Volume> needs { Platform } {
-    discover_volumes(false)
-}
-
-pub fn volumes() -> Vec<Volume> needs { Platform } {
-    discover_volumes(true)
+pub fn volumes(include_purgeable: bool = true) -> Vec<Volume> needs { Platform } {
+    discover_volumes(include_purgeable)
 }

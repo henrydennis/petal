@@ -81,7 +81,7 @@ pub fn Petal.reset_hover(mut a: Petal) {
 }
 
 pub fn Petal.refresh_disks(mut a: Petal) needs { Platform } {
-    let fresh = volumes_fast()
+    let fresh = volumes(false)
     for d in mut fresh {
         for old in a.disks {
             if old.path == d.path && old.purgeable.is_some() {
