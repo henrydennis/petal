@@ -43,7 +43,7 @@ pub fn Tree.stale(tree: Tree, ix: u64, recursive: bool) -> Stale {
     stale_with_path(tree, ix, recursive, tree.path_of(ix))
 }
 
-pub fn Tree.stale_files(tree: Tree, ix: u64, move files: Vec<str>, move path: str = "") -> Stale {
+priv fn stale_files(tree: Tree, ix: u64, move files: Vec<str>, move path: str = "") -> Stale {
     let dir = if path.is_empty() { tree.path_of(ix) } else { move path }
     let entry = stale_with_path(tree, ix, false, move dir)
     entry.files = move files

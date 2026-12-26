@@ -509,7 +509,7 @@ test "targeted file refresh matches fresh scan across create, grow, shrink, dele
 
         // Modify (grow) 1 file: keeps node ID, updates ancestors, stays sorted.
         scan_file("$root/wide/f_10.bin", 65536)?
-        let r1 = read_changes(root, [tree.stale_files(wide, ["f_10.bin"])])
+        let r1 = read_changes(root, [stale_files(tree, wide, ["f_10.bin"])])
         assert r1.fresh.len() == 1 && r1.fresh[0].targeted
         let d1 = std.json.decode<FoldersRead>(std.json.encode(r1))?
         assert apply_changes_detailed(mut tree, move d1.fresh).changed == 1
@@ -518,7 +518,7 @@ test "targeted file refresh matches fresh scan across create, grow, shrink, dele
 
         // Shrink the same file.
         scan_file("$root/wide/f_10.bin", 512)?
-        let r2 = read_changes(root, [tree.stale_files(wide, ["f_10.bin"])])
+        let r2 = read_changes(root, [stale_files(tree, wide, ["f_10.bin"])])
         assert r2.fresh.len() == 1 && r2.fresh[0].targeted
         assert apply_changes_detailed(mut tree, move r2.fresh).changed == 1
         assert tree.find("$root/wide/f_10.bin") == .Some(f10)
@@ -529,7 +529,7 @@ test "targeted file refresh matches fresh scan across create, grow, shrink, dele
         std.os.symlink("$root/wide/sub", "$root/wide/link_to_sub")?
         std.sys.Fs.remove("$root/wide/f_20.bin")?
         std.sys.Fs.rename("$root/wide/f_30.bin", "$root/wide/f_30_renamed.bin")?
-        let r3 = read_changes(root, [tree.stale_files(wide, [
+        let r3 = read_changes(root, [stale_files(tree, wide, [
             "added.bin", "link_to_sub", "f_20.bin", "f_30.bin", "f_30_renamed.bin", "never_existed.bin"
         ])])
         assert r3.fresh.len() == 1 && r3.fresh[0].targeted
@@ -553,7 +553,7 @@ test "targeted refresh falls back cleanly for dirs, bursts, hardlinks, case rena
         // 1. File replaced by directory -> fallback to full listing.
         std.sys.Fs.remove("$root/dir/replace_me")?
         scan_file("$root/dir/replace_me/inside.bin", 16384)?
-        let r_dir = read_changes(root, [tree.stale_files(dir, ["replace_me"])])
+        let r_dir = read_changes(root, [stale_files(tree, dir, ["replace_me"])])
         assert r_dir.fresh.len() == 1 && !r_dir.fresh[0].targeted
         assert apply_changes_detailed(mut tree, move r_dir.fresh).changed == 1
         assert fingerprint(tree) == fingerprint(scan(root))
@@ -586,7 +586,7 @@ test "targeted refresh falls back cleanly for dirs, bursts, hardlinks, case rena
         let .Ok(req_burst) = w.requests.try_recv() else { assert false; return }
         let .Refresh { stale: stale_burst, .. } = req_burst.action else { assert false; return }
         assert stale_burst.len() == 1 && stale_burst[0].files.is_empty()
-        let r_burst = read_changes(root, [s.tree.stale_files(dir, move burst)])
+        let r_burst = read_changes(root, [stale_files(s.tree, dir, move burst)])
         assert r_burst.fresh.len() == 1 && !r_burst.fresh[0].targeted
         assert apply_changes_detailed(mut s.tree, move r_burst.fresh).changed == 1
         assert fingerprint(s.tree) == fingerprint(scan(root))
@@ -594,7 +594,7 @@ test "targeted refresh falls back cleanly for dirs, bursts, hardlinks, case rena
         // 4. Hardlink created -> read_targeted sees nlink > 1, falls back, records hardlink_dirs;
         //    then deleting the counted link triggers Session.refresh fallback so sibling gets counted.
         std.os.link_bytes("$root/dir/f_0.bin", "$root/dir/f_0_link.bin")?
-        let r_hl = read_changes(root, [s.tree.stale_files(dir, ["f_0_link.bin"])])
+        let r_hl = read_changes(root, [stale_files(s.tree, dir, ["f_0_link.bin"])])
         assert r_hl.fresh.len() == 1 && !r_hl.fresh[0].targeted
         assert apply_changes_detailed(mut s.tree, move r_hl.fresh).changed == 1
         assert s.tree.hardlink_dirs.contains(dir)
@@ -614,14 +614,14 @@ test "targeted refresh falls back cleanly for dirs, bursts, hardlinks, case rena
 
         // 5. Case-only rename on case-insensitive APFS falls back cleanly.
         std.sys.Fs.rename("$root/dir/CaseFile.txt", "$root/dir/casefile.txt")?
-        let r_case = read_changes(root, [s.tree.stale_files(dir, ["CaseFile.txt", "casefile.txt"])])
+        let r_case = read_changes(root, [stale_files(s.tree, dir, ["CaseFile.txt", "casefile.txt"])])
         assert r_case.fresh.len() == 1 && !r_case.fresh[0].targeted
         assert apply_changes_detailed(mut s.tree, move r_case.fresh).changed == 1
         assert fingerprint(s.tree) == fingerprint(scan(root))
 
         // 6. Disappeared parent dir -> gone: true.
         std.sys.Fs.remove_tree("$root/dir")?
-        let r_gone = read_changes(root, [s.tree.stale_files(dir, ["f_1.bin"])])
+        let r_gone = read_changes(root, [stale_files(s.tree, dir, ["f_1.bin"])])
         assert r_gone.fresh.len() == 1 && r_gone.fresh[0].gone
         assert apply_changes_detailed(mut s.tree, move r_gone.fresh).changed == 1
         assert fingerprint(s.tree) == fingerprint(scan(root))
