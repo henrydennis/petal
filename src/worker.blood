@@ -7,8 +7,8 @@ priv struct WatchRoot { id: u64, path: str }
 priv struct Work { id: u64, action: Operation }
 priv enum Operation {
     Scan { path: str }
-    Estimate { version: u64, paths: Vec<str> }
-    Survey { title: str, nodes: Vec<u64>, allocated: u64, paths: Vec<str> }
+    Estimate { version: u64, plan: ReclaimPlan }
+    Survey { title: str, nodes: Vec<u64>, allocated: u64, plan: ReclaimPlan }
     Refresh { root: str, stale: Vec<Stale>, startup: bool, refresh_purgeable: bool = false }
     Admin { job: AdminJob, startup: bool }
     Trash { items: Vec<TrashItem> }
@@ -131,8 +131,8 @@ pub fn Worker.perform(w: Worker, id: u64, move action: Operation) -> Update need
             } else { findings_and_index_after_scan(tree, early) }
             .Complete { tree, findings, index }
         }
-        .Estimate { version, paths } => .Estimate { version, bytes: frees_while_current(paths, w.selection, version) }
-        .Survey { title, nodes, allocated, paths } => .Survey { title, nodes, allocated, bytes: frees_while_current(paths, w.generation, id) }
+        .Estimate { version, plan } => .Estimate { version, bytes: frees_with_plan(plan, w.selection, version) }
+        .Survey { title, nodes, allocated, plan } => .Survey { title, nodes, allocated, bytes: frees_with_plan(plan, w.generation, id) }
         .Refresh { root, stale, startup, refresh_purgeable } => {
             let changes = read_changes(root, stale)
             let volumes: Option<StartupVolumes> = if !startup { .None }
@@ -210,11 +210,11 @@ priv fn dispose_trees(w: Worker) {
 priv fn run_survey_item(w: Worker, id: u64, move action: Operation, spare: std.sync.Atomic<u64>)
     needs { AdminServices, TrashSys, SurveyHook } {
     match move action {
-        .Survey { title, nodes, allocated, paths } => {
+        .Survey { title, nodes, allocated, plan } => {
             {
                 defer { let _ = spare.fetch_add(1, .Relaxed) }
                 SurveyHook.before(title)
-                let bytes = frees_while_current_with(paths, w.generation, id, spare)
+                let bytes = frees_plan_hooked(plan, w.generation, id, spare)
                 if w.generation.load(.Acquire) == id {
                     w.send_update(id, .Survey { title: title.clone(), nodes, allocated, bytes })
                 }

@@ -569,7 +569,6 @@ test "an ordinary nested link discovered first still belongs to the live hotspot
         rules.mode = .Live
         rules.active_hotspots.store(1, .Release)
         let cancelled = std.sync.Atomic.new(false)
-        let exclusive = std.sync.Atomic.new(false)
         let p = std.sync.Mutex.new(Progress {})
         let state = std.sync.Mutex.new(WalkState {})
         let buffers = buffer_pool_new()
@@ -591,7 +590,7 @@ test "an ordinary nested link discovered first still belongs to the live hotspot
         let hot = ScanJob { path: "$root/Downloads", name: "Downloads", own: 0, depth: 1,
                             live: b, ix: downloads, category: .Some(0), priority: true }
         let accum = LiveAccum {}
-        walk_child(tree, mut data, fd, ordinary, rules, exclusive, state, p, cancelled, buffers, mut accum)
+        walk_child(tree, mut data, fd, ordinary, rules, state, p, cancelled, buffers, mut accum)
         flush_live(mut accum, rules, p, "", false)
         // Force the race deterministically, without depending on thread scheduling.
         let view = LiveView {}

@@ -338,3 +338,157 @@ test "incremental splice findings exactly match fresh from_tree across size cros
         }
     }
 }
+
+test "splice and patch clear exclusive on patched dir, retained files and ancestors" {
+    provide { RealTime, Darwin, UserHome(REFRESH_HOME.clone()), std.sys.Host, std.os.Libc } {
+        let tree = Tree { root_path: REFRESH_HOME.clone(), nodes: [
+            Node { name: "petal-refresh-fixture", kind: .Dir, exclusive: true, size: MIN_SIZE + 8192, children: [1, 5], items: 3 },
+            Node { name: "Downloads", kind: .Dir, exclusive: true, size: MIN_SIZE + 4096, parent: .Some(0), children: [2, 3], items: 2 },
+            Node { name: "archive.zip", kind: .File, exclusive: true, size: MIN_SIZE, parent: .Some(1), items: 1 },
+            Node { name: "untouched", kind: .Dir, exclusive: true, size: 4096, parent: .Some(1), children: [4], items: 1 },
+            Node { name: "keep.bin", kind: .File, exclusive: true, size: 4096, parent: .Some(3), items: 1 },
+            Node { name: "Other", kind: .Dir, exclusive: true, size: 4096, parent: .Some(0), children: [6], items: 1 },
+            Node { name: "other.bin", kind: .File, exclusive: true, size: 4096, parent: .Some(5), items: 1 },
+        ] }
+        let s = Session { root: REFRESH_HOME.clone(), tree }
+        s.rebuild_findings()
+        assert s.findings.len() == 1 && !s.findings[0].pending
+        // Exclusive file resolves immediately without a worker round-trip.
+        s.collect(2)
+        assert s.collector_frees == .Some(MIN_SIZE) && !s.estimate_due
+        // Same-size replacement of archive.zip inside Downloads (keeping untouched dir).
+        let read = FoldersRead { fresh: [Fresh {
+            ix: 1, known_dirs: ["untouched"], nodes: [
+                Node { name: "Downloads", kind: .Dir, size: 0, children: [1] },
+                Node { name: "archive.zip", kind: .File, size: MIN_SIZE, parent: .Some(0), items: 1 },
+            ]
+        }] }
+        s.splice(move read, .None)
+        assert !s.tree.nodes[0].exclusive
+        assert !s.tree.nodes[1].exclusive
+        assert !s.tree.nodes[2].exclusive
+        assert s.tree.nodes[3].exclusive && s.tree.nodes[4].exclusive
+        assert s.tree.nodes[5].exclusive && s.tree.nodes[6].exclusive
+        assert s.collector_frees.is_none() && s.estimate_due
+        assert s.findings.len() == 1 && s.findings[0].pending
+    }
+}
+
+test "stale scans and queued changes disable exclusive estimates and finding surveys" {
+    provide { RealTime, Darwin, UserHome(REFRESH_HOME.clone()), std.sys.Host, std.os.Libc,
+              AppKit, objc.Runtime, objc.ArcRuntime, objc.TryRuntime, objc.DarwinArc, objc.DarwinAutoreleasePool } {
+        for scenario in 0..3 {
+            let w = Worker.new()
+            defer Worker.release(move w)
+            defer w.shutdown()
+            let tree = Tree { root_path: REFRESH_HOME.clone(), nodes: [
+                Node { name: "petal-refresh-fixture", kind: .Dir, exclusive: true, size: MIN_SIZE, children: [1], items: 1 },
+                Node { name: "Downloads", kind: .Dir, exclusive: true, size: MIN_SIZE, parent: .Some(0), children: [2], items: 1 },
+                Node { name: "archive.zip", kind: .File, exclusive: true, size: MIN_SIZE, parent: .Some(1), items: 1 },
+            ] }
+            let found = findings_after_scan(tree, [])
+            assert found.len() == 1 && !found[0].pending
+            let s = Session { root: REFRESH_HOME.clone(), out_of_date: scenario == 0, refreshing: scenario == 2 }
+            if scenario == 1 { let _ = s.changes.insert("$REFRESH_HOME/Downloads") }
+            s.finish(move tree, move found, now_ms())
+            // A pending change invalidates exclusive hints, including the ones from the scan itself.
+            assert s.findings.len() == 1 && s.findings[0].pending
+            s.queue_surveys(w)
+            let .Ok(survey_work) = w.surveys.try_recv() else { assert false; return }
+            let .Survey { plan: s_plan, .. } = survey_work.action else { assert false; return }
+            assert s_plan.known_freed == 0 && s_plan.paths == ["$REFRESH_HOME/Downloads"]
+            assert s_plan.pruned.dirs.is_empty()
+            s.collect(2)
+            assert s.collector_frees.is_none() && s.estimate_due
+            let _ = s.poll(w)
+            let .Ok(est_work) = w.estimates.try_recv() else { assert false; return }
+            let .Estimate { plan: e_plan, .. } = est_work.action else { assert false; return }
+            assert e_plan.known_freed == 0 && e_plan.paths == ["$REFRESH_HOME/Downloads/archive.zip"]
+            assert e_plan.pruned.dirs.is_empty()
+        }
+    }
+}
+
+test "a lost event clears immediate savings and rechecks retained selections" {
+    provide { RealTime, Darwin, UserHome("/chart"), std.sys.Host, std.os.Libc } {
+        let w = Worker.new()
+        defer Worker.release(move w)
+        defer w.shutdown()
+        let s = chart_example()
+        w.generation.store(s.generation, .Release)
+        s.tree.nodes[3].exclusive = true
+        s.collect(3)
+        let before = s.collector_version
+        assert s.collector_frees == .Some(200) && !s.estimate_due
+        s.receive(w, .Events { folders: [], lost: true }, now_ms())
+        assert s.out_of_date && s.collector_frees.is_none() && s.estimate_due
+        assert s.collector_version > before
+        let _ = s.poll(w)
+        let .Ok(work) = w.estimates.try_recv() else { assert false; return }
+        let .Estimate { version, plan } = work.action else { assert false; return }
+        assert version == s.collector_version && plan.known_freed == 0
+        assert plan.paths == ["/chart/file.txt"] && plan.pruned.dirs.is_empty()
+    }
+}
+
+test "a failed root refresh keeps the tree but disables hints on retained descendants" {
+    provide { RealTime, Darwin, UserHome("/chart"), std.sys.Host, std.os.Libc } {
+        let w = Worker.new()
+        defer Worker.release(move w)
+        defer w.shutdown()
+        let s = chart_example()
+        s.tree.nodes[3].exclusive = true
+        s.tree.nodes[7].exclusive = true
+        s.collect(7)
+        assert s.collector_frees == .Some(400)
+        s.refreshing = true
+        s.receive(w, .Refreshed {
+            changes: FoldersRead { fresh: [Fresh { ix: 0, gone: true }] }, volumes: .None
+        }, now_ms())
+        assert s.out_of_date && !s.refreshing && s.tree.is_attached(7)
+        assert s.collector_frees.is_none() && s.estimate_due
+        s.empty_collector()
+        s.collect(3)
+        assert s.collector_frees.is_none() && s.estimate_due
+    }
+}
+
+test "a lost event invalidates queued mixed estimates and findings before stale replies settle" {
+    provide { RealTime, Darwin, UserHome("/chart"), std.sys.Host, std.os.Libc } {
+        let w = Worker.new()
+        defer Worker.release(move w)
+        defer w.shutdown()
+        let s = chart_example()
+        w.generation.store(s.generation, .Release)
+        s.tree.nodes[2].exclusive = true
+        s.findings = [Finding {
+            title: "Group", blurb: "", safety: .Review, fix: .Trash,
+            size: 500, allocated: 500, nodes: [2, 3], pending: true
+        }]
+        s.sync_findings()
+        s.surveys_due = true
+        s.collect(2)
+        s.collect(3)
+        let _ = s.poll(w)
+        let .Ok(old_estimate) = w.estimates.try_recv() else { assert false; return }
+        let .Ok(old_survey) = w.surveys.try_recv() else { assert false; return }
+        let .Estimate { version, plan: a } = old_estimate.action else { assert false; return }
+        let .Survey { plan: b, .. } = old_survey.action else { assert false; return }
+        assert a.known_freed == 300 && b.known_freed == 300
+        s.receive(w, .Events { folders: [], lost: true }, now_ms())
+        s.receive(w, .Estimate { version, bytes: 500 }, now_ms())
+        s.receive(w, .Survey { title: "Group", nodes: [2, 3], allocated: 500, bytes: 500 }, now_ms())
+        assert s.collector_frees.is_none() && s.findings[0].pending
+        let _ = s.poll(w)
+        let .Ok(retry_estimate) = w.estimates.try_recv() else { assert false; return }
+        let .Ok(retry_survey) = w.surveys.try_recv() else { assert false; return }
+        let .Estimate { version: new_version, plan: c } = retry_estimate.action else { assert false; return }
+        let .Survey { plan: d, .. } = retry_survey.action else { assert false; return }
+        assert new_version > version && c.known_freed == 0 && d.known_freed == 0
+        assert c.paths == ["/chart/Downloads", "/chart/file.txt"] && d.paths == c.paths
+        assert c.pruned.dirs.is_empty() && d.pruned.dirs.is_empty()
+        s.receive(w, .Estimate { version: new_version, bytes: 200 }, now_ms())
+        s.receive(w, .Survey { title: "Group", nodes: [2, 3], allocated: 500, bytes: 200 }, now_ms())
+        assert s.collector_frees == .Some(200) && !s.findings[0].pending && s.findings[0].size == 200
+    }
+}

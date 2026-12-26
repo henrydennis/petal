@@ -524,7 +524,7 @@ priv fn findings_and_index_after_scan(tree: Tree, early: Vec<Early>) -> (Vec<Fin
     let index = FindingsIndex.build(tree, bases_with_home(tree.root_path, home), home, Map.new())
     let found = index.findings(tree, MIN_SIZE)
     for f in mut found {
-        if f.pending && verified_finding(f, early) { f.pending = false }
+        if f.pending && (verified_finding(f, early) || nodes_exclusive(tree, f.nodes)) { f.pending = false }
     }
     (move found, move index)
 }

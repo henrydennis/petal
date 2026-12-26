@@ -613,10 +613,10 @@ test "concurrent survey pool resolves fast findings while the first survey is bl
         let release_slow = std.sync.Atomic.new(false)
         let ok = scope {
             let surveys = fork { survey_pool_run_barrier(w, "slow", slow_entered, release_slow) }
-            w.submit(1, .Survey { title: "slow", nodes: [1], allocated: 16384, paths: ["$root/slow"] })
+            w.submit(1, .Survey { title: "slow", nodes: [1], allocated: 16384, plan: ReclaimPlan { paths: ["$root/slow"] } })
             for i in 0..4 {
                 w.submit(1, .Survey {
-                    title: "fast_$i", nodes: [i + 2], allocated: 4096 * (i + 1), paths: ["$root/fast_$i"]
+                    title: "fast_$i", nodes: [i + 2], allocated: 4096 * (i + 1), plan: ReclaimPlan { paths: ["$root/fast_$i"] }
                 })
             }
             let fast_seen: Set<str> = Set.new()
@@ -729,7 +729,7 @@ test "generation cancellation aborts concurrent in-flight surveys and shutdown j
             let surveys = fork { survey_pool_run_dir_cancel_gate(w, spare, dirs_seen, resume, finished) }
             for i in 0..(target + 4) {
                 w.submit(1, .Survey {
-                    title: "heavy_$i", nodes: [i + 1], allocated: 327680, paths: ["$root/heavy"]
+                    title: "heavy_$i", nodes: [i + 1], allocated: 327680, plan: ReclaimPlan { paths: ["$root/heavy"] }
                 })
             }
             let deadline = std.sys.Clock.now() + 5_000_000_000
@@ -780,7 +780,7 @@ test "solo survey uses full scan budget when sibling survey workers are idle" {
         let done = std.sync.Atomic.new(false)
         let (during, after, bytes) = scope {
             let surveys = fork { survey_pool_run_solo_probe(w, spare, observed_spare, done) }
-            w.submit(1, .Survey { title: "solo", nodes: [1], allocated: 16384, paths: ["$root/solo"] })
+            w.submit(1, .Survey { title: "solo", nodes: [1], allocated: 16384, plan: ReclaimPlan { paths: ["$root/solo"] } })
             let reply = w.updates.recv() catch {
                 std.sync.ChannelClosed { .. } => Reply { id: 0, result: .Trashed(TrashReply { reason: "closed" }) }
             }
@@ -960,8 +960,8 @@ test "interactive requests do not stall behind an in-flight estimate and estimat
 
             // Queue an obsolete estimate followed by a live estimate on the estimate lane,
             // and verify interactive .Scan and .Volumes run independently on .Requests.
-            w.submit(1, .Estimate { version: 0, paths: [big.clone()] })
-            w.submit(1, .Estimate { version: 1, paths: [big.clone()] })
+            w.submit(1, .Estimate { version: 0, plan: ReclaimPlan { paths: [big.clone()] } })
+            w.submit(1, .Estimate { version: 1, plan: ReclaimPlan { paths: [big.clone()] } })
             w.submit(1, .Scan(small.clone()))
             w.submit(1, .Volumes)
 
@@ -989,9 +989,9 @@ test "interactive requests do not stall behind an in-flight estimate and estimat
             // Now submit a live estimate and immediately cancel it via w.selection;
             // the estimate worker must abort and suppress the cancelled reply.
             w.selection.store(2, .Release)
-            w.submit(1, .Estimate { version: 2, paths: [big.clone()] })
+            w.submit(1, .Estimate { version: 2, plan: ReclaimPlan { paths: [big.clone()] } })
             w.selection.store(3, .Release)
-            w.submit(1, .Estimate { version: 3, paths: [small.clone()] })
+            w.submit(1, .Estimate { version: 3, plan: ReclaimPlan { paths: [small.clone()] } })
             let saw_v2 = false
             let saw_v3 = false
             let cancel_deadline = now_ms() + 10000

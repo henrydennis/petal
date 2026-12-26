@@ -187,6 +187,28 @@ priv fn Session.poll_progress(mut s: Session, worker: Worker, now: u64) -> bool 
     changed || s.fraction != old_fraction
 }
 
+// An event can arrive before the scan completes or while a refresh is
+// running. Use fresh paths until this session has applied the changes.
+pub fn Session.reclaim_hints_current(s: Session) -> bool {
+    !s.out_of_date && !s.refreshing && s.changes.is_empty() &&
+        !s.scanning && !s.trashing && !s.admin_reading && !s.deleting_snapshots
+}
+
+// A lost event also invalidates estimates created before the loss. Advance
+// the selection version and let the existing dirty-survey path discard an
+// old reply before resubmitting the same finding with all its paths.
+priv fn Session.mark_out_of_date(mut s: Session) {
+    s.out_of_date = true
+    if !s.collector.is_empty() { s.selection_changed() }
+    let active: Vec<u64> = []
+    for ix in s.surveying.keys_view() { active.push(ix) }
+    for ix in active { s.surveying.insert(ix, true) }
+    for f in mut s.findings {
+        if !(f.fix is .GitGc) && !f.nodes.is_empty() { f.pending = true }
+    }
+    s.surveys_due = true
+}
+
 pub fn Session.finish(mut s: Session, move tree: Tree, move findings: Vec<Finding>, now: u64,
                       move index: FindingsIndex = FindingsIndex {}) {
     if tree.nodes.is_empty() { s.stop(); s.notice = "Couldn’t read this folder."; return }
@@ -205,6 +227,14 @@ pub fn Session.finish(mut s: Session, move tree: Tree, move findings: Vec<Findin
     s.last_refresh = now
     if s.root == "/" { s.purgeable_at = .Some(now) }
     s.findings = move findings
+    let current = s.reclaim_hints_current()
+    for f in mut s.findings {
+        if !current {
+            if !(f.fix is .GitGc) && !f.nodes.is_empty() { f.pending = true }
+        } else if f.pending && nodes_exclusive(s.tree, f.nodes) {
+            f.pending = false
+        }
+    }
     s.findings_index = move index
     s.sync_findings()
     s.surveys_due = true
@@ -222,13 +252,19 @@ pub fn Session.sync_findings(mut s: Session) {
 
 pub fn Session.queue_surveys(mut s: Session, w: Worker) {
     s.surveys_due = false
-    for f in s.findings {
+    let current = s.reclaim_hints_current()
+    for f in mut s.findings {
         if !f.pending || f.nodes.is_empty() || s.surveying.lookup(f.nodes[0]).is_some() { continue }
+        if current && nodes_exclusive(s.tree, f.nodes) {
+            f.size = f.allocated
+            f.pending = false
+            s.finding_order += 1
+            continue
+        }
         s.surveying.insert(f.nodes[0], false)
-        let paths: Vec<str> = []
-        for ix in f.nodes { paths.push(s.tree.path_of(ix)) }
+        let plan = build_reclaim_plan(s.tree, f.nodes, current)
         w.submit(s.generation, .Survey {
-            title: f.title.clone(), nodes: f.nodes.clone(), allocated: f.allocated, paths
+            title: f.title.clone(), nodes: f.nodes.clone(), allocated: f.allocated, plan
         })
     }
 }
@@ -266,6 +302,9 @@ priv fn Session.update_findings(mut s: Session, structural: bool, reuse_cache: b
                 break
             }
         }
+        if f.pending && s.reclaim_hints_current() && nodes_exclusive(s.tree, f.nodes) {
+            f.pending = false
+        }
     }
     found.sort_by { a, b => b.size.cmp(a.size) }
     let rebuild_labels = !index_valid || !same_finding_labels(s.findings, found)
@@ -282,6 +321,7 @@ pub fn Session.rebuild_findings(mut s: Session) needs { Platform } {
 // must never replace privileged results with an unprivileged, empty listing.
 pub fn Session.refresh(mut s: Session, w: Worker, now: u64) {
     let folders: Set<u64> = Set.new()
+    let invalidate = false
     let stale: Vec<Stale> = []
     let lookup = FolderLookup { batch: s.changes.len() + s.admin_paths.len() >= 8 }
     let admin_nodes: Set<u64> = Set.new()
@@ -297,7 +337,7 @@ pub fn Session.refresh(mut s: Session, w: Worker, now: u64) {
         let .Some(ix) = lookup.changed_folder(s.tree, path) else { continue }
         if !folders.insert(ix) { continue }
         if !admin_nodes.is_empty() && covered_by_member(s.tree, admin_nodes, ix) {
-            s.out_of_date = true
+            invalidate = true
             continue
         }
         if !fallback_admin.is_empty() {
@@ -305,10 +345,11 @@ pub fn Session.refresh(mut s: Session, w: Worker, now: u64) {
             let protected = for admin in fallback_admin {
                 if within_scan(admin, dir) { break true }
             } else { false }
-            if protected { s.out_of_date = true; continue }
+            if protected { invalidate = true; continue }
         }
         stale.push(s.tree.stale(ix, false))
     }
+    if invalidate { s.mark_out_of_date() }
     s.changes.clear()
     s.last_refresh = now
     if !stale.is_empty() {
@@ -333,6 +374,9 @@ pub fn Session.splice(mut s: Session, move read: FoldersRead, volumes: Option<St
     let listed: Set<u64> = Set.new()
     for change in read.fresh {
         if !s.tree.is_attached(change.ix) { continue }
+        // The root cannot be detached. A failed read retains its old
+        // descendants for navigation, but none can prove current savings.
+        if change.ix == 0 && change.gone { s.mark_out_of_date() }
         if change.gone || change.recursive {
             let _ = s.findings_index.owner_cache.remove(change.ix)
         }
@@ -405,15 +449,16 @@ pub fn Session.receive(mut s: Session, w: Worker, move result: Update, now: u64)
     needs { Platform } {
     match move result {
         .Watching(active) => {
-            if !active { s.out_of_date = true }
+            if !active { s.mark_out_of_date() }
             w.submit(s.generation, .Scan(s.root.clone()))
         }
         .Events { folders, lost } => {
-            if lost { s.out_of_date = true }
+            let invalidate = lost
             for path in move folders {
-                if s.changes.len() >= 32768 { s.out_of_date = true; break }
+                if s.changes.len() >= 32768 { invalidate = true; break }
                 let _ = s.changes.insert(move path)
             }
+            if invalidate { s.mark_out_of_date() }
         }
         .Complete { tree, findings, index } => {
             w.dispose(std.mem.replace(mut s.tree, Tree {}))
@@ -520,7 +565,14 @@ pub fn Session.poll(mut s: Session, worker: Worker) -> bool needs { Platform, st
     if s.estimate_due && !s.trashing && !s.admin_reading && !s.deleting_snapshots {
         worker.selection.store(s.collector_version, .Release)
         s.estimate_due = false
-        worker.submit(s.generation, .Estimate { version: s.collector_version, paths: s.selection_paths() })
+        if s.reclaim_hints_current() && nodes_exclusive(s.tree, s.collector) {
+            s.collector_frees = .Some(s.collected_size())
+            changed = true
+        } else {
+            let plan = if !s.reclaim_hints_current() { ReclaimPlan { paths: s.selection_paths() } }
+                else { build_reclaim_plan(s.tree, s.collector, true) }
+            worker.submit(s.generation, .Estimate { version: s.collector_version, plan })
+        }
     }
     if s.surveys_due { s.queue_surveys(worker) }
     if !s.refreshing && !s.admin_reading && !s.trashing && !s.deleting_snapshots {
