@@ -39,8 +39,9 @@ pub fn Session.send_admin(mut s: Session, w: Worker) needs { Platform } {
         return
     }
     s.asked.clear()
+    let lookup = FolderLookup { batch: s.tree.unreadable.len() >= 8 }
     for folder in s.tree.unreadable {
-        if s.tree.find(folder.path) is .Some(ix) && s.tree.nodes[ix].kind == .Dir {
+        if lookup.find(s.tree, folder.path) is .Some(ix) && s.tree.nodes[ix].kind == .Dir {
             s.asked.push(s.tree.stale(ix, folder.whole))
         }
     }
@@ -70,6 +71,7 @@ pub fn Session.admin_result(mut s: Session, move reply: AdminReply, current: Opt
     if deleting {
         let before = s.tree.nodes[0].size
         if current is .Some(volumes) {
+            if volumes.has_purgeable { s.purgeable_at = .Some(now) }
             refresh_volume_slices(mut s.tree, volumes)
             s.revision += 1
         }
@@ -96,6 +98,7 @@ pub fn Session.admin_result(mut s: Session, move reply: AdminReply, current: Opt
     s.tree.unreadable = move remaining
     s.asked.clear()
     s.admin_done = true
+    if current is .Some(volumes) && volumes.has_purgeable { s.purgeable_at = .Some(now) }
     s.splice(move reply.read, current)
     if s.tree.unreadable.is_empty() { s.tree.hardlinks.clear() }
     let extra = format_size(counted_space(s.tree).saturating_sub(before))
