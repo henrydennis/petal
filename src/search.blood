@@ -30,7 +30,7 @@ pub fn Search.advance(mut q: Search, s: Session) -> bool {
     let end = std.num.min(q.next + 16000, t.nodes.len())
     for i in q.next..end {
         let node = t.nodes[i]
-        if node.kind == .Other || !std.text.lower(node.name).contains(q.needle) || !t.is_attached(i) { continue }
+        if (i != 0 && node.parent.is_none()) || node.kind == .Other || !std.text.lower(node.name).contains(q.needle) || !t.is_attached(i) { continue }
         if q.hits.len() >= 100 { q.limited = true; break }
         q.hits.push(.Item(i))
     }

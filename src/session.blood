@@ -40,6 +40,7 @@ pub struct Session {
     last_refresh: u64 = 0
     refreshing: bool = false
     changes: Set<str> = Set.new()
+    file_changes: Set<str> = Set.new()
     admin_paths: Vec<str> = []
     asked: Vec<Stale> = []
     collector_version: u64 = 0
@@ -159,25 +160,79 @@ pub fn Session.rebuild_findings(mut s: Session) needs { Platform } {
     s.surveys_due = true
 }
 
-// Coalesce file events by the nearest known folder. The ordinary watcher
+priv fn Session.is_admin_protected(s: Session, ix: u64) -> bool {
+    if s.admin_paths.is_empty() { return false }
+    let dir = s.tree.path_of(ix)
+    for admin in s.admin_paths {
+        if within_scan(admin, dir) { return true }
+    }
+    false
+}
+
+// Coalesce file events by the nearest known folder. Keep small per-folder
+// file edits targeted, falling back to full directory listings on bursts,
+// directories, hardlink folders, or missing parents. The ordinary watcher
 // must never replace privileged results with an unprivileged, empty listing.
 pub fn Session.refresh(mut s: Session, w: Worker, now: u64) {
-    let folders: Set<u64> = Set.new()
-    let stale: Vec<Stale> = []
-    let lookup = FolderLookup { batch: s.changes.len() >= 8 }
+    let full_folders: Set<u64> = Set.new()
+    let targeted: Map<u64, Vec<str>> = Map.new()
+    let total = s.changes.len() + s.file_changes.len()
+    let lookup = FolderLookup { batch: total >= 8 }
     for path in s.changes.items_view() {
         let .Some(ix) = lookup.changed_folder(s.tree, path) else { continue }
-        if !folders.insert(ix) { continue }
-        if !s.admin_paths.is_empty() {
-            let dir = s.tree.path_of(ix)
-            let protected = for admin in s.admin_paths {
-                if within_scan(admin, dir) { break true }
-            } else { false }
-            if protected { s.out_of_date = true; continue }
+        let _ = full_folders.insert(ix)
+    }
+    for path in s.file_changes.items_view() {
+        let .Some(mapped) = FolderLookup.map_path(s.tree, path) else { continue }
+        let parent_path = std.path.parent(mapped) catch { NotFound { .. } => {
+            if lookup.changed_folder(s.tree, path) is .Some(ix) { let _ = full_folders.insert(ix) }
+            continue
+        } }
+        let name = std.path.file_name(mapped) catch { NotFound { .. } => {
+            if lookup.changed_folder(s.tree, path) is .Some(ix) { let _ = full_folders.insert(ix) }
+            continue
+        } }
+        if mapped == s.tree.root_path || !valid_entry_name(name) {
+            if lookup.changed_folder(s.tree, path) is .Some(ix) { let _ = full_folders.insert(ix) }
+            continue
         }
+        let parent_ix = match lookup.find(s.tree, parent_path) {
+            .Some(ix) if s.tree.nodes[ix].kind == Kind.Dir => ix
+            _ => {
+                if lookup.changed_folder(s.tree, parent_path) is .Some(ix) { let _ = full_folders.insert(ix) }
+                continue
+            }
+        }
+        if full_folders.contains(parent_ix) { continue }
+        if s.tree.hardlink_dirs.contains(parent_ix) || lookup.has_non_file_child(s.tree, parent_ix, name) {
+            let _ = full_folders.insert(parent_ix)
+            let _ = targeted.remove(parent_ix)
+            continue
+        }
+        let list = targeted.remove(parent_ix) ?? []
+        if !list.contains(name) {
+            if list.len() >= MAX_TARGETED_FILES {
+                let _ = full_folders.insert(parent_ix)
+                continue
+            }
+            list.push(move name)
+        }
+        targeted.insert(parent_ix, move list)
+    }
+    let stale: Vec<Stale> = []
+    for ix in full_folders.items_view() {
+        if s.is_admin_protected(ix) { s.out_of_date = true; continue }
         stale.push(s.tree.stale(ix, false))
     }
+    for ix in targeted.keys_view() {
+        if full_folders.contains(ix) { continue }
+        if s.is_admin_protected(ix) { s.out_of_date = true; continue }
+        if targeted.lookup(ix) is .Some(files) {
+            stale.push(s.tree.stale_files(ix, files.clone()))
+        }
+    }
     s.changes.clear()
+    s.file_changes.clear()
     s.last_refresh = now
     if !stale.is_empty() {
         s.refreshing = true
@@ -229,6 +284,13 @@ pub fn Session.splice(mut s: Session, move read: FoldersRead, volumes: Option<St
     let before = s.collector.len()
     s.collector.retain { ix => s.tree.is_attached(ix) }
     if s.collector.len() != before || selection_changed { s.selection_changed() }
+    if !s.surveying.is_empty() {
+        let dead_surveys: Vec<u64> = []
+        for ix in s.surveying.keys_view() {
+            if !s.tree.is_attached(ix) { dead_surveys.push(ix) }
+        }
+        for ix in dead_surveys { let _ = s.surveying.remove(ix) }
+    }
     // A new folder, project marker or size threshold can introduce a finding
     // even when no previously visible finding intersects the changed paths.
     if changed > 0 { s.rebuild_findings() }
@@ -242,11 +304,15 @@ pub fn Session.receive(mut s: Session, w: Worker, move result: Update, now: u64)
             s.out_of_date = !active
             w.submit(s.generation, .Scan(s.root.clone()))
         }
-        .Events { folders, lost } => {
+        .Events { folders, files, lost } => {
             if lost { s.out_of_date = true }
             for path in move folders {
-                if s.changes.len() >= 32768 { s.out_of_date = true; break }
+                if s.changes.len() + s.file_changes.len() >= 32768 { s.out_of_date = true; break }
                 let _ = s.changes.insert(move path)
+            }
+            for path in move files {
+                if s.changes.len() + s.file_changes.len() >= 32768 { s.out_of_date = true; break }
+                let _ = s.file_changes.insert(move path)
             }
         }
         .Complete { tree, findings } => s.finish(move tree, move findings, now)
@@ -331,7 +397,7 @@ pub fn Session.poll(mut s: Session, worker: Worker) -> bool needs { Platform, Di
     }
     if s.surveys_due { s.queue_surveys(worker) }
     if !s.refreshing && !s.admin_reading && !s.trashing && !s.deleting_snapshots {
-        if !s.changes.is_empty() && now >= s.last_refresh + 1000 { s.refresh(worker, now) }
+        if (!s.changes.is_empty() || !s.file_changes.is_empty()) && now >= s.last_refresh + 1000 { s.refresh(worker, now) }
         if !s.reload_at.is_empty() && now >= s.reload_at[s.reload_at.len() - 1] {
             let _ = s.reload_at.pop() ?? 0
             worker.submit(s.generation, .Volumes)

@@ -18,7 +18,7 @@ priv enum Operation {
 priv struct Reply { id: u64, result: Update }
 priv enum Update {
     Watching { active: bool }
-    Events { folders: Vec<str>, lost: bool }
+    Events { folders: Vec<str>, files: Vec<str> = [], lost: bool }
     Complete { tree: Tree, findings: Vec<Finding> }
     Estimate { version: u64, bytes: u64 }
     Survey { title: str, nodes: Vec<u64>, allocated: u64, bytes: u64 }
@@ -109,7 +109,18 @@ pub fn Worker.perform(w: Worker, id: u64, move action: Operation) -> Update need
         .Estimate { version, paths } => .Estimate { version, bytes: frees_while_current(paths, w.selection, version) }
         .Survey { title, nodes, allocated, paths } => .Survey { title, nodes, allocated, bytes: frees_while_current(paths, w.generation, id) }
         .Refresh { root, stale, startup } => {
-            let changes = read_changes(root, stale)
+            if w.generation.load(.Acquire) != id {
+                return .Refreshed { changes: FoldersRead {}, volumes: .None }
+            }
+            w.cancelled.store(false, .Release)
+            if w.generation.load(.Acquire) != id {
+                w.cancelled.store(true, .Release)
+                return .Refreshed { changes: FoldersRead {}, volumes: .None }
+            }
+            let changes = read_changes(root, stale, w.cancelled)
+            if w.cancelled.load(.Acquire) || w.generation.load(.Acquire) != id {
+                return .Refreshed { changes: FoldersRead {}, volumes: .None }
+            }
             .Refreshed { changes, volumes: if startup { startup_volumes() } else { .None } }
         }
         .Admin { job, startup } => {
@@ -132,9 +143,17 @@ priv fn process_requests(w: Worker, background: bool) needs { AdminServices } {
     }
 }
 
+priv fn map_watch_path(canonical: str, root_path: str, path: str) -> str {
+    if canonical != root_path && within_scan(canonical, path) {
+        let tail = path[canonical.len()..path.len()]
+        "${root_path}$tail"
+    } else { path.clone() }
+}
+
 // Start FSEvents before the first directory is read, so changes during a
 // long scan are already waiting when its immutable result reaches the UI.
 priv fn follow_root(w: Worker, root: WatchRoot) needs { Platform } {
+    if root.id != w.generation.load(.Acquire) { return }
     let cfg = watch.Config.new()
     cfg.coalesce_ms = 150
     let stream = watch.Watch.open(move cfg) catch {
@@ -148,31 +167,62 @@ priv fn follow_root(w: Worker, root: WatchRoot) needs { Platform } {
     while root.id == w.generation.load(.Acquire) {
         let events: Vec<watch.Event> = []
         let errors: Vec<watch.Overflow> = []
-        let _ = stream.next_batch(mut events, 150) catch {
+        let _ = stream.next_batch(mut events, 30) catch {
             std.sys.IoError { .. } => { w.send_update(root.id, .Events { folders: [], lost: true }); return }
         }
+        if root.id != w.generation.load(.Acquire) { return }
         let lost = stream.take_overflow(mut errors) > 0
         if !lost && events.is_empty() { continue }
-        let folders: Set<str> = Set.new()
-        let paths: Vec<str> = []
+        let full_folders: Set<str> = Set.new()
+        let folder_paths: Vec<str> = []
+        let per_dir: Map<str, Vec<str>> = Map.new()
+        let seen_files: Set<str> = Set.new()
         for event in events {
-            let folder = std.path.parent(event.path) ?? continue
-            // A /tmp or symlink root must retain its spelling in the tree.
-            let path = if canonical != root.path && within_scan(canonical, folder) {
-                let tail = folder[canonical.len()..folder.len()]
-                "${root.path}$tail"
-            } else { folder.clone() }
-            if folders.insert(path.clone()) { paths.push(move path) }
+            let mapped = map_watch_path(canonical, root.path, event.path)
+            if mapped == root.path {
+                if full_folders.insert(mapped.clone()) { folder_paths.push(move mapped) }
+                continue
+            }
+            let folder = std.path.parent(mapped) ?? continue
+            if full_folders.contains(folder) { continue }
+            if !seen_files.insert(mapped.clone()) { continue }
+            let list = per_dir.remove(folder) ?? []
+            if list.len() >= MAX_TARGETED_FILES {
+                if full_folders.insert(folder.clone()) { folder_paths.push(move folder) }
+            } else {
+                list.push(move mapped)
+                per_dir.insert(move folder, move list)
+            }
         }
-        w.send_update(root.id, .Events { folders: paths, lost })
+        let file_paths: Vec<str> = []
+        for folder in per_dir.keys_view() {
+            if full_folders.contains(folder) { continue }
+            if per_dir.lookup(folder) is .Some(entries) {
+                for p in entries { file_paths.push(p.clone()) }
+            }
+        }
+        w.send_update(root.id, .Events { folders: folder_paths, files: file_paths, lost })
         if stream.count() == 0 { return }
     }
 }
 
-priv fn watch_roots(w: Worker) needs { Platform } {
+priv fn watch_lane(w: Worker) needs { Platform } {
     loop {
         let root = w.roots.recv() ?? break
         if root.id == w.generation.load(.Acquire) { follow_root(w, root) }
+    }
+}
+
+// Keep spare watcher lanes parked on w.roots so switching roots or rescanning
+// attaches the new FSEvents stream immediately while the old lane winds down.
+priv fn watch_roots(w: Worker) needs { Platform, std.tasks.Tasks } {
+    scope {
+        let a = fork { watch_lane(w) }
+        let b = fork { watch_lane(w) }
+        let c = fork { watch_lane(w) }
+        std.tasks.Task.join_ok(move c)
+        std.tasks.Task.join_ok(move b)
+        std.tasks.Task.join_ok(move a)
     }
 }
 

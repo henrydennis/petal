@@ -97,7 +97,7 @@ priv fn early_passes(root: str, listing: Listing, bases: Bases, started: u64, ru
     std.tasks.for_n_unordered(top.len(), rules.spare.load(.Relaxed) + 1) { i =>
         if !cancelled.load(.Relaxed) {
             gate()
-            if read_listing(top[i].0, .Outline) is .Some(child) {
+            if read_listing(top[i].0, .Outline, cancelled) is .Some(child) {
                 let _ = outline(top[i].0, child, top[i].1, rules, progress)
             }
         }
@@ -145,7 +145,14 @@ pub fn scan_with_bases(root: str, bases: Bases, progress: std.sync.Mutex<Progres
     if !unreadable.is_empty() {
         for id in result.hardlinks.items_view() { hardlinks.push(id) }
     }
-    Tree { root_path: root.clone(), nodes, errors, cloud_only, unreadable, hardlinks }
+    let tree = Tree { root_path: root.clone(), nodes, errors, cloud_only, unreadable, hardlinks }
+    if !result.hardlink_dirs.is_empty() {
+        let lookup = FolderLookup { batch: result.hardlink_dirs.len() >= 8 }
+        for path in result.hardlink_dirs.items_view() {
+            if lookup.find(tree, path) is .Some(ix) { let _ = tree.hardlink_dirs.insert(ix) }
+        }
+    }
+    tree
 }
 
 pub fn scan_progress(root: str, progress: std.sync.Mutex<Progress>, cancelled: std.sync.Atomic<bool>,
