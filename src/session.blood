@@ -56,6 +56,11 @@ pub fn Session.stop(mut s: Session) {
     s = Session { generation: s.generation + 1, revision: s.revision + 1 }
 }
 
+pub fn Session.stop_with(mut s: Session, w: Worker) {
+    w.dispose(std.mem.replace(mut s.tree, Tree {}))
+    s.stop()
+}
+
 pub fn Session.start(mut s: Session, path: str) needs { Platform } {
     if s.trashing || s.deleting_snapshots { return }
     s.stop()
@@ -72,6 +77,12 @@ pub fn Session.start(mut s: Session, path: str) needs { Platform } {
     }
 }
 
+pub fn Session.start_with(mut s: Session, w: Worker, path: str) needs { Platform } {
+    if s.trashing || s.deleting_snapshots { return }
+    w.dispose(std.mem.replace(mut s.tree, Tree {}))
+    s.start(path)
+}
+
 pub fn Session.shown_path(s: Session, ix: u64) -> str {
     let path = s.tree.path_of(ix)
     if s.root == "/" && s.tree.root_path == "/System/Volumes/Data" {
@@ -81,7 +92,7 @@ pub fn Session.shown_path(s: Session, ix: u64) -> str {
     path
 }
 
-pub fn Session.snapshot(mut s: Session, mut p: Progress, now: u64) needs { Platform } {
+pub fn Session.snapshot(mut s: Session, w: Worker, mut p: Progress, now: u64) needs { Platform } {
     s.files = p.files
     s.bytes = p.bytes
     s.dirs = p.dirs
@@ -100,7 +111,7 @@ pub fn Session.snapshot(mut s: Session, mut p: Progress, now: u64) needs { Platf
     if s.last_frame == 0 || now >= s.last_frame + 160 {
         let path = if p.layout is .Some(layout) { layout.data_root.clone() } else { s.root.clone() }
         let live = live_snapshot(mut p, path)
-        s.tree = move live.tree
+        w.dispose(std.mem.replace(mut s.tree, move live.tree))
         s.done = move live.done
         s.settled = move live.settled
         s.findings = early_findings(p.early_findings)
@@ -249,7 +260,10 @@ pub fn Session.receive(mut s: Session, w: Worker, move result: Update, now: u64)
                 let _ = s.changes.insert(move path)
             }
         }
-        .Complete { tree, findings } => s.finish(move tree, move findings, now)
+        .Complete { tree, findings } => {
+            w.dispose(std.mem.replace(mut s.tree, Tree {}))
+            s.finish(move tree, move findings, now)
+        }
         .Estimate { version, bytes } => {
             if s.collector_version == version { s.collector_frees = .Some(bytes) }
         }
@@ -302,13 +316,18 @@ pub fn Session.poll(mut s: Session, worker: Worker) -> bool needs { Platform, Di
         if reply.id == s.generation {
             s.receive(worker, move reply.result, now)
             changed = true
+        } else {
+            match move reply.result {
+                .Complete { tree, .. } => worker.dispose(move tree)
+                _ => {}
+            }
         }
     }
     if s.scanning {
         s.elapsed = now.saturating_sub(s.started)
         if worker.active.load(.Acquire) == s.generation {
             let _ = worker.progress.try_with { mut p =>
-                if !p.live.is_empty() { s.snapshot(mut p, now) }
+                if !p.live.is_empty() { s.snapshot(worker, mut p, now) }
             }
         }
         return true

@@ -28,11 +28,14 @@ priv enum Update {
     Volumes { current: Option<StartupVolumes> }
 }
 
+priv const DISPOSE_THRESHOLD: u64 = 4096
+
 pub struct Worker {
     roots: std.sync.Channel<WatchRoot>
     requests: std.sync.Channel<Work>
     surveys: std.sync.Channel<Work>
     updates: std.sync.Channel<Reply>
+    disposals: std.sync.Channel<Tree>
     selection: std.sync.Atomic<u64>
     progress: std.sync.Mutex<Progress>
     cancelled: std.sync.Atomic<bool>
@@ -46,6 +49,7 @@ pub fn Worker.new() -> Worker {
         requests: std.sync.Channel.new(0),
         surveys: std.sync.Channel.new(0),
         updates: std.sync.Channel.new(0),
+        disposals: std.sync.Channel.new(0),
         selection: std.sync.Atomic.new(0),
         progress: std.sync.Mutex.new(Progress {}),
         cancelled: std.sync.Atomic.new(false),
@@ -62,15 +66,24 @@ pub fn Worker.shutdown(w: Worker) {
     w.surveys.close()
     w.requests.close()
     w.updates.close()
+    w.disposals.close()
 }
 
 pub fn Worker.release(move w: Worker) {
-    let Worker { roots, requests, surveys, updates, progress, selection: _, cancelled: _, generation: _, active: _ } = move w
+    let Worker { roots, requests, surveys, updates, disposals, progress, selection: _, cancelled: _, generation: _, active: _ } = move w
     std.sync.Channel.release(move roots)
     std.sync.Channel.release(move requests)
     std.sync.Channel.release(move surveys)
     std.sync.Channel.release(move updates)
+    std.sync.Channel.release(move disposals)
     let _ = std.sync.Mutex.into_inner(move progress)
+}
+
+// Offload dropping multi-thousand-node trees so freeing millions of node names
+// and child vectors never stalls the UI thread or the active scan lane.
+pub fn Worker.dispose(w: Worker, move tree: Tree) {
+    if tree.nodes.len() < DISPOSE_THRESHOLD { return }
+    let _ = w.disposals.send(move tree)
 }
 
 pub fn Worker.submit(w: Worker, id: u64, move action: Operation) {
@@ -128,7 +141,23 @@ priv fn process_requests(w: Worker, background: bool) needs { AdminServices } {
         if work.id != w.generation.load(.Acquire) { continue }
         let id = work.id
         let result = w.perform(id, move work.action)
+        if id != w.generation.load(.Acquire) {
+            match move result {
+                .Complete { tree, .. } => w.dispose(move tree)
+                _ => {}
+            }
+            continue
+        }
         w.send_update(id, move result)
+    }
+}
+
+priv fn drop_tree(move _tree: Tree) {}
+
+priv fn dispose_trees(w: Worker) {
+    loop {
+        let tree = w.disposals.recv() ?? break
+        drop_tree(move tree)
     }
 }
 
@@ -182,12 +211,14 @@ pub fn run_app(initial: Option<str>) -> u8 needs { UiServices, AdminServices } {
         let scanner = fork { process_requests(w, false) }
         let surveys = fork { process_requests(w, true) }
         let events = fork { watch_roots(w) }
+        let disposer = fork { dispose_trees(w) }
         let code = run_app_loop(initial, w)
         start_clock()
         w.shutdown()
         std.tasks.Task.join_ok(move events)
         std.tasks.Task.join_ok(move surveys)
         std.tasks.Task.join_ok(move scanner)
+        std.tasks.Task.join_ok(move disposer)
         code
     }
     Worker.release(move w)

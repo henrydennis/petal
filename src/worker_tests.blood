@@ -54,11 +54,13 @@ test "worker switches roots, refreshes files and estimates selected space" {
                 let scan = fork { process_requests(w, false) }
                 let surveys = fork { process_requests(w, true) }
                 let events = fork { watch_roots(w) }
+                let disposer = fork { dispose_trees(w) }
                 let result = worker_cycle(w, first, second)
                 w.shutdown()
                 std.tasks.Task.join_ok(move events)
                 std.tasks.Task.join_ok(move surveys)
                 std.tasks.Task.join_ok(move scan)
+                std.tasks.Task.join_ok(move disposer)
                 result
             }
             assert ok && !is_first_run()
@@ -75,5 +77,129 @@ test "obsolete estimates skip their walks before opening the selected root" {
         let token = std.sync.Atomic.new(4u64)
         assert frees_while_current([root.clone()], token, 3) == 0
         assert frees_while_current([root.clone()], token, 4) >= 65536
+    }
+}
+
+priv fn disposal_tree(count: u64) -> Tree {
+    let nodes: Vec<Node> = Vec.with_capacity(count)
+    nodes.push(Node { name: "root", size: count * 64, kind: .Dir, parent: .None, children: [], items: count.saturating_sub(1) })
+    for i in 1..count {
+        nodes.push(Node { name: "entry_$i.bin", size: 64, kind: .File, parent: .Some(0), children: [], items: 1 })
+        nodes[0].children.push(i)
+    }
+    Tree { root_path: "/synthetic", nodes }
+}
+
+test "large trees offload disposal off the UI thread and respect the inline threshold" {
+    provide { RealTime, Darwin, UserHome("/fixture"), std.sys.Host, std.os.Libc,
+              AppKit, objc.Runtime, objc.ArcRuntime, objc.TryRuntime, objc.DarwinArc, objc.DarwinAutoreleasePool } {
+        let temp = std.r#test.TempDir.with_prefix("petal-dispose-threshold")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = temp.path()
+        let w = Worker.new()
+        defer Worker.release(move w)
+        defer w.shutdown()
+
+        // Below threshold: dropped inline without queuing to disposals.
+        let s = Session { root: "/synthetic", tree: disposal_tree(DISPOSE_THRESHOLD - 1), generation: 1 }
+        s.stop_with(w)
+        assert s.tree.nodes.is_empty() && !(w.disposals.try_recv() is .Ok(_))
+
+        // At threshold: Session.stop_with offloads the old tree.
+        s.tree = disposal_tree(DISPOSE_THRESHOLD)
+        s.stop_with(w)
+        assert s.tree.nodes.is_empty()
+        let .Ok(stopped) = w.disposals.try_recv() else { assert false; return }
+        assert stopped.nodes.len() == DISPOSE_THRESHOLD
+
+        // Session.start_with respects trashing guard and otherwise offloads the old tree.
+        s.tree = disposal_tree(DISPOSE_THRESHOLD)
+        s.trashing = true
+        s.start_with(w, root)
+        assert s.tree.nodes.len() == DISPOSE_THRESHOLD && !(w.disposals.try_recv() is .Ok(_))
+        s.trashing = false
+        s.start_with(w, root)
+        assert s.tree.nodes.is_empty() && s.scanning
+        let .Ok(started) = w.disposals.try_recv() else { assert false; return }
+        assert started.nodes.len() == DISPOSE_THRESHOLD
+
+        // Stale .Complete in Session.poll offloads the discarded tree.
+        w.generation.store(s.generation, .Release)
+        w.send_update(s.generation - 1, .Complete { tree: disposal_tree(DISPOSE_THRESHOLD + 5), findings: [] })
+        let _ = s.poll(w)
+        let .Ok(stale) = w.disposals.try_recv() else { assert false; return }
+        assert stale.nodes.len() == DISPOSE_THRESHOLD + 5
+
+        // Session.snapshot offloads a large replaced tree.
+        s.tree = disposal_tree(DISPOSE_THRESHOLD + 7)
+        s.last_frame = 0
+        let p = Progress {}
+        let _ = live_node(mut p, root, .None)
+        s.snapshot(w, mut p, 1000)
+        let .Ok(snapped) = w.disposals.try_recv() else { assert false; return }
+        assert snapped.nodes.len() == DISPOSE_THRESHOLD + 7
+
+        // Session.receive (.Complete) offloads a large previous tree before installing the finished one.
+        s.tree = disposal_tree(DISPOSE_THRESHOLD + 9)
+        let small = disposal_tree(4)
+        s.receive(w, .Complete { tree: move small, findings: [] }, 2000)
+        assert s.tree.nodes.len() == 4
+        let .Ok(replaced) = w.disposals.try_recv() else { assert false; return }
+        assert replaced.nodes.len() == DISPOSE_THRESHOLD + 9
+    }
+}
+
+test "worker shutdown drains pending tree disposals and rapid root switches converge" {
+    provide { RealTime, Darwin, std.sys.Host, std.os.Libc, ScanSys, AdminSys, std.tasks.PoolTasks,
+              AppKit, objc.Runtime, objc.ArcRuntime, objc.TryRuntime, objc.DarwinArc, objc.DarwinAutoreleasePool } {
+        let temp = std.r#test.TempDir.with_prefix("petal-dispose-rapid")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = temp.path()
+        let dirs: Vec<str> = []
+        for i in 0..10u64 {
+            let dir = "$root/dir_$i"
+            scan_file("$dir/payload", 4096)?
+            dirs.push(move dir)
+        }
+        let env = std.sys.EnvMap.from([("PETAL_STATE_DIR", "$root/state")])?
+        provide { UserHome(root.clone()), std.sys.Env.Fixed(move env) } {
+            let w = Worker.new()
+            defer Worker.release(move w)
+            let converged = scope {
+                let scan = fork { process_requests(w, false) }
+                let surveys = fork { process_requests(w, true) }
+                let events = fork { watch_roots(w) }
+                let disposer = fork { dispose_trees(w) }
+                let s = Session {}
+                for i in 0..10u64 {
+                    s.tree = disposal_tree(DISPOSE_THRESHOLD + i)
+                    s.start_with(w, dirs[i])
+                    let stale_id = s.generation - 1
+                    w.send_update(stale_id, .Complete { tree: disposal_tree(DISPOSE_THRESHOLD + 100 + i), findings: [] })
+                    let _ = s.poll(w)
+                }
+                let deadline = now_ms() + 8000
+                while s.scanning && now_ms() < deadline {
+                    std.sys.Clock.sleep(std.time.millis(10))
+                    let _ = s.poll(w)
+                }
+                let ok = !s.scanning && s.root == dirs[9] && s.files == 1 && !s.tree.nodes.is_empty()
+                // Queue extra large disposals right before shutdown to verify clean drain.
+                s.tree = disposal_tree(DISPOSE_THRESHOLD + 200)
+                s.stop_with(w)
+                w.dispose(disposal_tree(DISPOSE_THRESHOLD + 201))
+                w.shutdown()
+                std.tasks.Task.join_ok(move events)
+                std.tasks.Task.join_ok(move surveys)
+                std.tasks.Task.join_ok(move scan)
+                std.tasks.Task.join_ok(move disposer)
+                ok
+            }
+            assert converged
+            // Disposals channel must be closed and completely drained after join_ok(disposer).
+            assert !(w.disposals.try_recv() is .Ok(_))
+            // Post-shutdown dispose must drop inline safely without hanging or panicking.
+            w.dispose(disposal_tree(DISPOSE_THRESHOLD + 300))
+        }
     }
 }

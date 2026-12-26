@@ -79,7 +79,7 @@ pub fn Petal.reset_hover(mut a: Petal) {
     a.tip = .None
 }
 
-pub fn Petal.begin(mut a: Petal, path: str) needs { Platform } {
+pub fn Petal.begin(mut a: Petal, worker: Worker, path: str) needs { Platform } {
     if a.session.trashing || a.session.deleting_snapshots { return }
     a.reset_hover()
     a.scroll = 0.0
@@ -92,10 +92,10 @@ pub fn Petal.begin(mut a: Petal, path: str) needs { Platform } {
     a.notice = ""
     if a.access == .Changed { a.access = .Granted }
     if path.is_empty() {
-        a.session.stop()
+        a.session.stop_with(worker)
         a.disks = volumes()
     } else {
-        a.session.start(path)
+        a.session.start_with(worker, path)
         if a.session.root.is_empty() && a.disks.is_empty() { a.disks = volumes() }
     }
 }
@@ -182,7 +182,7 @@ priv fn desktop_error(error: ui.desktop.Error) -> str {
     }
 }
 
-pub fn Petal.action(mut a: Petal, sh: ui.Window, msg: UiMsg) needs { UiServices } {
+pub fn Petal.action(mut a: Petal, worker: Worker, sh: ui.Window, msg: UiMsg) needs { UiServices } {
     if !(msg is .Tip(_, _, _)) { a.tip = .None }
     if a.capture {
         match msg {
@@ -234,16 +234,16 @@ pub fn Petal.action(mut a: Petal, sh: ui.Window, msg: UiMsg) needs { UiServices 
                 a.session.notice = "Couldn’t open the folder picker. ${desktop_error(error)}"
                 .None
             } }
-            if chosen is .Some(paths) && !paths.is_empty() { a.begin(paths[0]) }
+            if chosen is .Some(paths) && !paths.is_empty() { a.begin(worker, paths[0]) }
         }
         .Home => {
             let path = a.home.clone()
-            a.go_to_path(path)
+            a.go_to_path(worker, path)
         }
         .Disk(i) => {
             if i < a.disks.len() {
                 let path = a.disks[i].path.clone()
-                a.begin(path)
+                a.begin(worker, path)
             }
         }
         .Disks => {
@@ -251,11 +251,11 @@ pub fn Petal.action(mut a: Petal, sh: ui.Window, msg: UiMsg) needs { UiServices 
                 a.reset_hover()
                 a.disks = volumes()
                 a.nav.panel = .Volumes
-            } else { a.begin("") }
+            } else { a.begin(worker, "") }
         }
         .Rescan => {
             let root = a.session.root.clone()
-            if !root.is_empty() { a.begin(root) }
+            if !root.is_empty() { a.begin(worker, root) }
         }
         .Admin => {
             if a.results() {
@@ -417,7 +417,7 @@ pub fn Petal.tick(mut a: Petal, worker: Worker, sh: ui.Window) -> bool needs { U
     a.now = now_ms()
     let changed = !a.messages.is_empty()
     let messages = std.mem.replace(mut a.messages, [])
-    for msg in messages { a.action(sh, msg) }
+    for msg in messages { a.action(worker, sh, msg) }
     let revision = a.session.revision
     let scanning = a.session.scanning
     let finding_order = a.session.finding_order
