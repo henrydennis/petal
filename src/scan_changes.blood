@@ -24,6 +24,18 @@ pub fn Tree.stale(tree: Tree, ix: u64, recursive: bool) -> Stale {
     Stale { ix, path: tree.path_of(ix), recursive, known_dirs }
 }
 
+priv fn flush_read_hardlinks(mut nodes: Vec<Node>, mut pending: Vec<(u64, Inode)>, state: std.sync.Mutex<WalkState>) {
+    if pending.is_empty() { return }
+    state.with { mut s =>
+        for item in pending {
+            if !s.hardlinks.insert(item.1) {
+                nodes[item.0].size = 0
+            }
+        }
+    }
+    pending.clear()
+}
+
 priv fn read_one(root: str, stale: Stale, rules: Rules, state: std.sync.Mutex<WalkState>, progress: std.sync.Mutex<Progress>,
                  cancelled: std.sync.Atomic<bool>, buffers: BufferPool) -> Fresh needs { ScanSys, Platform, std.tasks.Tasks } {
     let gone = Fresh { ix: stale.ix, gone: true }
@@ -44,26 +56,21 @@ priv fn read_one(root: str, stale: Stale, rules: Rules, state: std.sync.Mutex<Wa
     }
     let .Some(listing) = read_listing_with(listing_path, .Scan, buffers) else { return gone }
     if listing.errors > 0 { record_failure(progress, stale.path, false, listing.errors) }
-    let linked: Vec<u64> = []
-    for i in 0..listing.entries.len() {
-        if !listing.entries[i].is_dir && listing.entries[i].nlink > 1 { linked.push(i) }
-    }
-    if !linked.is_empty() {
-        state.with { mut s =>
-            for idx in linked {
-                if !s.hardlinks.insert(listing.entries[idx].id) {
-                    listing.entries[idx].size = 0
-                }
-            }
-        }
-    }
     let known: Set<str> = Set.new()
     for name in stale.known_dirs { let _ = known.insert(name.clone()) }
     let result = Fresh { ix: stale.ix, own }
     let _ = new_folder(mut result.nodes, .None, job.name, own)
+    // Batch contiguous runs of hardlinked files between child walks so
+    // hardlink registration order relative to newly walked subdirs stays
+    // identical to in-order traversal (avoiding lost ownership on patch).
+    let pending: Vec<(u64, Inode)> = []
     for entry in move listing.entries {
         if !entry.is_dir {
-            if entry.nlink > 1 { result.linked.push(entry.name.clone()) }
+            let file_ix = result.nodes.len()
+            if entry.nlink > 1 {
+                result.linked.push(entry.name.clone())
+                pending.push((file_ix, entry.id))
+            }
             add_file(mut result.nodes, 0, move entry.name, entry.size)
             continue
         }
@@ -72,6 +79,7 @@ priv fn read_one(root: str, stale: Stale, rules: Rules, state: std.sync.Mutex<Wa
         if known.contains(entry.name) && !entry.dataless {
             result.known_dirs.push(move entry.name)
         } else {
+            flush_read_hardlinks(mut result.nodes, mut pending, state)
             let sub = ScanJob {
                 path, name: move entry.name, own: entry.size,
                 depth: job.depth + 1, live: NO_LIVE, dataless: entry.dataless,
@@ -80,6 +88,7 @@ priv fn read_one(root: str, stale: Stale, rules: Rules, state: std.sync.Mutex<Wa
             graft(mut result.nodes, 0, move nodes)
         }
     }
+    flush_read_hardlinks(mut result.nodes, mut pending, state)
     result
 }
 
