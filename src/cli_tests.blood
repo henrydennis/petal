@@ -219,6 +219,28 @@ test "the report writer restores sibling paths and escapes filenames at every de
     assert text == render_cli_json(text.clone())
 }
 
+priv fn resolve_findings(tree: Tree, move found: Vec<Finding>) -> Vec<Resolved> needs { Platform, ScanSys, std.tasks.Tasks } {
+    disable_cloud_downloads()
+    let spare = scan_slots()
+    let group = scan_group(spare, found.len())
+    let token = std.sync.Atomic.new(0u64)
+    let estimates = std.tasks.for_n_bounded<(Vec<str>, Option<u64>)>(found.len(), group.workers) { i =>
+        defer finish_job(group, spare)
+        let paths: Vec<str> = []
+        for ix in found[i].nodes { paths.push(tree.path_of(ix)) }
+        let frees: Option<u64> = if found[i].fix is .GitGc { .None }
+            else { .Some(estimate_paths(paths, token, 0, spare)) }
+        (move paths, frees)
+    }
+    let resolved: Vec<Resolved> = []
+    for f in move found {
+        let i = resolved.len()
+        resolved.push(Resolved { finding: f, paths: std.mem.take(mut estimates[i].0), frees: estimates[i].1 })
+    }
+    resolved.sort_by { a, b => (b.frees ?? b.finding.size).cmp(a.frees ?? a.finding.size) }
+    resolved
+}
+
 test "CLI savings notice an external hard link created after scanning Downloads" {
     provide { RealTime, Darwin, std.sys.Host, std.os.Libc, ScanSys, std.tasks.PoolTasks } {
         let tmp = std.r#test.TempDir.with_prefix("petal-late-link")?
@@ -234,6 +256,31 @@ test "CLI savings notice an external hard link created after scanning Downloads"
             let resolved = resolve_findings(tree, move found)
             assert resolved[0].frees == .Some(frees_of(["$root/Downloads"]))
             assert (resolved[0].frees ?? std.u64.MAX) < resolved[0].finding.allocated
+            let (_, fast) = cli_findings(root, 1)
+            assert fast.len() == 1 && fast[0].frees == resolved[0].frees && fast[0].finding.allocated == resolved[0].finding.allocated
         }
+    }
+}
+
+test "CLI findings reports missing and unreadable roots identically" {
+    provide { RealTime, Darwin, UserHome(""), std.sys.Host, std.os.Libc, ScanSys, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("petal-cli-err")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+        fixture_file(root, "plain-file")?
+        assert cli_output(CliOptions { path: .Some("$root/does-not-exist"), scan: false }).is_err()
+        assert cli_output(CliOptions { path: .Some("$root/plain-file"), scan: false }) is .Err(e) && e.ends_with("not a folder")
+        let locked = "$root/no-access"
+        std.sys.Fs.make_dir_all(locked)?
+        let chmod_off = std.sys.command("/bin/chmod")
+        chmod_off.args = ["000", locked.clone()]
+        let _ = std.sys.Process.run(chmod_off)?
+        defer {
+            let chmod_on = std.sys.command("/bin/chmod")
+            chmod_on.args = ["700", locked.clone()]
+            let _: Option<std.sys.Output> = try std.sys.Process.run(chmod_on)
+        }
+        assert cli_output(CliOptions { path: .Some(locked.clone()), scan: false }).is_err()
+        assert cli_output(CliOptions { path: .Some(locked.clone()), scan: false, json: true }).is_err()
     }
 }

@@ -219,36 +219,107 @@ pub fn startup_layout(name: str) -> Option<DiskLayout> needs { Darwin } {
     })
 }
 
-pub fn startup_disk_name() -> str needs { Platform } {
-    for entry in std.sys.Fs.list("/Volumes") ?? [] {
-        if canonical_path(std.path.join("/Volumes", entry.name)) == .Some("/") {
-            return entry.name.clone()
-        }
+priv const MNT_LOCAL: u32 = 0x00001000
+
+// ATTR_VOL_INFO | ATTR_VOL_NAME packs an attrreference_t right after the
+// 4-byte total length, with its offset measured from byte 4.
+priv fn parse_volume_name(reply: [u8]) -> Option<str> {
+    if reply.len() < 12 { return .None }
+    let total = std.bytes.load_u32_le(reply, 0).to_u64()
+    if total < 12 || total > reply.len() { return .None }
+    let offset = std.bytes.load_u32_le(reply, 4).to_u64()
+    let length = std.bytes.load_u32_le(reply, 8).to_u64()
+    if offset > total { return .None }
+    let start = 4 + offset
+    if start < 12 || length < 2 || start + length > total || reply[start + length - 1] != 0 {
+        return .None
     }
-    "Startup Disk"
+    let name = std.text.from_utf8_slice(reply[start..start + length - 1]) ?? return .None
+    .Some(name)
+}
+
+priv fn volume_name(path: str) -> Option<str> needs { Darwin } {
+    // ATTR_VOL_INFO (0x80000000) | ATTR_VOL_NAME (0x00002000) with FSOPT_NOFOLLOW (1).
+    let attrs = VolumeAttrs { volume: 0x80002000 }
+    let reply: [u8; 1024] = [0; 1024]
+    provide { std.mem.Arena } {
+        let p = std.ffi.CStr.from_str(path) ?? return .None
+        if Darwin.attributes(p, mut attrs, mut reply, 1) != 0 { return .None }
+    }
+    parse_volume_name(reply)
+}
+
+// Fallback only inspects symlinks via readlink, never calling stat or realpath
+// on mounted volume directories that may be sleeping HDDs or dropped shares.
+priv fn startup_disk_name_in(dir: str) -> Option<str> needs { std.sys.Fs } {
+    for entry in std.sys.Fs.list(dir) ?? [] {
+        if entry.kind != .Symlink { continue }
+        let target = std.sys.Fs.read_link(std.path.join(dir, entry.name)) ?? continue
+        if target == "/" { return .Some(entry.name.clone()) }
+    }
+    .None
+}
+
+pub fn startup_disk_name() -> str needs { Platform } {
+    volume_name("/") ?? startup_disk_name_in("/Volumes") ?? "Startup Disk"
+}
+
+priv fn mount_is_local(info: MountInfo) -> bool {
+    (info.ids_and_flags[4] & MNT_LOCAL) != 0
+}
+
+priv fn volume_from_mount(name: str, path: str, info: MountInfo) -> Option<Volume> needs { Darwin } {
+    if info.blocks == 0 || info.block_size == 0 { return .None }
+    let block_size = info.block_size.to_u64()
+    // Purgeable capacity only applies to local volumes; querying CFURL on
+    // dropped or hung network/FUSE mounts can block the UI thread.
+    let pur: Option<u64> = if mount_is_local(info) { purgeable(path) } else { .None }
+    .Some(Volume {
+        name: name.clone(),
+        path: path.clone(),
+        total: info.blocks * block_size,
+        free: info.available * block_size,
+        purgeable: pur,
+    })
 }
 
 priv fn volume(name: str, path: str) -> Option<Volume> needs { Darwin } {
     let info = mount_info(path)?
-    if info.blocks == 0 { return .None }
-    .Some(Volume {
-        name: name.clone(), path: path.clone(), total: info.blocks * info.block_size.to_u64(),
-        free: info.available * info.block_size.to_u64(), purgeable: purgeable(path)
-    })
+    volume_from_mount(name, path, info)
 }
 
-pub fn volumes() -> Vec<Volume> needs { Platform } {
-    let startup = container_at("/")
+priv fn volumes_from_mounts(mounts: Vec<MountInfo>, root_name: str) -> Vec<Volume> needs { Darwin } {
+    let root_ix: Option<u64> = .None
+    for i in 0..mounts.len() {
+        if nul_text(mounts[i].mount) == "/" {
+            root_ix = .Some(i)
+            break
+        }
+    }
+    let startup = if root_ix is .Some(i) {
+        container_of(nul_text(mounts[i].device))
+    } else {
+        container_at("/")
+    }
     let others: Vec<Volume> = []
-    for mount in mount_list() {
+    for mount in mounts {
         let path = nul_text(mount.mount)
         if (std.path.parent(path) ?? "") != "/Volumes" { continue }
         if startup.is_some() && container_of(nul_text(mount.device)) == startup { continue }
-        if volume(mount_label(path), path) is .Some(v) { others.push(v) }
+        if volume_from_mount(mount_label(path), path, mount) is .Some(v) { others.push(v) }
     }
     others.sort_by { a, b => a.name.cmp(b.name) }
     let all_volumes: Vec<Volume> = []
-    if volume(startup_disk_name(), "/") is .Some(v) { all_volumes.push(v) }
+    let root_vol = if root_ix is .Some(i) && mounts[i].blocks > 0 && mounts[i].block_size > 0 {
+        volume_from_mount(root_name, "/", mounts[i])
+    } else {
+        volume(root_name, "/")
+    }
+    if root_vol is .Some(v) { all_volumes.push(v) }
     for v in move others { all_volumes.push(v) }
     all_volumes
+}
+
+pub fn volumes() -> Vec<Volume> needs { Platform } {
+    volumes_from_mounts(mount_list(), startup_disk_name())
 }
