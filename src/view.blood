@@ -145,7 +145,7 @@ priv fn item_symbol(n: Node) -> str {
     match n.kind { .Dir => "folder.fill", .File => "doc.fill", .Other => "internaldrive.fill" }
 }
 
-priv fn hot_area(mut v: ui.View<UiMsg>, key: str, x: f32, y: f32, w: f32, h: f32, bg: u32, hover: u32, action: UiMsg) {
+priv fn hot_area(mut v: ui.View<UiMsg>, key: str, x: f32, y: f32, w: f32, h: f32, bg: u32, hover: u32, action: UiMsg) needs { TipQuery } {
     let style = v.style(ui.Style { bg: .Some(ui_rgb(bg)), hover_bg: .Some(ui_rgb(hover)), radius: 8.0 })
     v.stack(key, point_box(x, y, w, h)) { mut v =>
         v.rect("hit", ui.Box { w: .Fixed(w), h: .Fixed(h), style })
@@ -175,7 +175,7 @@ priv fn hot_area(mut v: ui.View<UiMsg>, key: str, x: f32, y: f32, w: f32, h: f32
 }
 
 priv fn icon_button(mut v: ui.View<UiMsg>, key: str, x: f32, y: f32, symbol: str, action: UiMsg,
-    p: Palette, bg: u32, color: u32, hint: Tooltip) {
+    p: Palette, bg: u32, color: u32, hint: Tooltip) needs { TipQuery } {
     v.stack(key, point_box(x, y, 32.0, 32.0)) { mut v =>
         if action != .Idle {
             let style = v.style(ui.Style { bg: .Some(ui_rgb(bg)), hover_bg: .Some(ui_rgb(p.hover)), radius: 8.0 })
@@ -189,7 +189,7 @@ priv fn icon_button(mut v: ui.View<UiMsg>, key: str, x: f32, y: f32, symbol: str
 }
 
 priv fn button(mut v: ui.View<UiMsg>, key: str, x: f32, y: f32, width: f32, height: f32,
-    label: str, action: UiMsg, p: Palette, bg: u32) {
+    label: str, action: UiMsg, p: Palette, bg: u32) needs { TipQuery } {
     let outline = bg == p.base
     let disabled = action == .Idle
     let ink = if disabled { p.dim } else if outline { p.text } else { 0xffffff }

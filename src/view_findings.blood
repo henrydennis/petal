@@ -45,7 +45,7 @@ priv fn paragraph(mut v: ui.View<UiMsg>, text: str, x: f32, y: f32, w: f32, max_
     caption(mut v, "line-$index", x, y + 20.0 * index.to_f32(), w, 20.0, line, 13.0, false, p.dim, .Left)
 }
 
-priv fn Petal.finding_row(a: Petal, mut v: ui.View<UiMsg>, i: u64, chosen: bool, width: f32, added: bool) {
+priv fn Petal.finding_row(a: Petal, mut v: ui.View<UiMsg>, i: u64, chosen: bool, width: f32, added: bool) needs { TipQuery } {
     let s = a.session
     let f = s.findings[i]
     let p = a.ink()
@@ -63,7 +63,7 @@ priv fn Petal.finding_row(a: Petal, mut v: ui.View<UiMsg>, i: u64, chosen: bool,
     }
 }
 
-priv fn Petal.finding_detail(a: Petal, mut v: ui.View<UiMsg>, i: u64, w: f32, h: f32, selected: bool) {
+priv fn Petal.finding_detail(a: Petal, mut v: ui.View<UiMsg>, i: u64, w: f32, h: f32, selected: bool) needs { TipQuery } {
     let p = a.ink()
     let s = a.session
     let f = s.findings[i]
@@ -99,7 +99,7 @@ priv fn Petal.finding_detail(a: Petal, mut v: ui.View<UiMsg>, i: u64, w: f32, h:
     }
 }
 
-pub fn Petal.findings_page(a: Petal, mut v: ui.View<UiMsg>) {
+pub fn Petal.findings_page(a: Petal, mut v: ui.View<UiMsg>) needs { TipQuery } {
     let s = a.session
     let p = a.ink()
     let scope = a.nav.scope

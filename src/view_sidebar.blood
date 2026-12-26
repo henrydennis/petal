@@ -91,7 +91,7 @@ pub fn Petal.over_collector(a: Petal, x: f32, y: f32) -> bool {
 }
 
 priv fn nav_item(mut v: ui.View<UiMsg>, key: str, y: f32, w: f32, name: str, icon: str,
-    action: UiMsg, selected: bool, current: bool, count: u64, p: Palette) {
+    action: UiMsg, selected: bool, current: bool, count: u64, p: Palette) needs { TipQuery } {
     let width = w - 26.0
     let ink = if action == .Idle { p.muted } else if selected { p.accent } else if current { p.text } else { p.second }
     v.stack(key, point_box(13.0, y, width, NAV_ROW)) { mut v =>
@@ -115,7 +115,7 @@ priv fn nav_item(mut v: ui.View<UiMsg>, key: str, y: f32, w: f32, name: str, ico
     }
 }
 
-pub fn Petal.sidebar(a: Petal, mut v: ui.View<UiMsg>) {
+pub fn Petal.sidebar(a: Petal, mut v: ui.View<UiMsg>) needs { TipQuery } {
     let w = a.sidebar_width()
     if w == 0.0 { return }
     let p = a.ink()

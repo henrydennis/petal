@@ -55,6 +55,7 @@ pub struct Petal {
     hover: Option<ChartHit> = .None
     legend: Option<FileKind> = .None
     pointer: Option<(f32, f32)> = .None
+    hint_width: Option<(u64, u64, u64, f32)> = .None
     grab: Option<Grab> = .None
     tip: Option<(Tooltip, f32, f32)> = .None
     tip_at: u64 = 0
@@ -74,6 +75,7 @@ pub fn Petal.results(a: Petal) -> bool {
 pub fn Petal.reset_hover(mut a: Petal) {
     a.hover = .None
     a.pointer = .None
+    a.hint_width = .None
     a.legend = .None
     a.grab = .None
     a.tip = .None
@@ -122,6 +124,39 @@ priv fn elapsed_text(ms: u64) -> str {
     if ms < 100 { return "$ms ms" }
     let tenths = (ms + 50) / 100
     "${tenths / 10}.${tenths % 10} s"
+}
+
+pub fn elapsed_bucket(ms: u64) -> u64 {
+    if ms < 100 { ms } else { 100 + (ms + 50) / 100 }
+}
+
+priv fn same_point(a: Option<(f32, f32)>, b: Option<(f32, f32)>) -> bool {
+    match (a, b) {
+        (.Some(p), .Some(q)) => p.0 == q.0 && p.1 == q.1
+        (.None, .None) => true
+        _ => false
+    }
+}
+
+priv fn Petal.shows_map_hint(mut a: Petal, sh: ui.Window) -> bool needs { ui.WindowHost } {
+    if !a.results() || a.nav.page != .Explore || a.nav.panel != .Closed || a.mode != .Sunburst || a.nav.layout == .Outline { return false }
+    if a.grab is .Some(g) && g.dragging { return false }
+    if a.tip.is_some() && a.now >= a.tip_at { return false }
+    if a.pointer.is_none() { return false }
+    let .Some(.Node(ix)) = a.hover else { return false }
+    if ix >= a.session.tree.nodes.len() { return false }
+    let n = a.session.tree.nodes[ix]
+    if a.by != .Folder || n.kind == .Other { return true }
+    let limit = a.chart.center_radius() * 1.64
+    if a.hint_width is .Some(cached) && cached.0 == a.session.generation && cached.1 == a.session.revision && cached.2 == ix {
+        return cached.3 >= limit
+    }
+    let width = sh.measure_text(n.name, 14.0, ui.FACE_REGULAR, "")
+    if width == 0.0 && !n.name.is_empty() {
+        width = n.name.len().to_f32() * (7.8 * 14.0 / 13.0)
+    }
+    a.hint_width = .Some((a.session.generation, a.session.revision, ix, width))
+    width >= limit
 }
 
 pub fn Petal.shorten(a: Petal, path: str) -> str {
@@ -182,12 +217,16 @@ priv fn desktop_error(error: ui.desktop.Error) -> str {
     }
 }
 
-pub fn Petal.action(mut a: Petal, sh: ui.Window, msg: UiMsg) needs { UiServices } {
-    if !(msg is .Tip(_, _, _)) { a.tip = .None }
+pub fn Petal.action(mut a: Petal, sh: ui.Window, msg: UiMsg) -> bool needs { UiServices } {
+    let hid_tip = false
+    if !(msg is .Tip(_, _, _)) {
+        if a.tip.is_some() && a.now >= a.tip_at { hid_tip = true }
+        a.tip = .None
+    }
     if a.capture {
         match msg {
-            .Open | .Admin | .DeleteSnapshots | .Trash | .Settings | .Reveal(_) | .CopyPath(_) => return
-            .Fix(i) if i < a.session.findings.len() && !(a.session.findings[i].fix is .Trash) => return
+            .Open | .Admin | .DeleteSnapshots | .Trash | .Settings | .Reveal(_) | .CopyPath(_) => return hid_tip
+            .Fix(i) if i < a.session.findings.len() && !(a.session.findings[i].fix is .Trash) => return hid_tip
             _ => {}
         }
     }
@@ -197,8 +236,9 @@ pub fn Petal.action(mut a: Petal, sh: ui.Window, msg: UiMsg) needs { UiServices 
         .Fix(i) if i < a.session.findings.len() && a.session.findings[i].collectable() => .Some(a.session.collector.clone())
         _ => .None
     }
+    let changed = true
     match msg {
-        .Idle => {}
+        .Idle => changed = false
         .Page(page) => a.show_page(page)
         .Layout(layout) => a.show_layout(layout)
         .ToggleSidebar => { a.nav.collapsed = !a.nav.collapsed; a.reset_hover() }
@@ -219,7 +259,11 @@ pub fn Petal.action(mut a: Petal, sh: ui.Window, msg: UiMsg) needs { UiServices 
         .Move(dir) => { if a.nav.panel == .Closed { a.move_selection(dir) } }
         .Review(scope, filter, i) => a.show_finding(scope, filter, i)
         .Filter(filter) => { a.nav.filter = filter; a.nav.finding = .None }
-        .CollectorScroll(dy) => a.nav.collector_scroll = std.num.clamp(a.nav.collector_scroll + dy, 0.0, a.collector_max())
+        .CollectorScroll(dy) => {
+            let next = std.num.clamp(a.nav.collector_scroll + dy, 0.0, a.collector_max())
+            changed = next != a.nav.collector_scroll
+            a.nav.collector_scroll = next
+        }
         .Query(value) => { if a.nav.panel == .Search { a.nav.search.start(a.session, value) } }
         .Choose(i) => a.choose_hit(i)
         .SearchStep(down) => {
@@ -310,9 +354,16 @@ pub fn Petal.action(mut a: Petal, sh: ui.Window, msg: UiMsg) needs { UiServices 
         }
         .Fix(i) => a.fix(sh, i)
         .DismissNotice => a.notice = ""
-        .Legend(kind) => a.legend = kind
-        .Hover(x, y) => { a.pointer = .Some((x, y)) }
+        .Legend(kind) => {
+            changed = a.legend != kind
+            a.legend = kind
+        }
+        .Hover(x, y) => {
+            a.pointer = .Some((x, y))
+            changed = false
+        }
         .LeaveChart => {
+            changed = a.hover.is_some()
             a.pointer = .None
             a.hover = .None
         }
@@ -328,15 +379,22 @@ pub fn Petal.action(mut a: Petal, sh: ui.Window, msg: UiMsg) needs { UiServices 
                 }
             }
         }
-        .LeaveRow(ix) => { if a.hover == .Some(.Node(ix)) { a.hover = .None } }
+        .LeaveRow(ix) => {
+            changed = a.hover == .Some(.Node(ix))
+            if changed { a.hover = .None }
+        }
         .Grab(ix, x, y) => a.grab = .Some(Grab { ix, x, y, start_x: x, start_y: y })
         .Drag(ix, x, y) => {
             if a.grab is .Some(g) {
                 let moved = g.dragging || (x - g.start_x).abs() + (y - g.start_y).abs() > 4.0
+                let pos_changed = g.x != x || g.y != y
+                changed = moved && (!g.dragging || pos_changed)
                 a.grab = .Some(Grab { x, y, dragging: moved, ..g })
             } else {
+                let next: Option<ChartHit> = .Some(.Node(ix))
+                changed = a.hover != next || a.pointer.is_some()
                 a.pointer = .None
-                a.hover = .Some(.Node(ix))
+                a.hover = next
             }
         }
         .Drop(x, y) => {
@@ -346,23 +404,39 @@ pub fn Petal.action(mut a: Petal, sh: ui.Window, msg: UiMsg) needs { UiServices 
             }
             a.grab = .None
         }
-        .CancelDrag => a.grab = .None
+        .CancelDrag => {
+            changed = if a.grab is .Some(g) { g.dragging } else { false }
+            a.grab = .None
+        }
         .Scroll(dy) => {
-            a.scroll = std.num.clamp(a.scroll + dy, 0.0, a.scroll_max())
+            let next = std.num.clamp(a.scroll + dy, 0.0, a.scroll_max())
+            changed = next != a.scroll || a.hover.is_some()
+            a.scroll = next
             a.hover = .None
         }
         .Tip(id, x, y) => {
-            if a.tip.is_none() { a.tip_at = a.now + 500 }
+            if a.tip is .Some(old) {
+                let (old_id, old_x, old_y) = old
+                changed = a.now >= a.tip_at && (old_id != id || old_x != x || old_y != y)
+            } else {
+                a.tip_at = a.now + 500
+                changed = false
+            }
             a.tip = .Some((id, x, y))
         }
-        .LeaveTip => a.tip = .None
+        .LeaveTip => {
+            a.tip = .None
+            changed = false
+        }
     }
     if a.session.collector_version != version {
         if outgoing is .Some(prior) && prior.len() > a.session.collector.len() {
             a.save_undo(prior)
         } else { a.nav.undo = .None }
         a.nav.collector_scroll = std.num.min(a.nav.collector_scroll, a.collector_max())
+        changed = true
     }
+    changed || hid_tip
 }
 
 priv fn menu_message(tag: u64) -> UiMsg {
@@ -415,9 +489,12 @@ pub fn Petal.snapshots(mut a: Petal) needs { Platform } {
 pub fn Petal.tick(mut a: Petal, worker: Worker, sh: ui.Window) -> bool needs { UiServices } {
     let before = a.now
     a.now = now_ms()
-    let changed = !a.messages.is_empty()
+    let changed = false
+    let old_pointer = a.pointer
     let messages = std.mem.replace(mut a.messages, [])
-    for msg in messages { a.action(sh, msg) }
+    for msg in messages {
+        if a.action(sh, msg) { changed = true }
+    }
     let revision = a.session.revision
     let scanning = a.session.scanning
     let finding_order = a.session.finding_order
@@ -451,7 +528,7 @@ pub fn Petal.tick(mut a: Petal, worker: Worker, sh: ui.Window) -> bool needs { U
         changed = true
     }
     if before < a.banner_until && a.now >= a.banner_until { changed = true }
-    if before < a.tip_at && a.now >= a.tip_at { changed = true }
+    if a.tip.is_some() && before < a.tip_at && a.now >= a.tip_at { changed = true }
     if !a.session.notice.is_empty() {
         a.notice = std.mem.replace(mut a.session.notice, "")
         a.notice_until = if a.notice.starts_with("Couldn’t") { std.u64.MAX } else { a.now + 3500 }
@@ -483,6 +560,8 @@ pub fn Petal.tick(mut a: Petal, worker: Worker, sh: ui.Window) -> bool needs { U
             let hit = a.chart.hit(x, y)
             if a.hover != hit {
                 a.hover = hit
+                changed = true
+            } else if !same_point(a.pointer, old_pointer) && a.shows_map_hint(sh) {
                 changed = true
             }
         }

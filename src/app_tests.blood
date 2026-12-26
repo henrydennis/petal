@@ -398,3 +398,325 @@ test "the membership index tracks inherited collection and resets on a new scan"
     a.nav.reset()
     assert a.nav.members.is_empty() && a.nav.summary.for_node.is_none()
 }
+
+priv layer ManualClock(state: std.sync.Atomic<u64>): TimeControl {
+    fn time(_real_ms: u64) -> u64 { state.load(.Acquire) }
+    fn pause(_real_ms: u64) {}
+    fn resume(_real_ms: u64) {}
+    fn stopped() -> bool { false }
+}
+
+priv fn check_hover_redraws(w: Worker, clock: std.sync.Atomic<u64>) needs { UiServices } {
+    provide { ManualClock(clock) } {
+        let a = ui_fixture()
+        let sh = ui.Window.headless(.Light)
+        let scene = ui.Scene.open<UiMsg>(512, a.width, a.height)
+        let shell = ui.FakeShell {}
+        let _ = scene.step(a, mut shell, ui.OutlineText {})
+
+        let cx = a.sidebar_width() + a.map_width() * 0.5
+        let cy = TOOLBAR + HEADER + a.chart_height() * 0.5
+        // First move into wedge 1 ("Downloads") triggers 1 redraw.
+        scene.input(mut a, .Move { x: cx + 110.0, y: cy })
+        assert a.tick(w, sh)
+        assert a.hover == .Some(.Node(1))
+        scene.invalidate()
+        let _ = scene.step(a, mut shell, ui.OutlineText {})
+
+        // Repeated moves inside the same short-named wedge produce 0 redraws (both Scene and tick).
+        for i in 1..15 {
+            scene.input(mut a, .Move { x: cx + 110.0 + i.to_f32() * 0.5, y: cy + 1.0 })
+            assert !a.tick(w, sh)
+            assert scene.step(a, mut shell, ui.OutlineText {}) is .Idle
+        }
+        // Direct .Hover inside the same wedge also returns false from tick.
+        a.messages.push(.Hover(a.chart_width() * 0.5 + 112.0, a.chart_height() * 0.5 + 2.0))
+        assert !a.tick(w, sh)
+
+        // Moving to a different wedge (center hub) triggers 1 redraw.
+        scene.input(mut a, .Move { x: cx, y: cy })
+        assert a.tick(w, sh)
+        assert a.hover == .Some(.Center)
+        scene.invalidate()
+        let _ = scene.step(a, mut shell, ui.OutlineText {})
+
+        // Moving back onto a long-named wedge where map_hint is shown redraws as pointer moves.
+        a.session.tree.nodes[1].name = "VeryLongFolderNameThatDoesNotFitInsideTheCenterHub"
+        a.session.revision += 1
+        let _ = a.chart.update(a.session, a.mode, a.by, a.chart_width(), a.chart_height(), 10000)
+        scene.invalidate()
+        let _ = scene.step(a, mut shell, ui.OutlineText {})
+        scene.input(mut a, .Move { x: cx + 110.0, y: cy })
+        assert a.tick(w, sh)
+        scene.invalidate()
+        let _ = scene.step(a, mut shell, ui.OutlineText {})
+        scene.input(mut a, .Move { x: cx + 112.0, y: cy + 2.0 })
+        assert a.tick(w, sh)
+    }
+}
+
+test "hovering inside the same sunburst wedge skips redundant redraws while new wedges and map hints redraw" {
+    provide {
+        RealTime, std.sys.Host, std.os.Libc, Darwin,
+        ui.WindowHost, ui.desktop.DesktopSys, ui.desktop.Host.Live, AppKit,
+        objc.Runtime, objc.ArcRuntime, objc.TryRuntime, objc.DarwinArc, objc.DarwinAutoreleasePool,
+        UserHome("/fixture")
+    } {
+        let w = Worker.new()
+        defer Worker.release(move w)
+        defer w.shutdown()
+        let clock = std.sync.Atomic.new(10000u64)
+        check_hover_redraws(w, clock)
+    }
+}
+
+priv fn check_drag_redraws(w: Worker, clock: std.sync.Atomic<u64>) needs { UiServices } {
+    provide { ManualClock(clock) } {
+        let a = ui_fixture()
+        a.show_layout(.Split)
+        let _ = a.chart.update(a.session, a.mode, a.by, a.chart_width(), a.chart_height(), 10000)
+        let sh = ui.Window.headless(.Light)
+        let scene = ui.Scene.open<UiMsg>(512, a.width, a.height)
+        let shell = ui.FakeShell {}
+        let _ = scene.step(a, mut shell, ui.OutlineText {})
+
+        // First hover over row 1 highlights it.
+        scene.input(mut a, .Move { x: 890.0, y: 219.0 })
+        assert a.tick(w, sh)
+        assert a.hover == .Some(.Node(1))
+        scene.invalidate()
+        let _ = scene.step(a, mut shell, ui.OutlineText {})
+
+        // Repeated moves inside the same row when not grabbing produce 0 redraws.
+        for i in 1..20 {
+            scene.input(mut a, .Move { x: 890.0 + i.to_f32(), y: 219.0 })
+            assert !a.tick(w, sh)
+            assert scene.step(a, mut shell, ui.OutlineText {}) is .Idle
+        }
+        // Direct .Drag on the same row when not grabbing also skips redraw.
+        a.messages.push(.Drag(1, 895.0, 220.0))
+        assert !a.tick(w, sh)
+
+        // Grab + sub-threshold jitter (<= 4 px) does not start dragging or redraw.
+        a.messages.push(.Grab(1, 890.0, 219.0))
+        let _ = a.tick(w, sh)
+        a.messages.push(.Drag(1, 892.0, 220.0))
+        assert !a.tick(w, sh)
+        assert a.grab is .Some(g) && !g.dragging
+
+        // Dragging past the 4 px threshold transitions to dragging and redraws.
+        a.messages.push(.Drag(1, 896.0, 222.0))
+        assert a.tick(w, sh)
+        assert a.grab is .Some(g) && g.dragging
+        // Moving while dragging redraws; identical coordinates skip redraw.
+        a.messages.push(.Drag(1, 896.0, 222.0))
+        assert !a.tick(w, sh)
+        a.messages.push(.Drag(1, 850.0, 200.0))
+        assert a.tick(w, sh)
+    }
+}
+
+test "hovering an outline row skips redundant redraws while dragging past threshold redraws" {
+    provide {
+        RealTime, std.sys.Host, std.os.Libc, Darwin,
+        ui.WindowHost, ui.desktop.DesktopSys, ui.desktop.Host.Live, AppKit,
+        objc.Runtime, objc.ArcRuntime, objc.TryRuntime, objc.DarwinArc, objc.DarwinAutoreleasePool,
+        UserHome("/fixture")
+    } {
+        let w = Worker.new()
+        defer Worker.release(move w)
+        defer w.shutdown()
+        let clock = std.sync.Atomic.new(10000u64)
+        check_drag_redraws(w, clock)
+    }
+}
+
+priv fn check_tip_redraws(w: Worker, clock: std.sync.Atomic<u64>) needs { UiServices } {
+    provide { ManualClock(clock) } {
+        let a = ui_fixture()
+        let sh = ui.Window.headless(.Light)
+        let scene = ui.Scene.open<UiMsg>(512, a.width, a.height)
+        let shell = ui.FakeShell {}
+        let _ = scene.step(a, mut shell, ui.OutlineText {})
+
+        let bx = a.sidebar_width() + a.content_width() - 126.0 + 16.0
+        let by = TOOLBAR * 0.5
+        clock.store(20000u64, .Release)
+        // Enter Rescan toolbar button: starts 500 ms timer without redrawing a tooltip yet.
+        scene.input(mut a, .Move { x: bx, y: by })
+        assert !a.tick(w, sh)
+        assert a.tip.is_some() && a.tip_at == 20500
+        let _ = scene.step(a, mut shell, ui.OutlineText {})
+
+        // Repeated moves before tip_at produce 0 redraws.
+        for i in 1..20 {
+            clock.store(20000u64 + i * 20, .Release)
+            scene.input(mut a, .Move { x: bx + (i % 4).to_f32(), y: by })
+            assert !a.tick(w, sh)
+            assert scene.step(a, mut shell, ui.OutlineText {}) is .Idle
+        }
+        // Direct .Tip before tip_at also skips redraw.
+        clock.store(20450u64, .Release)
+        a.messages.push(.Tip(.Rescan, bx + 2.0, by + 1.0))
+        assert !a.tick(w, sh)
+
+        // Reaching tip_at triggers a redraw to show the tooltip.
+        clock.store(20500u64, .Release)
+        assert a.tick(w, sh)
+        scene.invalidate()
+        let _ = scene.step(a, mut shell, ui.OutlineText {})
+
+        // Moving while visible redraws to follow the pointer; leaving hides it.
+        clock.store(20550u64, .Release)
+        a.messages.push(.Tip(.Rescan, bx + 5.0, by + 2.0))
+        assert a.tick(w, sh)
+        a.messages.push(.LeaveTip)
+        assert a.tick(w, sh)
+        assert a.tip.is_none()
+
+        // Leaving before tip_at cancels the timer cleanly without a delayed redraw.
+        clock.store(21000u64, .Release)
+        a.messages.push(.Tip(.Search, bx, by))
+        assert !a.tick(w, sh)
+        clock.store(21200u64, .Release)
+        a.messages.push(.LeaveTip)
+        assert !a.tick(w, sh)
+        clock.store(21600u64, .Release)
+        assert !a.tick(w, sh)
+    }
+}
+
+test "tooltip moves before tip_at skip redraws and render once tip_at arrives" {
+    provide {
+        RealTime, std.sys.Host, std.os.Libc, Darwin,
+        ui.WindowHost, ui.desktop.DesktopSys, ui.desktop.Host.Live, AppKit,
+        objc.Runtime, objc.ArcRuntime, objc.TryRuntime, objc.DarwinArc, objc.DarwinAutoreleasePool,
+        UserHome("/fixture")
+    } {
+        let w = Worker.new()
+        defer Worker.release(move w)
+        defer w.shutdown()
+        let clock = std.sync.Atomic.new(20000u64)
+        check_tip_redraws(w, clock)
+    }
+}
+
+priv fn check_legend_redraws(w: Worker, clock: std.sync.Atomic<u64>) needs { UiServices } {
+    provide { ManualClock(clock) } {
+        let a = ui_fixture()
+        a.by = .Kind
+        let _ = a.chart.update(a.session, a.mode, a.by, a.chart_width(), a.chart_height(), 10000)
+        let sh = ui.Window.headless(.Light)
+        let scene = ui.Scene.open<UiMsg>(512, a.width, a.height)
+        let shell = ui.FakeShell {}
+        let _ = scene.step(a, mut shell, ui.OutlineText {})
+
+        // First .Legend highlights a category; repeated same-category .Legend skips redraws.
+        a.messages.push(.Legend(.Some(.Downloads)))
+        assert a.tick(w, sh)
+        assert a.legend == .Some(.Downloads)
+        for _ in 0..10 {
+            a.messages.push(.Legend(.Some(.Downloads)))
+            assert !a.tick(w, sh)
+        }
+        // Switching category or clearing triggers 1 redraw; repeated .None skips redraw.
+        a.messages.push(.Legend(.Some(.Media)))
+        assert a.tick(w, sh)
+        a.messages.push(.Legend(.None))
+        assert a.tick(w, sh)
+        a.messages.push(.Legend(.None))
+        assert !a.tick(w, sh)
+    }
+}
+
+test "legend hover skips redraws when the highlighted category is unchanged" {
+    provide {
+        RealTime, std.sys.Host, std.os.Libc, Darwin,
+        ui.WindowHost, ui.desktop.DesktopSys, ui.desktop.Host.Live, AppKit,
+        objc.Runtime, objc.ArcRuntime, objc.TryRuntime, objc.DarwinArc, objc.DarwinAutoreleasePool,
+        UserHome("/fixture")
+    } {
+        let w = Worker.new()
+        defer Worker.release(move w)
+        defer w.shutdown()
+        let clock = std.sync.Atomic.new(10000u64)
+        check_legend_redraws(w, clock)
+    }
+}
+
+priv fn check_scan_poll_redraws(w: Worker, clock: std.sync.Atomic<u64>) needs { UiServices } {
+    provide { ManualClock(clock) } {
+        clock.store(2000u64, .Release)
+        let s = Session {
+            root: "/scan",
+            scanning: true,
+            started: 1000,
+            elapsed: 1000,
+            generation: 1,
+            expected: .Some(10000),
+        }
+        w.generation.store(1, .Release)
+        w.active.store(1, .Release)
+        w.progress.with { mut p =>
+            let root = live_node(mut p, "/scan", .None)
+            let d = live_node(mut p, "/scan/a", .Some(root))
+            p.live[d].size = 2000
+            p.files = 10
+            p.dirs = 2
+            p.bytes = 2000
+            p.current = "/scan/a"
+        }
+
+        // First poll takes the initial live snapshot and reports changed.
+        assert s.poll(w)
+        let rev0 = s.revision
+        assert rev0 == 1
+
+        // Polling within the same 0.1 s elapsed bucket with unchanged Progress returns false.
+        clock.store(2012u64, .Release)
+        assert !s.poll(w)
+        clock.store(2036u64, .Release)
+        assert !s.poll(w)
+        assert s.revision == rev0
+
+        // Advancing past the 0.1 s displayed elapsed boundary returns true.
+        clock.store(2060u64, .Release)
+        assert s.poll(w)
+        assert s.revision == rev0
+
+        // Polling past 160 ms while stalled (Progress untouched) does not rebuild live_snapshot.
+        clock.store(2200u64, .Release)
+        let _ = s.poll(w)
+        assert s.revision == rev0
+        clock.store(2212u64, .Release)
+        assert !s.poll(w)
+        assert s.revision == rev0
+
+        // Updating Progress counts immediately wakes poll; after 160 ms it also updates live_snapshot.
+        w.progress.with { mut p =>
+            p.files = 15
+            p.bytes = 3500
+            p.live[1].size = 3500
+            p.current = "/scan/a/sub"
+        }
+        clock.store(2220u64, .Release)
+        assert s.poll(w)
+        assert s.revision == rev0 + 1
+        assert s.files == 15 && s.bytes == 3500 && s.current == "/scan/a/sub"
+    }
+}
+
+test "active scan poll skips redraws when stalled between updates and wakes on changes" {
+    provide {
+        RealTime, std.sys.Host, std.os.Libc, Darwin,
+        ui.WindowHost, ui.desktop.DesktopSys, ui.desktop.Host.Live, AppKit,
+        objc.Runtime, objc.ArcRuntime, objc.TryRuntime, objc.DarwinArc, objc.DarwinAutoreleasePool,
+        UserHome("/fixture")
+    } {
+        let w = Worker.new()
+        defer Worker.release(move w)
+        defer w.shutdown()
+        let clock = std.sync.Atomic.new(2000u64)
+        check_scan_poll_redraws(w, clock)
+    }
+}

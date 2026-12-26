@@ -69,6 +69,9 @@ priv fn capture_png(sh: ui.Window, path: str) -> bool needs { UiServices } {
 priv fn draw_capture(mut a: Petal, worker: Worker, mut sh: ui.Window, mut scene: ui.Scene<UiMsg>) needs { UiServices } {
     scene.input(mut a, .Tick { now_ns: now_ms() * 1000000 })
     let search_was_open = a.nav.panel == .Search
+    if a.tip is .Some(t) && a.now < a.tip_at && scene.eph.pointer_x >= 0.0 && scene.eph.pointer_y >= 0.0 {
+        a.tip = .Some((t.0, scene.eph.pointer_x, scene.eph.pointer_y))
+    }
     let _ = a.tick(worker, sh)
     scene.invalidate()
     stop_clock()

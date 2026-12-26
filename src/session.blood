@@ -37,6 +37,13 @@ pub struct Session {
     generation: u64 = 0
     eta: Eta = Eta {}
     last_frame: u64 = 0
+    live_dirs: u64 = 0
+    live_files: u64 = 0
+    live_bytes: u64 = 0
+    live_cloud: u64 = 0
+    live_nodes: u64 = 0
+    live_findings: u64 = 0
+    live_layout: bool = false
     last_refresh: u64 = 0
     refreshing: bool = false
     changes: Set<str> = Set.new()
@@ -81,34 +88,73 @@ pub fn Session.shown_path(s: Session, ix: u64) -> str {
     path
 }
 
-pub fn Session.snapshot(mut s: Session, mut p: Progress, now: u64) needs { Platform } {
+pub fn Session.snapshot(mut s: Session, mut p: Progress, now: u64) -> bool needs { Platform } {
+    let changed = s.files != p.files || s.bytes != p.bytes || s.expected_items != p.expected_items || s.current != p.current
     s.files = p.files
     s.bytes = p.bytes
     s.dirs = p.dirs
-    s.current = p.current.clone()
+    if s.current != p.current { s.current = p.current.clone() }
     s.expected_items = p.expected_items
     let t = s.elapsed.to_f64() / 1000.0
     let count = p.dirs + p.files
     s.eta.update(t, count)
-    if p.layout is .Some(layout) { s.expected = .Some(layout.container_used) }
+    if p.layout is .Some(layout) {
+        let next_expected: Option<u64> = .Some(layout.container_used)
+        if s.expected != next_expected {
+            s.expected = next_expected
+            changed = true
+        }
+    }
+    let old_fraction = s.fraction
     if s.expected_items is .Some(total) {
         s.fraction = fraction(count, total).to_f32()
-        if s.eta.remaining(t, count, total) is .Some(seconds) { s.eta_text = describe(seconds) }
+        if s.eta.remaining(t, count, total) is .Some(seconds) {
+            let next_eta = describe(seconds)
+            if s.eta_text != next_eta {
+                s.eta_text = move next_eta
+                changed = true
+            }
+        }
     } else if s.expected is .Some(total) {
         s.fraction = fraction(s.bytes, total).to_f32()
     }
+    if s.fraction != old_fraction { changed = true }
     if s.last_frame == 0 || now >= s.last_frame + 160 {
-        let path = if p.layout is .Some(layout) { layout.data_root.clone() } else { s.root.clone() }
-        let live = live_snapshot(mut p, path)
-        s.tree = move live.tree
-        s.done = move live.done
-        s.settled = move live.settled
-        s.findings = early_findings(p.early_findings)
-        s.revision += 1
-        s.last_frame = now
+        let live_dirty = s.last_frame == 0
+            || s.live_dirs != p.dirs
+            || s.live_files != p.files
+            || s.live_bytes != p.bytes
+            || s.live_cloud != p.cloud_only
+            || s.live_nodes != p.live.len()
+            || s.live_findings != p.early_findings.len()
+            || s.live_layout != p.layout.is_some()
+        if !live_dirty {
+            for i in 0..p.done.len() {
+                if p.done[i] != (i < s.done.len() && s.done[i]) { live_dirty = true; break }
+            }
+        }
+        if live_dirty {
+            let path = if p.layout is .Some(layout) { layout.data_root.clone() } else { s.root.clone() }
+            let live = live_snapshot(mut p, path)
+            s.tree = move live.tree
+            s.done = move live.done
+            s.settled = move live.settled
+            s.findings = early_findings(p.early_findings)
+            s.revision += 1
+            s.last_frame = now
+            s.live_dirs = p.dirs
+            s.live_files = p.files
+            s.live_bytes = p.bytes
+            s.live_cloud = p.cloud_only
+            s.live_nodes = p.live.len()
+            s.live_findings = p.early_findings.len()
+            s.live_layout = p.layout.is_some()
+            changed = true
+        }
     }
     s.tree.errors = p.errors
     s.tree.cloud_only = p.cloud_only
+    changed
 }
 
 pub fn Session.finish(mut s: Session, move tree: Tree, move findings: Vec<Finding>, now: u64) {
@@ -305,13 +351,15 @@ pub fn Session.poll(mut s: Session, worker: Worker) -> bool needs { Platform, Di
         }
     }
     if s.scanning {
+        let old_elapsed = s.elapsed
         s.elapsed = now.saturating_sub(s.started)
+        if elapsed_bucket(old_elapsed) != elapsed_bucket(s.elapsed) { changed = true }
         if worker.active.load(.Acquire) == s.generation {
             let _ = worker.progress.try_with { mut p =>
-                if !p.live.is_empty() { s.snapshot(mut p, now) }
+                if !p.live.is_empty() && s.snapshot(mut p, now) { changed = true }
             }
         }
-        return true
+        return changed
     }
     if s.root.is_empty() { return changed }
     if s.trash_due {

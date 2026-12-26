@@ -1,12 +1,12 @@
 namespace petal
 
-priv fn Petal.panel_title(a: Petal, mut v: ui.View<UiMsg>, title: str, w: f32) {
+priv fn Petal.panel_title(a: Petal, mut v: ui.View<UiMsg>, title: str, w: f32) needs { TipQuery } {
     let p = a.ink()
     caption(mut v, "title", 24.0, 16.0, w - 82.0, 33.0, title, 20.0, true, p.text, .Left)
     icon_button(mut v, "close", w - 47.0, 16.0, "xmark", .Panel(.Closed), p, p.base, p.dim, .Close)
 }
 
-priv fn Petal.details(a: Petal, mut v: ui.View<UiMsg>, ix: u64, w: f32) {
+priv fn Petal.details(a: Petal, mut v: ui.View<UiMsg>, ix: u64, w: f32) needs { TipQuery } {
     let p = a.ink()
     let s = a.session
     if !s.valid(ix) { return }
@@ -49,7 +49,7 @@ priv fn Petal.details(a: Petal, mut v: ui.View<UiMsg>, ix: u64, w: f32) {
     }
 }
 
-priv fn Petal.scan_info(a: Petal, mut v: ui.View<UiMsg>, w: f32) {
+priv fn Petal.scan_info(a: Petal, mut v: ui.View<UiMsg>, w: f32) needs { TipQuery } {
     let p = a.ink()
     let s = a.session
     let t = s.tree
@@ -94,7 +94,7 @@ priv fn Petal.scan_info(a: Petal, mut v: ui.View<UiMsg>, w: f32) {
     }
 }
 
-priv fn Petal.path_panel(a: Petal, mut v: ui.View<UiMsg>, w: f32, h: f32) {
+priv fn Petal.path_panel(a: Petal, mut v: ui.View<UiMsg>, w: f32, h: f32) needs { TipQuery } {
     let p = a.ink()
     let s = a.session
     let chain = s.tree.ancestry(s.focus)
@@ -116,7 +116,7 @@ priv fn Petal.path_panel(a: Petal, mut v: ui.View<UiMsg>, w: f32, h: f32) {
     }
 }
 
-priv fn Petal.search_panel(a: Petal, mut v: ui.View<UiMsg>, w: f32, h: f32) {
+priv fn Petal.search_panel(a: Petal, mut v: ui.View<UiMsg>, w: f32, h: f32) needs { TipQuery } {
     let p = a.ink()
     let s = a.session
     let q = a.nav.search
@@ -153,7 +153,7 @@ priv fn Petal.search_panel(a: Petal, mut v: ui.View<UiMsg>, w: f32, h: f32) {
     }
 }
 
-pub fn Petal.panel(a: Petal, mut v: ui.View<UiMsg>) {
+pub fn Petal.panel(a: Petal, mut v: ui.View<UiMsg>) needs { TipQuery } {
     let p = a.ink()
     let panel = a.nav.panel
     let w: f32 = if panel == .Colour { 208.0 } else if panel == .Search { 590.0 } else if panel == .Volumes { 644.0 } else { 544.0 }
