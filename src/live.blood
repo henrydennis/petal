@@ -41,6 +41,9 @@ pub struct Progress {
     has_deep_index: bool = false,
     // Deferred hotspot descendants are sparse even in a wide live tree.
     pending_parts: Vec<u64> = [],
+    // The UI can drain added nodes while an ordinary hard link is pending.
+    live_parents: Vec<u64> = [],
+    link_holds: Set<u64> = Set.new(),
     hotspot_root: Vec<bool> = [],
     pending_children: Map<u64, Vec<u64>> = Map.new(),
 }
@@ -64,6 +67,7 @@ priv fn live_node(mut p: Progress, path: str, parent: Option<u64>,
     let ix = p.live_count
     p.live_count += 1
     p.pending_parts.push(1)
+    p.live_parents.push(parent ?? 0)
     p.hotspot_root.push(false)
     if index_it {
         p.index.insert(path.clone(), ix)
@@ -98,6 +102,10 @@ priv fn settle_live(mut p: Progress, ix: u64) {
 priv fn settle_failed_live(mut p: Progress, ix: u64) {
     if ix >= p.live_count { return }
     settle_live(mut p, ix)
+    settle_live_descendants(mut p, ix)
+}
+
+priv fn settle_live_descendants(mut p: Progress, ix: u64) {
     // A failed main walk won't visit the paths registered in advance.
     // Independently scheduled hotspot roots still complete their own work.
     let stack = p.pending_children.remove(ix) ?? []
@@ -105,6 +113,16 @@ priv fn settle_failed_live(mut p: Progress, ix: u64) {
         if p.hotspot_root[node] { continue }
         settle_live(mut p, node)
         if p.pending_children.remove(node) is .Some(children) { stack.append_move(move children) }
+    }
+}
+
+// The root finishes after all the branches have joined. Hold other live
+// ancestors until catalog workers have had first choice of the shared inode.
+priv fn hold_live_links(mut p: Progress, ix: u64) {
+    let at = ix
+    while at > 0 && at < p.live_count && p.link_holds.insert(at) {
+        p.pending_parts[at] += 1
+        at = p.live_parents[at]
     }
 }
 

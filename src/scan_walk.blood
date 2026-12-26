@@ -88,6 +88,9 @@ priv struct WalkState {
     hardlinks: Set<Inode> = Set.new(),
 }
 
+@derive(Copy)
+priv struct PendingLink { id: Inode, slot: u64, size: u64, live: u64 }
+
 priv struct WalkResult { nodes: Vec<Node>, dir_own: Map<u64, u64> = Map.new() }
 
 // Each branch of a scan writes directly into one flat tree. Allocate sibling
@@ -101,6 +104,7 @@ priv struct ScanTree {
     finished_ancestors: Set<u64> = Set.new(),
     pending_slots: Map<u64, u64> = Map.new(),
     ready_hotspots: Map<u64, WalkResult> = Map.new(),
+    pending_links: Vec<PendingLink> = [],
 }
 
 priv struct ScanJob {
@@ -128,10 +132,14 @@ priv fn graft(mut build: ScanTree, parent: u64, move batch: WalkResult) {
     batch.dir_own.for_each { k, v => build.dir_own.insert(k + base, v) }
 }
 
-priv fn record_failure(progress: std.sync.Mutex<Progress>, path: str, whole: bool, count: u64) {
+priv fn record_failure(progress: std.sync.Mutex<Progress>, path: str, whole: bool, count: u64,
+                       failed_live: u64 = NO_LIVE) {
     progress.with { mut p =>
         p.errors += count
         p.unreadable.push(Unreadable { path: path.clone(), whole, errors: count })
+        // walk_open still finishes this folder as an empty leaf. Only its
+        // unvisited descendants have lost a main-walk contribution.
+        if whole && failed_live != NO_LIVE { settle_live_descendants(mut p, failed_live) }
     }
 }
 
@@ -204,23 +212,23 @@ priv fn mark_cloud(progress: std.sync.Mutex<Progress>, job: ScanJob) {
 // An optional sharing query must never hide a readable folder. Restart
 // from the same open directory, even if the first request advanced its
 // cursor. Ordinary metadata cannot establish exclusive ownership.
-priv fn retry_listing(dir: std.os.DirFd, mut buffer: std.bytes.Bytes, names: Set<str>) -> Listing
+priv fn retry_listing(dir: std.os.DirFd, mut buffer: std.bytes.Bytes, names: Set<str>, dir_path: str = "") -> Listing
     needs { ScanSys, std.os.Libc } fails { std.os.Errno } {
     let fresh = dir.open_dir_at_nofollow(".")?
     defer std.os.DirFd.close_quiet(move fresh)
-    let listing = list_directory(fresh, .Scan, mut buffer, names)?
+    let listing = list_directory(fresh, .Scan, mut buffer, names, dir_path)?
     listing.uncertain = true
     listing
 }
 
-priv fn scan_entries(dir: std.os.DirFd, mode: ListingMode, mut buffer: std.bytes.Bytes, names: Set<str>) -> Listing
+priv fn scan_entries(dir: std.os.DirFd, mode: ListingMode, mut buffer: std.bytes.Bytes, names: Set<str>, dir_path: str = "") -> Listing
     needs { ScanSys, std.os.Libc } fails { std.os.Errno } {
-    if mode != .Verify { return list_directory(dir, mode, mut buffer, names)? }
-    let first = list_directory(dir, .Verify, mut buffer, names) catch {
-        std.os.Errno { .. } => return retry_listing(dir, mut buffer, names)?,
+    if mode != .Verify { return list_directory(dir, mode, mut buffer, names, dir_path)? }
+    let first = list_directory(dir, .Verify, mut buffer, names, dir_path) catch {
+        std.os.Errno { .. } => return retry_listing(dir, mut buffer, names, dir_path)?,
     }
     if first.errors > 0 {
-        if (try retry_listing(dir, mut buffer, names)).ok() is .Some(retry) && retry.errors < first.errors {
+        if (try retry_listing(dir, mut buffer, names, dir_path)).ok() is .Some(retry) && retry.errors < first.errors {
             return move retry
         }
     }
@@ -232,10 +240,10 @@ priv fn scan_listing(dir: std.os.DirFd, job: ScanJob, rules: Rules, progress: st
     gate()
     let mode = if job.depth >= rules.file_depth { ListingMode.Totals }
         else if exclusive.load(.Relaxed) { ListingMode.Verify } else { ListingMode.Scan }
-    let listing = scan_entries(dir, mode, mut buffer, rules.finding_names) catch {
+    let listing = scan_entries(dir, mode, mut buffer, rules.finding_names, job.path) catch {
         std.os.Errno { .. } => {
             exclusive.store(false, .Relaxed)
-            record_failure(progress, job.path, true, 1)
+            record_failure(progress, job.path, true, 1, if job.depth <= LIVE_DEPTH { job.live } else { NO_LIVE })
             Listing {}
         },
     }
@@ -297,6 +305,50 @@ priv fn deliver_hotspot(tree: std.sync.Mutex<ScanTree>, h_idx: u64, move batch: 
     }
 }
 
+// Ordinary folders can finish while hotspots are reading. They count all
+// file entries immediately, but leave shared file sizes at zero until this
+// join. Restore only the first unmatched link and sort each affected folder once.
+priv fn settle_ordinary_links(tree: std.sync.Mutex<ScanTree>, state: std.sync.Mutex<WalkState>,
+                             rules: Rules, progress: std.sync.Mutex<Progress>) {
+    let links = tree.with { mut build => std.mem.take(mut build.pending_links) }
+    if links.is_empty() { return }
+    let bytes: u64 = 0
+    state.with { mut shared =>
+        for link in mut links {
+            if !shared.hardlinks.insert(link.id) { link.size = 0 }
+            bytes += link.size
+        }
+    }
+    if bytes > 0 {
+        let _ = rules.bytes.fetch_add(bytes, .Relaxed)
+        tree.with { mut build =>
+            let affected: Set<u64> = Set.new()
+            for link in links {
+                if link.size == 0 { continue }
+                build.nodes[link.slot].size = link.size
+                let at = build.nodes[link.slot].parent
+                while at is .Some(parent) {
+                    if parent == 0 { break }
+                    build.nodes[parent].size += link.size
+                    let _ = affected.insert(parent)
+                    at = build.nodes[parent].parent
+                }
+            }
+            for ix in affected.items_view() {
+                if build.nodes[ix].children.len() > 1 { sort_children(mut build.nodes, ix) }
+            }
+        }
+    }
+    progress.with { mut p =>
+        sync_counters(mut p, rules)
+        for link in links {
+            if link.size > 0 { live_record(mut p, link.live, link.size, 0, false) }
+        }
+        let held = std.mem.replace(mut p.link_holds, Set.new())
+        for ix in held.items_view() { settle_live(mut p, ix) }
+    }
+}
+
 priv fn walk_open(tree: std.sync.Mutex<ScanTree>, mut buffer: std.bytes.Bytes, dir: std.os.DirFd, job: ScanJob,
                   rules: Rules, exclusive: std.sync.Atomic<bool>, state: std.sync.Mutex<WalkState>,
                   progress: std.sync.Mutex<Progress>, cancelled: std.sync.Atomic<bool>,
@@ -342,7 +394,12 @@ priv fn walk_open(tree: std.sync.Mutex<ScanTree>, mut buffer: std.bytes.Bytes, d
             bytes += size
         }
     }
-    if !linked.is_empty() {
+    let defer_links = !linked.is_empty() && !job.priority && rules.active_hotspots.load(.Acquire) > 0
+    if defer_links {
+        for idx in linked { bytes -= listing.entries[idx].size }
+        ordered = false
+        progress.with { mut p => hold_live_links(mut p, job.live) }
+    } else if !linked.is_empty() {
         let zeroed: u64 = 0
         state.with { mut s =>
             for idx in linked {
@@ -401,7 +458,15 @@ priv fn walk_open(tree: std.sync.Mutex<ScanTree>, mut buffer: std.bytes.Bytes, d
         let entries = std.mem.take(mut listing.entries)
         if named > 0 {
             for entry in move entries {
-                if !entry.is_dir && (h_count == 0 || entry.nlink <= 1) { add_file(mut build.nodes, ix, move entry.name, entry.size) }
+                if entry.is_dir || (h_count > 0 && entry.nlink > 1) { continue }
+                if defer_links && entry.nlink > 1 {
+                    build.pending_links.push(PendingLink {
+                        id: entry.id, slot: build.nodes.len(), size: entry.size, live: job.live,
+                    })
+                    add_file(mut build.nodes, ix, move entry.name, 0)
+                } else {
+                    add_file(mut build.nodes, ix, move entry.name, entry.size)
+                }
             }
         }
         if leaf {
@@ -505,6 +570,7 @@ priv fn walk_open(tree: std.sync.Mutex<ScanTree>, mut buffer: std.bytes.Bytes, d
             }
         }
         rules.active_hotspots.store(0, .Release)
+        if !cancelled.load(.Relaxed) { settle_ordinary_links(tree, state, rules, progress) }
     }
     let deferred_count = deferred_files.len()
     let deferred_bytes: u64 = 0
