@@ -51,8 +51,8 @@ test "worker switches roots, refreshes files and estimates selected space" {
             let w = Worker.new()
             defer Worker.release(move w)
             let ok = scope {
-                let scan = fork { process_requests(w, false) }
-                let surveys = fork { process_requests(w, true) }
+                let scan = fork { process_requests(w) }
+                let surveys = fork { process_surveys(w) }
                 let events = fork { watch_roots(w) }
                 let result = worker_cycle(w, first, second)
                 w.shutdown()
@@ -75,5 +75,188 @@ test "obsolete estimates skip their walks before opening the selected root" {
         let token = std.sync.Atomic.new(4u64)
         assert frees_while_current([root.clone()], token, 3) == 0
         assert frees_while_current([root.clone()], token, 4) >= 65536
+    }
+}
+
+priv layer SurveyPoolBarrier(slow_title: str, slow_entered: std.sync.Atomic<bool>,
+                             release_slow: std.sync.Atomic<bool>): SurveyHook needs { std.sys.Clock } {
+    fn before(title: str) {
+        if title != slow_title { return }
+        slow_entered.store(true, .Release)
+        let deadline = std.sys.Clock.now() + 5_000_000_000
+        while !release_slow.load(.Acquire) && std.sys.Clock.now() < deadline {
+            std.sys.Clock.sleep(std.time.millis(1))
+        }
+    }
+}
+
+priv fn survey_pool_run_barrier(w: Worker, slow_title: str, slow_entered: std.sync.Atomic<bool>,
+                                release_slow: std.sync.Atomic<bool>) needs { AdminServices } {
+    provide { SurveyPoolBarrier(slow_title, slow_entered, release_slow) } {
+        process_surveys_hooked(w)
+    }
+}
+
+priv layer SurveyPoolEnterGate(entered: std.sync.Atomic<u64>,
+                               target: u64): SurveyHook needs { std.sys.Clock } {
+    fn before(_title: str) {
+        let _ = entered.fetch_add(1, .Release)
+        let deadline = std.sys.Clock.now() + 5_000_000_000
+        while entered.load(.Acquire) < target && std.sys.Clock.now() < deadline {
+            std.sys.Clock.sleep(std.time.millis(1))
+        }
+    }
+}
+
+priv fn survey_pool_run_enter_gate(w: Worker, entered: std.sync.Atomic<u64>,
+                                   target: u64) needs { AdminServices } {
+    provide { SurveyPoolEnterGate(entered, target) } {
+        process_surveys_hooked(w)
+    }
+}
+
+test "concurrent survey pool resolves fast findings while the first survey is blocked" {
+    provide { RealTime, Darwin, UserHome(""), std.sys.Host, std.os.Libc, ScanSys, AdminSys, std.tasks.PoolTasks } {
+        let temp = std.r#test.TempDir.with_prefix("petal-survey-pool")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = temp.path()
+        scan_file("$root/slow/blob.bin", 16384)?
+        for i in 0..4 {
+            scan_file("$root/fast_$i/item.bin", 4096 * (i + 1))?
+        }
+        let w = Worker.new()
+        defer Worker.release(move w)
+        w.generation.store(1, .Release)
+        let slow_entered = std.sync.Atomic.new(false)
+        let release_slow = std.sync.Atomic.new(false)
+        let ok = scope {
+            let surveys = fork { survey_pool_run_barrier(w, "slow", slow_entered, release_slow) }
+            w.submit(1, .Survey { title: "slow", nodes: [1], allocated: 16384, paths: ["$root/slow"] })
+            for i in 0..4 {
+                w.submit(1, .Survey {
+                    title: "fast_$i", nodes: [i + 2], allocated: 4096 * (i + 1), paths: ["$root/fast_$i"]
+                })
+            }
+            let fast_seen: Set<str> = Set.new()
+            let fast_ok = true
+            for _ in 0..4 {
+                let reply = w.updates.recv() catch { std.sync.ChannelClosed { .. } => { fast_ok = false; break } }
+                match reply.result {
+                    .Survey { title, allocated, bytes, .. } => {
+                        if title == "slow" || bytes < allocated { fast_ok = false }
+                        let _ = fast_seen.insert(title)
+                    }
+                    _ => { fast_ok = false }
+                }
+            }
+            let blocked_while_fast_finished = slow_entered.load(.Acquire)
+            release_slow.store(true, .Release)
+            let slow_ok = {
+                let reply = w.updates.recv() catch {
+                    std.sync.ChannelClosed { .. } => Reply { id: 0, result: .Trashed("closed") }
+                }
+                match reply.result {
+                    .Survey { title, bytes, .. } => title == "slow" && bytes >= 16384,
+                    _ => false,
+                }
+            }
+            w.shutdown()
+            std.tasks.Task.join_ok(move surveys)
+            fast_ok && fast_seen.len() == 4 && blocked_while_fast_finished && slow_ok
+        }
+        assert ok
+    }
+}
+
+test "out-of-order survey replies re-sort findings, clear surveying state and re-queue stale entries" {
+    provide { RealTime, Darwin, UserHome("/fixture"), std.sys.Host, std.os.Libc,
+              AppKit, objc.Runtime, objc.ArcRuntime, objc.TryRuntime, objc.DarwinArc, objc.DarwinAutoreleasePool } {
+        let w = Worker.new()
+        defer Worker.release(move w)
+        defer w.shutdown()
+        let s = chart_example()
+        s.findings = [
+            Finding { title: "Big", blurb: "", safety: .Safe, size: 900, allocated: 900, nodes: [1], fix: .Trash, pending: true },
+            Finding { title: "Medium", blurb: "", safety: .Review, size: 600, allocated: 600, nodes: [2], fix: .Trash, pending: true },
+            Finding { title: "Small", blurb: "", safety: .Safe, size: 300, allocated: 300, nodes: [3], fix: .Trash, pending: true },
+        ]
+        s.queue_surveys(w)
+        assert s.surveying.lookup(1) == .Some(false)
+        assert s.surveying.lookup(2) == .Some(false)
+        assert s.surveying.lookup(3) == .Some(false)
+        // Drain the 3 queued work items.
+        for _ in 0..3 { assert w.surveys.try_recv().is_ok() }
+        assert !w.surveys.try_recv().is_ok()
+
+        // Mark Medium stale while in flight, then deliver replies out of order.
+        s.surveying.insert(2, true)
+        let order0 = s.finding_order
+        s.receive(w, .Survey { title: "Small", nodes: [3], allocated: 300, bytes: 300 }, 1000)
+        assert s.surveying.lookup(3).is_none()
+        assert s.finding_order == order0 + 1
+        assert !s.findings[2].pending && s.findings[2].title == "Small" && s.findings[2].size == 300
+
+        // Stale reply for Medium clears surveying and asks for a fresh survey.
+        s.receive(w, .Survey { title: "Medium", nodes: [2], allocated: 600, bytes: 100 }, 1001)
+        assert s.surveying.lookup(2).is_none()
+        assert s.surveys_due
+        assert s.findings[1].pending && s.findings[1].title == "Medium" && s.findings[1].size == 600
+
+        // Big resolves smaller than Small (e.g. APFS clones) and sorts to the bottom.
+        s.receive(w, .Survey { title: "Big", nodes: [1], allocated: 900, bytes: 50 }, 1002)
+        assert s.surveying.lookup(1).is_none()
+        assert s.finding_order == order0 + 2
+        assert s.findings[0].title == "Medium" && s.findings[0].pending
+        assert s.findings[1].title == "Small" && !s.findings[1].pending && s.findings[1].size == 300
+        assert s.findings[2].title == "Big" && !s.findings[2].pending && s.findings[2].size == 50
+
+        // Re-queuing submits only the stale Medium finding.
+        s.queue_surveys(w)
+        assert s.surveying.lookup(2) == .Some(false)
+        assert w.surveys.try_recv().is_ok()
+        assert !w.surveys.try_recv().is_ok()
+
+        s.receive(w, .Survey { title: "Medium", nodes: [2], allocated: 600, bytes: 450 }, 1003)
+        assert s.surveying.lookup(2).is_none() && !s.surveys_due
+        assert s.findings[0].title == "Medium" && !s.findings[0].pending && s.findings[0].size == 450
+        assert s.findings[1].title == "Small" && s.findings[1].size == 300
+        assert s.findings[2].title == "Big" && s.findings[2].size == 50
+    }
+}
+
+test "generation cancellation aborts concurrent in-flight surveys and shutdown joins cleanly" {
+    provide { RealTime, Darwin, UserHome(""), std.sys.Host, std.os.Libc, ScanSys, AdminSys, std.tasks.PoolTasks } {
+        let temp = std.r#test.TempDir.with_prefix("petal-survey-cancel")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = temp.path()
+        for d in 0..40 {
+            scan_file("$root/heavy/d_$d/a.bin", 4096)?
+            scan_file("$root/heavy/d_$d/b.bin", 4096)?
+        }
+        let w = Worker.new()
+        defer Worker.release(move w)
+        w.generation.store(1, .Release)
+        let target = survey_worker_count()
+        let entered = std.sync.Atomic.new(0u64)
+        let (active, cancel_ms) = scope {
+            let surveys = fork { survey_pool_run_enter_gate(w, entered, target) }
+            for i in 0..(target + 4) {
+                w.submit(1, .Survey {
+                    title: "heavy_$i", nodes: [i + 1], allocated: 327680, paths: ["$root/heavy"]
+                })
+            }
+            let deadline = std.sys.Clock.now() + 5_000_000_000
+            while entered.load(.Acquire) < target && std.sys.Clock.now() < deadline {
+                std.sys.Clock.sleep(std.time.millis(1))
+            }
+            let seen = entered.load(.Acquire)
+            let start = std.sys.Clock.now()
+            w.generation.store(2, .Release)
+            w.shutdown()
+            std.tasks.Task.join_ok(move surveys)
+            let elapsed = std.sys.Clock.now().saturating_sub(start) / 1_000_000
+            (seen, elapsed)
+        }
+        assert active >= target && cancel_ms < 500
     }
 }

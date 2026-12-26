@@ -114,8 +114,15 @@ pub fn frees_of(paths: Vec<str>) -> u64 needs { ScanSys, std.os.Libc, std.tasks.
 priv fn frees_while_current(paths: Vec<str>, token: std.sync.Atomic<u64>, expected: u64) -> u64
     needs { ScanSys, std.os.Libc, std.tasks.Tasks } {
     if token.load(.Acquire) != expected { return 0 }
-    disable_cloud_downloads()
     let spare = scan_slots()
+    frees_while_current_with(paths, token, expected, spare)
+}
+
+priv fn frees_while_current_with(paths: Vec<str>, token: std.sync.Atomic<u64>, expected: u64,
+                                 spare: std.sync.Atomic<u64>) -> u64
+    needs { ScanSys, std.os.Libc, std.tasks.Tasks } {
+    if token.load(.Acquire) != expected { return 0 }
+    disable_cloud_downloads()
     estimate_paths(paths, token, expected, spare)
 }
 

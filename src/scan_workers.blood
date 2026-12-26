@@ -8,6 +8,22 @@ priv fn scan_slots() -> std.sync.Atomic<u64> needs { std.tasks.Tasks } {
     std.sync.Atomic.new(std.num.min(SCAN_WORKERS, std.tasks.Tasks.width()).saturating_sub(1))
 }
 
+priv fn survey_budget() -> u64 needs { std.tasks.Tasks } {
+    std.num.min(SCAN_WORKERS, std.tasks.Tasks.width())
+}
+
+// Reserve one slot from a shared survey budget when available, without ever
+// blocking a survey worker that already has its own task.
+priv fn take_slot(spare: std.sync.Atomic<u64>) -> bool {
+    let free = spare.load(.Relaxed)
+    while free > 0 {
+        let (found, ok) = spare.compare_exchange(free, free - 1, .Relaxed, .Relaxed)
+        if ok { return true }
+        free = found
+    }
+    false
+}
+
 // The caller already owns one worker. Never wait for a slot while descending
 // a tree: another branch may need this one to finish before it can return one.
 priv fn claim_workers(spare: std.sync.Atomic<u64>, count: u64) -> u64 {
