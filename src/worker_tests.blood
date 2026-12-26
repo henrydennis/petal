@@ -89,6 +89,7 @@ priv layer SurveyPoolBarrier(slow_title: str, slow_entered: std.sync.Atomic<bool
         }
     }
     fn on_dir() {}
+    fn after(_title: str) {}
 }
 
 priv fn survey_pool_run_barrier(w: Worker, slow_title: str, slow_entered: std.sync.Atomic<bool>,
@@ -99,7 +100,8 @@ priv fn survey_pool_run_barrier(w: Worker, slow_title: str, slow_entered: std.sy
 }
 
 priv layer SurveyPoolDirCancelGate(dirs_seen: std.sync.Atomic<u64>,
-                                   resume: std.sync.Atomic<bool>): SurveyHook needs { std.sys.Clock } {
+                                   resume: std.sync.Atomic<bool>,
+                                   finished: std.sync.Atomic<u64>): SurveyHook needs { std.sys.Clock } {
     fn before(_title: str) {}
     fn on_dir() {
         let _ = dirs_seen.fetch_add(1, .AcqRel)
@@ -108,12 +110,37 @@ priv layer SurveyPoolDirCancelGate(dirs_seen: std.sync.Atomic<u64>,
             std.sys.Clock.sleep(std.time.millis(1))
         }
     }
+    fn after(_title: str) {
+        let _ = finished.fetch_add(1, .Release)
+    }
 }
 
-priv fn survey_pool_run_dir_cancel_gate(w: Worker, dirs_seen: std.sync.Atomic<u64>,
-                                        resume: std.sync.Atomic<bool>) needs { AdminServices } {
-    provide { SurveyPoolDirCancelGate(dirs_seen, resume) } {
-        process_surveys_hooked(w)
+priv fn survey_pool_run_dir_cancel_gate(w: Worker, spare: std.sync.Atomic<u64>,
+                                        dirs_seen: std.sync.Atomic<u64>,
+                                        resume: std.sync.Atomic<bool>,
+                                        finished: std.sync.Atomic<u64>) needs { AdminServices } {
+    provide { SurveyPoolDirCancelGate(dirs_seen, resume, finished) } {
+        run_survey_pool(w, spare)
+    }
+}
+
+priv layer SurveyPoolSoloProbe(spare: std.sync.Atomic<u64>,
+                               observed_spare: std.sync.Atomic<u64>,
+                               done: std.sync.Atomic<bool>): SurveyHook {
+    fn before(_title: str) {
+        observed_spare.store(spare.load(.Acquire), .Release)
+    }
+    fn on_dir() {}
+    fn after(_title: str) {
+        done.store(true, .Release)
+    }
+}
+
+priv fn survey_pool_run_solo_probe(w: Worker, spare: std.sync.Atomic<u64>,
+                                   observed_spare: std.sync.Atomic<u64>,
+                                   done: std.sync.Atomic<bool>) needs { AdminServices } {
+    provide { SurveyPoolSoloProbe(spare, observed_spare, done) } {
+        run_survey_pool(w, spare)
     }
 }
 
@@ -239,11 +266,14 @@ test "generation cancellation aborts concurrent in-flight surveys and shutdown j
         let w = Worker.new()
         defer Worker.release(move w)
         w.generation.store(1, .Release)
+        let budget = survey_budget()
         let target = survey_worker_count()
+        let spare = std.sync.Atomic.new(budget)
         let dirs_seen = std.sync.Atomic.new(0u64)
         let resume = std.sync.Atomic.new(false)
-        let (entered, total_dirs, cancel_ms, leaked_reply) = scope {
-            let surveys = fork { survey_pool_run_dir_cancel_gate(w, dirs_seen, resume) }
+        let finished = std.sync.Atomic.new(0u64)
+        let (entered, spare_active, total_dirs, cancel_ms, leaked_open, spare_after) = scope {
+            let surveys = fork { survey_pool_run_dir_cancel_gate(w, spare, dirs_seen, resume, finished) }
             for i in 0..(target + 4) {
                 w.submit(1, .Survey {
                     title: "heavy_$i", nodes: [i + 1], allocated: 327680, paths: ["$root/heavy"]
@@ -254,19 +284,67 @@ test "generation cancellation aborts concurrent in-flight surveys and shutdown j
                 std.sys.Clock.sleep(std.time.millis(1))
             }
             let seen_before_cancel = dirs_seen.load(.Acquire)
+            let active_spare = spare.load(.Acquire)
             let start = std.sys.Clock.now()
             w.generation.store(2, .Release)
             resume.store(true, .Release)
+            // Wait for every active worker to finish its reply decision while
+            // w.updates is still open, then confirm no stale replies were sent.
+            let done_deadline = std.sys.Clock.now() + 5_000_000_000
+            while finished.load(.Acquire) < target && std.sys.Clock.now() < done_deadline {
+                std.sys.Clock.sleep(std.time.millis(1))
+            }
+            let leaked = w.updates.try_recv().is_ok()
+            let after_dirs = dirs_seen.load(.Acquire)
             w.shutdown()
             std.tasks.Task.join_ok(move surveys)
             let elapsed = std.sys.Clock.now().saturating_sub(start) / 1_000_000
-            let after_dirs = dirs_seen.load(.Acquire)
-            let leaked = w.updates.try_recv().is_ok()
-            (seen_before_cancel, after_dirs, elapsed, leaked)
+            let restored = spare.load(.Acquire)
+            (seen_before_cancel, active_spare, after_dirs, elapsed, leaked, restored)
         }
-        // Every active worker entered reclaim_dir on "$root/heavy" (which has 40
-        // subdirectories), then stopped before opening any subdirectory once
-        // w.generation changed.
-        assert entered == target && total_dirs == target && total_dirs < subdirs && cancel_ms < 500 && !leaked_reply
+        // Every active worker held 1 slot (keeping outer + nested <= budget),
+        // entered reclaim_dir on "$root/heavy" (40 subdirs), stopped before
+        // opening subdirectories once w.generation changed, sent no stale
+        // reply while w.updates was still open, and returned all slots.
+        assert entered == target && spare_active == budget - target
+        assert total_dirs == target && total_dirs < subdirs
+        assert cancel_ms < 500 && !leaked_open && spare_after == budget
+    }
+}
+
+test "solo survey uses full scan budget when sibling survey workers are idle" {
+    provide { RealTime, Darwin, UserHome(""), std.sys.Host, std.os.Libc, ScanSys, AdminSys, std.tasks.PoolTasks } {
+        let temp = std.r#test.TempDir.with_prefix("petal-survey-solo")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = temp.path()
+        scan_file("$root/solo/file.bin", 16384)?
+        let w = Worker.new()
+        defer Worker.release(move w)
+        w.generation.store(1, .Release)
+        let budget = survey_budget()
+        let spare = std.sync.Atomic.new(budget)
+        let observed_spare = std.sync.Atomic.new(std.u64.MAX)
+        let done = std.sync.Atomic.new(false)
+        let (during, after, bytes) = scope {
+            let surveys = fork { survey_pool_run_solo_probe(w, spare, observed_spare, done) }
+            w.submit(1, .Survey { title: "solo", nodes: [1], allocated: 16384, paths: ["$root/solo"] })
+            let reply = w.updates.recv() catch {
+                std.sync.ChannelClosed { .. } => Reply { id: 0, result: .Trashed("closed") }
+            }
+            let deadline = std.sys.Clock.now() + 5_000_000_000
+            while !done.load(.Acquire) && std.sys.Clock.now() < deadline {
+                std.sys.Clock.sleep(std.time.millis(1))
+            }
+            let got_bytes = match reply.result {
+                .Survey { bytes, .. } => bytes,
+                _ => 0,
+            }
+            let during_solo = observed_spare.load(.Acquire)
+            let after_solo = spare.load(.Acquire)
+            w.shutdown()
+            std.tasks.Task.join_ok(move surveys)
+            (during_solo, after_solo, got_bytes)
+        }
+        assert during == budget - 1 && after == budget && bytes >= 16384
     }
 }

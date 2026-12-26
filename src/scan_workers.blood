@@ -9,7 +9,24 @@ priv fn scan_slots() -> std.sync.Atomic<u64> needs { std.tasks.Tasks } {
 }
 
 priv fn survey_budget() -> u64 needs { std.tasks.Tasks } {
-    std.num.min(SCAN_WORKERS, std.tasks.Tasks.width())
+    std.num.min(SCAN_WORKERS, std.num.max(2, std.tasks.Tasks.width()))
+}
+
+// Acquire one slot from a shared survey budget while this generation is still
+// current. Idle survey workers hold no slots so a solo large survey can use
+// all SCAN_WORKERS, while concurrent outer + nested walks stay <= budget.
+priv fn acquire_slot(spare: std.sync.Atomic<u64>, token: std.sync.Atomic<u64>, expected: u64) -> bool
+    needs { std.sys.Clock } {
+    loop {
+        let free = spare.load(.Relaxed)
+        while free > 0 {
+            let (found, ok) = spare.compare_exchange(free, free - 1, .Relaxed, .Relaxed)
+            if ok { return true }
+            free = found
+        }
+        if token.load(.Acquire) != expected { return false }
+        std.sys.Clock.sleep(std.time.millis(1))
+    }
 }
 
 // The caller already owns one worker. Never wait for a slot while descending
