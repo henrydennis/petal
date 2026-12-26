@@ -1,0 +1,251 @@
+namespace petal
+
+// Directory-level macOS FSEvents watcher.
+//
+// Petal refreshes whole folders, never individual files, so subscribing WITHOUT
+// kFSEventStreamCreateFlagFileEvents lets fseventsd coalesce bursts of tens of
+// thousands of file writes into a handful of directory notifications in the
+// kernel: zero per-file lstat syscalls, zero unbounded path-history sets, and
+// zero 4096-slot ring overflows.
+//
+// Teardown is zero-UAF: FSEventStreamStop -> FSEventStreamInvalidate ->
+// dispatch_sync_f(queue, nop) proves no callback is executing or can ever run
+// again before FSEventStreamRelease and reclaiming the callback's state box.
+
+priv const FSEVENTS_SINCE_NOW: u64 = 0xFFFF_FFFF_FFFF_FFFF
+// kFSEventStreamCreateFlagWatchRoot (0x4) only.
+// Explicitly omits kFSEventStreamCreateFlagFileEvents (0x10) so fseventsd
+// reports directory paths (not per-file paths), and omits UseCFTypes (0x1) so
+// eventPaths is a raw char** array with zero CFString/CFArray allocations.
+priv const FSEVENTS_CREATE_FLAGS: u32 = 0x0000_0004
+priv const FSEVENTS_LATENCY_SECS: f64 = 0.05
+priv const FSEVENTS_FLAG_ROOT_CHANGED: u32 = 0x0000_0020
+priv const FSEVENTS_FLAG_HISTORY_DONE: u32 = 0x0000_0010
+// MustScanSubDirs | UserDropped | KernelDropped | EventIdsWrapped | RootChanged | Mount | Unmount
+priv const FSEVENTS_FLAG_LOST_MASK: u32 = 0x0000_00EF
+priv const CF_UTF8: u32 = 0x0800_0100
+
+priv struct WatchTarget {
+    id: u64
+    root: str
+    canonical: str
+    sink: std.sync.Sink<Reply>
+    scratch: Vec<u8>
+    seen: Set<str>
+    ended: bool = false
+}
+
+priv const WATCH_TARGET_KEY: std.hot.BoxKey<WatchTarget> = std.hot.box_key<WatchTarget>()
+
+priv fn strip_trailing_slashes(path: str) -> str {
+    let end = path.len()
+    while end > 1 && path.byte(end - 1) == '/' { end -= 1 }
+    if end == path.len() { path } else { path[0..end].clone() }
+}
+
+priv fn map_watched_folder(raw: str, root: str, canonical: str) -> str {
+    let folder = strip_trailing_slashes(raw)
+    if canonical != root && within_scan(canonical, folder) {
+        if canonical == "/" {
+            if folder == "/" { root.clone() } else { "$root$folder" }
+        } else {
+            let tail = folder[canonical.len()..folder.len()]
+            "$root$tail"
+        }
+    } else {
+        folder
+    }
+}
+
+priv fn dispatch_fsevents_batch(info: u64, num_events: u64, event_paths: u64, event_flags: u64) needs { Darwin } {
+    if info == 0 || num_events == 0 || event_paths == 0 || event_flags == 0 { return }
+    let _ = std.hot.try_with_box_mut<WatchTarget, ()>(info, |mut target: WatchTarget| -> () {
+        if target.ended { return }
+        let folders: Vec<str> = []
+        let use_set = false
+        let lost = false
+        let flag_chunk: [u32; 64] = [0; 64]
+        let ptr_chunk: [u64; 64] = [0; 64]
+        let prev_ptr: u64 = 0
+        let prev_len: u64 = 0
+        let base: u64 = 0
+        while base < num_events {
+            let count = std.num.min(64, num_events - base)
+            let _ = Darwin.copy_flags(mut flag_chunk, event_flags + base * 4, count * 4)
+            let _ = Darwin.copy_ptrs(mut ptr_chunk, event_paths + base * 8, count * 8)
+            for j in 0..count {
+                let flag = flag_chunk[j]
+                if (flag & FSEVENTS_FLAG_ROOT_CHANGED) != 0 {
+                    target.ended = true
+                    let _ = target.sink.send(Reply { id: target.id, result: .Events { folders: [], lost: true } })
+                    return
+                }
+                if (flag & FSEVENTS_FLAG_LOST_MASK) != 0 {
+                    lost = true
+                    continue
+                }
+                if (flag & FSEVENTS_FLAG_HISTORY_DONE) != 0 { continue }
+                let cstr_ptr = ptr_chunk[j]
+                if cstr_ptr == 0 { lost = true; continue }
+                if cstr_ptr == prev_ptr { continue }
+                let cap = target.scratch.len()
+                let len = Darwin.cstr_len(cstr_ptr, cap)
+                if len == 0 || len >= cap { lost = true; continue }
+                // Fast-path: consecutive events for the same directory require
+                // zero copies, zero UTF-8 decoding, and zero heap allocations.
+                if len == prev_len && Darwin.mem_cmp(cstr_ptr, target.scratch.view_of(), len) == 0 {
+                    prev_ptr = cstr_ptr
+                    continue
+                }
+                let _ = Darwin.copy_bytes(mut target.scratch.items.slice_mut(0, cap), cstr_ptr, len)
+                prev_ptr = cstr_ptr
+                prev_len = len
+                let trimmed = len
+                while trimmed > 1 && target.scratch[trimmed - 1] == '/' { trimmed -= 1 }
+                let raw = std.text.from_utf8_lossy(target.scratch.view_of()[0..trimmed])
+                let mapped = map_watched_folder(raw, target.root, target.canonical)
+                if use_set {
+                    if target.seen.insert(mapped.clone()) { folders.push(move mapped) }
+                } else {
+                    if folders.contains(mapped) { continue }
+                    if folders.len() >= 16 {
+                        target.seen.clear()
+                        for existing in folders { let _ = target.seen.insert(existing.clone()) }
+                        let _ = target.seen.insert(mapped.clone())
+                        use_set = true
+                    }
+                    folders.push(move mapped)
+                }
+            }
+            base += count
+        }
+        if use_set { target.seen.clear() }
+        if lost || !folders.is_empty() {
+            let _ = target.sink.send(Reply { id: target.id, result: .Events { folders, lost } })
+        }
+    })
+}
+
+@c_fn("petal_fsevents_cb")
+priv fn petal_fsevents_cb(_stream: u64, info: u64, num_events: u64, event_paths: u64, event_flags: u64, _event_ids: u64) {
+    provide { Darwin } {
+        dispatch_fsevents_batch(info, num_events, event_paths, event_flags)
+    }
+}
+
+@c_fn("petal_fsevents_nop")
+priv fn petal_fsevents_nop(_ctx: u64) {}
+
+priv linear struct DirWatch {
+    queue: u64
+    stream: u64
+    box_id: u64
+    // Hold one Sink for the watcher task's lifetime so releasing a retired
+    // stream's shared Sink never closes w.updates between root switches.
+    sink: std.sync.Sink<Reply>
+}
+
+priv fn dir_watch_open(w: Worker) -> DirWatch needs { Darwin } {
+    let queue = Darwin.queue_create(c"com.petal.fsevents", 0)
+    DirWatch { queue, stream: 0, box_id: 0, sink: w.updates.sink() }
+}
+
+priv fn dir_watch_stop(mut dw: DirWatch) needs { Darwin } {
+    if dw.stream != 0 {
+        Darwin.stream_stop(dw.stream)
+        Darwin.stream_invalidate(dw.stream)
+        if dw.queue != 0 {
+            Darwin.queue_sync(dw.queue, 0, Darwin.fs_event_nop())
+        }
+        Darwin.stream_release(dw.stream)
+        dw.stream = 0
+    }
+    if dw.box_id != 0 {
+        if std.hot.try_box_into_inner<WatchTarget>(dw.box_id) is .Some(target) {
+            let WatchTarget { id: _, root: _, canonical: _, sink, scratch: _, seen: _, ended: _ } = move target
+            std.sync.Sink.release(move sink)
+        }
+        dw.box_id = 0
+    }
+}
+
+priv fn resolve_watch_root(path: str) -> Option<str> needs { Platform } {
+    let resolved = std.sys.pal_watch_darwin_canonical(path) ?? (canonical_path(path) ?? return .None)
+    let st = std.sys.Fs.stat(resolved) catch { std.sys.IoError { .. } => return .None }
+    if !(st.kind is std.sys.FileKind.Dir) { return .None }
+    .Some(strip_trailing_slashes(resolved))
+}
+
+priv fn dir_watch_start(mut dw: DirWatch, root: WatchRoot) -> bool needs { Platform } {
+    dir_watch_stop(mut dw)
+    if dw.queue == 0 { return false }
+    let .Some(canonical) = resolve_watch_root(root.path) else { return false }
+    let cf_path: u64 = provide { std.mem.Arena } {
+        let cstr = std.ffi.CStr.from_str(canonical) catch { std.Malformed { .. } => return false }
+        Darwin.key(0, cstr, CF_UTF8)
+    }
+    if cf_path == 0 { return false }
+    defer Darwin.release(cf_path)
+    let values: [u64; 1] = [cf_path]
+    let paths = Darwin.array_create(0, values, 1, Darwin.array_callbacks())
+    if paths == 0 { return false }
+    defer Darwin.release(paths)
+
+    let target = WatchTarget {
+        id: root.id,
+        root: strip_trailing_slashes(root.path),
+        canonical: move canonical,
+        sink: dw.sink.share(),
+        scratch: Vec.filled(4096, 0u8),
+        seen: Set.new(),
+    }
+    let box_id = match std.hot.try_box_new_shared_with_key<WatchTarget>(move target, WATCH_TARGET_KEY) {
+        .Ok(id) => id
+        .Err(dropped) => {
+            let WatchTarget { id: _, root: _, canonical: _, sink, scratch: _, seen: _, ended: _ } = move dropped
+            std.sync.Sink.release(move sink)
+            return false
+        }
+    }
+    let ctx = FsEventContext { info: box_id }
+    let stream = Darwin.stream_create(
+        0,
+        Darwin.fs_event_cb(),
+        mut ctx,
+        paths,
+        FSEVENTS_SINCE_NOW,
+        FSEVENTS_LATENCY_SECS,
+        FSEVENTS_CREATE_FLAGS,
+    )
+    if stream == 0 {
+        if std.hot.try_box_into_inner<WatchTarget>(box_id) is .Some(t) {
+            let WatchTarget { id: _, root: _, canonical: _, sink, scratch: _, seen: _, ended: _ } = move t
+            std.sync.Sink.release(move sink)
+        }
+        return false
+    }
+    Darwin.stream_set_queue(stream, dw.queue)
+    if Darwin.stream_start(stream) == 0 {
+        Darwin.stream_invalidate(stream)
+        Darwin.queue_sync(dw.queue, 0, Darwin.fs_event_nop())
+        Darwin.stream_release(stream)
+        if std.hot.try_box_into_inner<WatchTarget>(box_id) is .Some(t) {
+            let WatchTarget { id: _, root: _, canonical: _, sink, scratch: _, seen: _, ended: _ } = move t
+            std.sync.Sink.release(move sink)
+        }
+        return false
+    }
+    dw.stream = stream
+    dw.box_id = box_id
+    true
+}
+
+priv fn dir_watch_close(move dw: DirWatch) needs { Darwin } {
+    dir_watch_stop(mut dw)
+    if dw.queue != 0 {
+        Darwin.queue_release(dw.queue)
+        dw.queue = 0
+    }
+    let DirWatch { queue: _, stream: _, box_id: _, sink } = move dw
+    std.sync.Sink.release(move sink)
+}
