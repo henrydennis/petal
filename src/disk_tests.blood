@@ -53,3 +53,67 @@ test "mounted startup volumes report real capacity and APFS totals" {
         }
     }
 }
+
+test "fast volume discovery skips purgeable and async updates merge cleanly" {
+    provide { Darwin, RealTime, UserHome("/tmp"), std.sys.Host, std.os.Libc } {
+        let fast = volumes_fast()
+        assert !fast.is_empty()
+        assert fast[0].path == "/" && fast[0].total > fast[0].free
+        for d in fast { assert d.purgeable.is_none() }
+        if startup_volumes_fast() is .Some(sv) {
+            assert !sv.has_purgeable && sv.purgeable.is_none()
+            let tree = Tree {
+                root_path: sv.layout.data_root.clone(),
+                nodes: [Node { name: "Data", kind: .Dir, size: 100 }],
+                purgeable: .Some(12345),
+            }
+            refresh_volume_slices(mut tree, sv)
+            // Fast refresh keeps previously known purgeable bytes intact.
+            assert tree.purgeable == .Some(12345)
+        }
+        let a = Petal {}
+        a.refresh_disks()
+        assert !a.disks.is_empty() && a.disks_due
+        assert a.disks[0].purgeable.is_none()
+        assert a.apply_disk_purgeable([("/", .Some(99_000_000))])
+        assert a.disks[0].purgeable == .Some(99_000_000)
+        // Re-opening Disks preserves cached purgeable while requesting a refresh.
+        a.disks_due = false
+        a.refresh_disks()
+        assert a.disks_due && a.disks[0].purgeable == .Some(99_000_000)
+    }
+}
+
+test "worker DiskPurgeable updates session asynchronously and startup refresh throttles purgeable" {
+    provide { Darwin, RealTime, UserHome("/tmp"), std.sys.Host, std.os.Libc, ScanSys, AdminSys, std.tasks.PoolTasks,
+              AppKit, objc.Runtime, objc.ArcRuntime, objc.TryRuntime, objc.DarwinArc, objc.DarwinAutoreleasePool } {
+        let w = Worker.new()
+        defer Worker.release(move w)
+        defer w.shutdown()
+        let s = Session { root: "/", tree: Tree { root_path: "/System/Volumes/Data", nodes: [
+            Node { name: "Data", kind: .Dir, size: 10, children: [1], items: 1 },
+            Node { name: "Users", kind: .Dir, size: 10, parent: .Some(0), items: 1 },
+        ] } }
+        s.purgeable_at = .Some(10_000)
+        // Within 30s window: Refresh skips purgeable XPC.
+        let _ = s.changes.insert("/Users")
+        s.refresh(w, 20_000)
+        let .Ok(req1) = w.requests.try_recv() else { assert false; return }
+        let .Refresh { startup, refresh_purgeable, .. } = req1.action else { assert false; return }
+        assert startup && !refresh_purgeable
+        // Past 30s window: Refresh re-enables purgeable.
+        s.refreshing = false
+        let _ = s.changes.insert("/Users")
+        s.refresh(w, 40_000)
+        let .Ok(req2) = w.requests.try_recv() else { assert false; return }
+        let .Refresh { refresh_purgeable: second_purgeable, .. } = req2.action else { assert false; return }
+        assert second_purgeable
+        // DiskPurgeable runs on the background surveys channel, never blocking scanner requests.
+        w.submit(s.generation, .DiskPurgeable { paths: ["/"] })
+        assert w.requests.try_recv().is_err()
+        let .Ok(work) = w.surveys.try_recv() else { assert false; return }
+        let reply = w.perform(work.id, move work.action)
+        s.receive(w, move reply, 41_000)
+        assert s.disk_purgeable is .Some(entries) && entries.len() == 1 && entries[0].0 == "/" && entries[0].1.is_some()
+    }
+}

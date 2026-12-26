@@ -94,7 +94,10 @@ pub fn read_changes(root: str, stale: Vec<Stale>) -> FoldersRead
 
 /// Rebase new nodes onto the existing folder. Files still present keep their
 /// selection and the original scan's decision about which hard link to count.
-priv fn patch(mut nodes: Vec<Node>, move change: Fresh) {
+/// Returns true if directories or project marker files were added, removed,
+/// or recursively replaced.
+priv fn patch(mut nodes: Vec<Node>, move change: Fresh) -> bool {
+    let structural = change.recursive
     let ix = change.ix
     let old = std.mem.take(mut nodes[ix].children)
     let files: Map<str, u64> = Map.new()
@@ -102,16 +105,23 @@ priv fn patch(mut nodes: Vec<Node>, move change: Fresh) {
     let linked: Set<str> = Set.new()
     for name in move change.known_dirs { let _ = known.insert(move name) }
     for name in move change.linked { let _ = linked.insert(move name) }
+    let old_markers: u64 = 0
     for c in old {
         // A previous change in this batch may already have detached c.
         if nodes[c].parent != .Some(ix) { continue }
         if nodes[c].kind == Kind.Other || (!change.recursive && nodes[c].kind == Kind.Dir && known.contains(nodes[c].name)) {
             nodes[ix].children.push(c)
         } else {
-            if !change.recursive && nodes[c].kind == Kind.File { files.insert(nodes[c].name.clone(), c) }
+            if !change.recursive && nodes[c].kind == Kind.File {
+                if project_marker(nodes[c].name) != .Other { old_markers += 1 }
+                files.insert(nodes[c].name.clone(), c)
+            } else if nodes[c].kind == Kind.Dir {
+                structural = true
+            }
             nodes[c].parent = .None
         }
     }
+    let kept_markers: u64 = 0
     // A scan appends parents before their children. Use a translation table
     // because retained files can make the new IDs noncontiguous.
     let translated: Vec<u64> = []
@@ -121,12 +131,16 @@ priv fn patch(mut nodes: Vec<Node>, move change: Fresh) {
         let parent = translated[local]
         if parent == ix && node.kind == Kind.File {
             if files.lookup(node.name) is .Some(existing) {
+                if project_marker(node.name) != .Other { kept_markers += 1 }
                 if !linked.contains(node.name) { nodes[existing].size = node.size }
                 nodes[existing].parent = .Some(ix)
                 nodes[ix].children.push(existing)
                 translated.push(existing)
                 continue
             }
+        }
+        if node.kind == Kind.Dir || (parent == ix && node.kind == Kind.File && project_marker(node.name) != .Other) {
+            structural = true
         }
         let child = nodes.len()
         translated.push(child)
@@ -135,32 +149,45 @@ priv fn patch(mut nodes: Vec<Node>, move change: Fresh) {
         nodes.push(move node)
         nodes[parent].children.push(child)
     }
+    if kept_markers != old_markers { structural = true }
     for i in 1..translated.len() {
         let at = translated[i]
         if nodes[at].kind == Kind.Dir { sort_children(mut nodes, at) }
     }
     finish_folder(mut nodes, ix, change.own)
+    structural
 }
 
-pub fn apply_changes(mut tree: Tree, move fresh: Vec<Fresh>) -> u64 {
-    let changed: u64 = 0
+@derive(Copy)
+pub struct ChangeSummary { changed: u64 = 0, structural: bool = false }
+
+pub fn apply_changes_detailed(mut tree: Tree, move fresh: Vec<Fresh>) -> ChangeSummary {
+    let summary = ChangeSummary {}
     let edits = TreeEdits {}
     for change in move fresh {
         let ix = change.ix
         if !tree.is_attached(ix) { continue }
         if change.gone {
-            if ix != 0 { detach_node(mut edits, mut tree.nodes, ix); changed += 1 }
+            if ix != 0 {
+                detach_node(mut edits, mut tree.nodes, ix)
+                summary.changed += 1
+                summary.structural = true
+            }
             continue
         }
         let previous = tree.nodes[ix].size
         let old_items = tree.nodes[ix].items
         let parent = tree.nodes[ix].parent
-        patch(mut tree.nodes, move change)
+        if patch(mut tree.nodes, move change) { summary.structural = true }
         let size = tree.nodes[ix].size
         let items = tree.nodes[ix].items
         adjust_parents(mut edits, mut tree.nodes, parent, previous, old_items, size, items)
-        changed += 1
+        summary.changed += 1
     }
     finish_edits(edits, mut tree.nodes)
-    changed
+    summary
+}
+
+pub fn apply_changes(mut tree: Tree, move fresh: Vec<Fresh>) -> u64 {
+    apply_changes_detailed(mut tree, move fresh).changed
 }

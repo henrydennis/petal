@@ -50,6 +50,9 @@ pub struct Session {
     admin_due: bool = false
     trash_due: bool = false
     reload_at: Vec<u64> = []
+    findings_index: FindingsIndex = FindingsIndex {}
+    purgeable_at: Option<u64> = .None
+    disk_purgeable: Option<Vec<(str, Option<u64>)>> = .None
 }
 
 pub fn Session.stop(mut s: Session) {
@@ -111,7 +114,8 @@ pub fn Session.snapshot(mut s: Session, mut p: Progress, now: u64) needs { Platf
     s.tree.cloud_only = p.cloud_only
 }
 
-pub fn Session.finish(mut s: Session, move tree: Tree, move findings: Vec<Finding>, now: u64) {
+pub fn Session.finish(mut s: Session, move tree: Tree, move findings: Vec<Finding>, now: u64,
+                      move index: FindingsIndex = FindingsIndex {}) {
     if tree.nodes.is_empty() { s.stop(); s.notice = "Couldn’t read this folder."; return }
     s.tree = move tree
     s.scanning = false
@@ -122,7 +126,9 @@ pub fn Session.finish(mut s: Session, move tree: Tree, move findings: Vec<Findin
     s.elapsed = now.saturating_sub(s.started)
     s.fraction = 1.0
     s.last_refresh = now
+    if s.root == "/" { s.purgeable_at = .Some(now) }
     s.findings = move findings
+    s.findings_index = move index
     s.labels = Labels.new(s.findings)
     s.surveys_due = true
     s.revision += 1
@@ -141,8 +147,29 @@ pub fn Session.queue_surveys(mut s: Session, w: Worker) {
     }
 }
 
-pub fn Session.rebuild_findings(mut s: Session) needs { Platform } {
-    let found = from_tree(s.tree, Bases.for_root(s.tree.root_path))
+priv fn same_finding_labels(a: Vec<Finding>, b: Vec<Finding>) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        let x = a[i]
+        let y = b[i]
+        if x.title != y.title || x.safety != y.safety || (x.fix is .GitGc) != (y.fix is .GitGc) || x.nodes != y.nodes {
+            return false
+        }
+    }
+    true
+}
+
+priv fn Session.update_findings(mut s: Session, structural: bool, reuse_cache: bool) needs { Platform } {
+    let home = home_path()
+    let index_valid = s.findings_index.valid && s.findings_index.root == s.tree.root_path && s.findings_index.home == home
+    if structural || !index_valid {
+        let bases = if index_valid { s.findings_index.bases.clone() } else { bases_with_home(s.tree.root_path, home) }
+        let cache: Map<u64, bool> = if reuse_cache && index_valid {
+            std.mem.take(mut s.findings_index.owner_cache)
+        } else { Map.new() }
+        s.findings_index = FindingsIndex.build(s.tree, bases, home, move cache)
+    }
+    let found = s.findings_index.findings(s.tree, MIN_SIZE)
     for f in mut found {
         if !f.pending { continue }
         for old in s.findings {
@@ -154,9 +181,14 @@ pub fn Session.rebuild_findings(mut s: Session) needs { Platform } {
         }
     }
     found.sort_by { a, b => b.size.cmp(a.size) }
+    let rebuild_labels = !index_valid || !same_finding_labels(s.findings, found)
     s.findings = move found
-    s.labels = Labels.new(s.findings)
+    if rebuild_labels { s.labels = Labels.new(s.findings) }
     s.surveys_due = true
+}
+
+pub fn Session.rebuild_findings(mut s: Session) needs { Platform } {
+    s.update_findings(true, false)
 }
 
 // Coalesce file events by the nearest known folder. The ordinary watcher
@@ -164,13 +196,26 @@ pub fn Session.rebuild_findings(mut s: Session) needs { Platform } {
 pub fn Session.refresh(mut s: Session, w: Worker, now: u64) {
     let folders: Set<u64> = Set.new()
     let stale: Vec<Stale> = []
-    let lookup = FolderLookup { batch: s.changes.len() >= 8 }
+    let lookup = FolderLookup { batch: s.changes.len() + s.admin_paths.len() >= 8 }
+    let admin_nodes: Set<u64> = Set.new()
+    let fallback_admin: Vec<str> = []
+    for admin in s.admin_paths {
+        if (!admin.ends_with("/") || admin == "/") && lookup.find(s.tree, admin) is .Some(admin_ix) {
+            let _ = admin_nodes.insert(admin_ix)
+        } else {
+            fallback_admin.push(admin.clone())
+        }
+    }
     for path in s.changes.items_view() {
         let .Some(ix) = lookup.changed_folder(s.tree, path) else { continue }
         if !folders.insert(ix) { continue }
-        if !s.admin_paths.is_empty() {
+        if !admin_nodes.is_empty() && covered_by_member(s.tree, admin_nodes, ix) {
+            s.out_of_date = true
+            continue
+        }
+        if !fallback_admin.is_empty() {
             let dir = s.tree.path_of(ix)
-            let protected = for admin in s.admin_paths {
+            let protected = for admin in fallback_admin {
                 if within_scan(admin, dir) { break true }
             } else { false }
             if protected { s.out_of_date = true; continue }
@@ -181,7 +226,14 @@ pub fn Session.refresh(mut s: Session, w: Worker, now: u64) {
     s.last_refresh = now
     if !stale.is_empty() {
         s.refreshing = true
-        w.submit(s.generation, .Refresh { root: s.tree.root_path.clone(), stale, startup: s.root == "/" })
+        let refresh_purgeable = s.root == "/" && match s.purgeable_at {
+            .Some(at) => now >= at + 30_000
+            .None => true
+        }
+        if refresh_purgeable { s.purgeable_at = .Some(now) }
+        w.submit(s.generation, .Refresh {
+            root: s.tree.root_path.clone(), stale, startup: s.root == "/", refresh_purgeable
+        })
     }
 }
 
@@ -194,6 +246,9 @@ pub fn Session.splice(mut s: Session, move read: FoldersRead, volumes: Option<St
     let listed: Set<u64> = Set.new()
     for change in read.fresh {
         if !s.tree.is_attached(change.ix) { continue }
+        if change.gone || change.recursive {
+            let _ = s.findings_index.owner_cache.remove(change.ix)
+        }
         let _ = listed.insert(change.ix)
         let at = change.ix
         while affected.insert(at) { at = s.tree.nodes[at].parent ?? break }
@@ -213,12 +268,35 @@ pub fn Session.splice(mut s: Session, move read: FoldersRead, volumes: Option<St
         }
     }
     s.tree.errors += read.errors
-    for issue in move read.unreadable {
-        if !s.tree.unreadable.contains(issue) { s.tree.unreadable.push(move issue) }
+    if !read.unreadable.is_empty() {
+        if s.tree.unreadable.len() + read.unreadable.len() <= 16 {
+            for issue in move read.unreadable {
+                if !s.tree.unreadable.contains(issue) { s.tree.unreadable.push(move issue) }
+            }
+        } else {
+            let seen: Map<str, u64> = Map.new()
+            let dup_paths: Set<str> = Set.new()
+            for i in 0..s.tree.unreadable.len() {
+                let path = s.tree.unreadable[i].path
+                if seen.lookup_str(path).is_some() { let _ = dup_paths.insert(path.clone()) }
+                else { seen.insert(path.clone(), i) }
+            }
+            for issue in move read.unreadable {
+                if seen.lookup_str(issue.path) is .Some(idx) {
+                    if s.tree.unreadable[idx] == issue { continue }
+                    if dup_paths.contains_str(issue.path) && s.tree.unreadable.contains(issue) { continue }
+                    let _ = dup_paths.insert(issue.path.clone())
+                    s.tree.unreadable.push(move issue)
+                } else {
+                    seen.insert(issue.path.clone(), s.tree.unreadable.len())
+                    s.tree.unreadable.push(move issue)
+                }
+            }
+        }
     }
-    let changed = apply_changes(mut s.tree, move read.fresh)
+    let summary = apply_changes_detailed(mut s.tree, move read.fresh)
     if volumes is .Some(current) { refresh_volume_slices(mut s.tree, current) }
-    if changed == 0 && volumes.is_none() { return }
+    if summary.changed == 0 && volumes.is_none() { return }
     if !s.tree.is_attached(s.focus) {
         s.focus = 0
         for ix in chain {
@@ -231,7 +309,7 @@ pub fn Session.splice(mut s: Session, move read: FoldersRead, volumes: Option<St
     if s.collector.len() != before || selection_changed { s.selection_changed() }
     // A new folder, project marker or size threshold can introduce a finding
     // even when no previously visible finding intersects the changed paths.
-    if changed > 0 { s.rebuild_findings() }
+    if summary.changed > 0 { s.update_findings(summary.structural, true) }
     s.revision += 1
 }
 
@@ -249,7 +327,7 @@ pub fn Session.receive(mut s: Session, w: Worker, move result: Update, now: u64)
                 let _ = s.changes.insert(move path)
             }
         }
-        .Complete { tree, findings } => s.finish(move tree, move findings, now)
+        .Complete { tree, findings, index } => s.finish(move tree, move findings, now, move index)
         .Estimate { version, bytes } => {
             if s.collector_version == version { s.collector_frees = .Some(bytes) }
         }
@@ -278,9 +356,13 @@ pub fn Session.receive(mut s: Session, w: Worker, move result: Update, now: u64)
         .Trashed(error) => s.trash_result(error)
         .Volumes(current) => {
             if current is .Some(volumes) {
+                if volumes.has_purgeable { s.purgeable_at = .Some(now) }
                 refresh_volume_slices(mut s.tree, volumes)
                 s.revision += 1
             }
+        }
+        .DiskPurgeable { entries } => {
+            s.disk_purgeable = .Some(entries)
         }
     }
 }
