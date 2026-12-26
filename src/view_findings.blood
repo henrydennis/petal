@@ -31,18 +31,23 @@ priv fn include_finding(f: Finding, filter: Option<Safety>) -> bool {
 }
 
 priv fn paragraph(mut v: ui.View<UiMsg>, text: str, x: f32, y: f32, w: f32, max_lines: u64, p: Palette) {
-    let line = ""
-    let index: u64 = 0
-    for word in text.split(" ") {
-        let next = if line.is_empty() { word.clone() } else { "$line $word" }
-        if !line.is_empty() && v.measure_text(next, font(13.0, false)) > w {
-            if index + 1 == max_lines { line.push("…"); break }
-            caption(mut v, "line-$index", x, y + 20.0 * index.to_f32(), w, 20.0, line, 13.0, false, p.dim, .Left)
-            line = word.clone()
-            index += 1
-        } else { line = move next }
+    if w <= 0.0 || text.is_empty() || max_lines == 0 { return }
+    if max_lines == 1 {
+        caption(mut v, "line-0", x, y, w, 20.0, text, 13.0, false, p.dim, .Left)
+        return
     }
-    caption(mut v, "line-$index", x, y + 20.0 * index.to_f32(), w, 20.0, line, 13.0, false, p.dim, .Left)
+    // Native multi-line CoreText CTFrame (cached by pkg/ui) avoids word-by-word
+    // v.measure_text loops and multi-pass redraws. At 13pt SF Pro Regular,
+    // line height is ~15.31pt, so max_lines * 16.5pt fits at most max_lines
+    // lines while exceeding the 2.2 * 13pt = 28.6pt multi-line threshold.
+    let h = max_lines.to_f32() * 16.5
+    let style = v.style(ui.Style {
+        font: font(13.0, false), text_align: .Some(.Left), color: .Some(ui_rgb(p.dim)),
+        skip_text_measure: true, text_trim: .None
+    })
+    v.stack("paragraph", point_box(x, y + 2.0, w, h)) { mut v =>
+        v.text_box("text", text, .Fixed(w), .Fixed(h), style)
+    }
 }
 
 priv fn Petal.finding_row(a: Petal, mut v: ui.View<UiMsg>, i: u64, chosen: bool, width: f32, added: bool) needs { TipQuery } {

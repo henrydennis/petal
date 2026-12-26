@@ -161,16 +161,14 @@ test "fsevents callback deduplicates 10000 interleaved events across 100 dirs wi
         let box_id = match std.hot.try_box_new_shared_with_key<WatchTarget>(move target, WATCH_TARGET_KEY) {
             .Ok(id) => id
             .Err(dropped) => {
-                let WatchTarget { id: _, root: _, canonical: _, sink, scratch: _, seen: _, ended: _ } = move dropped
-                std.sync.Sink.release(move sink)
+                release_watch_target(move dropped)
                 assert false
                 return
             }
         }
         defer {
             if std.hot.try_box_into_inner<WatchTarget>(box_id) is .Some(t) {
-                let WatchTarget { id: _, root: _, canonical: _, sink, scratch: _, seen: _, ended: _ } = move t
-                std.sync.Sink.release(move sink)
+                release_watch_target(move t)
             }
         }
         provide { std.mem.Arena } {
