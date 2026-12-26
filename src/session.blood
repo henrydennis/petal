@@ -566,14 +566,23 @@ pub fn Session.receive(mut s: Session, w: Worker, move result: Update, now: u64)
                     return
                 }
             }
-            for f in mut s.findings {
+            let matched = for f in mut s.findings {
                 if f.pending && f.title == title && f.nodes == nodes && f.allocated == allocated {
                     f.size = bytes
                     f.pending = false
-                    s.findings.sort_by { a, b => b.size.cmp(a.size) }
-                    s.finding_order += 1
-                    return
+                    break true
                 }
+            } else { false }
+            if matched {
+                s.findings.sort_by { a, b => b.size.cmp(a.size) }
+                s.finding_order += 1
+                if s.collector_frees.is_none() && s.surveyed_collector_frees() is .Some(reclaim) {
+                    s.collector_version += 1
+                    s.collector_frees = .Some(reclaim)
+                    s.estimate_due = false
+                    w.selection.store(s.collector_version, .Release)
+                }
+                return
             }
             // Group membership may have changed while the worker was busy.
             s.surveys_due = true
@@ -659,7 +668,10 @@ pub fn Session.poll(mut s: Session, worker: Worker) -> bool needs { Platform, st
     if s.estimate_due && !s.trashing && !s.admin_reading && !s.deleting_snapshots {
         worker.selection.store(s.collector_version, .Release)
         s.estimate_due = false
-        if s.reclaim_hints_current() && nodes_exclusive(s.tree, s.collector) {
+        if s.surveyed_collector_frees() is .Some(bytes) {
+            s.collector_frees = .Some(bytes)
+            changed = true
+        } else if s.reclaim_hints_current() && nodes_exclusive(s.tree, s.collector) {
             s.collector_frees = .Some(s.collected_size())
             changed = true
         } else {

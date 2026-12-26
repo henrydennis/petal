@@ -175,6 +175,73 @@ pub fn Session.selection_paths(s: Session) -> Vec<str> {
     paths
 }
 
+priv fn exact_node_set(tree: Tree, collector: Vec<u64>, collector_set: Set<u64>, nodes: Vec<u64>) -> bool {
+    let n = collector.len()
+    if nodes.len() != n || n == 0 { return false }
+    if n == 1 {
+        let ix = nodes[0]
+        return ix == collector[0] && tree.is_attached(ix)
+    }
+    let ordered = for i in 0..n {
+        if nodes[i] != collector[i] { break false }
+    } else { true }
+    if ordered {
+        if collector_set.len() == n {
+            for ix in nodes {
+                if !tree.is_attached(ix) { return false }
+            }
+            return true
+        }
+        let seen = Set.with_capacity<u64>(n)
+        for ix in nodes {
+            if !seen.insert(ix) || !tree.is_attached(ix) { return false }
+        }
+        return true
+    }
+    if collector_set.len() == n {
+        for ix in nodes {
+            if !collector_set.contains(ix) || !tree.is_attached(ix) { return false }
+        }
+        if n < 16 {
+            for i in 1..n {
+                for j in 0..i {
+                    if nodes[j] == nodes[i] { return false }
+                }
+            }
+        } else {
+            let seen = Set.with_capacity<u64>(n)
+            for ix in nodes {
+                if !seen.insert(ix) { return false }
+            }
+        }
+        return true
+    }
+    let target = Set.with_capacity<u64>(n)
+    for ix in collector {
+        if !target.insert(ix) { return false }
+    }
+    let seen = Set.with_capacity<u64>(n)
+    for ix in nodes {
+        if !target.contains(ix) || !seen.insert(ix) || !tree.is_attached(ix) { return false }
+    }
+    true
+}
+
+// Reuse a finished finding's verified reclaimable byte count when the Collector
+// holds the exact root set of that single finding. Never sum multiple findings,
+// since two findings can share APFS clones or hard links with each other.
+pub fn Session.surveyed_collector_frees(s: Session) -> Option<u64> {
+    if !s.reclaim_hints_current() || s.collector.is_empty() { return .None }
+    let n = s.collector.len()
+    for f in s.findings {
+        if f.pending || !f.collectable() || f.nodes.len() != n { continue }
+        if exact_node_set(s.tree, s.collector, s.collector_set, f.nodes) {
+            return .Some(f.size)
+        }
+    }
+    .None
+}
+
 priv fn valid_trash_name(name: str) -> bool {
     !name.is_empty() && name != "." && name != ".." && !name.contains("/") && !name.contains("�")
 }
