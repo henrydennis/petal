@@ -41,7 +41,7 @@ priv fn reclaim_file(entry: ScanEntry, fd: i32, path: str, shares: std.sync.Mute
 // open resolves just one component, without following a substituted symlink.
 priv fn reclaim_child(parent: std.os.DirFd, name: str, device: u64, shares: std.sync.Mutex<Shares>,
                       token: std.sync.Atomic<u64>, expected: u64, spare: std.sync.Atomic<u64>, mut data: std.bytes.Bytes) -> u64
-    needs { ScanSys, std.os.Libc, std.tasks.Tasks } {
+    needs { ScanSys, std.os.Libc, std.tasks.Tasks, SurveyHook } {
     if token.load(.Relaxed) != expected { return 0 }
     let dir = parent.open_dir_at_nofollow(name) ?? return 0
     defer std.os.DirFd.close_quiet(move dir)
@@ -50,8 +50,9 @@ priv fn reclaim_child(parent: std.os.DirFd, name: str, device: u64, shares: std.
 
 priv fn reclaim_dir(dir: std.os.DirFd, device: u64, shares: std.sync.Mutex<Shares>,
                     token: std.sync.Atomic<u64>, expected: u64, spare: std.sync.Atomic<u64>, mut data: std.bytes.Bytes) -> u64
-    needs { ScanSys, std.os.Libc, std.tasks.Tasks } {
+    needs { ScanSys, std.os.Libc, std.tasks.Tasks, SurveyHook } {
     let listing = list_directory(dir, .Reclaim, mut data) ?? return 0
+    SurveyHook.on_dir()
     let folders: Vec<str> = []
     let freed = listing.direct
     for entry in move listing.entries {
@@ -83,7 +84,7 @@ priv fn reclaim_dir(dir: std.os.DirFd, device: u64, shares: std.sync.Mutex<Share
 }
 
 priv fn reclaim_path(path: str, shares: std.sync.Mutex<Shares>, spare: std.sync.Atomic<u64>, token: std.sync.Atomic<u64>, expected: u64) -> u64
-    needs { ScanSys, std.os.Libc, std.tasks.Tasks } {
+    needs { ScanSys, std.os.Libc, std.tasks.Tasks, SurveyHook } {
     if token.load(.Relaxed) != expected { return 0 }
     let .Some(meta) = metadata(path) else { return 0 }
     if meta.is_dir {
@@ -114,9 +115,16 @@ pub fn frees_of(paths: Vec<str>) -> u64 needs { ScanSys, std.os.Libc, std.tasks.
 priv fn frees_while_current(paths: Vec<str>, token: std.sync.Atomic<u64>, expected: u64) -> u64
     needs { ScanSys, std.os.Libc, std.tasks.Tasks } {
     if token.load(.Acquire) != expected { return 0 }
-    disable_cloud_downloads()
     let spare = scan_slots()
-    estimate_paths(paths, token, expected, spare)
+    provide { NoSurveyHook } { frees_while_current_with(paths, token, expected, spare) }
+}
+
+priv fn frees_while_current_with(paths: Vec<str>, token: std.sync.Atomic<u64>, expected: u64,
+                                 spare: std.sync.Atomic<u64>) -> u64
+    needs { ScanSys, std.os.Libc, std.tasks.Tasks, SurveyHook } {
+    if token.load(.Acquire) != expected { return 0 }
+    disable_cloud_downloads()
+    estimate_paths_hooked(paths, token, expected, spare)
 }
 
 // Test only component boundaries, including selected roots with a trailing
@@ -144,6 +152,11 @@ priv fn selection_roots(paths: Vec<str>) -> Vec<u64> {
 // accounting: two different findings are never a single deletion.
 priv fn estimate_paths(paths: Vec<str>, token: std.sync.Atomic<u64>, expected: u64, spare: std.sync.Atomic<u64>) -> u64
     needs { ScanSys, std.os.Libc, std.tasks.Tasks } {
+    provide { NoSurveyHook } { estimate_paths_hooked(paths, token, expected, spare) }
+}
+
+priv fn estimate_paths_hooked(paths: Vec<str>, token: std.sync.Atomic<u64>, expected: u64, spare: std.sync.Atomic<u64>) -> u64
+    needs { ScanSys, std.os.Libc, std.tasks.Tasks, SurveyHook } {
     if paths.is_empty() { return 0 }
     let shares = std.sync.Mutex.new(Shares {})
     defer { let _ = std.sync.Mutex.into_inner(move shares) }

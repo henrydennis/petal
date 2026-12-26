@@ -122,14 +122,94 @@ pub fn Worker.perform(w: Worker, id: u64, move action: Operation) -> Update need
     }
 }
 
-priv fn process_requests(w: Worker, background: bool) needs { AdminServices } {
+priv const SURVEY_WORKERS: u64 = 4
+
+priv shareable service SurveyHook {
+    fn before(title: str)
+    fn on_dir()
+    fn after(title: str)
+}
+
+priv layer NoSurveyHook: SurveyHook {
+    fn before(_title: str) {}
+    fn on_dir() {}
+    fn after(_title: str) {}
+}
+
+priv fn survey_worker_count() -> u64 needs { std.tasks.Tasks } {
+    std.num.min(SURVEY_WORKERS, std.num.max(2, std.tasks.Tasks.width()))
+}
+
+priv fn process_requests(w: Worker) needs { AdminServices } {
     loop {
-        let work = if background { w.surveys.recv() ?? break } else { w.requests.recv() ?? break }
+        let work = w.requests.recv() ?? break
         if work.id != w.generation.load(.Acquire) { continue }
         let id = work.id
         let result = w.perform(id, move work.action)
         w.send_update(id, move result)
     }
+}
+
+priv fn run_survey_item(w: Worker, id: u64, move action: Operation, spare: std.sync.Atomic<u64>)
+    needs { AdminServices, SurveyHook } {
+    match move action {
+        .Survey { title, nodes, allocated, paths } => {
+            {
+                defer { let _ = spare.fetch_add(1, .Relaxed) }
+                SurveyHook.before(title)
+                let bytes = frees_while_current_with(paths, w.generation, id, spare)
+                if w.generation.load(.Acquire) == id {
+                    w.send_update(id, .Survey { title: title.clone(), nodes, allocated, bytes })
+                }
+            }
+            SurveyHook.after(title)
+        }
+        other => {
+            defer { let _ = spare.fetch_add(1, .Relaxed) }
+            let result = w.perform(id, move other)
+            if w.generation.load(.Acquire) == id { w.send_update(id, move result) }
+        }
+    }
+}
+
+priv fn survey_worker(w: Worker, spare: std.sync.Atomic<u64>) needs { AdminServices, SurveyHook } {
+    loop {
+        let work = w.surveys.recv() ?? break
+        if work.id != w.generation.load(.Acquire) { continue }
+        let id = work.id
+        if !acquire_slot(spare, w.generation, id) { continue }
+        run_survey_item(w, id, move work.action, spare)
+    }
+}
+
+priv fn run_survey_workers(w: Worker, spare: std.sync.Atomic<u64>, workers: u64)
+    needs { AdminServices, SurveyHook } {
+    if workers <= 1 {
+        survey_worker(w, spare)
+        return
+    }
+    scope {
+        let extra = fork { survey_worker(w, spare) }
+        run_survey_workers(w, spare, workers - 1)
+        std.tasks.Task.join_ok(move extra)
+    }
+}
+
+// Drain finding surveys concurrently across a small worker pool that shares
+// one bounded APFS I/O budget. Each active survey acquires one slot on demand
+// and returns it on completion, so idle workers lend their slots to a solo
+// large walk while total outer + nested walkers stay <= survey_budget().
+priv fn run_survey_pool(w: Worker, spare: std.sync.Atomic<u64>) needs { AdminServices, SurveyHook } {
+    run_survey_workers(w, spare, survey_worker_count())
+}
+
+priv fn process_surveys_hooked(w: Worker) needs { AdminServices, SurveyHook } {
+    let spare = std.sync.Atomic.new(survey_budget())
+    run_survey_pool(w, spare)
+}
+
+priv fn process_surveys(w: Worker) needs { AdminServices } {
+    provide { NoSurveyHook } { process_surveys_hooked(w) }
 }
 
 // Start FSEvents before the first directory is read, so changes during a
@@ -179,8 +259,8 @@ priv fn watch_roots(w: Worker) needs { Platform } {
 pub fn run_app(initial: Option<str>) -> u8 needs { UiServices, AdminServices } {
     let w = Worker.new()
     let status = scope {
-        let scanner = fork { process_requests(w, false) }
-        let surveys = fork { process_requests(w, true) }
+        let scanner = fork { process_requests(w) }
+        let surveys = fork { process_surveys(w) }
         let events = fork { watch_roots(w) }
         let code = run_app_loop(initial, w)
         start_clock()
