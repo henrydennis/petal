@@ -74,7 +74,7 @@ priv fn FolderLookup.child(mut lookup: FolderLookup, tree: Tree, parent: u64, na
     .None
 }
 
-priv fn FolderLookup.find(mut lookup: FolderLookup, tree: Tree, path: str) -> Option<u64> {
+pub fn FolderLookup.find(mut lookup: FolderLookup, tree: Tree, path: str) -> Option<u64> {
     if tree.nodes.is_empty() || !within_scan(tree.root_path, path) { return .None }
     let at: u64 = 0
     for name in path[tree.root_path.len()..path.len()].clone().split("/") {

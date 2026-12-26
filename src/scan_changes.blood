@@ -24,25 +24,41 @@ pub fn Tree.stale(tree: Tree, ix: u64, recursive: bool) -> Stale {
     Stale { ix, path: tree.path_of(ix), recursive, known_dirs }
 }
 
+// An open or metadata failure can be temporary. Only detach a missing
+// path. For a protected folder, match the full scan's empty, retryable node.
+priv fn failed_refresh(stale: Stale, own: u64, progress: std.sync.Mutex<Progress>) -> Fresh needs { std.os.Libc } {
+    if (try std.os.lstat(stale.path)) is .Err(e) && (e.code == std.os.ENOENT || e.code == std.os.ENOTDIR) {
+        return Fresh { ix: stale.ix, gone: true }
+    }
+    record_failure(progress, stale.path, true, 1)
+    let nodes: Vec<Node> = [Node { name: display_name(stale.path), size: own, kind: .Dir }]
+    Fresh { ix: stale.ix, recursive: true, own, nodes }
+}
+
 priv fn read_one(root: str, stale: Stale, rules: Rules, state: std.sync.Mutex<WalkState>, progress: std.sync.Mutex<Progress>,
                  cancelled: std.sync.Atomic<bool>) -> Fresh needs { ScanSys, Platform, std.tasks.Tasks } {
-    let gone = Fresh { ix: stale.ix, gone: true }
-    let .Some(meta) = metadata(stale.path) else { return gone }
+    let .Some(meta) = metadata(stale.path) else { return failed_refresh(stale, 0, progress) }
     // Keep the user's spelling in the tree. Only the explicitly selected
     // root may point through a symlink. Descendants must still be directories.
     let is_root = stale.ix == 0 && stale.path == root
     let listing_path = if is_root && !meta.is_dir {
-        canonical_path(root) ?? return gone
+        canonical_path(root) ?? return failed_refresh(stale, meta.size, progress)
     } else { stale.path.clone() }
-    if !is_root && (!meta.is_dir || (meta.id.dev != rules.device && meta.id.dev != rules.data_device)) { return gone }
-    let own = if is_root { meta.size } else { allocation(stale.path, false) ?? return gone }
+    if !is_root && !meta.is_dir { return Fresh { ix: stale.ix, gone: true } }
+    if rules.device == std.u64.MAX { return failed_refresh(stale, meta.size, progress) }
+    if !is_root && meta.id.dev != rules.device && meta.id.dev != rules.data_device {
+        return Fresh { ix: stale.ix, gone: true }
+    }
+    let own = if is_root { meta.size } else {
+        allocation(stale.path, false) ?? return failed_refresh(stale, meta.size, progress)
+    }
     let job = ScanJob { path: listing_path.clone(), name: display_name(stale.path), own, depth: LIVE_DEPTH + 1,
                         live: 0, dataless: meta.dataless }
     if stale.recursive || job.dataless {
         let nodes = walk_batch(job, rules, state, progress, cancelled)
         return Fresh { ix: stale.ix, recursive: true, own, nodes }
     }
-    let .Some(listing) = read_listing(listing_path, .Scan) else { return gone }
+    let .Some(listing) = read_listing(listing_path, .Scan) else { return failed_refresh(stale, own, progress) }
     if listing.errors > 0 { record_failure(progress, stale.path, false, listing.errors) }
     let known: Set<str> = Set.new()
     for name in stale.known_dirs { let _ = known.insert(name.clone()) }
