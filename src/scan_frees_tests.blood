@@ -114,3 +114,220 @@ test "reclaim listings sum ordinary files and retain hard links, clones and fold
         assert frees_of([root.clone()]) == dirs + 65536 + 4096 + (1 << 20)
     }
 }
+
+test "Node keeps 88-byte layout with exclusive flag" {
+    assert std.mem.size_of<Node>() == 88
+}
+
+test "per-node exclusive tracks plain, sparse, symlinks, hardlinks and APFS clones" {
+    provide { RealTime, Darwin, UserHome(""), std.sys.Host, std.os.Libc, ScanSys, std.tasks.PoolTasks } {
+        let temp = std.r#test.TempDir.with_prefix("petal-excl-kinds")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = temp.path()
+        // Plain, sparse, symlink, and empty subdir should all be exclusive.
+        scan_file("$root/plain/regular", 65536)?
+        std.sys.Fs.make_dir_all("$root/plain/empty")?
+        scan_file("$root/plain/sparse", 4096)?
+        {
+            let sfd = std.sys.Fs.open("$root/plain/sparse", .ReadWriteNoFollow)?
+            defer std.sys.Fs.close_quiet(move sfd)
+            std.sys.Fs.truncate(sfd, 16 << 20)?
+        }
+        std.os.symlink("$root/plain/regular", "$root/plain/sym")?
+        // Same-dir hardlinks.
+        scan_file("$root/same_hl/a", 32768)?
+        std.os.link_bytes("$root/same_hl/a", "$root/same_hl/b")?
+        // Cross-dir hardlinks.
+        scan_file("$root/cross_a/x", 32768)?
+        std.sys.Fs.make_dir_all("$root/cross_b")?
+        std.os.link_bytes("$root/cross_a/x", "$root/cross_b/y")?
+        // Pure APFS clone.
+        scan_file("$root/pure/orig", 1 << 20)?
+        let cp1 = std.sys.command("/bin/cp")
+        cp1.args = ["-c", "$root/pure/orig", "$root/pure/copy"]
+        let _ = std.sys.Process.run(cp1)?
+        // Partial APFS clone.
+        scan_file("$root/partial/orig", 2 << 20)?
+        let cp2 = std.sys.command("/bin/cp")
+        cp2.args = ["-c", "$root/partial/orig", "$root/partial/edited"]
+        let _ = std.sys.Process.run(cp2)?
+        let pfd = std.sys.Fs.open("$root/partial/edited", .ReadWriteNoFollow)?
+        let _ = pfd.pwrite(Vec.filled(512 << 10, 9u8), 512 << 10) catch {
+            std.os.Errno { .. } => { std.sys.Fs.close_quiet(move pfd); assert false; return },
+        }
+        std.sys.Fs.close(move pfd)?
+
+        let tree = scan(root)
+        assert !tree.nodes[0].exclusive
+        for path in [
+            "$root/plain", "$root/plain/regular", "$root/plain/sparse",
+            "$root/plain/sym", "$root/plain/empty",
+        ] {
+            let ix = tree.find(path) ?? 0
+            assert ix != 0 && tree.nodes[ix].exclusive
+        }
+        // Sparse file should count allocated blocks (< 1 MiB), not logical size.
+        let sparse_ix = tree.find("$root/plain/sparse") ?? 0
+        assert tree.nodes[sparse_ix].size > 0 && tree.nodes[sparse_ix].size < (1 << 20)
+        for path in [
+            "$root/same_hl", "$root/same_hl/a", "$root/same_hl/b",
+            "$root/cross_a", "$root/cross_a/x", "$root/cross_b", "$root/cross_b/y",
+            "$root/pure", "$root/pure/orig", "$root/pure/copy",
+            "$root/partial", "$root/partial/orig", "$root/partial/edited",
+        ] {
+            let ix = tree.find(path) ?? 0
+            assert ix != 0 && !tree.nodes[ix].exclusive
+        }
+    }
+}
+
+test "mixed subtree pruning matches frees_of exactly without opening exclusive subdirs" {
+    provide { RealTime, Darwin, UserHome(""), std.sys.Host, std.os.Libc, ScanSys, std.tasks.PoolTasks } {
+        let temp = std.r#test.TempDir.with_prefix("petal-prune")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = temp.path()
+        scan_file("$root/mixed/excl_a/d1/d2/f1", 65536)?
+        scan_file("$root/mixed/excl_b/sub/f2", 32768)?
+        scan_file("$root/mixed/nested/excl_c/deep/f3", 16384)?
+        scan_file("$root/mixed/nested/shared/orig", 1 << 20)?
+        scan_file("$root/mixed/nested/shared/hl1", 65536)?
+        scan_file("$root/mixed/nested/shared/part_src", 2 << 20)?
+        std.sys.Fs.make_dir_all("$root/mixed/other_shared")?
+        std.os.link_bytes("$root/mixed/nested/shared/hl1", "$root/mixed/other_shared/hl2")?
+        let cp1 = std.sys.command("/bin/cp")
+        cp1.args = ["-c", "$root/mixed/nested/shared/orig", "$root/mixed/other_shared/clone"]
+        let _ = std.sys.Process.run(cp1)?
+        let cp2 = std.sys.command("/bin/cp")
+        cp2.args = ["-c", "$root/mixed/nested/shared/part_src", "$root/mixed/other_shared/part_dst"]
+        let _ = std.sys.Process.run(cp2)?
+        let pfd = std.sys.Fs.open("$root/mixed/other_shared/part_dst", .ReadWriteNoFollow)?
+        let _ = pfd.pwrite(Vec.filled(256 << 10, 3u8), 256 << 10) catch {
+            std.os.Errno { .. } => { std.sys.Fs.close_quiet(move pfd); assert false; return },
+        }
+        std.sys.Fs.close(move pfd)?
+
+        let tree = scan(root)
+        let mixed_ix = tree.find("$root/mixed") ?? 0
+        let excl_a_ix = tree.find("$root/mixed/excl_a") ?? 0
+        let excl_c_ix = tree.find("$root/mixed/nested/excl_c") ?? 0
+        assert mixed_ix != 0 && !tree.nodes[mixed_ix].exclusive
+        assert excl_a_ix != 0 && tree.nodes[excl_a_ix].exclusive
+        assert excl_c_ix != 0 && tree.nodes[excl_c_ix].exclusive
+
+        // Unpruned walk of mixed dir.
+        let unpruned = frees_of(["$root/mixed"])
+
+        // Pruned walk of mixed dir: exact 0-byte parity.
+        let plan = build_reclaim_plan(tree, [mixed_ix], true)
+        assert plan.known_freed == 0 && plan.paths.len() == 1 && plan.pruned.dirs.len() == 2
+        let token = std.sync.Atomic.new(0u64)
+        let pruned = frees_with_plan(plan, token, 0)
+        assert pruned == unpruned
+
+        // Prove pruned walk never opens boundary exclusive subdirs: make excl_a
+        // and excl_c unreadable; pruned walk still returns exact unpruned bytes,
+        // while unpruned frees_of loses their contents.
+        let lock = std.sys.command("/bin/chmod")
+        lock.args = ["000", "$root/mixed/excl_a", "$root/mixed/nested/excl_c"]
+        let _ = std.sys.Process.run(lock)?
+        defer {
+            let unlock = std.sys.command("/bin/chmod")
+            unlock.args = ["755", "$root/mixed/excl_a", "$root/mixed/nested/excl_c"]
+            let _ = (try std.sys.Process.run(unlock)).ok()
+        }
+        let pruned_locked = frees_with_plan(build_reclaim_plan(tree, [mixed_ix], true), token, 0)
+        let unpruned_locked = frees_of(["$root/mixed"])
+        assert pruned_locked == unpruned
+        assert unpruned_locked < unpruned
+
+        // 100%-exclusive root resolves with 0 paths walked even when unreadable on disk.
+        let excl_plan = build_reclaim_plan(tree, [excl_a_ix], true)
+        assert excl_plan.paths.is_empty() && excl_plan.known_freed == tree.nodes[excl_a_ix].size
+        assert frees_with_plan(excl_plan, token, 0) == tree.nodes[excl_a_ix].size
+
+        // allow_hints == false disables pruning completely.
+        let no_hint = build_reclaim_plan(tree, [excl_a_ix], false)
+        assert no_hint.known_freed == 0 && no_hint.paths == ["$root/mixed/excl_a"]
+        assert no_hint.pruned.dirs.is_empty()
+    }
+}
+
+test "missing extended flags on ExFAT or HFS+ never mark directories or files exclusive" {
+    provide { RealTime, Darwin, UserHome(""), std.sys.Host, std.os.Libc, ScanSys, std.tasks.PoolTasks } {
+        let temp = std.r#test.TempDir.with_prefix("petal-noext")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = temp.path()
+        scan_file("$root/sub/file", 8192)?
+        scan_file("$root/plain", 4096)?
+        std.sys.Fs.make_dir_all("$root/empty")?
+
+        // Capture a real getattrlistbulk buffer from APFS, then clear ret_ext
+        // (offset +20) on every record to simulate ExFAT/HFS+ returning ret_dir == 12
+        // without ATTR_CMNEXT_EXT_FLAGS.
+        let dir = std.os.DirFd.open_dir(root)?
+        defer std.os.DirFd.close_quiet(move dir)
+        let attrs = ScanAttrs { common: 0xa204000b, directory: 12, file: 5, extended: 0x200 }
+        let data = std.bytes.Bytes.zeroed(32768)
+        let buf = data.slice_mut(0, 32768)
+        let n = ScanSys.bulk(dir.raw_fd(), mut attrs, mut buf, 0x20)?
+        assert n == 3
+        let pos: u64 = 0
+        for _ in 0..n.to_u64() {
+            let rec_len = std.bytes.load_u32_le(buf, pos).to_u64()
+            assert rec_len >= 24
+            buf[pos + 20] = 0
+            buf[pos + 21] = 0
+            buf[pos + 22] = 0
+            buf[pos + 23] = 0
+            pos += rec_len
+        }
+        let out = Listing {}
+        decode_chunk(dir, buf, n.to_u64(), .Verify, mut out, Set.new())?
+        assert out.errors == 0 && out.uncertain && out.entries.len() == 3
+        for e in out.entries { assert !e.exclusive }
+    }
+}
+
+test "shared catalog hotspots skip extended queries while exclusive grouped findings resolve immediately" {
+    provide { RealTime, Darwin, std.sys.Host, std.os.Libc, ScanSys, std.tasks.PoolTasks } {
+        let temp = std.r#test.TempDir.with_prefix("petal-shared-hot")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = temp.path()
+        scan_file("$root/Library/pnpm/store/v3/pkg", 4096)?
+        scan_file("$root/Downloads/archive.bin", 8192)?
+        scan_file("$root/proj/package.json", 32)?
+        scan_file("$root/proj/package-lock.json", 32)?
+        scan_file("$root/proj/node_modules/pkg/index.js", 8192)?
+        provide { UserHome(root.clone()) } {
+            let rules = scan_rules(root)
+            rules.mode = .Live
+            let progress = std.sync.Mutex.new(Progress {})
+            let .Some(pnpm_job) = hotspot(root, "$root/Library/pnpm/store", 15, true, rules, progress) else {
+                let _ = std.sync.Mutex.into_inner(move progress)
+                assert false
+                return
+            }
+            assert !pnpm_job.verify && !pnpm_job.own_exclusive
+            let _ = std.sync.Mutex.into_inner(move progress)
+
+            let cancel = std.sync.Atomic.new(false)
+            let p2 = std.sync.Mutex.new(Progress {})
+            let tree = scan_with_bases(root, Bases.for_root(root), p2, cancel, .Live)
+            let early = std.sync.Mutex.into_inner(move p2).early_findings
+            let pnpm_ix = tree.find("$root/Library/pnpm/store") ?? 0
+            let dl_ix = tree.find("$root/Downloads") ?? 0
+            let nm_ix = tree.find("$root/proj/node_modules") ?? 0
+            assert pnpm_ix != 0 && !tree.nodes[pnpm_ix].exclusive
+            assert dl_ix != 0 && tree.nodes[dl_ix].exclusive
+            assert nm_ix != 0 && tree.nodes[nm_ix].exclusive
+            let found = from_tree_min(tree, Bases.for_root(root), 1)
+            for f in mut found {
+                if f.pending && (verified_finding(f, early) || nodes_exclusive(tree, f.nodes)) {
+                    f.pending = false
+                }
+                if f.title == "pnpm store" { assert f.pending }
+                else { assert !f.pending }
+            }
+        }
+    }
+}

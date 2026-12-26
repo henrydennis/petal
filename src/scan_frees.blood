@@ -37,29 +37,141 @@ priv fn reclaim_file(entry: ScanEntry, fd: i32, path: str, shares: std.sync.Mute
     std.num.min(private_bytes, entry.size)
 }
 
+// Compact immutable skeleton of boundary exclusive subdirectories under
+// non-exclusive roots. Intermediate directories with no exclusive descendants
+// allocate nothing; boundary exclusive directories store their exact pre-verified
+// subtree size so reclaim_dir skips opening and walking them.
+priv struct PrunedDir {
+    children: Map<str, u64> = Map.new()
+    exclusive: Map<str, u64> = Map.new()
+}
+
+priv struct PrunedTree {
+    dirs: Vec<PrunedDir> = []
+    roots: Vec<Option<u64>> = []
+}
+
+priv struct ReclaimPlan {
+    known_freed: u64 = 0
+    paths: Vec<str> = []
+    pruned: PrunedTree = PrunedTree {}
+}
+
+priv fn nodes_exclusive(tree: Tree, nodes: Vec<u64>) -> bool {
+    if nodes.is_empty() { return false }
+    for ix in nodes {
+        if ix >= tree.nodes.len() || !tree.is_attached(ix) || !tree.nodes[ix].exclusive { return false }
+    }
+    true
+}
+
+priv fn add_pruned_root(mut pruned: PrunedTree, tree: Tree, root_ix: u64) -> Option<u64> {
+    let order: Vec<u64> = [root_ix]
+    let pos: u64 = 0
+    while pos < order.len() {
+        let ix = order[pos]
+        pos += 1
+        for c in tree.nodes[ix].children {
+            if tree.nodes[c].kind == .Dir && !tree.nodes[c].exclusive && !tree.nodes[c].name.contains("\u{fffd}") {
+                order.push(c)
+            }
+        }
+    }
+    let dir_id: Map<u64, u64> = Map.new()
+    let k = order.len()
+    while k > 0 {
+        k -= 1
+        let ix = order[k]
+        let pd = PrunedDir {}
+        for c in tree.nodes[ix].children {
+            if tree.nodes[c].kind != .Dir || tree.nodes[c].name.contains("\u{fffd}") { continue }
+            if tree.nodes[c].exclusive {
+                pd.exclusive.insert(tree.nodes[c].name.clone(), tree.nodes[c].size)
+            } else if dir_id.lookup(c) is .Some(child_di) {
+                pd.children.insert(tree.nodes[c].name.clone(), child_di)
+            }
+        }
+        if !pd.exclusive.is_empty() || !pd.children.is_empty() {
+            let di = pruned.dirs.len()
+            pruned.dirs.push(move pd)
+            dir_id.insert(ix, di)
+        }
+    }
+    dir_id.lookup(root_ix)
+}
+
+priv fn build_reclaim_plan(tree: Tree, nodes: Vec<u64>, allow_hints: bool) -> ReclaimPlan {
+    let plan = ReclaimPlan {}
+    if !allow_hints {
+        for ix in nodes { plan.paths.push(tree.path_of(ix)) }
+        return plan
+    }
+    let roots: Vec<u64> = []
+    if nodes.len() == 1 {
+        let ix = nodes[0]
+        if ix < tree.nodes.len() && tree.is_attached(ix) { roots.push(ix) }
+    } else {
+        let present = Set.with_capacity<u64>(nodes.len())
+        let unique = Vec.with_capacity<u64>(nodes.len())
+        for ix in nodes {
+            if ix < tree.nodes.len() && tree.is_attached(ix) && present.insert(ix) { unique.push(ix) }
+        }
+        for ix in unique {
+            let covered = false
+            let at = tree.nodes[ix].parent
+            while at is .Some(p) {
+                if present.contains(p) { covered = true; break }
+                at = tree.nodes[p].parent
+            }
+            if !covered { roots.push(ix) }
+        }
+    }
+    for ix in roots {
+        if tree.nodes[ix].exclusive {
+            plan.known_freed += tree.nodes[ix].size
+        } else {
+            plan.paths.push(tree.path_of(ix))
+            let di: Option<u64> = if tree.nodes[ix].kind == .Dir { add_pruned_root(mut plan.pruned, tree, ix) } else { .None }
+            plan.pruned.roots.push(di)
+        }
+    }
+    plan
+}
+
 // Keep the parent open while its children are in flight. Each descendant
 // open resolves just one component, without following a substituted symlink.
-priv fn reclaim_child(parent: std.os.DirFd, name: str, device: u64, shares: std.sync.Mutex<Shares>,
-                      token: std.sync.Atomic<u64>, expected: u64, spare: std.sync.Atomic<u64>, mut data: std.bytes.Bytes) -> u64
+priv fn reclaim_child(parent: std.os.DirFd, name: str, device: u64, pruned: PrunedTree, node: Option<u64>,
+                      shares: std.sync.Mutex<Shares>, token: std.sync.Atomic<u64>, expected: u64,
+                      spare: std.sync.Atomic<u64>, mut data: std.bytes.Bytes) -> u64
     needs { ScanSys, std.os.Libc, std.tasks.Tasks } {
     if token.load(.Relaxed) != expected { return 0 }
     let dir = parent.open_dir_at_nofollow(name) ?? return 0
     defer std.os.DirFd.close_quiet(move dir)
-    reclaim_dir(dir, device, shares, token, expected, spare, mut data)
+    reclaim_dir(dir, device, pruned, node, shares, token, expected, spare, mut data)
 }
 
-priv fn reclaim_dir(dir: std.os.DirFd, device: u64, shares: std.sync.Mutex<Shares>,
-                    token: std.sync.Atomic<u64>, expected: u64, spare: std.sync.Atomic<u64>, mut data: std.bytes.Bytes) -> u64
+priv fn reclaim_dir(dir: std.os.DirFd, device: u64, pruned: PrunedTree, node: Option<u64>,
+                    shares: std.sync.Mutex<Shares>, token: std.sync.Atomic<u64>, expected: u64,
+                    spare: std.sync.Atomic<u64>, mut data: std.bytes.Bytes) -> u64
     needs { ScanSys, std.os.Libc, std.tasks.Tasks } {
     let listing = list_directory(dir, .Reclaim, mut data) ?? return 0
-    let folders: Vec<str> = []
+    let folders: Vec<(str, Option<u64>)> = []
     let freed = listing.direct
     for entry in move listing.entries {
         if !entry.is_dir {
             freed += reclaim_file(entry, dir.raw_fd(), entry.name, shares)
         } else if entry.id.dev == device {
+            if !entry.dataless && node is .Some(di) {
+                if pruned.dirs[di].exclusive.lookup_str(entry.name) is .Some(size) {
+                    freed += size
+                    continue
+                }
+            }
             freed += entry.size
-            if !entry.dataless { folders.push(move entry.name) }
+            if !entry.dataless {
+                let next_node: Option<u64> = if node is .Some(di) { pruned.dirs[di].children.lookup_str(entry.name) } else { .None }
+                folders.push((move entry.name, next_node))
+            }
         }
     }
     let next: u64 = 0
@@ -67,14 +179,14 @@ priv fn reclaim_dir(dir: std.os.DirFd, device: u64, shares: std.sync.Mutex<Share
         let remaining = folders.len() - next
         let group = scan_group(spare, remaining)
         if group.workers == 1 {
-            freed += reclaim_child(dir, folders[next], device, shares, token, expected, spare, mut data)
+            freed += reclaim_child(dir, folders[next].0, device, pruned, folders[next].1, shares, token, expected, spare, mut data)
             next += 1
             continue
         }
         let totals = std.tasks.for_n_bounded<u64>(remaining, group.workers) { i =>
             defer finish_job(group, spare)
             let buffer = std.bytes.Bytes.new()
-            reclaim_child(dir, folders[next + i], device, shares, token, expected, spare, mut buffer)
+            reclaim_child(dir, folders[next + i].0, device, pruned, folders[next + i].1, shares, token, expected, spare, mut buffer)
         }
         for size in totals { freed += size }
         break
@@ -82,7 +194,8 @@ priv fn reclaim_dir(dir: std.os.DirFd, device: u64, shares: std.sync.Mutex<Share
     freed
 }
 
-priv fn reclaim_path(path: str, shares: std.sync.Mutex<Shares>, spare: std.sync.Atomic<u64>, token: std.sync.Atomic<u64>, expected: u64) -> u64
+priv fn reclaim_path(path: str, pruned: PrunedTree, node: Option<u64>, shares: std.sync.Mutex<Shares>,
+                     spare: std.sync.Atomic<u64>, token: std.sync.Atomic<u64>, expected: u64) -> u64
     needs { ScanSys, std.os.Libc, std.tasks.Tasks } {
     if token.load(.Relaxed) != expected { return 0 }
     let .Some(meta) = metadata(path) else { return 0 }
@@ -92,7 +205,7 @@ priv fn reclaim_path(path: str, shares: std.sync.Mutex<Shares>, spare: std.sync.
         let dir = std.os.DirFd.open_dir_nofollow(path) ?? return own
         defer std.os.DirFd.close_quiet(move dir)
         let data = std.bytes.Bytes.new()
-        return own + reclaim_dir(dir, meta.id.dev, shares, token, expected, spare, mut data)
+        return own + reclaim_dir(dir, meta.id.dev, pruned, node, shares, token, expected, spare, mut data)
     }
     if selected_file(path, mut meta) { return reclaim_file(meta, std.os.AT_FDCWD, path, shares) }
     let parent = std.path.parent(path) ?? "."
@@ -116,7 +229,18 @@ priv fn frees_while_current(paths: Vec<str>, token: std.sync.Atomic<u64>, expect
     if token.load(.Acquire) != expected { return 0 }
     disable_cloud_downloads()
     let spare = scan_slots()
-    estimate_paths(paths, token, expected, spare)
+    estimate_plan(paths, PrunedTree {}, token, expected, spare)
+}
+
+priv fn frees_with_plan(plan: ReclaimPlan, token: std.sync.Atomic<u64>, expected: u64) -> u64
+    needs { ScanSys, std.os.Libc, std.tasks.Tasks } {
+    if token.load(.Acquire) != expected { return 0 }
+    if plan.paths.is_empty() { return plan.known_freed }
+    disable_cloud_downloads()
+    let spare = scan_slots()
+    let walked = estimate_plan(plan.paths, plan.pruned, token, expected, spare)
+    if token.load(.Acquire) != expected { return 0 }
+    plan.known_freed + walked
 }
 
 // Test only component boundaries, including selected roots with a trailing
@@ -144,15 +268,26 @@ priv fn selection_roots(paths: Vec<str>) -> Vec<u64> {
 // accounting: two different findings are never a single deletion.
 priv fn estimate_paths(paths: Vec<str>, token: std.sync.Atomic<u64>, expected: u64, spare: std.sync.Atomic<u64>) -> u64
     needs { ScanSys, std.os.Libc, std.tasks.Tasks } {
+    estimate_plan(paths, PrunedTree {}, token, expected, spare)
+}
+
+priv fn estimate_plan(paths: Vec<str>, pruned: PrunedTree, token: std.sync.Atomic<u64>,
+                      expected: u64, spare: std.sync.Atomic<u64>) -> u64
+    needs { ScanSys, std.os.Libc, std.tasks.Tasks } {
     if paths.is_empty() { return 0 }
     let shares = std.sync.Mutex.new(Shares {})
     defer { let _ = std.sync.Mutex.into_inner(move shares) }
-    if paths.len() == 1 { return reclaim_path(paths[0], shares, spare, token, expected) }
+    if paths.len() == 1 {
+        let root_di: Option<u64> = if pruned.roots.is_empty() { .None } else { pruned.roots[0] }
+        return reclaim_path(paths[0], pruned, root_di, shares, spare, token, expected)
+    }
     let roots = selection_roots(paths)
     let group = scan_group(spare, roots.len())
     let totals = std.tasks.for_n_bounded<u64>(roots.len(), group.workers) { i =>
         defer finish_job(group, spare)
-        reclaim_path(paths[roots[i]], shares, spare, token, expected)
+        let idx = roots[i]
+        let root_di: Option<u64> = if idx < pruned.roots.len() { pruned.roots[idx] } else { .None }
+        reclaim_path(paths[idx], pruned, root_di, shares, spare, token, expected)
     }
     let freed: u64 = 0
     for size in totals { freed += size }

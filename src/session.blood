@@ -123,6 +123,13 @@ pub fn Session.finish(mut s: Session, move tree: Tree, move findings: Vec<Findin
     s.fraction = 1.0
     s.last_refresh = now
     s.findings = move findings
+    for f in mut s.findings {
+        if s.out_of_date {
+            if !(f.fix is .GitGc) && !f.nodes.is_empty() { f.pending = true }
+        } else if f.pending && nodes_exclusive(s.tree, f.nodes) {
+            f.pending = false
+        }
+    }
     s.labels = Labels.new(s.findings)
     s.surveys_due = true
     s.revision += 1
@@ -130,13 +137,18 @@ pub fn Session.finish(mut s: Session, move tree: Tree, move findings: Vec<Findin
 
 pub fn Session.queue_surveys(mut s: Session, w: Worker) {
     s.surveys_due = false
-    for f in s.findings {
+    for f in mut s.findings {
         if !f.pending || f.nodes.is_empty() || s.surveying.lookup(f.nodes[0]).is_some() { continue }
+        if !s.out_of_date && nodes_exclusive(s.tree, f.nodes) {
+            f.size = f.allocated
+            f.pending = false
+            s.finding_order += 1
+            continue
+        }
         s.surveying.insert(f.nodes[0], false)
-        let paths: Vec<str> = []
-        for ix in f.nodes { paths.push(s.tree.path_of(ix)) }
+        let plan = build_reclaim_plan(s.tree, f.nodes, !s.out_of_date)
         w.submit(s.generation, .Survey {
-            title: f.title.clone(), nodes: f.nodes.clone(), allocated: f.allocated, paths
+            title: f.title.clone(), nodes: f.nodes.clone(), allocated: f.allocated, plan
         })
     }
 }
@@ -151,6 +163,9 @@ pub fn Session.rebuild_findings(mut s: Session) needs { Platform } {
                 f.size = old.size
                 break
             }
+        }
+        if f.pending && !s.out_of_date && nodes_exclusive(s.tree, f.nodes) {
+            f.pending = false
         }
     }
     found.sort_by { a, b => b.size.cmp(a.size) }
@@ -327,7 +342,14 @@ pub fn Session.poll(mut s: Session, worker: Worker) -> bool needs { Platform, Di
     if s.estimate_due {
         worker.selection.store(s.collector_version, .Release)
         s.estimate_due = false
-        worker.submit(s.generation, .Estimate { version: s.collector_version, paths: s.selection_paths() })
+        if !s.out_of_date && nodes_exclusive(s.tree, s.collector) {
+            s.collector_frees = .Some(s.collected_size())
+            changed = true
+        } else {
+            let plan = if s.out_of_date { ReclaimPlan { paths: s.selection_paths() } }
+                else { build_reclaim_plan(s.tree, s.collector, true) }
+            worker.submit(s.generation, .Estimate { version: s.collector_version, plan })
+        }
     }
     if s.surveys_due { s.queue_surveys(worker) }
     if !s.refreshing && !s.admin_reading && !s.trashing && !s.deleting_snapshots {
