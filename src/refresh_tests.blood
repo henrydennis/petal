@@ -157,7 +157,7 @@ test "a parent refresh cannot reattach a child already removed in the same batch
             Node { name: "new", size: 80, items: 1, kind: .File, parent: .Some(0) },
         ] },
     ]
-    assert apply_changes(mut tree, move changes) == 3
+    assert apply_changes_detailed(mut tree, move changes).changed == 3
     assert !tree.is_attached(4) && tree.nodes[1].children == [5]
     assert tree.nodes[0].children == [3, 2, 1]
     assert tree.nodes[0].size == 330 && tree.nodes[0].items == 3
@@ -180,5 +180,121 @@ test "verified savings skip the initial survey and expire on a same-size refresh
         assert session.findings[0].pending
         session.queue_surveys(w)
         assert w.surveys.try_recv().is_ok()
+    }
+}
+
+priv fn assert_findings_match(session: Session) needs { Platform } {
+    let expected = from_tree(session.tree, Bases.for_root(session.tree.root_path))
+    assert session.findings.len() == expected.len()
+    for i in 0..expected.len() {
+        let got = session.findings[i]
+        let want = expected[i]
+        assert got.title == want.title
+        assert got.path == want.path
+        assert got.nodes == want.nodes
+        assert got.allocated == want.allocated
+        assert got.size == want.size
+        assert got.safety == want.safety
+        assert got.fix == want.fix
+    }
+}
+
+test "incremental splice findings exactly match fresh from_tree across size crossings and project edits" {
+    provide { RealTime, Darwin, std.sys.Host, std.os.Libc, ScanSys, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("petal-inc-eq")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = project_fixture(tmp.path())?
+        defer close_fixture(root)
+        fixture_file(root, "Downloads/installer.dmg")?
+        fixture_file(root, "app/package.json")?
+        fixture_file(root, "app/yarn.lock")?
+        fixture_file(root, "app/Cargo.toml")?
+        fixture_file(root, "app/node_modules/lib.js")?
+        fixture_file(root, "app/target/bin")?
+        fixture_file(root, "app/.git/objects/aa/blob")?
+        provide { UserHome(root.clone()) } {
+            let tree = scan(root)
+            let (initial_findings, initial_index) = findings_and_index_after_scan(tree, [])
+            let s = Session { root: root.clone() }
+            s.finish(move tree, move initial_findings, 100, move initial_index)
+            assert s.findings.is_empty()
+            assert_findings_match(s)
+
+            // 1. Non-structural splice: Downloads crosses MIN_SIZE upward, then node_modules crosses MIN_SIZE upward.
+            let dl = s.tree.find("$root/Downloads") ?? 0
+            let nm = s.tree.find("$root/app/node_modules") ?? 0
+            let tg = s.tree.find("$root/app/target") ?? 0
+            let git_aa = s.tree.find("$root/app/.git/objects/aa") ?? 0
+            s.splice(FoldersRead { fresh: [Fresh { ix: dl, nodes: [
+                Node { name: "Downloads", kind: .Dir, size: 0 },
+                Node { name: "installer.dmg", kind: .File, size: MIN_SIZE + 1000, parent: .Some(0), items: 1 },
+            ] }] }, .None)
+            assert s.findings.len() == 1 && s.findings[0].title == "Downloads"
+            assert_findings_match(s)
+
+            s.splice(FoldersRead { fresh: [Fresh { ix: nm, nodes: [
+                Node { name: "node_modules", kind: .Dir, size: 0 },
+                Node { name: "lib.js", kind: .File, size: MIN_SIZE + 5000, parent: .Some(0), items: 1 },
+            ] }] }, .None)
+            assert s.findings.len() == 2 && s.findings[0].title == "node_modules" && s.findings[1].title == "Downloads"
+            assert_findings_match(s)
+
+            // 2. Non-structural splice: Cargo target & Git loose objects cross MIN_SIZE upward.
+            s.splice(FoldersRead { fresh: [
+                Fresh { ix: tg, nodes: [
+                    Node { name: "target", kind: .Dir, size: 0 },
+                    Node { name: "bin", kind: .File, size: MIN_SIZE + 2000, parent: .Some(0), items: 1 },
+                ] },
+                Fresh { ix: git_aa, nodes: [
+                    Node { name: "aa", kind: .Dir, size: 0 },
+                    Node { name: "blob", kind: .File, size: MIN_SIZE + 3000, parent: .Some(0), items: 1 },
+                ] },
+            ] }, .None)
+            assert s.findings.len() == 4
+            assert_findings_match(s)
+
+            // 3. Non-structural splice: Downloads shrinks below MIN_SIZE -> disappears.
+            s.splice(FoldersRead { fresh: [Fresh { ix: dl, nodes: [
+                Node { name: "Downloads", kind: .Dir, size: 0 },
+                Node { name: "installer.dmg", kind: .File, size: 100, parent: .Some(0), items: 1 },
+            ] }] }, .None)
+            assert s.findings.len() == 3
+            assert_findings_match(s)
+
+            // 4. Structural splice: delete node_modules -> finding disappears.
+            s.splice(FoldersRead { fresh: [Fresh { ix: nm, gone: true }] }, .None)
+            assert s.findings.len() == 2
+            assert_findings_match(s)
+
+            // 5. Structural splice: re-add node_modules in parent listing -> finding reappears.
+            let app = s.tree.find("$root/app") ?? 0
+            s.splice(FoldersRead { fresh: [Fresh {
+                ix: app,
+                known_dirs: ["target", ".git"],
+                nodes: [
+                    Node { name: "app", kind: .Dir, size: 0 },
+                    Node { name: "package.json", kind: .File, size: 10, parent: .Some(0), items: 1 },
+                    Node { name: "yarn.lock", kind: .File, size: 10, parent: .Some(0), items: 1 },
+                    Node { name: "Cargo.toml", kind: .File, size: 10, parent: .Some(0), items: 1 },
+                    Node { name: "node_modules", kind: .Dir, size: MIN_SIZE + 9000, parent: .Some(0), items: 1 },
+                    Node { name: "bundle.js", kind: .File, size: MIN_SIZE + 9000, parent: .Some(4), items: 1 },
+                ],
+            }] }, .None)
+            assert s.findings.len() == 3 && s.findings[0].title == "node_modules"
+            assert_findings_match(s)
+
+            // 6. Structural splice: remove yarn.lock (marker file) -> node_modules stops qualifying!
+            s.splice(FoldersRead { fresh: [Fresh {
+                ix: app,
+                known_dirs: ["target", ".git", "node_modules"],
+                nodes: [
+                    Node { name: "app", kind: .Dir, size: 0 },
+                    Node { name: "package.json", kind: .File, size: 10, parent: .Some(0), items: 1 },
+                    Node { name: "Cargo.toml", kind: .File, size: 10, parent: .Some(0), items: 1 },
+                ],
+            }] }, .None)
+            assert s.findings.len() == 2
+            assert_findings_match(s)
+        }
     }
 }

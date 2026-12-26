@@ -76,7 +76,7 @@ pub fn run_app_loop(initial: Option<str>, worker: Worker) -> u8 needs { UiServic
     let launch_timing: Option<u64> = if std.sys.Env.var("PETAL_TIMING").is_some() { .Some(launched) } else { .None }
     a.access = access
     a.launch_timing = launch_timing
-    if initial.is_some() { a.disks = volumes() }
+    if initial.is_some() { a.disks = volumes(false) }
     a.begin(initial ?? "")
     let scene = ui.Scene.open<UiMsg>(2048, a.width, a.height)
     if capture {

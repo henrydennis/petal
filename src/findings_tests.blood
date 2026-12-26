@@ -295,3 +295,47 @@ test "the compact findings scan preserves every detector and all allocation tota
         }
     }
 }
+
+test "zero-alloc is_bundle matches every macOS bundle extension case-insensitively and rejects non-bundles" {
+    let positives: Vec<str> = [
+        "Safari.app", "Safari.APP", "Share.AppEx", "Sparkle.Framework", "Core.BUNDLE",
+        "Audio.Plugin", "Helper.XPC", "Net.KEXT", "Filter.SystemExtension", "USB.Dext",
+        "Preview.QLGenerator", "Index.MDImporter", "Mouse.PrefPane", "Drift.Saver",
+        "Synth.Component", "Eq.VST", "Comp.VST3", "Verb.AAXPlugin", "Cam.Driver",
+        "Build.XCArchive", "Pics.PhotosLibrary", "Tunes.MusicLibrary", "Edit.FCPBundle",
+        "Setup.PKG", "Suite.MPKG", "a..app", "Name.with.dots.App"
+    ]
+    for name in positives { assert is_bundle(name) }
+    let negatives: Vec<str> = [
+        "", ".", ".app", ".framework", "app", "foo.", "MyApp.xcodeproj", "MyApp.xcworkspace",
+        "config.app.md", "node_modules", "v1.2.3", "archive.tar.gz", "lib.dylib",
+        "almost.appx", "short.ap", "long.systemextensions", "fake.vst4", "dir.pkg2"
+    ]
+    for name in negatives { assert !is_bundle(name) }
+}
+
+test "dual JS and Rust project ownership deduplicates owner lookup and keeps exact findings" {
+    provide { RealTime, Darwin, UserHome(""), std.sys.Host, std.os.Libc, ScanSys, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("petal-dual")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = project_fixture(tmp.path())?
+        defer close_fixture(root)
+        fixture_file(root, "dual/package.json")?
+        fixture_file(root, "dual/pnpm-lock.yaml")?
+        fixture_file(root, "dual/node_modules/pkg.js")?
+        fixture_file(root, "dual/Cargo.toml")?
+        fixture_file(root, "dual/target/app.o")?
+        let tree = scan(root)
+        let cache: Map<u64, bool> = Map.new()
+        let index = FindingsIndex.build(tree, Bases {}, "", move cache)
+        assert index.owner_cache.len() == 1
+        assert index.modules.len() == 1 && index.targets.len() == 1
+        let found = index.findings(tree, 1)
+        let fresh = from_tree_min(tree, Bases {}, 1)
+        assert found.len() == 2 && fresh.len() == 2
+        for i in 0..found.len() {
+            assert found[i].title == fresh[i].title && found[i].nodes == fresh[i].nodes
+            assert found[i].allocated == fresh[i].allocated && found[i].size == fresh[i].size
+        }
+    }
+}

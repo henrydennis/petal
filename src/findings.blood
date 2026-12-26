@@ -208,15 +208,64 @@ priv fn off_limits(bases: Bases, path: str) -> bool {
     false
 }
 
+priv fn eq_ascii_lower(s: str, start: u64, lower: str) -> bool {
+    for i in 0..lower.len() {
+        if std.text.ascii_lower(s.byte(start + i)) != lower.byte(i) { return false }
+    }
+    true
+}
+
 pub fn is_bundle(name: str) -> bool {
-    let dot = std.text.rfind(name, ".") ?? 0
+    let i = name.len()
+    let dot: u64 = 0
+    while i > 0 {
+        i -= 1
+        if name.byte(i) == '.' { dot = i; break }
+    }
     if dot == 0 { return false }
-    let ext = std.text.ascii_lower_str(name[dot + 1..name.len()].clone())
-    match ext {
-        "app" | "appex" | "framework" | "bundle" | "plugin" | "xpc" | "kext" | "systemextension" |
-        "dext" | "qlgenerator" | "mdimporter" | "prefpane" | "saver" | "component" | "vst" |
-        "vst3" | "aaxplugin" | "driver" | "xcarchive" | "photoslibrary" | "musiclibrary" |
-        "fcpbundle" | "pkg" | "mpkg" => true,
+    let start = dot + 1
+    let len = name.len() - start
+    if len < 3 || len > 15 { return false }
+    let first = std.text.ascii_lower(name.byte(start))
+    match len {
+        3 => match first {
+            'a' => eq_ascii_lower(name, start, "app"),
+            'x' => eq_ascii_lower(name, start, "xpc"),
+            'v' => eq_ascii_lower(name, start, "vst"),
+            'p' => eq_ascii_lower(name, start, "pkg"),
+            _ => false,
+        },
+        4 => match first {
+            'k' => eq_ascii_lower(name, start, "kext"),
+            'd' => eq_ascii_lower(name, start, "dext"),
+            'v' => eq_ascii_lower(name, start, "vst3"),
+            'm' => eq_ascii_lower(name, start, "mpkg"),
+            _ => false,
+        },
+        5 => match first {
+            'a' => eq_ascii_lower(name, start, "appex"),
+            's' => eq_ascii_lower(name, start, "saver"),
+            _ => false,
+        },
+        6 => match first {
+            'b' => eq_ascii_lower(name, start, "bundle"),
+            'p' => eq_ascii_lower(name, start, "plugin"),
+            'd' => eq_ascii_lower(name, start, "driver"),
+            _ => false,
+        },
+        8 => first == 'p' && eq_ascii_lower(name, start, "prefpane"),
+        9 => match first {
+            'f' => eq_ascii_lower(name, start, "framework") || eq_ascii_lower(name, start, "fcpbundle"),
+            'c' => eq_ascii_lower(name, start, "component"),
+            'a' => eq_ascii_lower(name, start, "aaxplugin"),
+            'x' => eq_ascii_lower(name, start, "xcarchive"),
+            _ => false,
+        },
+        10 => first == 'm' && eq_ascii_lower(name, start, "mdimporter"),
+        11 => first == 'q' && eq_ascii_lower(name, start, "qlgenerator"),
+        12 => first == 'm' && eq_ascii_lower(name, start, "musiclibrary"),
+        13 => first == 'p' && eq_ascii_lower(name, start, "photoslibrary"),
+        15 => first == 's' && eq_ascii_lower(name, start, "systemextension"),
         _ => false,
     }
 }
@@ -278,26 +327,17 @@ priv fn keep_finding_file(names: Set<str>, name: str) -> bool {
     project_marker(name) != .Other || names.contains_str(name) || git_bucket(name)
 }
 
-priv fn project_owner(tree: Tree, ix: u64, cargo: bool) -> bool needs { Platform } {
-    let manifest = false
-    let locked = false
-    for child in tree.nodes[ix].children {
-        if tree.nodes[child].kind != .File { continue }
-        match project_marker(tree.nodes[child].name) {
-            .Cargo if cargo => { manifest = true },
-            .Package if !cargo => { manifest = true },
-            .Lock => { locked = true },
-            _ => (),
-        }
-    }
-    if !manifest || !(cargo || locked) { return false }
+priv fn project_dir_owned(tree: Tree, ix: u64, mut owner_cache: Map<u64, bool>) -> bool needs { Platform } {
+    if owner_cache.lookup(ix) is .Some(owned) { return owned }
     // Only the selected root can be a symlink. Check the project's owner,
     // since whoever created that link need not own its destination.
-    if ix == 0 {
-        let .Some(real) = canonical_path(tree.root_path) else { return false }
-        return owned_by_user(real)
+    let owned = if ix == 0 {
+        if canonical_path(tree.root_path) is .Some(real) { owned_by_user(real) } else { false }
+    } else {
+        owned_by_user(tree.path_of(ix))
     }
-    owned_by_user(tree.path_of(ix))
+    owner_cache.insert(ix, owned)
+    owned
 }
 
 pub fn loose_objects_size(tree: Tree, git: u64) -> u64 {
@@ -357,49 +397,54 @@ priv fn verified_finding(f: Finding, early: Vec<Early>) -> bool {
     false
 }
 
-priv fn findings_after_scan(tree: Tree, early: Vec<Early>) -> Vec<Finding> needs { Platform } {
-    let found = from_tree(tree, Bases.for_root(tree.root_path))
-    for f in mut found {
-        if f.pending && verified_finding(f, early) { f.pending = false }
-    }
-    found
+pub struct FindingsIndex {
+    valid: bool = false
+    root: str = ""
+    home: str = ""
+    root_in_bundle: bool = false
+    bases: Bases = Bases {}
+    catalog_paths: Vec<Option<str>> = []
+    modules: Vec<u64> = []
+    targets: Vec<u64> = []
+    gits: Vec<u64> = []
+    owner_cache: Map<u64, bool> = Map.new()
 }
 
-pub fn from_tree(tree: Tree, bases: Bases) -> Vec<Finding> needs { Platform } {
-    from_tree_min(tree, bases, MIN_SIZE)
-}
-
-priv fn from_tree_min(tree: Tree, bases: Bases, min_size: u64) -> Vec<Finding> needs { Platform } {
-    let found: Vec<Finding> = []
-    if tree.nodes.is_empty() || path_in_bundle(visible_root(tree.root_path)) { return found }
-    for c in catalog() {
-        let .Some(path) = bases.locate(c) else { continue }
-        let .Some(ix) = tree.find(path) else { continue }
-        let size = tree.nodes[ix].size
-        if size >= min_size && !is_bundle(tree.nodes[ix].name) && !is_inside_bundle(tree, ix) {
-            found.push(location_finding(c, path, size, [ix]))
-        }
+pub fn FindingsIndex.build(tree: Tree, bases: Bases, home: str, move owner_cache: Map<u64, bool>) -> FindingsIndex needs { Platform } {
+    let root_in_bundle = tree.nodes.is_empty() || path_in_bundle(visible_root(tree.root_path))
+    if root_in_bundle {
+        return FindingsIndex { valid: true, root: tree.root_path.clone(), home: home.clone(), root_in_bundle: true, bases: bases.clone(), owner_cache }
     }
+    let catalog_paths: Vec<Option<str>> = []
+    for c in catalog() { catalog_paths.push(bases.locate(c)) }
     let modules: Vec<u64> = []
     let targets: Vec<u64> = []
-    let repos: Vec<GitRepo> = []
+    let gits: Vec<u64> = []
     let stack: Vec<u64> = []
     if project_root_allowed(tree, bases) { stack.push(0) }
     // Descending into a dependency or build tree would count nested projects twice.
     while (try stack.pop()).ok() is .Some(ix) {
+        let nm_ix: Option<u64> = .None
+        let target_ix: Option<u64> = .None
+        let has_cargo = false
+        let has_package = false
+        let has_lock = false
         for child in tree.nodes[ix].children {
-            if tree.nodes[child].kind != .Dir { continue }
-            match tree.nodes[child].name {
-                "node_modules" => {
-                    if project_owner(tree, ix, false) { modules.push(child) }
-                },
-                "target" => {
-                    if project_owner(tree, ix, true) { targets.push(child) } else { stack.push(child) }
-                },
-                ".git" => {
-                    let loose = loose_objects_size(tree, child)
-                    if loose > 0 && loose >= min_size / 10 { repos.push(GitRepo { ix: child, loose }) }
-                },
+            let node = tree.nodes[child]
+            if node.kind == .File {
+                match project_marker(node.name) {
+                    .Cargo => { has_cargo = true },
+                    .Package => { has_package = true },
+                    .Lock => { has_lock = true },
+                    .Other => (),
+                }
+                continue
+            }
+            if node.kind != .Dir { continue }
+            match node.name {
+                "node_modules" => { nm_ix = .Some(child) },
+                "target" => { target_ix = .Some(child) },
+                ".git" => { gits.push(child) },
                 name => {
                     if !excluded_area(name) && !(name == "System" && off_limits(bases, tree.path_of(child))) {
                         stack.push(child)
@@ -407,9 +452,43 @@ priv fn from_tree_min(tree: Tree, bases: Bases, min_size: u64) -> Vec<Finding> n
                 },
             }
         }
+        let want_nm = nm_ix.is_some() && has_package && has_lock
+        let want_target = target_ix.is_some() && has_cargo
+        let owned = if want_nm || want_target {
+            project_dir_owned(tree, ix, mut owner_cache)
+        } else { false }
+        if want_nm && owned {
+            if nm_ix is .Some(child) { modules.push(child) }
+        }
+        if target_ix is .Some(child) {
+            if want_target && owned { targets.push(child) } else { stack.push(child) }
+        }
     }
-    project_finding(tree, move modules, false, min_size, mut found)
-    project_finding(tree, move targets, true, min_size, mut found)
+    FindingsIndex {
+        valid: true, root: tree.root_path.clone(), home: home.clone(), root_in_bundle: false,
+        bases: bases.clone(), catalog_paths, modules, targets, gits, owner_cache
+    }
+}
+
+pub fn FindingsIndex.findings(idx: FindingsIndex, tree: Tree, min_size: u64 = MIN_SIZE) -> Vec<Finding> {
+    let found: Vec<Finding> = []
+    if tree.nodes.is_empty() || idx.root_in_bundle { return found }
+    let categories = catalog()
+    for i in 0..categories.len() {
+        let .Some(path) = idx.catalog_paths[i] else { continue }
+        let .Some(ix) = tree.find(path) else { continue }
+        let size = tree.nodes[ix].size
+        if size >= min_size && !is_bundle(tree.nodes[ix].name) && !is_inside_bundle(tree, ix) {
+            found.push(location_finding(categories[i], path, size, [ix]))
+        }
+    }
+    project_finding(tree, idx.modules.clone(), false, min_size, mut found)
+    project_finding(tree, idx.targets.clone(), true, min_size, mut found)
+    let repos: Vec<GitRepo> = []
+    for git in idx.gits {
+        let loose = loose_objects_size(tree, git)
+        if loose > 0 && loose >= min_size / 10 { repos.push(GitRepo { ix: git, loose }) }
+    }
     repos.sort_by { a, b => b.loose.cmp(a.loose) }
     let size: u64 = 0
     let nodes: Vec<u64> = []
@@ -427,4 +506,27 @@ priv fn from_tree_min(tree: Tree, bases: Bases, min_size: u64) -> Vec<Finding> n
     }
     found.sort_by { a, b => b.size.cmp(a.size) }
     found
+}
+
+priv fn findings_and_index_after_scan(tree: Tree, early: Vec<Early>) -> (Vec<Finding>, FindingsIndex) needs { Platform } {
+    let home = home_path()
+    let index = FindingsIndex.build(tree, bases_with_home(tree.root_path, home), home, Map.new())
+    let found = index.findings(tree, MIN_SIZE)
+    for f in mut found {
+        if f.pending && verified_finding(f, early) { f.pending = false }
+    }
+    (move found, move index)
+}
+
+priv fn findings_after_scan(tree: Tree, early: Vec<Early>) -> Vec<Finding> needs { Platform } {
+    findings_and_index_after_scan(tree, early).0
+}
+
+pub fn from_tree(tree: Tree, bases: Bases) -> Vec<Finding> needs { Platform } {
+    from_tree_min(tree, bases, MIN_SIZE)
+}
+
+priv fn from_tree_min(tree: Tree, bases: Bases, min_size: u64) -> Vec<Finding> needs { Platform } {
+    let index = FindingsIndex.build(tree, bases, "", Map.new())
+    index.findings(tree, min_size)
 }

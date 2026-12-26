@@ -204,8 +204,8 @@ priv fn cli_output(opts: CliOptions) -> Result<str, str> needs { Platform, ScanS
     let root = match absolute_folder(path) { .Ok(p) => p, .Err(e) => return .Err(e) }
     let tree = if opts.scan {
         let depth = if opts.json { opts.depth } else { 1 }
-        scan_tree(root, .Report(depth))
-    } else { scan_tree(root, .Findings) }
+        scan_tree(root, .Report(depth), opts.json)
+    } else { scan_tree(root, .Findings, false) }
     if tree.nodes.is_empty() { return .Err("couldn't read $root") }
     if opts.scan {
         return .Ok(if opts.json { scan_json(tree, opts.depth, opts.top) } else { scan_summary(tree, opts.top) })

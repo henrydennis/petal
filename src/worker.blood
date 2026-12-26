@@ -9,23 +9,25 @@ priv enum Operation {
     Scan { path: str }
     Estimate { version: u64, paths: Vec<str> }
     Survey { title: str, nodes: Vec<u64>, allocated: u64, paths: Vec<str> }
-    Refresh { root: str, stale: Vec<Stale>, startup: bool }
+    Refresh { root: str, stale: Vec<Stale>, startup: bool, refresh_purgeable: bool = false }
     Admin { job: AdminJob, startup: bool }
     Trash { paths: Vec<str> }
     Volumes
+    DiskPurgeable { paths: Vec<str> }
 }
 
 priv struct Reply { id: u64, result: Update }
 priv enum Update {
     Watching { active: bool }
     Events { folders: Vec<str>, lost: bool }
-    Complete { tree: Tree, findings: Vec<Finding> }
+    Complete { tree: Tree, findings: Vec<Finding>, index: FindingsIndex = FindingsIndex {} }
     Estimate { version: u64, bytes: u64 }
     Survey { title: str, nodes: Vec<u64>, allocated: u64, bytes: u64 }
     Refreshed { changes: FoldersRead, volumes: Option<StartupVolumes> }
     Admin { reply: AdminReply, volumes: Option<StartupVolumes> }
     Trashed { error: str }
     Volumes { current: Option<StartupVolumes> }
+    DiskPurgeable { entries: Vec<(str, Option<u64>)> }
 }
 
 pub struct Worker {
@@ -74,9 +76,9 @@ pub fn Worker.release(move w: Worker) {
 }
 
 pub fn Worker.submit(w: Worker, id: u64, move action: Operation) {
-    // Automatic finding surveys never stand between a user action and the
-    // scanner, in particular while counting large clone families.
-    if action is .Survey {
+    // Automatic finding surveys and disk purgeable queries never stand
+    // between a user action and the scanner.
+    if action is .Survey || action is .DiskPurgeable {
         let _ = w.surveys.send(Work { id, action })
     } else {
         let _ = w.requests.send(Work { id, action })
@@ -93,7 +95,7 @@ pub fn Worker.perform(w: Worker, id: u64, move action: Operation) -> Update need
             w.progress.with { mut p => p = Progress {} }
             w.cancelled.store(false, .Release)
             // A new generation may have cancelled us between dequeue and reset.
-            if w.generation.load(.Acquire) != id { return .Complete { tree: Tree {}, findings: [] } }
+            if w.generation.load(.Acquire) != id { return .Complete { tree: Tree {}, findings: [], index: FindingsIndex {} } }
             w.active.store(id, .Release)
             let tree = scan_progress(path, w.progress, w.cancelled)
             w.active.store(0, .Release)
@@ -102,15 +104,19 @@ pub fn Worker.perform(w: Worker, id: u64, move action: Operation) -> Update need
                 p = Progress {}
                 move entries
             }
-            let findings = if w.cancelled.load(.Acquire) || tree.nodes.is_empty() { [] }
-                else { findings_after_scan(tree, early) }
-            .Complete { tree, findings }
+            let (findings, index): (Vec<Finding>, FindingsIndex) = if w.cancelled.load(.Acquire) || tree.nodes.is_empty() {
+                ([], FindingsIndex {})
+            } else { findings_and_index_after_scan(tree, early) }
+            .Complete { tree, findings, index }
         }
         .Estimate { version, paths } => .Estimate { version, bytes: frees_while_current(paths, w.selection, version) }
         .Survey { title, nodes, allocated, paths } => .Survey { title, nodes, allocated, bytes: frees_while_current(paths, w.generation, id) }
-        .Refresh { root, stale, startup } => {
+        .Refresh { root, stale, startup, refresh_purgeable } => {
             let changes = read_changes(root, stale)
-            .Refreshed { changes, volumes: if startup { startup_volumes() } else { .None } }
+            let volumes: Option<StartupVolumes> = if !startup { .None }
+                else if refresh_purgeable { startup_volumes() }
+                else { startup_volumes_fast() }
+            .Refreshed { changes, volumes }
         }
         .Admin { job, startup } => {
             let result = run_admin(job)
@@ -119,6 +125,14 @@ pub fn Worker.perform(w: Worker, id: u64, move action: Operation) -> Update need
         }
         .Trash(paths) => .Trashed(via_finder(paths))
         .Volumes => .Volumes(startup_volumes())
+        .DiskPurgeable { paths } => {
+            let entries: Vec<(str, Option<u64>)> = []
+            for path in paths {
+                if w.generation.load(.Acquire) != id { break }
+                entries.push((path.clone(), purgeable(path)))
+            }
+            .DiskPurgeable { entries }
+        }
     }
 }
 

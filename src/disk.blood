@@ -228,27 +228,32 @@ pub fn startup_disk_name() -> str needs { Platform } {
     "Startup Disk"
 }
 
-priv fn volume(name: str, path: str) -> Option<Volume> needs { Darwin } {
+priv fn volume(name: str, path: str, include_purgeable: bool) -> Option<Volume> needs { Darwin } {
     let info = mount_info(path)?
     if info.blocks == 0 { return .None }
     .Some(Volume {
         name: name.clone(), path: path.clone(), total: info.blocks * info.block_size.to_u64(),
-        free: info.available * info.block_size.to_u64(), purgeable: purgeable(path)
+        free: info.available * info.block_size.to_u64(),
+        purgeable: if include_purgeable { purgeable(path) } else { .None }
     })
 }
 
-pub fn volumes() -> Vec<Volume> needs { Platform } {
+priv fn discover_volumes(include_purgeable: bool) -> Vec<Volume> needs { Platform } {
     let startup = container_at("/")
     let others: Vec<Volume> = []
     for mount in mount_list() {
         let path = nul_text(mount.mount)
         if (std.path.parent(path) ?? "") != "/Volumes" { continue }
         if startup.is_some() && container_of(nul_text(mount.device)) == startup { continue }
-        if volume(mount_label(path), path) is .Some(v) { others.push(v) }
+        if volume(mount_label(path), path, include_purgeable) is .Some(v) { others.push(v) }
     }
     others.sort_by { a, b => a.name.cmp(b.name) }
     let all_volumes: Vec<Volume> = []
-    if volume(startup_disk_name(), "/") is .Some(v) { all_volumes.push(v) }
+    if volume(startup_disk_name(), "/", include_purgeable) is .Some(v) { all_volumes.push(v) }
     for v in move others { all_volumes.push(v) }
     all_volumes
+}
+
+pub fn volumes(include_purgeable: bool = true) -> Vec<Volume> needs { Platform } {
+    discover_volumes(include_purgeable)
 }

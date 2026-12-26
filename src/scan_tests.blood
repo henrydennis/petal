@@ -125,12 +125,12 @@ test "incremental listings, subtree replacements and removals agree with fresh s
         ]
         let folders = read_changes(root, stale)
         let decoded = std.json.decode<FoldersRead>(std.json.encode(folders))?
-        let changes = apply_changes(mut tree, move decoded.fresh)
+        let changes = apply_changes_detailed(mut tree, move decoded.fresh).changed
         assert changes == 4
         assert fingerprint(tree) == fingerprint(scan(root))
         std.sys.Fs.remove_tree("$root/c")?
         let gone = read_changes(root, [tree.stale(tree.find("$root/c/d") ?? 0, false), tree.stale(0, false)])
-        let _ = apply_changes(mut tree, move gone.fresh)
+        let _ = apply_changes_detailed(mut tree, move gone.fresh)
         assert fingerprint(tree) == fingerprint(scan(root))
     }
 }
@@ -177,7 +177,7 @@ test "root symlink watches retain the selected spelling after refresh" {
         assert tree.nodes[0].items == 1
         scan_file("$base/target/b", 10000)?
         let read = read_changes(root, [tree.stale(0, false)])
-        let count = apply_changes(mut tree, move read.fresh)
+        let count = apply_changes_detailed(mut tree, move read.fresh).changed
         assert count == 1
         assert tree.nodes[0].items == 2
         assert fingerprint(tree) == fingerprint(scan(root))

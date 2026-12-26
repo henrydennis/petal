@@ -49,6 +49,7 @@ pub struct Petal {
     snapshot_summary: str = ""
     time_machine: bool = false
     disks: Vec<Volume> = []
+    disks_due: bool = false
     places: Vec<u64> = []
     home: str = ""
     scroll: f32 = 0.0
@@ -79,6 +80,20 @@ pub fn Petal.reset_hover(mut a: Petal) {
     a.tip = .None
 }
 
+pub fn Petal.refresh_disks(mut a: Petal) needs { Platform } {
+    let fresh = volumes(false)
+    for d in mut fresh {
+        for old in a.disks {
+            if old.path == d.path && old.purgeable.is_some() {
+                d.purgeable = old.purgeable
+                break
+            }
+        }
+    }
+    a.disks = move fresh
+    a.disks_due = !a.disks.is_empty()
+}
+
 pub fn Petal.begin(mut a: Petal, path: str) needs { Platform } {
     if a.session.trashing || a.session.deleting_snapshots { return }
     a.reset_hover()
@@ -93,10 +108,10 @@ pub fn Petal.begin(mut a: Petal, path: str) needs { Platform } {
     if a.access == .Changed { a.access = .Granted }
     if path.is_empty() {
         a.session.stop()
-        a.disks = volumes()
+        a.refresh_disks()
     } else {
         a.session.start(path)
-        if a.session.root.is_empty() && a.disks.is_empty() { a.disks = volumes() }
+        if a.session.root.is_empty() && a.disks.is_empty() { a.refresh_disks() }
     }
 }
 
@@ -249,7 +264,7 @@ pub fn Petal.action(mut a: Petal, sh: ui.Window, msg: UiMsg) needs { UiServices 
         .Disks => {
             if a.results() {
                 a.reset_hover()
-                a.disks = volumes()
+                a.refresh_disks()
                 a.nav.panel = .Volumes
             } else { a.begin("") }
         }
@@ -412,6 +427,22 @@ pub fn Petal.snapshots(mut a: Petal) needs { Platform } {
     a.snapshot_summary = "${std.text.join(labels, ", ")} · oldest $date"
 }
 
+pub fn Petal.apply_disk_purgeable(mut a: Petal, entries: Vec<(str, Option<u64>)>) -> bool {
+    let updated = false
+    for entry in entries {
+        for d in mut a.disks {
+            if d.path == entry.0 {
+                if d.purgeable != entry.1 {
+                    d.purgeable = entry.1
+                    updated = true
+                }
+                break
+            }
+        }
+    }
+    updated
+}
+
 pub fn Petal.tick(mut a: Petal, worker: Worker, sh: ui.Window) -> bool needs { UiServices } {
     let before = a.now
     a.now = now_ms()
@@ -422,6 +453,17 @@ pub fn Petal.tick(mut a: Petal, worker: Worker, sh: ui.Window) -> bool needs { U
     let scanning = a.session.scanning
     let finding_order = a.session.finding_order
     if a.session.poll(worker) { changed = true }
+    if std.mem.replace(mut a.session.disk_purgeable, .None) is .Some(entries) {
+        if a.apply_disk_purgeable(entries) { changed = true }
+    }
+    if a.disks_due {
+        a.disks_due = false
+        let paths: Vec<str> = []
+        for d in a.disks { paths.push(d.path.clone()) }
+        if !paths.is_empty() {
+            worker.submit(a.session.generation, .DiskPurgeable { paths })
+        }
+    }
     if a.launch_timing is .Some(start) && !a.session.tree.nodes.is_empty() {
         std.sys.Stdio.eprintln("timing: first live chart ${a.now.saturating_sub(start)} ms after launch")
         a.launch_timing = .None
@@ -445,7 +487,7 @@ pub fn Petal.tick(mut a: Petal, worker: Worker, sh: ui.Window) -> bool needs { U
         a.nav.search.start(a.session, term)
     }
     if scanning && a.results() { a.banner_until = a.now + 8000 }
-    if scanning && a.session.root.is_empty() { a.disks = volumes() }
+    if scanning && a.session.root.is_empty() { a.refresh_disks() }
     if a.nav.undo is .Some(undo) && (a.now >= undo.until || a.session.revision != undo.revision || a.session.trashing) {
         a.nav.undo = .None
         changed = true

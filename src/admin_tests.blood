@@ -77,7 +77,7 @@ test "administrator metadata patches retain earlier hard-link accounting" {
         let reply = perform_job(path)
         assert reply.error.is_empty()
         assert reply.read.errors == 0
-        let n = apply_changes(mut tree, move reply.read.fresh)
+        let n = apply_changes_detailed(mut tree, move reply.read.fresh).changed
         assert n == 1
         let full = scan(root)
         assert tree.nodes[0].size == full.nodes[0].size

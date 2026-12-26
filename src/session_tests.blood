@@ -236,3 +236,72 @@ test "batch detach updates ancestor sizes once and ignores detached descendants"
     assert tree.nodes[2].children.is_empty() && tree.nodes[2].size == 0
     assert !tree.is_attached(4) && !tree.is_attached(8) && tree.is_attached(5)
 }
+
+test "splice deduplicates large unreadable lists while preserving distinct records" {
+    provide { RealTime, Darwin, UserHome("/fixture"), std.sys.Host, std.os.Libc } {
+        let s = chart_example()
+        for i in 0..40 {
+            s.tree.unreadable.push(Unreadable { path: "/chart/u$i", whole: true, errors: 1 })
+        }
+        let incoming: Vec<Unreadable> = []
+        // Duplicates of existing entries
+        for i in 0..20 {
+            incoming.push(Unreadable { path: "/chart/u$i", whole: true, errors: 1 })
+        }
+        // Same path as u0 but different whole flag -> distinct record
+        incoming.push(Unreadable { path: "/chart/u0", whole: false, errors: 1 })
+        // Duplicate of the distinct record inside the same batch
+        incoming.push(Unreadable { path: "/chart/u0", whole: false, errors: 1 })
+        // Brand new entries (with intra-batch duplicate)
+        incoming.push(Unreadable { path: "/chart/new1", whole: true, errors: 2 })
+        incoming.push(Unreadable { path: "/chart/new1", whole: true, errors: 2 })
+        s.splice(FoldersRead { unreadable: incoming }, .None)
+        assert s.tree.unreadable.len() == 42
+        assert s.tree.unreadable.contains(Unreadable { path: "/chart/u0", whole: false, errors: 1 })
+        assert s.tree.unreadable.contains(Unreadable { path: "/chart/new1", whole: true, errors: 2 })
+    }
+}
+
+test "send_admin resolves wide unreadable batches accurately and skips non-directories" {
+    provide { RealTime, Darwin, UserHome("/fixture"), std.sys.Host, std.os.Libc } {
+        let root = "/wide"
+        let nodes: Vec<Node> = [Node { name: "wide", kind: .Dir, size: 0 }]
+        for i in 0..100 {
+            nodes[0].children.push(i + 1)
+            nodes.push(Node { name: "d$i", kind: if i == 99 { Kind.File } else { Kind.Dir }, size: 0, parent: .Some(0) })
+        }
+        let tree = Tree { root_path: root.clone(), nodes }
+        for i in 0..100 {
+            tree.unreadable.push(Unreadable { path: "$root/d$i", whole: i % 2 == 0, errors: 1 })
+        }
+        tree.unreadable.push(Unreadable { path: "$root/missing", whole: true, errors: 1 })
+        let s = Session { root: root.clone(), tree }
+        let w = Worker.new()
+        defer Worker.release(move w)
+        defer w.shutdown()
+        s.send_admin(w)
+        // d0..d98 are directories (99); d99 is a file and missing is absent.
+        assert s.asked.len() == 99
+        assert s.asked[0].ix == 1 && s.asked[0].recursive
+        assert s.asked[1].ix == 2 && !s.asked[1].recursive
+        assert s.asked[98].ix == 99 && s.asked[98].recursive
+    }
+}
+
+test "refresh filters nested and fallback admin_paths without false positives" {
+    let w = Worker.new()
+    defer Worker.release(move w)
+    defer w.shutdown()
+    let s = chart_example()
+    // Attached admin path + detached/non-existent admin path + prefix-similar sibling
+    s.admin_paths = ["/chart/Music", "/chart/Gone/Sub"]
+    let _ = s.changes.insert("/chart/Music")
+    let _ = s.changes.insert("/chart/Music/Albums")
+    let _ = s.changes.insert("/chart/Music/Albums/song.flac")
+    let _ = s.changes.insert("/chart/Downloads")
+    s.refresh(w, 3000)
+    assert s.out_of_date && s.refreshing
+    let .Ok(req) = w.requests.try_recv() else { assert false; return }
+    let .Refresh { stale, .. } = req.action else { assert false; return }
+    assert stale.len() == 1 && stale[0].ix == 2
+}

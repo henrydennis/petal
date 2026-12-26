@@ -74,11 +74,18 @@ priv fn FolderLookup.child(mut lookup: FolderLookup, tree: Tree, parent: u64, na
     .None
 }
 
-priv fn FolderLookup.find(mut lookup: FolderLookup, tree: Tree, path: str) -> Option<u64> {
+pub fn FolderLookup.find(mut lookup: FolderLookup, tree: Tree, path: str) -> Option<u64> {
     if tree.nodes.is_empty() || !within_scan(tree.root_path, path) { return .None }
     let at: u64 = 0
-    for name in path[tree.root_path.len()..path.len()].clone().split("/") {
-        if name.is_empty() || name == "." { continue }
+    let i = tree.root_path.len()
+    let n = path.len()
+    while i < n {
+        while i < n && path.byte(i) == '/' { i += 1 }
+        let start = i
+        while i < n && path.byte(i) != '/' { i += 1 }
+        if start == i { break }
+        let name = path[start..i]
+        if name == "." { continue }
         at = lookup.child(tree, at, name) ?? return .None
     }
     .Some(at)
@@ -192,17 +199,22 @@ pub fn Tree.remove_all(mut tree: Tree, indices: Vec<u64>) {
     finish_edits(edits, mut tree.nodes)
 }
 
-pub struct StartupVolumes { layout: DiskLayout, purgeable: Option<u64> }
+pub struct StartupVolumes { layout: DiskLayout, purgeable: Option<u64>, has_purgeable: bool = true }
 
 pub fn startup_volumes() -> Option<StartupVolumes> needs { Platform } {
     let .Some(layout) = startup_layout(startup_disk_name()) else { return .None }
-    .Some(StartupVolumes { layout, purgeable: purgeable("/") })
+    .Some(StartupVolumes { layout, purgeable: purgeable("/"), has_purgeable: true })
+}
+
+pub fn startup_volumes_fast() -> Option<StartupVolumes> needs { Platform } {
+    let .Some(layout) = startup_layout(startup_disk_name()) else { return .None }
+    .Some(StartupVolumes { layout, purgeable: .None, has_purgeable: false })
 }
 
 pub fn refresh_volume_slices(mut tree: Tree, volumes: StartupVolumes) {
     if tree.root_path != volumes.layout.data_root { return }
     add_volume_slices(mut tree, volumes.layout)
-    tree.purgeable = volumes.purgeable
+    if volumes.has_purgeable { tree.purgeable = volumes.purgeable }
 }
 
 /// Reuse existing slice IDs for chart selection. Drop vanished volumes and
