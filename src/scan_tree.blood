@@ -99,6 +99,17 @@ pub fn Tree.is_ancestor_or_self(tree: Tree, ancestor: u64, ix: u64) -> bool {
     false
 }
 
+pub fn Tree.is_ancestor_within(tree: Tree, ancestor: u64, ix: u64, stop: u64) -> bool {
+    let at = ix
+    while at < tree.nodes.len() {
+        if at == ancestor { return true }
+        if at == stop { return false }
+        let .Some(parent) = tree.nodes[at].parent else { return false }
+        at = parent
+    }
+    false
+}
+
 pub fn Tree.is_attached(tree: Tree, ix: u64) -> bool { tree.is_ancestor_or_self(0, ix) }
 
 /// FSEvents reports /Users even when the tree lives on the Data volume.
