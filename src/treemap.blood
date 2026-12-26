@@ -77,14 +77,24 @@ priv fn squarify(sectors: Vec<Sector>, area: Frame) -> Vec<Frame> {
 
 // A nearly empty wrapper (e.g. an app containing only Contents) produces
 // the very same tile. Open the whole chain in one click in either direction.
+priv fn child_fills(parent: Node, child: Node) -> bool {
+    parent.size > 0 && child.kind == .Dir &&
+        parent.size.saturating_sub(child.size).to_f64() < parent.size.to_f64() * MIN_TURNS * 0.5
+}
+
 priv fn fills_parent(t: Tree, ix: u64) -> Option<u64> {
-    let node = t.nodes[ix]
-    if node.size == 0 { return .None }
-    for child in node.children {
-        let n = t.nodes[child]
-        if n.kind == .Dir && node.size.saturating_sub(n.size).to_f64() < node.size.to_f64() * MIN_TURNS * 0.5 {
-            return .Some(child)
-        }
+    let parent_size = t.nodes[ix].size
+    if parent_size == 0 || t.nodes[ix].children.is_empty() { return .None }
+    if t.sorted {
+        let first = t.nodes[ix].children[0]
+        return if child_fills(t.nodes[ix], t.nodes[first]) { .Some(first) } else { .None }
+    }
+    let limit = parent_size.to_f64() * MIN_TURNS * 0.5
+    let seen: u64 = 0
+    for child in t.nodes[ix].children {
+        if child_fills(t.nodes[ix], t.nodes[child]) { return .Some(child) }
+        seen = seen.saturating_add(t.nodes[child].size)
+        if seen.to_f64() >= limit { return .None }
     }
     .None
 }
@@ -98,7 +108,7 @@ pub fn treemap_opened(t: Tree, ix: u64) -> u64 {
 pub fn treemap_enclosing(t: Tree, ix: u64) -> Option<u64> {
     let below = ix
     let .Some(up) = t.nodes[below].parent else { return .None }
-    while fills_parent(t, up) == .Some(below) {
+    while child_fills(t.nodes[up], t.nodes[below]) {
         let .Some(parent) = t.nodes[up].parent else { break }
         below = up
         up = parent

@@ -16,7 +16,10 @@ pub struct LinkedFile { name: str, id: Inode, size: u64, nlink: u64 = 2 }
 @derive(std.Json)
 pub struct Fresh {
     ix: u64, gone: bool = false, recursive: bool = false, own: u64 = 0,
-    nodes: Vec<Node> = [], known_dirs: Vec<str> = [], linked: Vec<LinkedFile> = [],
+    nodes: Vec<Node> = [], known_dirs: Vec<str> = [], linked: Vec<str> = [],
+    // Privileged replies keep the existing wire format of linked names.
+    // A local refresh also knows each link's inode, size and link count.
+    link_details: Vec<LinkedFile> = [],
     targeted: bool = false, files: Vec<FilePatch> = [],
 }
 
@@ -77,8 +80,20 @@ priv fn read_targeted(listing_path: str, stale: Stale, rules: Rules,
     .Some(Fresh { ix: stale.ix, own: 0, targeted: true, files: patches })
 }
 
+priv fn flush_read_hardlinks(mut nodes: Vec<Node>, mut pending: Vec<(u64, Inode)>, state: std.sync.Mutex<WalkState>) {
+    if pending.is_empty() { return }
+    state.with { mut s =>
+        for item in pending {
+            if !s.hardlinks.insert(item.1) {
+                nodes[item.0].size = 0
+            }
+        }
+    }
+    pending.clear()
+}
+
 priv fn read_one(root: str, stale: Stale, rules: Rules, state: std.sync.Mutex<WalkState>, progress: std.sync.Mutex<Progress>,
-                 cancelled: std.sync.Atomic<bool>) -> Fresh needs { ScanSys, Platform, std.tasks.Tasks } {
+                 cancelled: std.sync.Atomic<bool>, buffers: BufferPool, local_refresh: bool) -> Fresh needs { ScanSys, Platform, std.tasks.Tasks } {
     if cancelled.load(.Relaxed) { return Fresh { ix: stale.ix } }
     let gone = Fresh { ix: stale.ix, gone: true }
     let .Some(meta) = metadata(stale.path) else { return gone }
@@ -90,12 +105,11 @@ priv fn read_one(root: str, stale: Stale, rules: Rules, state: std.sync.Mutex<Wa
     } else { stale.path.clone() }
     if !is_root && (!meta.is_dir || (meta.id.dev != rules.device && meta.id.dev != rules.data_device)) { return gone }
     let own = if is_root { meta.size } else { allocation(stale.path, false) ?? return gone }
-    if cancelled.load(.Relaxed) { return Fresh { ix: stale.ix } }
     let job = ScanJob { path: listing_path.clone(), name: display_name(stale.path), own, depth: LIVE_DEPTH + 1,
-                        live: 0, dataless: meta.dataless }
+                        live: NO_LIVE, dataless: meta.dataless }
     if stale.recursive || job.dataless {
-        let nodes = walk_batch(job, rules, state, progress, cancelled)
-        return Fresh { ix: stale.ix, recursive: true, own, nodes }
+        let batch = walk_batch(job, rules, state, progress, cancelled, buffers)
+        return Fresh { ix: stale.ix, recursive: true, own, nodes: batch.nodes }
     }
     if !stale.files.is_empty() && own == 0 {
         if read_targeted(listing_path, stale, rules, cancelled) is .Some(targeted) {
@@ -103,7 +117,7 @@ priv fn read_one(root: str, stale: Stale, rules: Rules, state: std.sync.Mutex<Wa
         }
     }
     if cancelled.load(.Relaxed) { return Fresh { ix: stale.ix } }
-    let .Some(listing) = read_listing(listing_path, .Scan, cancelled) else {
+    let .Some(listing) = read_listing_with(listing_path, .Scan, buffers, cancelled) else {
         return if cancelled.load(.Relaxed) { Fresh { ix: stale.ix } } else { gone }
     }
     if cancelled.load(.Relaxed) { return Fresh { ix: stale.ix } }
@@ -112,15 +126,23 @@ priv fn read_one(root: str, stale: Stale, rules: Rules, state: std.sync.Mutex<Wa
     for name in stale.known_dirs { let _ = known.insert(name.clone()) }
     let result = Fresh { ix: stale.ix, own }
     let _ = new_folder(mut result.nodes, .None, job.name, own)
+    // Batch contiguous runs of hardlinked files between child walks so
+    // hardlink registration order relative to newly walked subdirs stays
+    // identical to in-order traversal (avoiding lost ownership on patch).
+    let pending: Vec<(u64, Inode)> = []
     for entry in move listing.entries {
         if cancelled.load(.Relaxed) { return Fresh { ix: stale.ix } }
         if !entry.is_dir {
-            let actual = entry.size
-            let size = counted_bytes(entry, state, stale.path)
+            let file_ix = result.nodes.len()
             if entry.nlink > 1 {
-                result.linked.push(LinkedFile { name: entry.name.clone(), id: entry.id, size: actual, nlink: entry.nlink })
+                if local_refresh {
+                    result.link_details.push(LinkedFile { name: entry.name.clone(), id: entry.id, size: entry.size, nlink: entry.nlink })
+                } else {
+                    result.linked.push(entry.name.clone())
+                }
+                pending.push((file_ix, entry.id))
             }
-            add_file(mut result.nodes, 0, move entry.name, size)
+            add_file(mut result.nodes, 0, move entry.name, entry.size)
             continue
         }
         let path = std.path.join(stale.path, entry.name)
@@ -128,16 +150,24 @@ priv fn read_one(root: str, stale: Stale, rules: Rules, state: std.sync.Mutex<Wa
         if known.contains(entry.name) && !entry.dataless {
             result.known_dirs.push(move entry.name)
         } else {
-            let sub = child_job(job, mut entry, move path, progress)
-            let nodes = walk_batch(sub, rules, state, progress, cancelled)
-            graft(mut result.nodes, 0, move nodes)
+            flush_read_hardlinks(mut result.nodes, mut pending, state)
+            let sub = ScanJob {
+                path, name: move entry.name, own: entry.size,
+                depth: job.depth + 1, live: NO_LIVE, dataless: entry.dataless,
+            }
+            let batch = walk_batch(sub, rules, state, progress, cancelled, buffers)
+            graft_nodes(mut result.nodes, 0, move batch.nodes)
         }
+    }
+    flush_read_hardlinks(mut result.nodes, mut pending, state)
+    if !result.link_details.is_empty() {
+        state.with { mut w => let _ = w.hardlink_dirs.insert(stale.path.clone()) }
     }
     result
 }
 
 pub fn read_folders(root: str, stale: Vec<Stale>, hardlinks: Vec<Inode>,
-                    cancelled: std.sync.Atomic<bool> = std.sync.Atomic.new(false)) -> FoldersRead
+                    cancelled: std.sync.Atomic<bool> = std.sync.Atomic.new(false), local_refresh: bool = false) -> FoldersRead
     needs { ScanSys, Platform, std.tasks.Tasks } {
     if cancelled.load(.Acquire) { return FoldersRead {} }
     disable_cloud_downloads()
@@ -146,11 +176,13 @@ pub fn read_folders(root: str, stale: Vec<Stale>, hardlinks: Vec<Inode>,
     for id in hardlinks { let _ = walk.hardlinks.insert(id) }
     let state = std.sync.Mutex.new(move walk)
     let progress = std.sync.Mutex.new(Progress {})
+    let buffers = buffer_pool_new()
+    defer buffer_pool_release(move buffers)
     let group = scan_group(rules.spare, stale.len())
     let fresh = std.tasks.for_n_bounded<Fresh>(stale.len(), group.workers) { i =>
         defer finish_job(group, rules.spare)
         if cancelled.load(.Relaxed) { return Fresh { ix: stale[i].ix } }
-        read_one(root, stale[i], rules, state, progress, cancelled)
+        read_one(root, stale[i], rules, state, progress, cancelled, buffers, local_refresh)
     }
     let w = std.sync.Mutex.into_inner(move state)
     let p = std.sync.Mutex.into_inner(move progress)
@@ -163,7 +195,7 @@ pub fn read_folders(root: str, stale: Vec<Stale>, hardlinks: Vec<Inode>,
 pub fn read_changes(root: str, stale: Vec<Stale>,
                     cancelled: std.sync.Atomic<bool> = std.sync.Atomic.new(false)) -> FoldersRead
     needs { ScanSys, Platform, std.tasks.Tasks } {
-    read_folders(root, stale, [], cancelled)
+    read_folders(root, stale, [], cancelled, true)
 }
 
 priv fn insert_sorted_child(mut nodes: Vec<Node>, parent: u64, child: u64) {
@@ -221,6 +253,7 @@ priv fn remove_sorted_child(mut nodes: Vec<Node>, parent: u64, child: u64) {
 
 priv fn patch_targeted(mut tree: Tree, ix: u64, move files: Vec<FilePatch>, mut newly_freed: Vec<u64>) {
     if files.is_empty() { return }
+    tree.nodes[ix].exclusive = false
     // Keep only the last patch per filename if a caller supplied duplicates.
     let deduped: Vec<FilePatch> = if files.len() <= 1 { move files } else {
         let seen: Map<str, u64> = Map.new()
@@ -267,8 +300,9 @@ priv fn patch_targeted(mut tree: Tree, ix: u64, move files: Vec<FilePatch>, mut 
                 tree.nodes[ix].size = tree.nodes[ix].size.saturating_sub(tree.nodes[c].size)
                 tree.nodes[ix].items = tree.nodes[ix].items.saturating_sub(tree.nodes[c].items)
                 remove_sorted_child(mut tree.nodes, ix, c)
-                reclaim_subtree(mut tree.nodes, c, mut newly_freed, mut tree.hardlink_dirs)
+                reclaim_subtree(mut tree.nodes, c, mut newly_freed, mut tree.hardlink_dirs, mut tree.dir_own)
             } else {
+                tree.nodes[c].exclusive = false
                 let prev = tree.nodes[c].size
                 if prev != p.size {
                     tree.nodes[ix].size = tree.nodes[ix].size.saturating_sub(prev) + p.size
@@ -293,7 +327,7 @@ priv fn patch_targeted(mut tree: Tree, ix: u64, move files: Vec<FilePatch>, mut 
 priv fn reconcile_hardlinks(tree: Tree, fresh: Vec<Fresh>) -> Map<Inode, (u64, str)> {
     let owners: Map<Inode, (u64, str)> = Map.new()
     let has_any = for change in fresh {
-        if !change.gone && !change.targeted && !change.linked.is_empty() && tree.is_attached(change.ix) {
+        if !change.gone && !change.targeted && !change.link_details.is_empty() && tree.is_attached(change.ix) {
             break true
         }
     } else { false }
@@ -301,17 +335,17 @@ priv fn reconcile_hardlinks(tree: Tree, fresh: Vec<Fresh>) -> Map<Inode, (u64, s
     let seen_count: Map<Inode, u64> = Map.new()
     let first_seen: Map<Inode, (u64, str, u64)> = Map.new()
     for change in fresh {
-        if change.gone || change.targeted || change.linked.is_empty() || !tree.is_attached(change.ix) { continue }
+        if change.gone || change.targeted || change.link_details.is_empty() || !tree.is_attached(change.ix) { continue }
         let want: Map<str, u64> = Map.new()
         if !change.recursive {
-            for lf in change.linked { want.insert(lf.name.clone(), 0) }
+            for lf in change.link_details { want.insert(lf.name.clone(), 0) }
             for c in tree.nodes[change.ix].children {
                 if tree.nodes[c].kind == Kind.File && want.contains(tree.nodes[c].name) {
                     want.insert(tree.nodes[c].name.clone(), tree.nodes[c].size)
                 }
             }
         }
-        for lf in change.linked {
+        for lf in change.link_details {
             let count = (seen_count.lookup(lf.id) ?? 0) + 1
             seen_count.insert(lf.id, count)
             if first_seen.lookup(lf.id).is_none() {
@@ -336,27 +370,32 @@ priv fn reconcile_hardlinks(tree: Tree, fresh: Vec<Fresh>) -> Map<Inode, (u64, s
 
 /// Rebase new nodes onto the existing folder. Files still present keep their
 /// selection and the original scan's decision about which hard link to count.
-priv fn patch(mut tree: Tree, move change: Fresh, owners: Map<Inode, (u64, str)>, mut newly_freed: Vec<u64>) {
+priv fn patch(mut tree: Tree, move change: Fresh, owners: Map<Inode, (u64, str)>, mut newly_freed: Vec<u64>) -> bool {
+    let structural = change.recursive
     let ix = change.ix
     let old = std.mem.take(mut tree.nodes[ix].children)
     let files: Map<str, u64> = Map.new()
     let maybe_dead: Vec<u64> = []
     let known: Set<str> = Set.new()
     let linked: Map<str, LinkedFile> = Map.new()
-    let has_linked = !change.linked.is_empty()
+    let has_linked = !change.link_details.is_empty() || !change.linked.is_empty()
+    let named_links: Set<str> = Set.new()
+    for name in move change.linked { let _ = named_links.insert(move name) }
     for name in move change.known_dirs { let _ = known.insert(move name) }
-    for lf in move change.linked { linked.insert(lf.name.clone(), move lf) }
+    for lf in move change.link_details { linked.insert(lf.name.clone(), move lf) }
     for c in old {
         // A previous change in this batch may already have detached c.
         if tree.nodes[c].parent != .Some(ix) { continue }
         if tree.nodes[c].kind == Kind.Other || (!change.recursive && tree.nodes[c].kind == Kind.Dir && known.contains(tree.nodes[c].name)) {
             tree.nodes[ix].children.push(c)
         } else if !change.recursive && tree.nodes[c].kind == Kind.File {
+            tree.nodes[c].exclusive = false
             files.insert(tree.nodes[c].name.clone(), c)
             tree.nodes[c].parent = .None
             maybe_dead.push(c)
         } else {
-            reclaim_subtree(mut tree.nodes, c, mut newly_freed, mut tree.hardlink_dirs)
+            if tree.nodes[c].kind == Kind.Dir { structural = true }
+            reclaim_subtree(mut tree.nodes, c, mut newly_freed, mut tree.hardlink_dirs, mut tree.dir_own)
         }
     }
     // A scan appends parents before their children. Use a translation table
@@ -386,14 +425,18 @@ priv fn patch(mut tree: Tree, move change: Fresh, owners: Map<Inode, (u64, str)>
                     continue
                 }
             } else if files.lookup(node.name) is .Some(existing) {
-                tree.nodes[existing].size = node.size
+                if !named_links.contains(node.name) { tree.nodes[existing].size = node.size }
                 tree.nodes[existing].parent = .Some(ix)
                 tree.nodes[ix].children.push(existing)
                 translated.push(existing)
                 continue
             }
         }
+        if node.kind == Kind.Dir || (parent == ix && node.kind == Kind.File && project_marker(node.name) != .Other) {
+            structural = true
+        }
         node.parent = .Some(parent)
+        node.exclusive = false
         node.children.clear()
         let child = alloc_node(mut tree.nodes, mut tree.free_list, move node)
         translated.push(child)
@@ -401,16 +444,25 @@ priv fn patch(mut tree: Tree, move change: Fresh, owners: Map<Inode, (u64, str)>
     }
     for c in maybe_dead {
         if tree.nodes[c].parent.is_none() {
-            reclaim_subtree(mut tree.nodes, c, mut newly_freed, mut tree.hardlink_dirs)
+            if project_marker(tree.nodes[c].name) != .Other { structural = true }
+            reclaim_subtree(mut tree.nodes, c, mut newly_freed, mut tree.hardlink_dirs, mut tree.dir_own)
         }
     }
     if has_linked { let _ = tree.hardlink_dirs.insert(ix) }
     else if !change.recursive && !tree.hardlink_dirs.is_empty() { let _ = tree.hardlink_dirs.remove(ix) }
     for i in 1..translated.len() {
         let at = translated[i]
-        if tree.nodes[at].kind == Kind.Dir { sort_children(mut tree.nodes, at) }
+        if tree.nodes[at].kind == Kind.Dir {
+            sort_children(mut tree.nodes, at)
+            let sum: u64 = 0
+            for c in tree.nodes[at].children { sum += tree.nodes[c].size }
+            let own = tree.nodes[at].size.saturating_sub(sum)
+            if own > 0 { tree.dir_own.insert(at, own) }
+        }
     }
     finish_folder(mut tree.nodes, ix, change.own)
+    if change.own > 0 { tree.dir_own.insert(ix, change.own) } else { let _ = tree.dir_own.remove(ix) }
+    structural
 }
 
 pub fn record_hardlink_dirs(mut tree: Tree, paths: Vec<str>) {
@@ -423,8 +475,11 @@ pub fn record_hardlink_dirs(mut tree: Tree, paths: Vec<str>) {
     }
 }
 
-pub fn apply_changes(mut tree: Tree, move fresh: Vec<Fresh>) -> u64 {
-    let changed: u64 = 0
+@derive(Copy)
+pub struct ChangeSummary { changed: u64 = 0, structural: bool = false }
+
+pub fn apply_changes_detailed(mut tree: Tree, move fresh: Vec<Fresh>) -> ChangeSummary {
+    let summary = ChangeSummary {}
     let edits = TreeEdits {}
     let newly_freed: Vec<u64> = []
     let owners = reconcile_hardlinks(tree, fresh)
@@ -433,8 +488,9 @@ pub fn apply_changes(mut tree: Tree, move fresh: Vec<Fresh>) -> u64 {
         if !tree.is_attached(ix) { continue }
         if change.gone {
             if ix != 0 {
-                detach_node(mut edits, mut tree.nodes, ix, mut newly_freed, mut tree.hardlink_dirs)
-                changed += 1
+                detach_node(mut edits, mut tree.nodes, ix, mut newly_freed, mut tree.hardlink_dirs, mut tree.dir_own)
+                summary.changed += 1
+                summary.structural = true
             }
             continue
         }
@@ -442,14 +498,18 @@ pub fn apply_changes(mut tree: Tree, move fresh: Vec<Fresh>) -> u64 {
         let old_items = tree.nodes[ix].items
         let parent = tree.nodes[ix].parent
         if change.targeted {
+            for file in change.files {
+                if project_marker(file.name) != .Other { summary.structural = true; break }
+            }
             patch_targeted(mut tree, ix, move change.files, mut newly_freed)
-        } else {
-            patch(mut tree, move change, owners, mut newly_freed)
+        } else if patch(mut tree, move change, owners, mut newly_freed) {
+            summary.structural = true
         }
         let size = tree.nodes[ix].size
         let items = tree.nodes[ix].items
         adjust_parents(mut edits, mut tree.nodes, parent, previous, old_items, size, items)
-        changed += 1
+        clear_exclusive_ancestors(mut tree.nodes, parent)
+        summary.changed += 1
     }
     finish_edits(edits, mut tree.nodes)
     // Delay slot reuse by one cycle so Session.splice and Petal.tick always
@@ -457,5 +517,5 @@ pub fn apply_changes(mut tree: Tree, move fresh: Vec<Fresh>) -> u64 {
     let ready = std.mem.take(mut tree.quarantine)
     if !ready.is_empty() { tree.free_list.append_move(move ready) }
     tree.quarantine = move newly_freed
-    changed
+    summary
 }

@@ -157,7 +157,7 @@ test "a parent refresh cannot reattach a child already removed in the same batch
             Node { name: "new", size: 80, items: 1, kind: .File, parent: .Some(0) },
         ] },
     ]
-    assert apply_changes(mut tree, move changes) == 3
+    assert apply_changes_detailed(mut tree, move changes).changed == 3
     assert !tree.is_attached(4) && tree.nodes[1].children == [5]
     assert tree.nodes[0].children == [3, 2, 1]
     assert tree.nodes[0].size == 330 && tree.nodes[0].items == 3
@@ -183,6 +183,318 @@ test "verified savings skip the initial survey and expire on a same-size refresh
     }
 }
 
+test "directory watcher path normalization strips trailing slashes and preserves root spelling" {
+    assert strip_trailing_slashes("/") == "/"
+    assert strip_trailing_slashes("///") == "/"
+    assert strip_trailing_slashes("/tmp/petal/") == "/tmp/petal"
+    assert strip_trailing_slashes("/tmp/petal/sub///") == "/tmp/petal/sub"
+
+    // Symlinked roots like /tmp -> /private/tmp must keep the tree's spelling.
+    assert map_watched_folder("/private/tmp/scan/", "/tmp/scan", "/private/tmp/scan") == "/tmp/scan"
+    assert map_watched_folder("/private/tmp/scan/a/b/", "/tmp/scan", "/private/tmp/scan") == "/tmp/scan/a/b"
+    // Sibling prefix must not be rewritten into the watched root.
+    assert map_watched_folder("/private/tmp/scan2/a/", "/tmp/scan", "/private/tmp/scan") == "/private/tmp/scan2/a"
+    // Root volume and symlink pointing to root volume.
+    assert map_watched_folder("/", "/", "/") == "/"
+    assert map_watched_folder("/Users/alice/", "/", "/") == "/Users/alice"
+    assert map_watched_folder("/", "/link-root", "/") == "/link-root"
+    assert map_watched_folder("/Users/alice/", "/link-root", "/") == "/link-root/Users/alice"
+}
+
+test "session stop notifies watcher and watching active never clears a lost flag" {
+    provide { RealTime, Darwin, UserHome(REFRESH_HOME.clone()), std.sys.Host, std.os.Libc,
+              AppKit, objc.Runtime, objc.ArcRuntime, objc.TryRuntime, objc.DarwinArc, objc.DarwinAutoreleasePool } {
+        let w = Worker.new()
+        defer Worker.release(move w)
+        defer w.shutdown()
+        let s = refresh_session(MIN_SIZE)
+        s.generation = 1
+        w.generation.store(1, .Release)
+        s.receive(w, .Events { folders: ["$REFRESH_HOME/Downloads"], lost: true }, 500)
+        assert s.out_of_date
+        // A late Watching(true) must not clear out_of_date once lost was seen.
+        s.receive(w, .Watching(true), 510)
+        assert s.out_of_date
+        // Stopping a session sends an empty WatchRoot so watch_roots tears down immediately.
+        s.stop()
+        let _ = s.poll(w)
+        let stop_msg = w.roots.try_recv()
+        assert stop_msg is .Ok(root) && root.id == s.generation && root.path.is_empty()
+    }
+}
+
+priv fn assert_findings_match(session: Session) needs { Platform } {
+    let expected = from_tree(session.tree, Bases.for_root(session.tree.root_path))
+    assert session.findings.len() == expected.len()
+    for i in 0..expected.len() {
+        let got = session.findings[i]
+        let want = expected[i]
+        assert got.title == want.title
+        assert got.path == want.path
+        assert got.nodes == want.nodes
+        assert got.allocated == want.allocated
+        assert got.size == want.size
+        assert got.safety == want.safety
+        assert got.fix == want.fix
+    }
+}
+
+test "incremental splice findings exactly match fresh from_tree across size crossings and project edits" {
+    provide { RealTime, Darwin, std.sys.Host, std.os.Libc, ScanSys, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("petal-inc-eq")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = project_fixture(tmp.path())?
+        defer close_fixture(root)
+        fixture_file(root, "Downloads/installer.dmg")?
+        fixture_file(root, "app/package.json")?
+        fixture_file(root, "app/yarn.lock")?
+        fixture_file(root, "app/Cargo.toml")?
+        fixture_file(root, "app/node_modules/lib.js")?
+        fixture_file(root, "app/target/bin")?
+        fixture_file(root, "app/.git/objects/aa/blob")?
+        provide { UserHome(root.clone()) } {
+            let tree = scan(root)
+            let (initial_findings, initial_index) = findings_and_index_after_scan(tree, [])
+            let s = Session { root: root.clone() }
+            s.finish(move tree, move initial_findings, 100, move initial_index)
+            assert s.findings.is_empty()
+            assert_findings_match(s)
+
+            // 1. Non-structural splice: Downloads crosses MIN_SIZE upward, then node_modules crosses MIN_SIZE upward.
+            let dl = s.tree.find("$root/Downloads") ?? 0
+            let nm = s.tree.find("$root/app/node_modules") ?? 0
+            let tg = s.tree.find("$root/app/target") ?? 0
+            let git_aa = s.tree.find("$root/app/.git/objects/aa") ?? 0
+            s.splice(FoldersRead { fresh: [Fresh { ix: dl, nodes: [
+                Node { name: "Downloads", kind: .Dir, size: 0 },
+                Node { name: "installer.dmg", kind: .File, size: MIN_SIZE + 1000, parent: .Some(0), items: 1 },
+            ] }] }, .None)
+            assert s.findings.len() == 1 && s.findings[0].title == "Downloads"
+            assert_findings_match(s)
+
+            s.splice(FoldersRead { fresh: [Fresh { ix: nm, nodes: [
+                Node { name: "node_modules", kind: .Dir, size: 0 },
+                Node { name: "lib.js", kind: .File, size: MIN_SIZE + 5000, parent: .Some(0), items: 1 },
+            ] }] }, .None)
+            assert s.findings.len() == 2 && s.findings[0].title == "node_modules" && s.findings[1].title == "Downloads"
+            assert_findings_match(s)
+
+            // 2. Non-structural splice: Cargo target & Git loose objects cross MIN_SIZE upward.
+            s.splice(FoldersRead { fresh: [
+                Fresh { ix: tg, nodes: [
+                    Node { name: "target", kind: .Dir, size: 0 },
+                    Node { name: "bin", kind: .File, size: MIN_SIZE + 2000, parent: .Some(0), items: 1 },
+                ] },
+                Fresh { ix: git_aa, nodes: [
+                    Node { name: "aa", kind: .Dir, size: 0 },
+                    Node { name: "blob", kind: .File, size: MIN_SIZE + 3000, parent: .Some(0), items: 1 },
+                ] },
+            ] }, .None)
+            assert s.findings.len() == 4
+            assert_findings_match(s)
+
+            // 3. Non-structural splice: Downloads shrinks below MIN_SIZE -> disappears.
+            s.splice(FoldersRead { fresh: [Fresh { ix: dl, nodes: [
+                Node { name: "Downloads", kind: .Dir, size: 0 },
+                Node { name: "installer.dmg", kind: .File, size: 100, parent: .Some(0), items: 1 },
+            ] }] }, .None)
+            assert s.findings.len() == 3
+            assert_findings_match(s)
+
+            // 4. Structural splice: delete node_modules -> finding disappears.
+            s.splice(FoldersRead { fresh: [Fresh { ix: nm, gone: true }] }, .None)
+            assert s.findings.len() == 2
+            assert_findings_match(s)
+
+            // 5. Structural splice: re-add node_modules in parent listing -> finding reappears.
+            let app = s.tree.find("$root/app") ?? 0
+            s.splice(FoldersRead { fresh: [Fresh {
+                ix: app,
+                known_dirs: ["target", ".git"],
+                nodes: [
+                    Node { name: "app", kind: .Dir, size: 0 },
+                    Node { name: "package.json", kind: .File, size: 10, parent: .Some(0), items: 1 },
+                    Node { name: "yarn.lock", kind: .File, size: 10, parent: .Some(0), items: 1 },
+                    Node { name: "Cargo.toml", kind: .File, size: 10, parent: .Some(0), items: 1 },
+                    Node { name: "node_modules", kind: .Dir, size: MIN_SIZE + 9000, parent: .Some(0), items: 1 },
+                    Node { name: "bundle.js", kind: .File, size: MIN_SIZE + 9000, parent: .Some(4), items: 1 },
+                ],
+            }] }, .None)
+            assert s.findings.len() == 3 && s.findings[0].title == "node_modules"
+            assert_findings_match(s)
+
+            // 6. Structural splice: remove yarn.lock (marker file) -> node_modules stops qualifying!
+            s.splice(FoldersRead { fresh: [Fresh {
+                ix: app,
+                known_dirs: ["target", ".git", "node_modules"],
+                nodes: [
+                    Node { name: "app", kind: .Dir, size: 0 },
+                    Node { name: "package.json", kind: .File, size: 10, parent: .Some(0), items: 1 },
+                    Node { name: "Cargo.toml", kind: .File, size: 10, parent: .Some(0), items: 1 },
+                ],
+            }] }, .None)
+            assert s.findings.len() == 2
+            assert_findings_match(s)
+        }
+    }
+}
+
+test "splice and patch clear exclusive on patched dir, retained files and ancestors" {
+    provide { RealTime, Darwin, UserHome(REFRESH_HOME.clone()), std.sys.Host, std.os.Libc } {
+        let tree = Tree { root_path: REFRESH_HOME.clone(), nodes: [
+            Node { name: "petal-refresh-fixture", kind: .Dir, exclusive: true, size: MIN_SIZE + 8192, children: [1, 5], items: 3 },
+            Node { name: "Downloads", kind: .Dir, exclusive: true, size: MIN_SIZE + 4096, parent: .Some(0), children: [2, 3], items: 2 },
+            Node { name: "archive.zip", kind: .File, exclusive: true, size: MIN_SIZE, parent: .Some(1), items: 1 },
+            Node { name: "untouched", kind: .Dir, exclusive: true, size: 4096, parent: .Some(1), children: [4], items: 1 },
+            Node { name: "keep.bin", kind: .File, exclusive: true, size: 4096, parent: .Some(3), items: 1 },
+            Node { name: "Other", kind: .Dir, exclusive: true, size: 4096, parent: .Some(0), children: [6], items: 1 },
+            Node { name: "other.bin", kind: .File, exclusive: true, size: 4096, parent: .Some(5), items: 1 },
+        ] }
+        let s = Session { root: REFRESH_HOME.clone(), tree }
+        s.rebuild_findings()
+        assert s.findings.len() == 1 && !s.findings[0].pending
+        // Exclusive file resolves immediately without a worker round-trip.
+        s.collect(2)
+        assert s.collector_frees == .Some(MIN_SIZE) && !s.estimate_due
+        // Same-size replacement of archive.zip inside Downloads (keeping untouched dir).
+        let read = FoldersRead { fresh: [Fresh {
+            ix: 1, known_dirs: ["untouched"], nodes: [
+                Node { name: "Downloads", kind: .Dir, size: 0, children: [1] },
+                Node { name: "archive.zip", kind: .File, size: MIN_SIZE, parent: .Some(0), items: 1 },
+            ]
+        }] }
+        s.splice(move read, .None)
+        assert !s.tree.nodes[0].exclusive
+        assert !s.tree.nodes[1].exclusive
+        assert !s.tree.nodes[2].exclusive
+        assert s.tree.nodes[3].exclusive && s.tree.nodes[4].exclusive
+        assert s.tree.nodes[5].exclusive && s.tree.nodes[6].exclusive
+        assert s.collector_frees.is_none() && s.estimate_due
+        assert s.findings.len() == 1 && s.findings[0].pending
+    }
+}
+
+test "stale scans and queued changes disable exclusive estimates and finding surveys" {
+    provide { RealTime, Darwin, UserHome(REFRESH_HOME.clone()), std.sys.Host, std.os.Libc,
+              AppKit, objc.Runtime, objc.ArcRuntime, objc.TryRuntime, objc.DarwinArc, objc.DarwinAutoreleasePool } {
+        for scenario in 0..4 {
+            let w = Worker.new()
+            defer Worker.release(move w)
+            defer w.shutdown()
+            let tree = Tree { root_path: REFRESH_HOME.clone(), nodes: [
+                Node { name: "petal-refresh-fixture", kind: .Dir, exclusive: true, size: MIN_SIZE, children: [1], items: 1 },
+                Node { name: "Downloads", kind: .Dir, exclusive: true, size: MIN_SIZE, parent: .Some(0), children: [2], items: 1 },
+                Node { name: "archive.zip", kind: .File, exclusive: true, size: MIN_SIZE, parent: .Some(1), items: 1 },
+            ] }
+            let found = findings_after_scan(tree, [])
+            assert found.len() == 1 && !found[0].pending
+            let s = Session { root: REFRESH_HOME.clone(), out_of_date: scenario == 0, refreshing: scenario == 2 }
+            if scenario == 1 { let _ = s.changes.insert("$REFRESH_HOME/Downloads") }
+            if scenario == 3 { let _ = s.file_changes.insert("$REFRESH_HOME/Downloads/archive.zip") }
+            s.finish(move tree, move found, now_ms())
+            // A pending change invalidates exclusive hints, including the ones from the scan itself.
+            assert s.findings.len() == 1 && s.findings[0].pending
+            s.queue_surveys(w)
+            let .Ok(survey_work) = w.surveys.try_recv() else { assert false; return }
+            let .Survey { plan: s_plan, .. } = survey_work.action else { assert false; return }
+            assert s_plan.known_freed == 0 && s_plan.paths == ["$REFRESH_HOME/Downloads"]
+            assert s_plan.pruned.dirs.is_empty()
+            s.collect(2)
+            assert s.collector_frees.is_none() && s.estimate_due
+            let _ = s.poll(w)
+            let .Ok(est_work) = w.estimates.try_recv() else { assert false; return }
+            let .Estimate { plan: e_plan, .. } = est_work.action else { assert false; return }
+            assert e_plan.known_freed == 0 && e_plan.paths == ["$REFRESH_HOME/Downloads/archive.zip"]
+            assert e_plan.pruned.dirs.is_empty()
+        }
+    }
+}
+
+test "a lost event clears immediate savings and rechecks retained selections" {
+    provide { RealTime, Darwin, UserHome("/chart"), std.sys.Host, std.os.Libc } {
+        let w = Worker.new()
+        defer Worker.release(move w)
+        defer w.shutdown()
+        let s = chart_example()
+        w.generation.store(s.generation, .Release)
+        s.tree.nodes[3].exclusive = true
+        s.collect(3)
+        let before = s.collector_version
+        assert s.collector_frees == .Some(200) && !s.estimate_due
+        s.receive(w, .Events { folders: [], lost: true }, now_ms())
+        assert s.out_of_date && s.collector_frees.is_none() && s.estimate_due
+        assert s.collector_version > before
+        let _ = s.poll(w)
+        let .Ok(work) = w.estimates.try_recv() else { assert false; return }
+        let .Estimate { version, plan } = work.action else { assert false; return }
+        assert version == s.collector_version && plan.known_freed == 0
+        assert plan.paths == ["/chart/file.txt"] && plan.pruned.dirs.is_empty()
+    }
+}
+
+test "a failed root refresh keeps the tree but disables hints on retained descendants" {
+    provide { RealTime, Darwin, UserHome("/chart"), std.sys.Host, std.os.Libc } {
+        let w = Worker.new()
+        defer Worker.release(move w)
+        defer w.shutdown()
+        let s = chart_example()
+        s.tree.nodes[3].exclusive = true
+        s.tree.nodes[7].exclusive = true
+        s.collect(7)
+        assert s.collector_frees == .Some(400)
+        s.refreshing = true
+        s.receive(w, .Refreshed {
+            changes: FoldersRead { fresh: [Fresh { ix: 0, gone: true }] }, volumes: .None
+        }, now_ms())
+        assert s.out_of_date && !s.refreshing && s.tree.is_attached(7)
+        assert s.collector_frees.is_none() && s.estimate_due
+        s.empty_collector()
+        s.collect(3)
+        assert s.collector_frees.is_none() && s.estimate_due
+    }
+}
+
+test "a lost event invalidates queued mixed estimates and findings before stale replies settle" {
+    provide { RealTime, Darwin, UserHome("/chart"), std.sys.Host, std.os.Libc } {
+        let w = Worker.new()
+        defer Worker.release(move w)
+        defer w.shutdown()
+        let s = chart_example()
+        w.generation.store(s.generation, .Release)
+        s.tree.nodes[2].exclusive = true
+        s.findings = [Finding {
+            title: "Group", blurb: "", safety: .Review, fix: .Trash,
+            size: 500, allocated: 500, nodes: [2, 3], pending: true
+        }]
+        s.sync_findings()
+        s.surveys_due = true
+        s.collect(2)
+        s.collect(3)
+        let _ = s.poll(w)
+        let .Ok(old_estimate) = w.estimates.try_recv() else { assert false; return }
+        let .Ok(old_survey) = w.surveys.try_recv() else { assert false; return }
+        let .Estimate { version, plan: a } = old_estimate.action else { assert false; return }
+        let .Survey { seq: prior, plan: b, .. } = old_survey.action else { assert false; return }
+        assert a.known_freed == 300 && b.known_freed == 300
+        s.receive(w, .Events { folders: [], lost: true }, now_ms())
+        s.receive(w, .Estimate { version, bytes: 500 }, now_ms())
+        s.receive(w, .Survey { seq: prior, title: "Group", nodes: [2, 3], allocated: 500, bytes: 500 }, now_ms())
+        assert s.collector_frees.is_none() && s.findings[0].pending
+        let _ = s.poll(w)
+        let .Ok(retry_estimate) = w.estimates.try_recv() else { assert false; return }
+        let .Ok(retry_survey) = w.surveys.try_recv() else { assert false; return }
+        let .Estimate { version: new_version, plan: c } = retry_estimate.action else { assert false; return }
+        let .Survey { seq: next, plan: d, .. } = retry_survey.action else { assert false; return }
+        assert new_version > version && c.known_freed == 0 && d.known_freed == 0
+        assert c.paths == ["/chart/Downloads", "/chart/file.txt"] && d.paths == c.paths
+        assert c.pruned.dirs.is_empty() && d.pruned.dirs.is_empty()
+        s.receive(w, .Estimate { version: new_version, bytes: 200 }, now_ms())
+        assert next > prior
+        s.receive(w, .Survey { seq: next, title: "Group", nodes: [2, 3], allocated: 500, bytes: 200 }, now_ms())
+        assert s.collector_frees == .Some(200) && !s.findings[0].pending && s.findings[0].size == 200
+    }
+}
+
 test "targeted file refresh matches fresh scan across create, grow, shrink, delete, rename and symlink" {
     provide { RealTime, Darwin, UserHome("/tmp"), std.sys.Host, std.os.Libc, ScanSys, std.tasks.PoolTasks } {
         let temp = std.r#test.TempDir.with_prefix("petal-targeted")?
@@ -200,7 +512,7 @@ test "targeted file refresh matches fresh scan across create, grow, shrink, dele
         let r1 = read_changes(root, [tree.stale_files(wide, ["f_10.bin"])])
         assert r1.fresh.len() == 1 && r1.fresh[0].targeted
         let d1 = std.json.decode<FoldersRead>(std.json.encode(r1))?
-        assert apply_changes(mut tree, move d1.fresh) == 1
+        assert apply_changes_detailed(mut tree, move d1.fresh).changed == 1
         assert tree.find("$root/wide/f_10.bin") == .Some(f10)
         assert fingerprint(tree) == fingerprint(scan(root))
 
@@ -208,7 +520,7 @@ test "targeted file refresh matches fresh scan across create, grow, shrink, dele
         scan_file("$root/wide/f_10.bin", 512)?
         let r2 = read_changes(root, [tree.stale_files(wide, ["f_10.bin"])])
         assert r2.fresh.len() == 1 && r2.fresh[0].targeted
-        assert apply_changes(mut tree, move r2.fresh) == 1
+        assert apply_changes_detailed(mut tree, move r2.fresh).changed == 1
         assert tree.find("$root/wide/f_10.bin") == .Some(f10)
         assert fingerprint(tree) == fingerprint(scan(root))
 
@@ -221,7 +533,7 @@ test "targeted file refresh matches fresh scan across create, grow, shrink, dele
             "added.bin", "link_to_sub", "f_20.bin", "f_30.bin", "f_30_renamed.bin", "never_existed.bin"
         ])])
         assert r3.fresh.len() == 1 && r3.fresh[0].targeted
-        assert apply_changes(mut tree, move r3.fresh) == 1
+        assert apply_changes_detailed(mut tree, move r3.fresh).changed == 1
         assert fingerprint(tree) == fingerprint(scan(root))
     }
 }
@@ -243,7 +555,7 @@ test "targeted refresh falls back cleanly for dirs, bursts, hardlinks, case rena
         scan_file("$root/dir/replace_me/inside.bin", 16384)?
         let r_dir = read_changes(root, [tree.stale_files(dir, ["replace_me"])])
         assert r_dir.fresh.len() == 1 && !r_dir.fresh[0].targeted
-        assert apply_changes(mut tree, move r_dir.fresh) == 1
+        assert apply_changes_detailed(mut tree, move r_dir.fresh).changed == 1
         assert fingerprint(tree) == fingerprint(scan(root))
 
         // 2. Directory replaced by file via Session.refresh -> full listing.
@@ -259,7 +571,7 @@ test "targeted refresh falls back cleanly for dirs, bursts, hardlinks, case rena
         let .Refresh { stale: stale_sub, .. } = req_sub.action else { assert false; return }
         assert stale_sub.len() == 1 && stale_sub[0].files.is_empty()
         let r_sub = read_changes(root, stale_sub)
-        assert apply_changes(mut s.tree, move r_sub.fresh) == 1
+        assert apply_changes_detailed(mut s.tree, move r_sub.fresh).changed == 1
         assert fingerprint(s.tree) == fingerprint(scan(root))
 
         // 3. >16 events burst -> Session.refresh and read_changes both fall back.
@@ -276,7 +588,7 @@ test "targeted refresh falls back cleanly for dirs, bursts, hardlinks, case rena
         assert stale_burst.len() == 1 && stale_burst[0].files.is_empty()
         let r_burst = read_changes(root, [s.tree.stale_files(dir, move burst)])
         assert r_burst.fresh.len() == 1 && !r_burst.fresh[0].targeted
-        assert apply_changes(mut s.tree, move r_burst.fresh) == 1
+        assert apply_changes_detailed(mut s.tree, move r_burst.fresh).changed == 1
         assert fingerprint(s.tree) == fingerprint(scan(root))
 
         // 4. Hardlink created -> read_targeted sees nlink > 1, falls back, records hardlink_dirs;
@@ -284,7 +596,7 @@ test "targeted refresh falls back cleanly for dirs, bursts, hardlinks, case rena
         std.os.link_bytes("$root/dir/f_0.bin", "$root/dir/f_0_link.bin")?
         let r_hl = read_changes(root, [s.tree.stale_files(dir, ["f_0_link.bin"])])
         assert r_hl.fresh.len() == 1 && !r_hl.fresh[0].targeted
-        assert apply_changes(mut s.tree, move r_hl.fresh) == 1
+        assert apply_changes_detailed(mut s.tree, move r_hl.fresh).changed == 1
         assert s.tree.hardlink_dirs.contains(dir)
         assert fingerprint(s.tree) == fingerprint(scan(root))
 
@@ -296,7 +608,7 @@ test "targeted refresh falls back cleanly for dirs, bursts, hardlinks, case rena
         let .Refresh { stale: stale_hl_del, .. } = req_hl_del.action else { assert false; return }
         assert stale_hl_del.len() == 1 && stale_hl_del[0].files.is_empty()
         let r_hl_del = read_changes(root, stale_hl_del)
-        assert apply_changes(mut s.tree, move r_hl_del.fresh) == 1
+        assert apply_changes_detailed(mut s.tree, move r_hl_del.fresh).changed == 1
         assert !s.tree.hardlink_dirs.contains(dir)
         assert fingerprint(s.tree) == fingerprint(scan(root))
 
@@ -304,14 +616,14 @@ test "targeted refresh falls back cleanly for dirs, bursts, hardlinks, case rena
         std.sys.Fs.rename("$root/dir/CaseFile.txt", "$root/dir/casefile.txt")?
         let r_case = read_changes(root, [s.tree.stale_files(dir, ["CaseFile.txt", "casefile.txt"])])
         assert r_case.fresh.len() == 1 && !r_case.fresh[0].targeted
-        assert apply_changes(mut s.tree, move r_case.fresh) == 1
+        assert apply_changes_detailed(mut s.tree, move r_case.fresh).changed == 1
         assert fingerprint(s.tree) == fingerprint(scan(root))
 
         // 6. Disappeared parent dir -> gone: true.
         std.sys.Fs.remove_tree("$root/dir")?
         let r_gone = read_changes(root, [s.tree.stale_files(dir, ["f_1.bin"])])
         assert r_gone.fresh.len() == 1 && r_gone.fresh[0].gone
-        assert apply_changes(mut s.tree, move r_gone.fresh) == 1
+        assert apply_changes_detailed(mut s.tree, move r_gone.fresh).changed == 1
         assert fingerprint(s.tree) == fingerprint(scan(root))
     }
 }
@@ -661,13 +973,13 @@ test "hardlink refresh preserves counted allocation across reversed batch order 
 
         // 1. Refreshing ONLY zero_dir must NOT double-count the cross-folder hardlink.
         let r_single = read_changes(root, [tree.stale(zero_dir, false)])
-        assert apply_changes(mut tree, move r_single.fresh) == 1
+        assert apply_changes_detailed(mut tree, move r_single.fresh).changed == 1
         assert tree.nodes[zero_ix].size == 0
         assert tree.nodes[0].size == alloc
 
         // 2. Refreshing [zero_dir, counted_dir] in reversed order must NOT drop both links to 0!
         let r_both = read_changes(root, [tree.stale(zero_dir, false), tree.stale(counted_dir, false)])
-        assert apply_changes(mut tree, move r_both.fresh) == 2
+        assert apply_changes_detailed(mut tree, move r_both.fresh).changed == 2
         assert tree.nodes[a_ix].size + tree.nodes[b_ix].size == alloc
         assert tree.nodes[0].size == alloc
 
@@ -678,7 +990,7 @@ test "hardlink refresh preserves counted allocation across reversed batch order 
         let .Some(st_a) = metadata("$root/dir_a/a.bin") else { assert false; return }
         assert st_a.nlink == 2 && st_a.size == 0
         let r_trunc = read_changes(root, [tree.stale(zero_dir, false), tree.stale(counted_dir, false)])
-        assert apply_changes(mut tree, move r_trunc.fresh) == 2
+        assert apply_changes_detailed(mut tree, move r_trunc.fresh).changed == 2
         assert tree.nodes[a_ix].size == 0 && tree.nodes[b_ix].size == 0
         assert tree.nodes[0].size == 0
 
@@ -692,7 +1004,7 @@ test "hardlink refresh preserves counted allocation across reversed batch order 
         let .Some(st_grow) = metadata("$root/dir_a/a.bin") else { assert false; return }
         assert st_grow.nlink == 2 && st_grow.size >= 8192
         let r_grow = read_changes(root, [tree.stale(zero_dir, false), tree.stale(counted_dir, false)])
-        assert apply_changes(mut tree, move r_grow.fresh) == 2
+        assert apply_changes_detailed(mut tree, move r_grow.fresh).changed == 2
         assert tree.nodes[a_ix].size + tree.nodes[b_ix].size == st_grow.size
         assert tree.nodes[0].size == st_grow.size
     }

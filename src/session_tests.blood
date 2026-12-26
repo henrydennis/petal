@@ -34,6 +34,7 @@ test "app-managed and command-only data stay out of the collector" {
         Finding { title: "Packed", blurb: "", safety: .Review, size: 300, allocated: 300, nodes: [2], fix: .GitGc },
         Finding { title: "Local", blurb: "", safety: .Review, size: 200, allocated: 200, nodes: [3], fix: .Trash }
     ]
+    s.sync_findings()
     s.collect_finding(0)
     s.collect_finding(1)
     s.collect(4)
@@ -157,7 +158,7 @@ test "trash completion detaches selections and moves focus to the surviving pare
         s.collect(1)
         s.collect(3)
         s.trashing = true
-        s.trash_result("")
+        s.trash_result(TrashReply {})
         assert s.focus == 0 && s.tree.nodes[0].size == 300
         assert s.collector.is_empty() && !s.trashing && !s.tree.is_attached(7)
         assert s.notice.contains("Moved 2")
@@ -235,4 +236,380 @@ test "batch detach updates ancestor sizes once and ignores detached descendants"
     assert tree.nodes[1].children == [5] && tree.nodes[1].size == 100
     assert tree.nodes[2].children.is_empty() && tree.nodes[2].size == 0
     assert !tree.is_attached(4) && !tree.is_attached(8) && tree.is_attached(5)
+}
+
+test "non-collectable findings block exact roots and deep descendants without blocking siblings" {
+    let s = Session { root: "/work" }
+    s.tree.root_path = "/work"
+    // 0: /work
+    // 1: /work/repo
+    // 2: /work/repo/.git
+    // 3: /work/repo/.git/objects
+    // 4: /work/repo/.git/objects/packfile
+    // 5: /work/repo/node_modules
+    // 6: /work/repo/node_modules/pkg
+    // 7: /work/managed
+    // 8: /work/managed/sub
+    s.tree.nodes = [
+        Node { name: "work", kind: .Dir, size: 1000, children: [1, 7] },
+        Node { name: "repo", kind: .Dir, size: 700, parent: .Some(0), children: [2, 5] },
+        Node { name: ".git", kind: .Dir, size: 300, parent: .Some(1), children: [3] },
+        Node { name: "objects", kind: .Dir, size: 300, parent: .Some(2), children: [4] },
+        Node { name: "packfile", kind: .File, size: 300, parent: .Some(3) },
+        Node { name: "node_modules", kind: .Dir, size: 400, parent: .Some(1), children: [6] },
+        Node { name: "pkg", kind: .Dir, size: 400, parent: .Some(5) },
+        Node { name: "managed", kind: .Dir, size: 300, parent: .Some(0), children: [8] },
+        Node { name: "sub", kind: .File, size: 300, parent: .Some(7) },
+    ]
+    s.findings = [
+        Finding { title: "Unpacked Git data", blurb: "", safety: .Review, size: 300, allocated: 300, nodes: [2], fix: .GitGc },
+        Finding { title: "Command tool", blurb: "", safety: .Safe, size: 300, allocated: 300, nodes: [7], fix: .Command("tool prune") },
+        Finding { title: "node_modules", blurb: "", safety: .Safe, size: 400, allocated: 400, nodes: [5, 4, 8], fix: .Trash },
+    ]
+    s.sync_findings()
+    assert !s.can_collect(2) && !s.can_collect(3) && !s.can_collect(4)
+    assert !s.can_collect(7) && !s.can_collect(8)
+    assert s.can_collect(1) && s.can_collect(5) && s.can_collect(6)
+    s.collect_finding(2)
+    assert s.collector == [5] && s.is_collected(5) && s.is_collected(6)
+    assert !s.is_collected(2) && !s.is_collected(4) && !s.is_collected(8)
+    // Root itself in non_collectable blocks every descendant.
+    s.findings.push(Finding { title: "Root managed", blurb: "", safety: .ManageInApp, size: 1000, allocated: 1000, nodes: [0], fix: .InApp })
+    s.sync_findings()
+    assert !s.can_collect(1) && !s.can_collect(5) && !s.can_collect(6)
+}
+
+test "collector index stays exact across nested superseding, uncollect and undo" {
+    let a = Petal { session: chart_example(), now: 1000 }
+    // Collect leaf 7 (under 4 -> 1) and sibling 3, then supersede 7 with 4, then uncollect 4,
+    // then collect 7 again and supersede with 1.
+    a.session.collect(7)
+    a.session.collect(3)
+    assert a.session.collector == [7, 3] && a.session.is_collected(7) && a.session.is_collected(3)
+    assert !a.session.is_collected(4) && !a.session.is_collected(5)
+    a.session.collect(4)
+    assert a.session.collector == [3, 4] && a.session.is_collected(7) && a.session.is_collected(4)
+    assert !a.session.collector_set.contains(7) && a.session.collector_set.contains(4)
+    a.session.uncollect(4)
+    assert a.session.collector == [3] && !a.session.is_collected(7) && !a.session.is_collected(4)
+    a.session.collect(7)
+    a.session.collect(5)
+    assert a.session.collector == [3, 7, 5]
+    a.session.collect(1)
+    assert a.session.collector == [3, 1] && a.session.is_collected(7) && a.session.is_collected(5)
+    assert a.session.collector_set.len() == 2
+
+    // Undo restores prior snapshot and keeps index exact for subsequent superseding.
+    a.save_undo([7, 5])
+    a.session.empty_collector()
+    assert a.session.collector_set.is_empty() && a.session.collected_ancestors.is_empty()
+    a.undo_collector()
+    assert a.session.collector == [7, 5] && a.session.is_collected(7) && a.session.is_collected(5)
+    assert !a.session.is_collected(1) && !a.session.is_collected(4)
+    a.session.collect(4)
+    assert a.session.collector == [5, 4] && a.session.is_collected(7) && a.session.collector_set.len() == 2
+}
+
+test "collect_finding supersedes descendants regardless of node ordering" {
+    let s = chart_example()
+    // Child before parent and parent before child inside the same finding.
+    s.findings = [
+        Finding { title: "Child first", blurb: "", safety: .Safe, size: 500, allocated: 500, nodes: [7, 4, 1], fix: .Trash },
+        Finding { title: "Parent first", blurb: "", safety: .Safe, size: 500, allocated: 500, nodes: [1, 4, 7], fix: .Trash },
+    ]
+    s.sync_findings()
+    s.collect_finding(0)
+    assert s.collector == [1] && s.collector_set.len() == 1 && s.finding_collected(0) && s.finding_collected(1)
+    s.empty_collector()
+    s.collect_finding(1)
+    assert s.collector == [1] && s.collector_set.len() == 1 && s.finding_collected(0) && s.finding_collected(1)
+}
+
+test "splice deduplicates large unreadable lists while preserving distinct records" {
+    provide { RealTime, Darwin, UserHome("/fixture"), std.sys.Host, std.os.Libc } {
+        let s = chart_example()
+        for i in 0..40 {
+            s.tree.unreadable.push(Unreadable { path: "/chart/u$i", whole: true, errors: 1 })
+        }
+        let incoming: Vec<Unreadable> = []
+        // Duplicates of existing entries
+        for i in 0..20 {
+            incoming.push(Unreadable { path: "/chart/u$i", whole: true, errors: 1 })
+        }
+        // Same path as u0 but different whole flag -> distinct record
+        incoming.push(Unreadable { path: "/chart/u0", whole: false, errors: 1 })
+        // Duplicate of the distinct record inside the same batch
+        incoming.push(Unreadable { path: "/chart/u0", whole: false, errors: 1 })
+        // Brand new entries (with intra-batch duplicate)
+        incoming.push(Unreadable { path: "/chart/new1", whole: true, errors: 2 })
+        incoming.push(Unreadable { path: "/chart/new1", whole: true, errors: 2 })
+        s.splice(FoldersRead { unreadable: incoming }, .None)
+        assert s.tree.unreadable.len() == 42
+        assert s.tree.unreadable.contains(Unreadable { path: "/chart/u0", whole: false, errors: 1 })
+        assert s.tree.unreadable.contains(Unreadable { path: "/chart/new1", whole: true, errors: 2 })
+    }
+}
+
+test "send_admin resolves wide unreadable batches accurately and skips non-directories" {
+    provide { RealTime, Darwin, UserHome("/fixture"), std.sys.Host, std.os.Libc } {
+        let root = "/wide"
+        let nodes: Vec<Node> = [Node { name: "wide", kind: .Dir, size: 0 }]
+        for i in 0..100 {
+            nodes[0].children.push(i + 1)
+            nodes.push(Node { name: "d$i", kind: if i == 99 { Kind.File } else { Kind.Dir }, size: 0, parent: .Some(0) })
+        }
+        let tree = Tree { root_path: root.clone(), nodes }
+        for i in 0..100 {
+            tree.unreadable.push(Unreadable { path: "$root/d$i", whole: i % 2 == 0, errors: 1 })
+        }
+        tree.unreadable.push(Unreadable { path: "$root/missing", whole: true, errors: 1 })
+        let s = Session { root: root.clone(), tree }
+        let w = Worker.new()
+        defer Worker.release(move w)
+        defer w.shutdown()
+        s.send_admin(w)
+        // d0..d98 are directories (99); d99 is a file and missing is absent.
+        assert s.asked.len() == 99
+        assert s.asked[0].ix == 1 && s.asked[0].recursive
+        assert s.asked[1].ix == 2 && !s.asked[1].recursive
+        assert s.asked[98].ix == 99 && s.asked[98].recursive
+    }
+}
+
+test "refresh filters nested and fallback admin_paths without false positives" {
+    let w = Worker.new()
+    defer Worker.release(move w)
+    defer w.shutdown()
+    let s = chart_example()
+    // Attached admin path + detached/non-existent admin path + prefix-similar sibling
+    s.admin_paths = ["/chart/Music", "/chart/Gone/Sub"]
+    let _ = s.changes.insert("/chart/Music")
+    let _ = s.changes.insert("/chart/Music/Albums")
+    let _ = s.changes.insert("/chart/Music/Albums/song.flac")
+    let _ = s.changes.insert("/chart/Downloads")
+    s.refresh(w, 3000)
+    assert s.out_of_date && s.refreshing
+    let .Ok(req) = w.requests.try_recv() else { assert false; return }
+    let .Refresh { stale, .. } = req.action else { assert false; return }
+    assert stale.len() == 1 && stale[0].ix == 2
+}
+
+test "parent-cached trash validation matches security checks for siblings, symlinks, bundles and bad names" {
+    provide { RealTime, Darwin, UserHome(""), std.sys.Host, std.os.Libc, ScanSys, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("petal-trash-cache")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+        scan_file("$root/sub/a.txt", 4096)?
+        scan_file("$root/sub/b.txt", 4096)?
+        scan_file("$root/sub/nested/c.txt", 4096)?
+        scan_file("$root/App.app/Contents/Info.plist", 4096)?
+        scan_file("$root/other/target", 4096)?
+
+        let s = Session {}
+        s.start(root)
+        s.finish(scan(root), [], 0)
+
+        let a = s.tree.find("$root/sub/a.txt") ?? 0
+        let b = s.tree.find("$root/sub/b.txt") ?? 0
+        let c = s.tree.find("$root/sub/nested/c.txt") ?? 0
+        let app = s.tree.find("$root/App.app") ?? 0
+        let plist = s.tree.find("$root/App.app/Contents/Info.plist") ?? 0
+        assert a != 0 && b != 0 && c != 0 && app != 0 && plist != 0
+
+        // Valid sibling files + nested file + whole app bundle resolve cleanly in one batch.
+        s.collect(a)
+        s.collect(b)
+        s.collect(c)
+        s.collect(app)
+        let .Some(paths) = s.trash_paths() else { assert false; return }
+        assert paths.len() == 4
+        assert paths[0] == (canonical_path("$root/sub/a.txt") ?? "")
+        assert paths[1] == (canonical_path("$root/sub/b.txt") ?? "")
+        assert paths[2] == (canonical_path("$root/sub/nested/c.txt") ?? "")
+        assert paths[3] == (canonical_path("$root/App.app") ?? "")
+        assert prepare_trash_items(s).is_some()
+
+        // Non-collectable findings reject descendants in prepare_trash_items(s).
+        let sub = s.tree.find("$root/sub") ?? 0
+        s.findings.push(Finding {
+            title: "Managed", blurb: "", safety: .ManageInApp, size: 12288, allocated: 12288,
+            nodes: [sub], fix: .InApp
+        })
+        assert prepare_trash_items(s).is_none()
+        s.findings.clear()
+
+        // Bundle interior is rejected.
+        s.collector.push(plist)
+        assert s.trash_path(plist).is_none()
+        assert s.trash_paths().is_none()
+        let _ = s.collector.pop()?
+
+        // Invalid names (dot, parent-dot, slash, lossy UTF-8) are rejected.
+        let orig_name = s.tree.nodes[b].name.clone()
+        for bad in [".", "..", "", "x/y", "bad\u{fffd}"] {
+            s.tree.nodes[b].name = bad.clone()
+            assert s.trash_path(b).is_none()
+            assert s.trash_paths().is_none()
+        }
+        s.tree.nodes[b].name = orig_name
+
+        // Redirecting an intermediate directory to a symlink must be rejected even with caching.
+        std.sys.Fs.remove("$root/sub/nested/c.txt")?
+        std.sys.Fs.remove("$root/sub/nested")?
+        std.sys.Fs.symlink("$root/other", "$root/sub/nested")?
+        assert s.trash_path(c).is_none()
+        assert s.trash_paths().is_none()
+        assert prepare_trash_items(s).is_none()
+
+        // Siblings under untouched parent still resolve once redirected item is removed.
+        s.uncollect(c)
+        assert s.trash_paths().is_some()
+    }
+}
+
+test "off-UI trash fallback preserves partial Finder moves and keeps failures in collector" {
+    provide { RealTime, Darwin, UserHome("/fixture"), std.sys.Host, std.os.Libc } {
+        let tmp = std.r#test.TempDir.with_prefix("petal-trash-fallback")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = std.sys.Fs.resolve(tmp.path())?
+        std.sys.write_text("$root/manager_ok", "ok")?
+        std.sys.write_text("$root/manager_fail", "fail")?
+
+        let tree = Tree { root_path: root.clone(), nodes: [
+            Node { name: "root", kind: .Dir, size: 300, children: [1, 2, 3], items: 3 },
+            Node { name: "finder_moved", kind: .File, size: 100, parent: .Some(0), items: 1 },
+            Node { name: "manager_ok", kind: .File, size: 100, parent: .Some(0), items: 1 },
+            Node { name: "manager_fail", kind: .File, size: 100, parent: .Some(0), items: 1 },
+        ] }
+        let s = Session { root: root.clone(), resolved_root: canonical_path(root) ?? root.clone(), tree }
+        s.focus = 2
+        s.collect(1)
+        s.collect(2)
+        s.collect(3)
+        s.trashing = true
+
+        // Item 1 is already missing on disk (Finder moved it before failing).
+        // Item 2 succeeds via manager fallback. Item 3 fails via manager fallback.
+        let items: Vec<TrashItem> = [
+            TrashItem { ix: 1, path: "$root/finder_moved" },
+            TrashItem { ix: 2, path: "$root/manager_ok" },
+            TrashItem { ix: 3, path: "$root/manager_fail" },
+        ]
+        let manager_calls: Vec<str> = []
+        let reply = trash_fallback_with(items, "Finder error") { path, is_dir =>
+            assert !is_dir
+            manager_calls.push(path.clone())
+            path.ends_with("manager_ok")
+        }
+        // Item 1 was already gone, so manager was only called for items 2 and 3.
+        assert manager_calls.len() == 2
+        assert reply.failed == [3]
+        assert reply.reason.contains("manager_fail") && reply.reason.contains("Finder error")
+
+        s.trash_result(reply)
+        assert !s.trashing
+        assert s.collector == [3]
+        assert !s.tree.is_attached(1) && !s.tree.is_attached(2) && s.tree.is_attached(3)
+        assert s.focus == 0 && s.tree.nodes[0].size == 100
+        assert s.notice.contains("Couldn’t move to Trash:")
+        assert s.estimate_due
+    }
+}
+
+test "pending trash rechecks confirmed items and cancels obsolete estimates" {
+    provide { RealTime, Darwin, UserHome(""), std.sys.Host, std.os.Libc, ScanSys, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("petal-pending-trash")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+        scan_file("$root/a", 4096)?
+        let s = Session {}
+        s.start(root)
+        s.finish(scan(root), [], 0)
+        let ix = s.tree.find("$root/a") ?? 0
+        s.collect(ix)
+        let .Some(items) = prepare_trash_items(s) else { assert false; return }
+
+        let w = Worker.new()
+        defer Worker.release(move w)
+        defer w.shutdown()
+
+        // An unchanged batch can be dispatched after revalidation.
+        s.pending_trash = .Some(PendingTrash {
+            revision: s.revision, collector_version: s.collector_version, items: move items,
+        })
+        let before_ver = s.collector_version
+        s.trashing = true
+        s.trash_due = true
+        let _ = s.poll(w)
+        assert s.pending_trash.is_none() && !s.estimate_due
+        assert s.collector_version > before_ver && w.selection.load(.Acquire) == s.collector_version
+        let .Ok(work) = w.requests.try_recv() else { assert false; return }
+        let .Trash(sent) = work.action else { assert false; return }
+        assert sent.len() == 1 && sent[0].ix == ix
+
+        // Revalidation catches a swapped root with a pending event.
+        s.trashing = false
+        let link = "$root/link"
+        std.sys.Fs.make_dir_all("$root/real")?
+        scan_file("$root/real/f", 4096)?
+        std.sys.Fs.symlink("$root/real", link)?
+        s.start(link)
+        s.finish(scan(link), [], 0)
+        let fix = s.tree.find("$link/f") ?? 0
+        s.collect(fix)
+        let .Some(cached) = prepare_trash_items(s) else { assert false; return }
+        s.pending_trash = .Some(PendingTrash {
+            revision: s.revision, collector_version: s.collector_version, items: move cached,
+        })
+        // Simulate an FSEvent arriving while the confirmation dialog was open and link changed.
+        std.sys.Fs.remove(link)?
+        std.sys.Fs.symlink(root, link)?
+        let _ = s.changes.insert(link.clone())
+        s.trashing = true
+        s.trash_due = true
+        let _ = s.poll(w)
+        assert !s.trashing && s.notice.contains("Rescan")
+        if w.requests.try_recv() is .Ok(req) {
+            assert req.action is .Refresh
+        }
+    }
+}
+
+test "pending trash rejects a redirected parent before any notification arrives" {
+    provide { RealTime, Darwin, UserHome(""), std.sys.Host, std.os.Libc, ScanSys, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("petal-pending-parent")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+        scan_file("$root/original/a", 4096)?
+        scan_file("$root/other/a", 8192)?
+        let s = Session {}
+        s.start(root)
+        s.finish(scan(root), [], 0)
+        let ix = s.tree.find("$root/original/a") ?? 0
+        s.collect(ix)
+        let .Some(items) = prepare_trash_items(s) else { assert false; return }
+        s.pending_trash = .Some(PendingTrash {
+            revision: s.revision, collector_version: s.collector_version, items: move items,
+        })
+        let selected = s.trash_path(ix) ?? ""
+        assert !selected.is_empty()
+        let checked: Set<str> = Set.new()
+        assert trash_parent_matches(selected, mut checked)
+        std.sys.Fs.rename("$root/original", "$root/saved")?
+        std.sys.Fs.symlink("$root/other", "$root/original")?
+        let reply = trash_fallback_with([TrashItem { ix, path: selected }], "Finder error") { _, _ =>
+            assert false
+            false
+        }
+        assert reply.failed == [ix]
+        let w = Worker.new()
+        defer Worker.release(move w)
+        defer w.shutdown()
+        s.trashing = true
+        s.trash_due = true
+        assert s.changes.is_empty()
+        let _ = s.poll(w)
+        assert !s.trashing && s.notice.contains("Rescan")
+        assert w.requests.try_recv().is_err()
+    }
 }

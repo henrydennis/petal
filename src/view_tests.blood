@@ -13,23 +13,25 @@ test "bulk finding highlights agree with Collector actions including inherited s
     }
     s.findings.push(Finding { title: "node_modules", blurb: "", size: 40, allocated: 40,
         nodes: modules.clone(), safety: .Safe, fix: .Trash })
+    s.sync_findings()
     s.collector = move modules
-    let members: Set<u64> = Set.new()
-    assert finding_selected(s, 0, mut members) && finding_collected(s, 0)
+    s.rebuild_collector_index()
+    assert s.finding_collected(0)
     s.collector.reverse()
-    assert finding_selected(s, 0, mut members) && finding_collected(s, 0)
+    s.rebuild_collector_index()
+    assert s.finding_collected(0)
     assert s.collector.len() == 40 && s.collector[0] == 80
     s.collector[0] = 79
-    members.clear()
-    assert finding_selected(s, 0, mut members) && finding_collected(s, 0)
+    s.rebuild_collector_index()
+    assert s.finding_collected(0)
     assert s.is_collected(80) && s.is_collected(78)
     for i in 1..s.collector.len() { s.collector[i] -= 1 }
-    members.clear()
-    assert finding_selected(s, 0, mut members) && finding_collected(s, 0)
+    s.rebuild_collector_index()
+    assert s.finding_collected(0)
     s.findings[0].fix = .InApp
-    assert !finding_selected(s, 0, mut members) && !finding_collected(s, 0)
+    assert !s.finding_collected(0)
     s.findings[0].fix = .Trash
     let _ = s.collector.pop() ?? 0
-    members.clear()
-    assert !finding_selected(s, 0, mut members) && !finding_collected(s, 0)
+    s.rebuild_collector_index()
+    assert !s.finding_collected(0)
 }
