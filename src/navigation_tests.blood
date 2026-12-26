@@ -154,9 +154,9 @@ test "search stays bounded for common names and cancels an incomplete pass" {
         a.session.tree.nodes.push(Node { name: "café-$i", kind: .File, size: 1, parent: .Some(0) })
     }
     a.nav.search.start(a.session, "CAFÉ-16099")
-    assert !a.nav.search.advance_nodes(a.session, 16000)
+    assert !a.nav.search.advance(a.session, 16000)
     assert a.nav.search.searching(a.session) && a.nav.search.hits.is_empty() && a.nav.search.next == 16000
-    assert a.nav.search.advance_nodes(a.session, 16000) && !a.nav.search.searching(a.session)
+    assert a.nav.search.advance(a.session, 16000) && !a.nav.search.searching(a.session)
     assert a.nav.search.hits == [.Item(16109)]
     assert !a.nav.search.advance(a.session)
     a.nav.search.start(a.session, "  café ")
@@ -281,18 +281,18 @@ test "search redraw gating suppresses zero-hit intermediate chunks and fires on 
     // 0-hit intermediate chunk -> false; hit chunk -> true; 0-hit intermediate -> false; final completion -> true.
     let q = Search {}
     q.start(s, "target_mid")
-    assert !q.advance_nodes(s, 3000) && q.searching(s) && q.hits.is_empty()
-    assert q.advance_nodes(s, 3000) && q.searching(s) && q.hits == [.Item(4501)]
-    assert !q.advance_nodes(s, 3000) && q.searching(s) && q.hits == [.Item(4501)]
-    assert q.advance_nodes(s, 3000) && !q.searching(s) && q.hits == [.Item(4501)]
-    assert !q.advance_nodes(s, 3000)
+    assert !q.advance(s, 3000) && q.searching(s) && q.hits.is_empty()
+    assert q.advance(s, 3000) && q.searching(s) && q.hits == [.Item(4501)]
+    assert !q.advance(s, 3000) && q.searching(s) && q.hits == [.Item(4501)]
+    assert q.advance(s, 3000) && !q.searching(s) && q.hits == [.Item(4501)]
+    assert !q.advance(s, 3000)
 
     // No-match search: intermediate chunks return false, final chunk returns true to clear "Searching…".
     q.start(s, "zzzz_never")
-    assert !q.advance_nodes(s, 4000) && q.searching(s)
-    assert !q.advance_nodes(s, 4000) && q.searching(s)
-    assert q.advance_nodes(s, 4000) && !q.searching(s) && q.hits.is_empty()
-    assert !q.advance_nodes(s, 4000)
+    assert !q.advance(s, 4000) && q.searching(s)
+    assert !q.advance(s, 4000) && q.searching(s)
+    assert q.advance(s, 4000) && !q.searching(s) && q.hits.is_empty()
+    assert !q.advance(s, 4000)
 
     // Time-budgeted stepping stops after one sub-batch when budget is 0 ns.
     provide { std.sys.Host } {
@@ -318,7 +318,7 @@ test "mid-search interruption discards partial hits and starts the new query fro
 
     let q = Search {}
     q.start(s, "alpha")
-    assert q.advance_nodes(s, 3000) && q.searching(s)
+    assert q.advance(s, 3000) && q.searching(s)
     assert q.hits == [.Item(101)]
     q.cursor = 0
 

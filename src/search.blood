@@ -104,7 +104,7 @@ pub fn Search.start(mut q: Search, s: Session, text: str) {
 
 // Advance by at most `limit` nodes. Returns true only when visible results or
 // completion status changed, so zero-hit intermediate chunks avoid redraws.
-pub fn Search.advance_nodes(mut q: Search, s: Session, limit: u64) -> bool {
+pub fn Search.advance(mut q: Search, s: Session, limit: u64 = SEARCH_CHUNK) -> bool {
     let t = s.tree
     if !q.searching(s) || limit == 0 { return false }
     let hits_before = q.hits.len()
@@ -133,10 +133,6 @@ pub fn Search.advance_nodes(mut q: Search, s: Session, limit: u64) -> bool {
     q.hits.len() != hits_before || !q.searching(s)
 }
 
-pub fn Search.advance(mut q: Search, s: Session) -> bool {
-    q.advance_nodes(s, SEARCH_CHUNK)
-}
-
 pub fn Search.advance_budget(mut q: Search, s: Session, budget_ns: u64) -> bool needs { std.sys.Clock } {
     if !q.searching(s) { return false }
     let hits_before = q.hits.len()
@@ -145,7 +141,7 @@ pub fn Search.advance_budget(mut q: Search, s: Session, budget_ns: u64) -> bool 
     while q.searching(s) && scanned < SEARCH_CHUNK {
         let batch = std.num.min(SEARCH_SUB_BATCH, SEARCH_CHUNK - scanned)
         let before = q.next
-        let _ = q.advance_nodes(s, batch)
+        let _ = q.advance(s, batch)
         scanned += q.next.saturating_sub(before)
         if !q.searching(s) { break }
         if std.sys.Clock.now().saturating_sub(start) >= budget_ns { break }
