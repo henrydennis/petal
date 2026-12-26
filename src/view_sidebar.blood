@@ -25,9 +25,9 @@ pub fn Petal.find_path(a: Petal, path: str) -> Option<u64> {
     t.find(path)
 }
 
-pub fn Petal.go_to_path(mut a: Petal, path: str) needs { Platform } {
+pub fn Petal.go_to_path(mut a: Petal, worker: Worker, path: str) needs { Platform } {
     if a.find_path(path) is .Some(ix) { a.visit(ix) }
-    else if !path.is_empty() { a.begin(path) }
+    else if !path.is_empty() { a.begin(worker, path) }
 }
 
 pub fn Petal.shortcut(mut a: Petal, i: u64) {

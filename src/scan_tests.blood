@@ -125,12 +125,12 @@ test "incremental listings, subtree replacements and removals agree with fresh s
         ]
         let folders = read_changes(root, stale)
         let decoded = std.json.decode<FoldersRead>(std.json.encode(folders))?
-        let changes = apply_changes(mut tree, move decoded.fresh)
+        let changes = apply_changes_detailed(mut tree, move decoded.fresh).changed
         assert changes == 4
         assert fingerprint(tree) == fingerprint(scan(root))
         std.sys.Fs.remove_tree("$root/c")?
         let gone = read_changes(root, [tree.stale(tree.find("$root/c/d") ?? 0, false), tree.stale(0, false)])
-        let _ = apply_changes(mut tree, move gone.fresh)
+        let _ = apply_changes_detailed(mut tree, move gone.fresh)
         assert fingerprint(tree) == fingerprint(scan(root))
     }
 }
@@ -180,7 +180,7 @@ test "root symlink watches retain the selected spelling after refresh" {
         assert tree.nodes[0].items == 1
         scan_file("$base/target/b", 10000)?
         let read = read_changes(root, [tree.stale(0, false)])
-        let count = apply_changes(mut tree, move read.fresh)
+        let count = apply_changes_detailed(mut tree, move read.fresh).changed
         assert count == 1
         assert tree.nodes[0].items == 2
         assert fingerprint(tree) == fingerprint(scan(root))
@@ -316,7 +316,7 @@ test "non-recursive refresh preserves hardlink ownership when a link is replaced
         std.sys.Fs.make_dir_all("$root1/$first1")?
         std.os.link_bytes("$root1/$second1", "$root1/$first1/new")?
         let read1 = read_changes(root1, [tree1.stale(0, false)])
-        assert apply_changes(mut tree1, move read1.fresh) == 1
+        assert apply_changes_detailed(mut tree1, move read1.fresh).changed == 1
         let fresh1 = scan(root1)
         assert tree1.nodes[0].size == fresh1.nodes[0].size
         assert tree1.nodes[0].items == fresh1.nodes[0].items
@@ -340,7 +340,7 @@ test "non-recursive refresh preserves hardlink ownership when a link is replaced
         std.sys.Fs.make_dir_all("$root2/$second2")?
         std.os.link_bytes("$root2/$first2", "$root2/$second2/new")?
         let read2 = read_changes(root2, [tree2.stale(0, false)])
-        assert apply_changes(mut tree2, move read2.fresh) == 1
+        assert apply_changes_detailed(mut tree2, move read2.fresh).changed == 1
         let fresh2 = scan(root2)
         assert tree2.nodes[0].size == fresh2.nodes[0].size
         assert tree2.nodes[0].items == fresh2.nodes[0].items
@@ -365,7 +365,7 @@ test "non-recursive refresh preserves hardlink ownership when a link is replaced
         std.sys.Fs.make_dir_all("$root3/$counted3")?
         std.os.link_bytes("$root3/$survivor3", "$root3/$counted3/new")?
         let read3 = read_changes(root3, [tree3.stale(0, false)])
-        assert apply_changes(mut tree3, move read3.fresh) == 1
+        assert apply_changes_detailed(mut tree3, move read3.fresh).changed == 1
         let fresh3 = scan(root3)
         assert tree3.nodes[0].size == fresh3.nodes[0].size
         assert tree3.nodes[0].items == fresh3.nodes[0].items
@@ -414,6 +414,227 @@ test "unreadable subdirectories record errors and only live scans publish early 
             }
         }
     }
+}
+
+test "concurrent live hotspots and non-hotspots match fresh scan with zero premature finals" {
+    provide { RealTime, Darwin, std.sys.Host, std.os.Libc, ScanSys, std.tasks.PoolTasks } {
+        let temp = std.r#test.TempDir.with_prefix("petal-live-concurrent")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = temp.path()
+        let home = "$root/Users/alex"
+        provide { UserHome(home.clone()) } {
+            // Depth-1, depth-2, depth-4 (under home) and depth > LIVE_DEPTH (under root) hotspots.
+            for i in 0..40 { scan_file("$home/Downloads/d$i/item.bin", 4096)? }
+            for i in 0..30 { scan_file("$home/Library/Caches/app$i/cache.dat", 4096)? }
+            for i in 0..20 { scan_file("$home/Library/Developer/Xcode/DerivedData/p$i/out.o", 4096)? }
+            scan_file("$home/Library/Developer/Xcode/Other/note.txt", 2048)?
+            scan_file("$home/Library/pnpm/store/v3/pkg.tar", 8192)?
+            scan_file("$home/.Trash/old.zip", 16384)?
+            scan_file("$home/.cargo/registry/cache/crate.crate", 4096)?
+            // Non-hotspot sibling subtrees + empty folders + intra-folder hardlink
+            // (so fingerprint order is independent of which subtree visits the inode first).
+            for i in 0..50 { scan_file("$home/Projects/repo$i/src/main.blood", 4096)? }
+            for i in 0..30 { scan_file("$home/Documents/sub$i/doc.md", 2048)? }
+            std.sys.Fs.make_dir_all("$home/Documents/empty")?
+            std.os.link_bytes("$home/Projects/repo0/src/main.blood", "$home/Projects/repo0/src/link.blood")?
+
+            // 1. Scan home directly (hotspots at depths 1, 2, 3, 4).
+            let fresh_home = scan(home)
+            let p_home = std.sync.Mutex.new(Progress {})
+            let cancel = std.sync.Atomic.new(false)
+            let live_home = scan_with_bases(home, Bases { home: .Some(home.clone()) }, p_home, cancel, .Live)
+            let state_home = std.sync.Mutex.into_inner(move p_home)
+            assert fingerprint(fresh_home) == fingerprint(live_home)
+            assert live_home.errors == fresh_home.errors && live_home.cloud_only == fresh_home.cloud_only
+            let snap_home = live_snapshot(mut state_home, home)
+            assert snap_home.tree.nodes[0].size == live_home.nodes[0].size
+            assert snap_home.tree.nodes[0].items == live_home.nodes[0].items
+            for i in 0..snap_home.done.len() {
+                assert snap_home.done[i]
+                assert state_home.pending_parts[i] == 0
+            }
+            let saw_downloads = false
+            let saw_pnpm = false
+            for e in state_home.early_findings {
+                let .Some(ix) = live_home.find(e.path) else { assert false; return }
+                assert e.size == live_home.nodes[ix].size
+                if e.path == "$home/Downloads" {
+                    saw_downloads = true
+                    assert e.exclusive
+                }
+                if e.path == "$home/Library/pnpm/store" {
+                    saw_pnpm = true
+                    assert !e.exclusive
+                }
+            }
+            assert saw_downloads && saw_pnpm
+
+            // 2. Scan outer root (hotspots at depths 3..6, testing depth > LIVE_DEPTH ancestor settling!).
+            let fresh_root = scan(root)
+            let p_root = std.sync.Mutex.new(Progress {})
+            let report = LiveReport {}
+            let snap_root = LiveView {}
+            let (live_root, _) = sample_scan(root, std.sys.Clock.now(), p_root, cancel, mut snap_root, mut report)
+            let state_root = std.sync.Mutex.into_inner(move p_root)
+            assert fingerprint(fresh_root) == fingerprint(live_root)
+            live_view_sync(mut snap_root, mut state_root, root)
+            assert snap_root.tree.nodes[0].size == live_root.nodes[0].size
+            assert snap_root.tree.nodes[0].items == live_root.nodes[0].items
+            for i in 0..snap_root.done.len() {
+                assert snap_root.done[i]
+                assert state_root.pending_parts[i] == 0
+            }
+            for ix in report.settled.keys_view() {
+                let initial = report.settled.lookup(ix) ?? 0
+                assert initial == snap_root.tree.nodes[ix].size
+            }
+        }
+    }
+}
+
+priv fn has_done_delta(p: Progress, ix: u64) -> bool {
+    for d in p.deltas {
+        if d.ix == ix && d.done { return true }
+    }
+    false
+}
+
+test "failed walks settle unreached live ancestors without settling in-flight hotspot subtrees" {
+    // Case 1: unreadable parent A fails while nested hotspot A/B/C is still in flight.
+    let p1 = std.sync.Mutex.new(Progress {})
+    let (a1, b1, c1, d1) = p1.with { mut p =>
+        let root = live_node(mut p, "/root", .None)
+        let a = live_hotspot_node(mut p, "/root/A", root, false)
+        let b = live_hotspot_node(mut p, "/root/A/B", a, false)
+        let c = live_hotspot_node(mut p, "/root/A/B/C", b, false)
+        let d = live_hotspot_node(mut p, "/root/A/B/C/sub", c, false)
+        p.pending_parts[a] += 1
+        p.pending_parts[b] += 1
+        p.hotspot_root[c] = true
+        (a, b, c, d)
+    }
+    p1.with { mut p => settle_failed_live(mut p, a1) }
+    p1.with { mut p =>
+        // Main-walk part of A and B settled, hotspot part preserved; C and its child untouched.
+        assert p.pending_parts[a1] == 1 && !has_done_delta(p, a1)
+        assert p.pending_parts[b1] == 1 && !has_done_delta(p, b1)
+        assert p.pending_parts[c1] == 1 && !has_done_delta(p, c1)
+        assert p.pending_parts[d1] == 1 && !has_done_delta(p, d1)
+        // Hotspot C finishes afterwards: everything settles cleanly.
+        settle_live(mut p, d1)
+        settle_live(mut p, c1)
+        settle_live(mut p, b1)
+        settle_live(mut p, a1)
+        assert p.pending_parts[a1] == 0 && has_done_delta(p, a1)
+        assert p.pending_parts[b1] == 0 && has_done_delta(p, b1)
+        assert p.pending_parts[c1] == 0 && has_done_delta(p, c1)
+        assert p.pending_parts[d1] == 0 && has_done_delta(p, d1)
+    }
+    let _ = std.sync.Mutex.into_inner(move p1)
+
+    // Case 2: nested hotspot A/B/C finishes BEFORE unreadable parent A fails.
+    let p2 = std.sync.Mutex.new(Progress {})
+    let (a2, b2, c2) = p2.with { mut p =>
+        let root = live_node(mut p, "/root", .None)
+        let a = live_hotspot_node(mut p, "/root/A", root, false)
+        let b = live_hotspot_node(mut p, "/root/A/B", a, false)
+        let c = live_hotspot_node(mut p, "/root/A/B/C", b, false)
+        p.pending_parts[a] += 1
+        p.pending_parts[b] += 1
+        p.hotspot_root[c] = true
+        settle_live(mut p, c)
+        settle_live(mut p, b)
+        settle_live(mut p, a)
+        (a, b, c)
+    }
+    p2.with { mut p => settle_failed_live(mut p, a2) }
+    let s2 = std.sync.Mutex.into_inner(move p2)
+    assert s2.pending_parts[a2] == 0 && has_done_delta(s2, a2)
+    assert s2.pending_parts[b2] == 0 && has_done_delta(s2, b2)
+    assert s2.pending_parts[c2] == 0 && has_done_delta(s2, c2)
+}
+
+test "an ordinary nested link discovered first still belongs to the live hotspot" {
+    provide { RealTime, Darwin, std.sys.Host, std.os.Libc, ScanSys, std.tasks.PoolTasks, UserHome("/test") } {
+        let temp = std.r#test.TempDir.with_prefix("petal-shared-hotspot")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = temp.path()
+        scan_file("$root/Downloads/item", 32768)?
+        scan_file("$root/Work/a/b/c/d/own", 8192)?
+        std.os.link_bytes("$root/Downloads/item", "$root/Work/a/b/c/d/link")?
+        std.os.link_bytes("$root/Work/a/b/c/d/own", "$root/Work/a/b/c/d/other")?
+        let fd = std.os.DirFd.open_dir_nofollow(root)?
+        defer std.os.DirFd.close_quiet(move fd)
+        let rules = scan_rules(root)
+        rules.mode = .Live
+        rules.active_hotspots.store(1, .Release)
+        let cancelled = std.sync.Atomic.new(false)
+        let p = std.sync.Mutex.new(Progress {})
+        let state = std.sync.Mutex.new(WalkState {})
+        let buffers = buffer_pool_new()
+        defer buffer_pool_release(move buffers)
+        let data = buffer_pool_take(buffers)
+        let nodes: Vec<Node> = []
+        let _ = new_folder(mut nodes, .None, "root", 0)
+        let work = new_folder(mut nodes, .Some(0), "Work", 0)
+        let downloads = new_folder(mut nodes, .Some(0), "Downloads", 0)
+        let tree = std.sync.Mutex.new(ScanTree { nodes })
+        let (a, b) = p.with { mut progress =>
+            let _ = live_node(mut progress, root, .None)
+            let wa = live_node(mut progress, "$root/Work", .Some(0))
+            let db = live_hotspot_node(mut progress, "$root/Downloads", 0, false)
+            progress.hotspot_root[db] = true
+            (wa, db)
+        }
+        let ordinary = ScanJob { path: "$root/Work", name: "Work", own: 0, depth: 1, live: a, ix: work }
+        let hot = ScanJob { path: "$root/Downloads", name: "Downloads", own: 0, depth: 1,
+                            live: b, ix: downloads, category: .Some(0), priority: true }
+        let accum = LiveAccum {}
+        walk_child(tree, mut data, fd, ordinary, rules, state, p, cancelled, buffers, mut accum)
+        flush_live(mut accum, rules, p, "", false)
+        // Force the race deterministically, without depending on thread scheduling.
+        let view = LiveView {}
+        p.with { mut progress => live_view_sync(mut view, mut progress, root) }
+        let premature = view.done[a]
+        prescan_hotspot(tree, fd, 0, hot, now_ms(), rules, state, p, cancelled, buffers)
+        settle_ordinary_links(tree, state, rules, p)
+        p.with { mut progress => live_view_sync(mut view, mut progress, root) }
+        let build = std.sync.Mutex.into_inner(move tree)
+        let progress = std.sync.Mutex.into_inner(move p)
+        let _ = std.sync.Mutex.into_inner(move state)
+        assert progress.early_findings.len() == 1 && progress.early_findings[0].size == 32768
+        assert !premature && view.done[a] && view.done[b]
+        assert view.tree.nodes[a].size == 8192 && view.tree.nodes[b].size == 32768
+        for i in 1..view.done.len() { assert view.done[i] }
+        assert build.nodes[downloads].size == 32768 && build.nodes[work].size == 8192
+        assert rules.bytes.load(.Relaxed) == 40960 && rules.files.load(.Relaxed) == 4
+        assert progress.pending_parts[a] == 0 && progress.pending_parts[b] == 0
+    }
+}
+
+test "a failed directory listing settles descendants without finishing the current live part twice" {
+    let progress = std.sync.Mutex.new(Progress {})
+    let (a, b, c) = progress.with { mut p =>
+        let root = live_node(mut p, "/scan", .None)
+        let parent = live_hotspot_node(mut p, "/scan/A", root, false)
+        let mid = live_hotspot_node(mut p, "/scan/A/B", parent, false)
+        let hot = live_hotspot_node(mut p, "/scan/A/B/C", mid, false)
+        p.pending_parts[parent] += 1
+        p.pending_parts[mid] += 1
+        p.hotspot_root[hot] = true
+        (parent, mid, hot)
+    }
+    record_failure(progress, "/scan/A", true, 1, a)
+    let p = std.sync.Mutex.into_inner(move progress)
+    // The listing failed but the directory opened, so walk_open still completes this leaf.
+    live_record(mut p, a, 0, 0, true)
+    assert p.pending_parts[a] == 1 && !has_done_delta(p, a)
+    assert p.pending_parts[b] == 1 && !has_done_delta(p, b)
+    assert p.pending_parts[c] == 1 && !has_done_delta(p, c)
+    settle_live(mut p, c)
+    settle_live(mut p, b)
+    settle_live(mut p, a)
+    assert has_done_delta(p, a) && has_done_delta(p, b) && has_done_delta(p, c)
 }
 
 priv fn report_fold_sorted_unreadable(tree: Tree) -> Vec<str> {
@@ -518,6 +739,32 @@ test "folded report scans bound node allocation to depth <= file_depth and keep 
         for depth in 0..4 {
             let report = scan_tree(root, .Report(depth))
             assert scan_json(report, depth, 20) == scan_json(full, depth, 20)
+        }
+    }
+}
+
+test "shallow reports keep catalog hard links in their priority folders" {
+    provide { RealTime, Darwin, std.sys.Host, std.os.Libc, ScanSys, std.tasks.PoolTasks } {
+        let temp = std.r#test.TempDir.with_prefix("petal-report-priority")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = temp.path()
+        let home = "$root/Users/guest"
+        scan_file("$home/Downloads/item", 32768)?
+        scan_file("$home/Library/Caches/App/data", 16384)?
+        std.os.link_bytes("$home/Downloads/item", "$root/loose")?
+        std.os.link_bytes("$home/Library/Caches/App/data", "$root/shared")?
+        provide { UserHome(home) } {
+            let full = scan_tree(root, .Full)
+            assert full.nodes[0].items == 4 && full.nodes[0].size >= 49152
+            let user = full.find("$root/Users") ?? 0
+            assert user != 0 && full.nodes[user].size >= 49152
+            for depth in 0..7 {
+                let report = scan_tree(root, .Report(depth))
+                assert report.nodes[0].size == full.nodes[0].size && report.nodes[0].items == 4
+                assert folder_count(report) == folder_count(full)
+                if depth == 1 { assert report.nodes.len() == 4 && scan_summary(report, 8) == scan_summary(full, 8) }
+                assert scan_json(report, depth, 8) == scan_json(full, depth, 8)
+            }
         }
     }
 }

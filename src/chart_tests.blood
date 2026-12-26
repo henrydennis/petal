@@ -677,3 +677,219 @@ test "deep-tree Chart.layout matches full classify and Labels.of across Folder, 
         assert p.tint.alpha == expected_tint.alpha
     }
 }
+
+priv fn simd2_bits_eq(x: simd<f32, 2>, y: simd<f32, 2>) -> bool {
+    let a = std.simd.f32x2.to_array(x)
+    let b = std.simd.f32x2.to_array(y)
+    a[0].to_bits() == b[0].to_bits() && a[1].to_bits() == b[1].to_bits()
+}
+
+priv fn simd4_f16_bits_eq(x: simd<f16, 4>, y: simd<f16, 4>) -> bool {
+    let a = std.simd.f16x4.to_array(x)
+    let b = std.simd.f16x4.to_array(y)
+    a[0].to_f32().to_bits() == b[0].to_f32().to_bits()
+        && a[1].to_f32().to_bits() == b[1].to_f32().to_bits()
+        && a[2].to_f32().to_bits() == b[2].to_f32().to_bits()
+        && a[3].to_f32().to_bits() == b[3].to_f32().to_bits()
+}
+
+priv fn tri_bit_equal(x: ui.engine.TriInst, y: ui.engine.TriInst) -> bool {
+    let mx = std.simd.u32x4.to_array(x.meta)
+    let my = std.simd.u32x4.to_array(y.meta)
+    simd2_bits_eq(x.a, y.a)
+        && simd2_bits_eq(x.b, y.b)
+        && simd2_bits_eq(x.c, y.c)
+        && simd4_f16_bits_eq(x.ink_a, y.ink_a)
+        && simd4_f16_bits_eq(x.ink_b, y.ink_b)
+        && simd4_f16_bits_eq(x.ink_c, y.ink_c)
+        && mx[0] == my[0] && mx[1] == my[1] && mx[2] == my[2] && mx[3] == my[3]
+}
+
+priv fn assert_cached_ring_parity(c: Chart, s: Session, hover: Option<ChartHit>, legend: Option<FileKind>) {
+    assert c.mode == .Sunburst
+    assert c.ring_mesh.counts.len() == c.marks.len()
+    let sum_counts: u64 = 0
+    for cnt in c.ring_mesh.counts { sum_counts += cnt }
+    assert sum_counts == c.ring_mesh.tris.len()
+
+    let cover_all = if hover is .Some(.Node(parent)) { s.tree.is_ancestor_or_self(parent, c.focus) } else { false }
+    let colors = Vec.with_capacity<Tint>(c.marks.len())
+    for m in c.marks { colors.push(display_tint(m, s.tree, c.focus, c.by, hover, legend, cover_all)) }
+    let expected = ring_mesh(c, colors)
+
+    let sc = ui.Scene.open<UiMsg>(512, c.w, c.h)
+    sc.slab.v.stack("root", ui.Box.fixed(c.w, c.h)) { mut v =>
+        paint_chart(mut v, c, s, hover, legend, Palette {}, 0x191c23)
+    }
+    let got = sc.slab.v.decl.tris
+    assert got.len() == expected.len()
+    for i in 0..expected.len() {
+        assert tri_bit_equal(got[i].tri, expected[i])
+    }
+}
+
+test "cached ring_mesh matches uncached ring_mesh bit-for-bit across steady, hover, legend, preview, and animations" {
+    let s = chart_example()
+    // 1. Steady Folder mode: no hover, Center hover, branch hover, leaf hover, focus hover, legend ignored
+    let c = steady_chart(s, .Sunburst)
+    assert !c.ring_mesh.tris.is_empty()
+    assert_cached_ring_parity(c, s, .None, .None)
+    assert_cached_ring_parity(c, s, .Some(.Center), .None)
+    assert_cached_ring_parity(c, s, .Some(.Node(1)), .None)
+    assert_cached_ring_parity(c, s, .Some(.Node(7)), .None)
+    assert_cached_ring_parity(c, s, .Some(.Node(0)), .None)
+    assert_cached_ring_parity(c, s, .None, .Some(.Media))
+
+    // 2. Kind mode with legend dimming and hover
+    assert c.update(s, .Sunburst, .Kind, 800.0, 720.0, 1300)
+    assert !c.moving
+    assert_cached_ring_parity(c, s, .None, .None)
+    assert_cached_ring_parity(c, s, .None, .Some(.Media))
+    assert_cached_ring_parity(c, s, .None, .Some(.Apps))
+    assert_cached_ring_parity(c, s, .Some(.Node(2)), .Some(.Media))
+    assert_cached_ring_parity(c, s, .Some(.Node(2)), .None)
+
+    // 3. Small preview (< 300pt diameter -> gap_px = 1.0)
+    let preview = Chart {}
+    assert preview.update_focus(s, 1, .Sunburst, .Folder, 220.0, 220.0, 100)
+    assert preview.update_focus(s, 1, .Sunburst, .Folder, 220.0, 220.0, 1200)
+    assert_cached_ring_parity(preview, s, .None, .None)
+    assert_cached_ring_parity(preview, s, .Some(.Node(4)), .None)
+
+    // 4. Mid-Reveal animation (partial alpha + partial outer edge)
+    let rev = Chart {}
+    assert rev.update(s, .Sunburst, .Folder, 800.0, 720.0, 100)
+    assert rev.update(s, .Sunburst, .Folder, 800.0, 720.0, 420)
+    assert rev.phase == .Reveal && rev.moving
+    assert_cached_ring_parity(rev, s, .None, .None)
+    assert_cached_ring_parity(rev, s, .Some(.Node(1)), .None)
+
+    // 5. Mid-Fold animation (retiring marks with hit == .None + active marks)
+    let sf = chart_example()
+    sf.scanning = true
+    let fold = Chart {}
+    assert fold.update(sf, .Sunburst, .Folder, 800.0, 720.0, 100)
+    assert fold.update(sf, .Sunburst, .Folder, 800.0, 720.0, 1200)
+    sf.scanning = false
+    sf.revision += 1
+    assert fold.update(sf, .Sunburst, .Folder, 800.0, 720.0, 1300)
+    assert fold.update(sf, .Sunburst, .Folder, 800.0, 720.0, 1620)
+    assert fold.phase == .Fold && fold.moving
+    assert_cached_ring_parity(fold, sf, .None, .None)
+    assert_cached_ring_parity(fold, sf, .Some(.Node(1)), .None)
+
+    // 6. Mid-Zoom animation (retiring + active marks)
+    let zoom = steady_chart(s, .Sunburst)
+    assert zoom.update_focus(s, 1, .Sunburst, .Folder, 800.0, 720.0, 1300)
+    assert zoom.update_focus(s, 1, .Sunburst, .Folder, 800.0, 720.0, 1480)
+    assert zoom.phase == .Zoom && zoom.moving
+    assert_cached_ring_parity(zoom, s, .None, .None)
+    assert_cached_ring_parity(zoom, s, .Some(.Node(4)), .None)
+
+    // 7. Resize and mode switch (.Sunburst -> .Treemap clears cache -> .Sunburst rebuilds)
+    assert c.update(s, .Sunburst, .Kind, 520.0, 460.0, 2500)
+    assert_cached_ring_parity(c, s, .None, .Some(.Media))
+    assert c.update(s, .Treemap, .Kind, 520.0, 460.0, 2600)
+    assert c.ring_mesh.tris.is_empty() && c.ring_mesh.counts.is_empty()
+    assert c.update(s, .Sunburst, .Kind, 520.0, 460.0, 2700)
+    assert c.update(s, .Sunburst, .Kind, 520.0, 460.0, 3800)
+    assert_cached_ring_parity(c, s, .None, .None)
+}
+
+priv struct CacheParityApp {
+    c: Chart
+    s: Session
+    hover: Option<ChartHit> = .None
+    legend: Option<FileKind> = .None
+    uncached: bool = false
+}
+
+priv fn draw_cache_parity_app(app: CacheParityApp, mut v: ui.View<UiMsg>) {
+    let p = Palette {}
+    let bg: u32 = 0x191c23
+    v.stack("root", ui.Box { w: .Fixed(app.c.w), h: .Fixed(app.c.h),
+        style: v.style(ui.Style { bg: .Some(ui_rgb(bg)), clip_children: true }) }) { mut v =>
+        if !app.uncached {
+            paint_chart(mut v, app.c, app.s, app.hover, app.legend, p, bg)
+            return
+        }
+        let hub = if app.hover == .Some(.Center) { p.hover } else { bg }
+        let cx = app.c.w * 0.5
+        let cy = app.c.h * 0.5
+        let inner = app.c.center_radius() - 0.6
+        mark(mut v, cx - inner, cy - inner, inner * 2.0, inner * 2.0, hub, inner)
+        let cover_all = if app.hover is .Some(.Node(parent)) { app.s.tree.is_ancestor_or_self(parent, app.c.focus) } else { false }
+        let colors = Vec.with_capacity<Tint>(app.c.marks.len())
+        for m in app.c.marks { colors.push(display_tint(m, app.s.tree, app.c.focus, app.c.by, app.hover, app.legend, cover_all)) }
+        let tris = ring_mesh(app.c, colors)
+        if !tris.is_empty() { v.tris(tris.view_of()) }
+    }
+}
+
+priv fn assert_metal_zero_pixel_diff(
+    mut sh: ui.Window,
+    mut scene: ui.Scene<UiMsg>,
+    n_bytes: u64,
+    c: Chart,
+    s: Session,
+    hover: Option<ChartHit>,
+    legend: Option<FileKind>,
+) needs { ui.WindowHost } {
+    assert c.ring_mesh.counts.len() == c.marks.len()
+    let cached_app = CacheParityApp { c: c.clone(), s: s.clone(), hover, legend, uncached: false }
+    scene.invalidate()
+    let f_cached = scene.step_host_text_with(cached_app, mut sh, sh.host_text(), draw_cache_parity_app)
+    let _ = sh.present_offscreen(mut scene, f_cached, false)
+    let px_cached = Vec.filled<u8>(n_bytes, 0u8)
+    assert sh.read_pixels(mut px_cached.items.slice_mut(0, n_bytes)) == n_bytes
+
+    let uncached_app = CacheParityApp { c: c.clone(), s: s.clone(), hover, legend, uncached: true }
+    scene.invalidate()
+    let f_uncached = scene.step_host_text_with(uncached_app, mut sh, sh.host_text(), draw_cache_parity_app)
+    let _ = sh.present_offscreen(mut scene, f_uncached, false)
+    let px_uncached = Vec.filled<u8>(n_bytes, 0u8)
+    assert sh.read_pixels(mut px_uncached.items.slice_mut(0, n_bytes)) == n_bytes
+
+    let diffs: u64 = 0
+    for i in 0..n_bytes {
+        if px_cached[i] != px_uncached[i] { diffs += 1 }
+    }
+    assert diffs == 0
+}
+
+test "headless Metal cached ring_mesh has zero BGRA8 pixel diffs vs uncached across steady, hover, legend, and animated frames" {
+    provide { ui.WindowHost } {
+        if ui.host_capabilities().is_empty() { return }
+        let sh = ui.Window.open(320.0, 320.0, "ring-cache-parity", .Dark, .Headless { scale: .Scale1x })
+        assert sh.is_open()
+        defer sh.close()
+        let scene = ui.Scene.open<UiMsg>(512, 320.0, 320.0)
+        let n_bytes = sh.pixel_size().byte_len()
+
+        // 1. Steady & Hover
+        let s = chart_example()
+        let c = Chart {}
+        assert c.update(s, .Sunburst, .Folder, 320.0, 320.0, 100)
+        assert c.update(s, .Sunburst, .Folder, 320.0, 320.0, 1200)
+        assert_metal_zero_pixel_diff(mut sh, mut scene, n_bytes, c, s, .None, .None)
+        assert_metal_zero_pixel_diff(mut sh, mut scene, n_bytes, c, s, .Some(.Node(1)), .None)
+
+        // 2. Legend highlight in Kind mode
+        assert c.update(s, .Sunburst, .Kind, 320.0, 320.0, 1300)
+        assert !c.moving
+        assert_metal_zero_pixel_diff(mut sh, mut scene, n_bytes, c, s, .None, .Some(.Media))
+
+        // 3. Mid-Fold animated frame (retiring + active marks with hover)
+        let sf = chart_example()
+        sf.scanning = true
+        let fold = Chart {}
+        assert fold.update(sf, .Sunburst, .Folder, 320.0, 320.0, 100)
+        assert fold.update(sf, .Sunburst, .Folder, 320.0, 320.0, 1200)
+        sf.scanning = false
+        sf.revision += 1
+        assert fold.update(sf, .Sunburst, .Folder, 320.0, 320.0, 1300)
+        assert fold.update(sf, .Sunburst, .Folder, 320.0, 320.0, 1620)
+        assert fold.phase == .Fold && fold.moving
+        assert_metal_zero_pixel_diff(mut sh, mut scene, n_bytes, fold, sf, .Some(.Node(1)), .None)
+    }
+}

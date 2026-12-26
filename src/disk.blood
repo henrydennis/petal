@@ -15,6 +15,7 @@ pub struct Volume {
     pub total: u64
     pub free: u64
     pub purgeable: Option<u64>
+    pub local: bool = false
 }
 
 pub struct Extra { pub name: str, pub size: u64 }
@@ -268,27 +269,28 @@ priv fn mount_is_local(info: MountInfo) -> bool {
     (info.ids_and_flags[4] & MNT_LOCAL) != 0
 }
 
-priv fn volume_from_mount(name: str, path: str, info: MountInfo) -> Option<Volume> needs { Darwin } {
+priv fn volume_from_mount(name: str, path: str, info: MountInfo, include_purgeable: bool) -> Option<Volume> needs { Darwin } {
     if info.blocks == 0 || info.block_size == 0 { return .None }
     let block_size = info.block_size.to_u64()
     // Purgeable capacity only applies to local volumes; querying CFURL on
     // dropped or hung network/FUSE mounts can block the UI thread.
-    let pur: Option<u64> = if mount_is_local(info) { purgeable(path) } else { .None }
+    let local = mount_is_local(info)
+    let pur: Option<u64> = if include_purgeable && local { purgeable(path) } else { .None }
     .Some(Volume {
         name: name.clone(),
         path: path.clone(),
         total: info.blocks * block_size,
         free: info.available * block_size,
-        purgeable: pur,
+        purgeable: pur, local,
     })
 }
 
-priv fn volume(name: str, path: str) -> Option<Volume> needs { Darwin } {
+priv fn volume(name: str, path: str, include_purgeable: bool) -> Option<Volume> needs { Darwin } {
     let info = mount_info(path)?
-    volume_from_mount(name, path, info)
+    volume_from_mount(name, path, info, include_purgeable)
 }
 
-priv fn volumes_from_mounts(mounts: Vec<MountInfo>, root_name: str) -> Vec<Volume> needs { Darwin } {
+priv fn volumes_from_mounts(mounts: Vec<MountInfo>, root_name: str, include_purgeable: bool = true) -> Vec<Volume> needs { Darwin } {
     let root_ix: Option<u64> = .None
     for i in 0..mounts.len() {
         if nul_text(mounts[i].mount) == "/" {
@@ -306,20 +308,20 @@ priv fn volumes_from_mounts(mounts: Vec<MountInfo>, root_name: str) -> Vec<Volum
         let path = nul_text(mount.mount)
         if (std.path.parent(path) ?? "") != "/Volumes" { continue }
         if startup.is_some() && container_of(nul_text(mount.device)) == startup { continue }
-        if volume_from_mount(mount_label(path), path, mount) is .Some(v) { others.push(v) }
+        if volume_from_mount(mount_label(path), path, mount, include_purgeable) is .Some(v) { others.push(v) }
     }
     others.sort_by { a, b => a.name.cmp(b.name) }
     let all_volumes: Vec<Volume> = []
     let root_vol = if root_ix is .Some(i) && mounts[i].blocks > 0 && mounts[i].block_size > 0 {
-        volume_from_mount(root_name, "/", mounts[i])
+        volume_from_mount(root_name, "/", mounts[i], include_purgeable)
     } else {
-        volume(root_name, "/")
+        volume(root_name, "/", include_purgeable)
     }
     if root_vol is .Some(v) { all_volumes.push(v) }
     for v in move others { all_volumes.push(v) }
     all_volumes
 }
 
-pub fn volumes() -> Vec<Volume> needs { Platform } {
-    volumes_from_mounts(mount_list(), startup_disk_name())
+pub fn volumes(include_purgeable: bool = true) -> Vec<Volume> needs { Platform } {
+    volumes_from_mounts(mount_list(), startup_disk_name(), include_purgeable)
 }

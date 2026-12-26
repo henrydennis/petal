@@ -35,8 +35,10 @@ pub fn is_first_run() -> bool needs { Platform, std.sys.Env } {
 
 pub fn mark_first_run_done() needs { Platform, std.sys.Env } {
     let dir = state_dir() ?? return
+    let marker = std.path.join(dir, "first-run-done")
+    if std.sys.Fs.exists(marker) ?? false { return }
     std.sys.Fs.make_dir_all(dir) ?? return
-    std.sys.write_text(std.path.join(dir, "first-run-done"), "") ?? return
+    std.sys.write_text(marker, "") ?? return
 }
 
 test "first launch is remembered in the application state folder" {
