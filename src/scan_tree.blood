@@ -17,6 +17,8 @@ pub struct Tree {
     cloud_only: u64 = 0, unreadable: Vec<Unreadable> = [],
     hardlinks: Vec<Inode> = [], snapshots: Vec<Snapshot> = [],
     purgeable: Option<u64> = .None,
+    sorted: bool = false,
+    dir_own: Map<u64, u64> = Map.new(),
 }
 
 pub fn Tree.ancestry(tree: Tree, ix: u64) -> Vec<u64> {

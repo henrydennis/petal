@@ -45,22 +45,45 @@ priv fn partition(t: Tree, focus: u64, limit: u64) -> Vec<Sector> {
 }
 
 priv fn divide_sector(t: Tree, parent: u64, depth: u64, limit: u64, start: f32, end: f32, mut out: Vec<Sector>) {
-    let node = t.nodes[parent]
-    if node.size == 0 { return }
-    let unit = (end - start).to_f64() / node.size.to_f64()
+    let parent_size = t.nodes[parent].size
+    if parent_size == 0 { return }
+    let child_count = t.nodes[parent].children.len()
+    let unit = (end - start).to_f64() / parent_size.to_f64()
     let bytes: u64 = 0
     let i: u64 = 0
-    while i < node.children.len() {
-        let first = node.children[i]
-        let child = t.nodes[first]
+    while i < child_count {
+        let first = t.nodes[parent].children[i]
+        let child_size = t.nodes[first].size
+        let child_kind = t.nodes[first].kind
         let lo = start + (bytes.to_f64() * unit).to_f32()
         let before = bytes
         let from = i
-        if child.size.to_f64() * unit < MIN_TURNS {
+        if child_size.to_f64() * unit < MIN_TURNS {
+            if t.sorted {
+                // Finished trees sort children descending by size, pinning any
+                // .Other remainder slices to the end. Sum the sorted small run
+                // in O(1) using parent_size minus own bytes and trailing slices.
+                let tail = child_count
+                let tail_bytes: u64 = 0
+                while tail > i {
+                    let c_ix = t.nodes[parent].children[tail - 1]
+                    if t.nodes[c_ix].kind != .Other || !is_remainder(t.nodes[c_ix].name) { break }
+                    tail_bytes += t.nodes[c_ix].size
+                    tail -= 1
+                }
+                if tail > i {
+                    let own = if t.dir_own.is_empty() { 0 } else { t.dir_own.lookup(parent) ?? 0 }
+                    let known = bytes + own + tail_bytes
+                    if parent_size >= known {
+                        bytes += parent_size - known
+                        i = tail
+                    }
+                }
+            }
             // Only merge consecutive small entries. Live scans are in arrival
             // order, and the pending APFS slice is always pinned to the end.
-            while i < node.children.len() {
-                let size = t.nodes[node.children[i]].size
+            while i < child_count {
+                let size = t.nodes[t.nodes[parent].children[i]].size
                 if size.to_f64() * unit >= MIN_TURNS { break }
                 bytes += size
                 i += 1
@@ -73,11 +96,11 @@ priv fn divide_sector(t: Tree, parent: u64, depth: u64, limit: u64, start: f32, 
             }
             continue
         }
-        bytes += child.size
+        bytes += child_size
         i += 1
         let hi = start + (bytes.to_f64() * unit).to_f32()
-        out.push(Sector { hit: .Node(first), first, kind: child.kind, depth, start: lo, end: hi })
-        if child.kind == .Dir && depth + 1 < limit {
+        out.push(Sector { hit: .Node(first), first, kind: child_kind, depth, start: lo, end: hi })
+        if child_kind == .Dir && depth + 1 < limit {
             divide_sector(t, first, depth + 1, limit, lo, hi, mut out)
         }
     }

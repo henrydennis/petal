@@ -44,6 +44,22 @@ pub fn Labels.new(found: Vec<Finding>) -> Labels {
 }
 
 /// Nested findings override broader ones. Holding a finding conveys no safety.
+pub fn Labels.is_empty(labels: Labels) -> bool { labels.by_node.len() == 0 }
+
+pub fn Labels.direct_safety(labels: Labels, ix: u64) -> Option<Safety> {
+    if labels.by_node.get_view(ix) is .Some(label) { .Some(label.safety) } else { .None }
+}
+
+pub fn Labels.of_safety(labels: Labels, tree: Tree, ix: u64) -> Option<Safety> {
+    if labels.by_node.len() == 0 { return .None }
+    let at: Option<u64> = .Some(ix)
+    while at is .Some(i) && i < tree.nodes.len() {
+        if labels.by_node.get_view(i) is .Some(label) { return .Some(label.safety) }
+        at = tree.nodes[i].parent
+    }
+    .None
+}
+
 pub fn Labels.of(labels: Labels, tree: Tree, ix: u64) -> Option<Label> {
     if labels.by_node.len() == 0 { return .None }
     let at: Option<u64> = .Some(ix)

@@ -9,6 +9,18 @@ priv fn tile_toward(t: Tree, parts: Vec<Piece>, focus: u64) -> Option<Frame> {
     .None
 }
 
+priv fn piece_id(sector: Sector) -> u64 {
+    (sector.first << 1) | (if sector.hit is .Small { 1 } else { 0 })
+}
+
+priv fn full_piece_key(focus_path: str, p: Piece) -> str {
+    if p.sector.hit is .Small {
+        let joined = join_rel(focus_path, p.key[7..p.key.len()].clone())
+        return "small:$joined"
+    }
+    join_rel(focus_path, p.key)
+}
+
 priv fn zoom_between(t: Tree, from: u64, to: u64, mode: ChartType, area: Frame,
                      mut previous: Vec<Piece>, mut next: Vec<Piece>) {
     if mode == .Treemap {
@@ -26,11 +38,11 @@ priv fn zoom_between(t: Tree, from: u64, to: u64, mode: ChartType, area: Frame,
     }
     let .Some(cam) = camera(t, from, to) else { return }
     let back = cam.inverse()
-    let known: Map<str, u64> = Map.new()
-    for i in 0..previous.len() { known.insert(previous[i].key.clone(), i) }
+    let known: Map<u64, u64> = Map.new()
+    for i in 0..previous.len() { known.insert(piece_id(previous[i].sector), i) }
     let matched = Vec.filled(previous.len(), false)
     for p in mut next {
-        if known.lookup(p.key) is .Some(i) {
+        if known.lookup(piece_id(p.sector)) is .Some(i) {
             p.pose = previous[i].pose
             matched[i] = true
         } else {
@@ -50,11 +62,20 @@ priv fn zoom_between(t: Tree, from: u64, to: u64, mode: ChartType, area: Frame,
     previous = move keep
 }
 
-priv fn reflow(old: Vec<Piece>, mut next: Vec<Piece>, mode: ChartType) -> Vec<Piece> {
+priv fn reflow(old: Vec<Piece>, old_focus_path: str, mut next: Vec<Piece>, new_focus_path: str, mode: ChartType) -> Vec<Piece> {
     let index: Map<str, u64> = Map.new()
-    for i in 0..old.len() { index.insert(old[i].key.clone(), i) }
+    let same_focus = old_focus_path == new_focus_path
+    if same_focus {
+        for i in 0..old.len() { index.insert(old[i].key.clone(), i) }
+    } else {
+        for i in 0..old.len() { index.insert(full_piece_key(old_focus_path, old[i]), i) }
+    }
     let ids: Vec<Option<u64>> = []
-    for p in next { ids.push(index.lookup(p.key)) }
+    if same_focus {
+        for p in next { ids.push(index.lookup(p.key)) }
+    } else {
+        for p in next { ids.push(index.lookup(full_piece_key(new_focus_path, p))) }
+    }
     let stable = stable_order(ids)
     let paired: Vec<Option<u64>> = Vec.filled(old.len(), .None)
     let seams: Vec<motion.Value> = Vec.filled(RING_COUNT + 1, motion.rest(0.0))

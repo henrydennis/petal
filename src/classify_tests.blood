@@ -1,8 +1,10 @@
 namespace petal
 
 test "bundled model and features agree on every category" {
-    assert PATH_MODEL.len() == 16 + MODEL_BUCKETS * 12
-    assert PATH_MODEL.starts_with(MODEL_HEADER)
+    assert PATH_MODEL.len() > MODEL_DATA_OFFSET
+    assert std.bytes.load_u32_le(PATH_MODEL, 0) == MODEL_MAGIC
+    assert std.bytes.load_u16_le(PATH_MODEL, 4) == 1 && PATH_MODEL[6] == 16 && PATH_MODEL[7] == 9
+    assert (PATH_MODEL.len() - MODEL_DATA_OFFSET) % 9 == 0
     assert classify("/System/Volumes/Data/Users/sam/Library/Caches/com.example.app", false) == .Caches
     assert classify("/Users/sam/code/thing/node_modules", false) == .Developer
     assert classify("/Users/sam/Downloads/Installer-1.2.dmg", true) == .Downloads
@@ -25,4 +27,164 @@ test "path features normalize homes and startup data volume" {
     assert component_shape("runner-abcdefghijklmnopqrstuv") == "derived"
     assert component_shape("00008110-001a2b3c4d5e6f70a1b2c3d4") == "uuid"
     assert component_shape("node_modules") == "word"
+}
+
+priv fn classify_reference(path: str, is_file: bool) -> FileKind {
+    let scores: [i32; 9] = [0; 9]
+    for bucket in path_features(path, is_file) {
+        score_bucket(mut scores, bucket)
+    }
+    best_kind_i32(scores)
+}
+
+test "precomputed FNV-1a prefix hashes match runtime feature_hash" {
+    assert H_BIAS == feature_hash("bias")
+    assert H_KIND_FILE == feature_hash("kind:file")
+    assert H_KIND_FOLDER == feature_hash("kind:folder")
+    assert H_PRE1 == feature_hash("pre1:")
+    assert H_PRE2 == feature_hash("pre2:")
+    assert H_PRE3 == feature_hash("pre3:")
+    assert H_PRE4 == feature_hash("pre4:")
+    assert H_ANC == feature_hash("anc:")
+    assert H_ANCW == feature_hash("ancw:")
+    assert H_PARENT == feature_hash("parent:")
+    assert H_PARENTW == feature_hash("parentw:")
+    assert H_LAST == feature_hash("last:")
+    assert H_LASTW == feature_hash("lastw:")
+    assert H_ANY == feature_hash("any:")
+    assert H_W == feature_hash("w:")
+    assert H_BI == feature_hash("bi:")
+    assert H_TRI == feature_hash("tri:")
+    assert H_EXT == feature_hash("ext:")
+    assert H_BUNDLE == feature_hash("bundle:")
+    assert H_IN_PROJECTS == feature_hash("in:projects")
+    assert H_PROJ == feature_hash("proj:")
+    assert H_PROJPARENT == feature_hash("projparent:")
+}
+
+test "streaming classifier has zero mismatches against reference across diverse paths" {
+    let prefixes: Vec<str> = [
+        "/",
+        "/System/Volumes/Data",
+        "/System/Volumes/Data/Users/Sam",
+        "/Users/Alex",
+        "~",
+        "/Users",
+        "/Applications",
+        "/private/var/db",
+        "//System//Volumes///Data//Users//Taylor",
+        "/Users/sam/Code",
+        "/Users/sam/dev",
+        "/Users/sam/GITHUB",
+        "/Users/sam/Library/Caches",
+        "/Users/sam/Library/Application Support",
+        "/Users/sam/Documents",
+        "/Users/sam/Pictures",
+        "/Users/sam/Downloads",
+    ]
+    let mids: Vec<str> = [
+        "",
+        "src/components",
+        "COM.Example.App",
+        "org.mozilla.firefox/Profiles",
+        "group.com.apple.notes/Accounts",
+        "00008110-001A2B3C4D5E6F70A1B2C3D4",
+        "17.4 (21E219)/2025-12-26",
+        "MyApp-abcdefghijklmnopqrstuv/Build",
+        "MyApp-abcdefghijklmnopqrs/Build",
+        "a/b/c/d/e/f/g/h/i/j/k/l",
+        "node_modules/@types/react",
+        "日本語/Été/Café",
+        "Übung/Москва/Ελλάδα",
+        "a",
+    ]
+    let leaves: Vec<str> = [
+        "x",
+        "ab",
+        "index.d.ts",
+        "Installer-1.2.3.DMG",
+        "Photos Library.photoslibrary",
+        "App.app",
+        "Movie.fcpbundle",
+        "archive.xcarchive",
+        "Archive.tar.gz",
+        "file.toolongext",
+        "trailingdot.",
+        "0123456789",
+        "12345678-1234-1234-1234-1234567890ab",
+        "net.whatsapp.WhatsApp",
+        "runner-abcdefghijklmnopqrstuv",
+        "runner-abcdefghijklmnopqrst1",
+        "Été-2025.MOV",
+        "日本語ファイル.pdf",
+        "README",
+        "a-b_c.d+e@f",
+        "~",
+    ]
+    let checked: u64 = 0
+    for pi in 0..prefixes.len() {
+        for mi in 0..mids.len() {
+            let l1 = leaves[(pi * 7 + mi * 3) % leaves.len()]
+            let l2 = leaves[(pi * 5 + mi * 11 + 1) % leaves.len()]
+            let p1 = if mids[mi].is_empty() { "${prefixes[pi]}/$l1" } else { "${prefixes[pi]}/${mids[mi]}/$l1" }
+            let p2 = if mids[mi].is_empty() { "${prefixes[pi]}/$l2" } else { "${prefixes[pi]}/${mids[mi]}/$l2" }
+            assert classify(p1, false) == classify_reference(p1, false)
+            assert classify(p1, true) == classify_reference(p1, true)
+            assert classify(p2, false) == classify_reference(p2, false)
+            assert classify(p2, true) == classify_reference(p2, true)
+            checked += 4
+        }
+        for li in 0..leaves.len() {
+            let m = mids[(pi * 3 + li * 5) % mids.len()]
+            let path = if m.is_empty() { "${prefixes[pi]}/${leaves[li]}" } else { "${prefixes[pi]}/$m/${leaves[li]}" }
+            assert classify(path, (li % 2) == 1) == classify_reference(path, (li % 2) == 1)
+            checked += 1
+        }
+    }
+    // Edge cases: bare roots and single segments
+    let edges: Vec<str> = [
+        "", "/", "///", "~", "~/", "/System/Volumes/Data", "/System/Volumes/Data/",
+        "/System/Volumes/Data/Users", "/System/Volumes/Data/Users/sam", "/Users", "/Users/sam",
+        "/a", "/a/b", "/Users/sam/code/x", "/Users/sam/code/x/y", "/Users/sam/code/x/y/z",
+        "/Users/sam/É", "/Users/sam/É/Ä",
+    ]
+    for e in edges {
+        assert classify(e, false) == classify_reference(e, false)
+        assert classify(e, true) == classify_reference(e, true)
+        checked += 2
+    }
+    assert checked > 1300
+}
+
+test "FocusClassifier matches full classify across deep trees inside and outside projects" {
+    let bases: Vec<str> = [
+        "/System/Volumes/Data/Users/Sam/Library/Application Support/a/b/c/d/e/f",
+        "/Users/alex/Code/mono/packages/core/src/deep/sub/folder",
+        "/private/var/folders/ab/cd/ef/gh/ij/kl",
+    ]
+    let suffixes: Vec<Vec<str>> = [
+        ["item.swift"],
+        ["COM.Example.Cache"],
+        ["node_modules", "@scope", "pkg", "index.js"],
+        ["MyApp-abcdefghijklmnopqrstuv", "Build", "Products", "Debug", "App.app"],
+        ["00008110-001a2b3c4d5e6f70a1b2c3d4", "17.4 (21e219)", "Été", "video.mov"],
+        ["a", "b", "c", "d", "e", "f.dmg"],
+    ]
+    for base in bases {
+        let .Some(fc) = focus_classifier(base) else { assert false; return }
+        for suf in suffixes {
+            let t = Tree { root_path: base.clone(), nodes: [Node { name: "focus", kind: .Dir, size: 1 }] }
+            let chain: [u64; 6] = [0; 6]
+            let p: u64 = 0
+            for j in 0..suf.len() {
+                let ix = t.nodes.len()
+                t.nodes.push(Node { name: suf[j].clone(), kind: .Dir, size: 1, parent: .Some(p) })
+                chain[j] = ix
+                p = ix
+            }
+            let full = t.path_of(p)
+            assert classify_with_focus(fc, t, chain, suf.len(), false) == .Some(classify(full, false))
+            assert classify_with_focus(fc, t, chain, suf.len(), true) == .Some(classify(full, true))
+        }
+    }
 }

@@ -81,34 +81,59 @@ pub fn Session.shown_path(s: Session, ix: u64) -> str {
     path
 }
 
-pub fn Session.snapshot(mut s: Session, mut p: Progress, now: u64) needs { Platform } {
-    s.files = p.files
-    s.bytes = p.bytes
-    s.dirs = p.dirs
-    s.current = p.current.clone()
-    s.expected_items = p.expected_items
+priv struct ProgressSample {
+    files: u64 = 0, bytes: u64 = 0, dirs: u64 = 0, errors: u64 = 0, cloud_only: u64 = 0,
+    current: str = "", expected_items: Option<u64> = .None, expected: Option<u64> = .None,
+    live: Option<LiveSnapshot> = .None, early: Vec<Early> = [],
+}
+
+priv fn capture_progress(mut p: Progress, root: str, take_frame: bool) -> ProgressSample needs { Platform } {
+    let expected: Option<u64> = if p.layout is .Some(layout) { .Some(layout.container_used) } else { .None }
+    let live: Option<LiveSnapshot> = .None
+    let early: Vec<Early> = []
+    if take_frame {
+        let path = if p.layout is .Some(layout) { layout.data_root.clone() } else { root.clone() }
+        live = .Some(live_snapshot(mut p, path))
+        early = p.early_findings.clone()
+    }
+    ProgressSample {
+        files: p.files, bytes: p.bytes, dirs: p.dirs, errors: p.errors, cloud_only: p.cloud_only,
+        current: p.current.clone(), expected_items: p.expected_items, expected, live, early,
+    }
+}
+
+priv fn Session.apply_progress(mut s: Session, move sample: ProgressSample, now: u64) {
+    s.files = sample.files
+    s.bytes = sample.bytes
+    s.dirs = sample.dirs
+    s.current = move sample.current
+    s.expected_items = sample.expected_items
     let t = s.elapsed.to_f64() / 1000.0
-    let count = p.dirs + p.files
+    let count = sample.dirs + sample.files
     s.eta.update(t, count)
-    if p.layout is .Some(layout) { s.expected = .Some(layout.container_used) }
+    if sample.expected is .Some(total) { s.expected = .Some(total) }
     if s.expected_items is .Some(total) {
         s.fraction = fraction(count, total).to_f32()
         if s.eta.remaining(t, count, total) is .Some(seconds) { s.eta_text = describe(seconds) }
     } else if s.expected is .Some(total) {
         s.fraction = fraction(s.bytes, total).to_f32()
     }
-    if s.last_frame == 0 || now >= s.last_frame + 160 {
-        let path = if p.layout is .Some(layout) { layout.data_root.clone() } else { s.root.clone() }
-        let live = live_snapshot(mut p, path)
+    if sample.live is .Some(live) {
         s.tree = move live.tree
         s.done = move live.done
         s.settled = move live.settled
-        s.findings = early_findings(p.early_findings)
+        s.findings = early_findings(sample.early)
         s.revision += 1
         s.last_frame = now
     }
-    s.tree.errors = p.errors
-    s.tree.cloud_only = p.cloud_only
+    s.tree.errors = sample.errors
+    s.tree.cloud_only = sample.cloud_only
+}
+
+pub fn Session.snapshot(mut s: Session, mut p: Progress, now: u64) needs { Platform } {
+    let take_frame = s.last_frame == 0 || now >= s.last_frame + 160
+    let sample = capture_progress(mut p, s.root, take_frame)
+    s.apply_progress(move sample, now)
 }
 
 pub fn Session.finish(mut s: Session, move tree: Tree, move findings: Vec<Finding>, now: u64) {
@@ -307,9 +332,12 @@ pub fn Session.poll(mut s: Session, worker: Worker) -> bool needs { Platform, Di
     if s.scanning {
         s.elapsed = now.saturating_sub(s.started)
         if worker.active.load(.Acquire) == s.generation {
+            let take_frame = s.last_frame == 0 || now >= s.last_frame + 160
+            let captured: Option<ProgressSample> = .None
             let _ = worker.progress.try_with { mut p =>
-                if !p.live.is_empty() { s.snapshot(mut p, now) }
+                if !p.live.is_empty() { captured = .Some(capture_progress(mut p, s.root, take_frame)) }
             }
+            if captured is .Some(sample) { s.apply_progress(move sample, now) }
         }
         return true
     }
