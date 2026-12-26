@@ -237,3 +237,19 @@ test "CLI savings notice an external hard link created after scanning Downloads"
         }
     }
 }
+
+// Exercise the same output path as scan and findings without filling a disk.
+priv layer RefusedOutput(kind: std.sys.IoKind): std.sys.Stdio {
+    fn read_in(mut _into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } { 0 }
+    fn write_out(_bytes: [u8]) fails { std.sys.IoError } { fail std.sys.io(kind, "<stdout>") }
+    fn write_err_bytes(_bytes: [u8]) fails { std.sys.IoError } {}
+    fn eprintln(message: str) { assert message.contains("stdout") }
+    fn is_tty(_fd: i32) -> bool { false }
+}
+
+test "CLI output distinguishes a failed write from a closed pipe" {
+    provide { RealTime, Darwin, UserHome(""), std.sys.Host, std.os.Libc, ScanSys, std.tasks.PoolTasks } {
+        provide { RefusedOutput(.BrokenPipe) } { assert cli(["--help"]) == 0 }
+        provide { RefusedOutput(.Other(std.os.ENOSPC)) } { assert cli(["--help"]) == 1 }
+    }
+}
