@@ -46,6 +46,7 @@ pub fn Session.is_collected(s: Session, ix: u64) -> bool {
 pub fn Session.selection_changed(mut s: Session) {
     s.collector_version += 1
     s.pending_trash = .None
+    s.collector_preview = .None
     s.estimate_pace = SurveyPace {}
     s.estimating = false
     if !s.collector.is_empty() && s.reclaim_hints_current() && nodes_exclusive(s.tree, s.collector) {

@@ -91,6 +91,8 @@ pub struct Finding {
     pub path: Option<str> = .None
     pub nodes: Vec<u64> = []
     pub pending: bool = false
+    // Display only while a survey is pending. Never used to calculate savings.
+    pub last_measured: Option<u64> = .None
     pub fix: Fix
 }
 

@@ -99,6 +99,9 @@ pub struct Session {
     collector_set: Set<u64> = Set.new()
     collected_ancestors: Set<u64> = Set.new()
     collector_frees: Option<u64> = .None
+    // The last measurement belongs to this selection, but may be out of date.
+    // Only collector_frees can supply a precise amount to the Trash dialog.
+    collector_preview: Option<u64> = .None
     focus: u64 = 0
 
     generation: u64 = 0
@@ -274,6 +277,7 @@ priv fn Session.mark_out_of_date(mut s: Session) {
         }
     }
     for f in mut s.findings {
+        f.last_measured = .None
         if !(f.fix is .GitGc) && !f.nodes.is_empty() { f.pending = true }
     }
     s.surveys_due = true
@@ -339,6 +343,7 @@ pub fn Session.queue_surveys(mut s: Session, w: Worker, now: u64 = 0) {
         if current && nodes_exclusive(s.tree, f.nodes) {
             f.size = f.allocated
             f.pending = false
+            f.last_measured = .None
             s.finding_order += 1
             continue
         }
@@ -388,14 +393,18 @@ priv fn Session.update_findings(mut s: Session, structural: bool, reuse_cache: b
     for f in mut found {
         if !f.pending { continue }
         for old in s.findings {
-            if old.title == f.title && old.nodes == f.nodes && !old.pending && old.allocated == f.allocated {
+            if old.title != f.title || old.nodes != f.nodes { continue }
+            if !old.pending && old.allocated == f.allocated {
                 f.pending = false
                 f.size = old.size
-                break
+            } else {
+                f.last_measured = old.last_measured
             }
+            break
         }
         if f.pending && s.reclaim_hints_current() && nodes_exclusive(s.tree, f.nodes) {
             f.pending = false
+            f.last_measured = .None
         }
     }
     found.sort_by { a, b => b.size.cmp(a.size) }
@@ -556,6 +565,7 @@ priv fn Session.background_selection_changed(mut s: Session, detached: bool, now
         return
     }
     s.pending_trash = .None
+    if s.collector_frees.is_some() { s.collector_preview = s.collector_frees }
     s.collector_frees = .None
     if s.estimating {
         s.estimate_pace.dirty = true
@@ -599,6 +609,7 @@ pub fn Session.splice(mut s: Session, move read: FoldersRead, volumes: Option<St
     for f in mut s.findings {
         for ix in f.nodes {
             if affected.contains(ix) || (s.tree.nodes[ix].kind == .File && listed.contains(s.tree.nodes[ix].parent ?? 0)) {
+                if !f.pending { f.last_measured = .Some(f.size) }
                 f.pending = true
                 if s.surveying.lookup(f.nodes[0]) is .Some(track) {
                     s.surveying.insert(f.nodes[0], SurveyTrack { seq: track.seq, stale: true })
@@ -703,7 +714,12 @@ pub fn Session.receive(mut s: Session, w: Worker, move result: Update, now: u64)
         .Estimate { version, bytes } => {
             if s.collector_version == version {
                 let stale = s.estimate_pace.dirty
-                if !stale { s.collector_frees = .Some(bytes) }
+                if !stale {
+                    s.collector_frees = .Some(bytes)
+                    s.collector_preview = .None
+                } else if s.estimating {
+                    s.collector_preview = .Some(bytes)
+                }
                 if s.estimating { s.estimate_pace.complete(now, stale) }
                 s.estimating = false
             }
@@ -721,6 +737,14 @@ pub fn Session.receive(mut s: Session, w: Worker, move result: Update, now: u64)
                         pace.complete(now, track.stale)
                         s.survey_pace.insert(key, pace)
                         if track.stale {
+                            // A retry is still required. Only the same group may
+                            // display this measurement as an earlier estimate.
+                            for f in mut s.findings {
+                                if f.pending && f.title == title && f.nodes == nodes {
+                                    f.last_measured = .Some(bytes)
+                                    break
+                                }
+                            }
                             let wake = pace.wake_at()
                             if s.survey_wake_at == 0 || wake < s.survey_wake_at { s.survey_wake_at = wake }
                             return
@@ -736,6 +760,7 @@ pub fn Session.receive(mut s: Session, w: Worker, move result: Update, now: u64)
                 if f.pending && f.title == title && f.nodes == nodes && f.allocated == allocated {
                     f.size = bytes
                     f.pending = false
+                    f.last_measured = .None
                     break true
                 }
             } else { false }
@@ -745,6 +770,7 @@ pub fn Session.receive(mut s: Session, w: Worker, move result: Update, now: u64)
                 if s.collector_frees.is_none() && s.surveyed_collector_frees() is .Some(reclaim) {
                     s.collector_version += 1
                     s.collector_frees = .Some(reclaim)
+                    s.collector_preview = .None
                     s.estimate_due = false
                     s.estimate_pace = SurveyPace {}
                     s.estimating = false
@@ -854,9 +880,11 @@ pub fn Session.poll(mut s: Session, worker: Worker) -> bool needs { Platform, st
         s.estimate_pace.dirty = false
         if s.surveyed_collector_frees() is .Some(bytes) {
             s.collector_frees = .Some(bytes)
+            s.collector_preview = .None
             changed = true
         } else if s.reclaim_hints_current() && nodes_exclusive(s.tree, s.collector) {
             s.collector_frees = .Some(s.collected_size())
+            s.collector_preview = .None
             changed = true
         } else {
             let plan = if !s.reclaim_hints_current() { ReclaimPlan { paths: s.selection_paths() } }

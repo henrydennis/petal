@@ -1087,6 +1087,8 @@ priv fn BgPaceRunBackoff(w: Worker, clock: std.sync.Atomic<u64>) needs { Darwin,
             s.receive(w, .Survey { title: "Downloads", nodes: [1], allocated: MIN_SIZE, bytes }, now)
             // An invalidated result must not become an exact estimate during cooldown.
             assert s.findings[0].pending && s.findings[0].size == MIN_SIZE
+            assert s.findings[0].last_measured == .Some(bytes)
+            assert s.findings[0].amount_text() == "≈${format_size(bytes)}"
             let pace = s.survey_pace.lookup(1) ?? SurveyPace {}
             assert pace.dirty && pace.backoff_ms == expected[step]
             assert pace.next_at == now + expected[step]
@@ -1131,6 +1133,7 @@ priv fn BgPaceRunBackoff(w: Worker, clock: std.sync.Atomic<u64>) needs { Darwin,
         assert slow.findings[0].pending && slow.findings[0].allocated == MIN_SIZE + 4096
         slow.receive(w, .Survey { title: "Downloads", nodes: [1], allocated: MIN_SIZE, bytes: 50 }, 29_000)
         assert slow.findings[0].pending && slow.findings[0].size != 50 && !slow.surveys_due
+        assert slow.findings[0].last_measured == .Some(50)
         let grown_pace = slow.survey_pace.lookup(1) ?? SurveyPace {}
         assert grown_pace.dirty && grown_pace.backoff_ms == 32_000 && grown_pace.next_at == 61_000
         assert slow.survey_wake_at == 34_000
@@ -1140,6 +1143,7 @@ priv fn BgPaceRunBackoff(w: Worker, clock: std.sync.Atomic<u64>) needs { Darwin,
         slow.splice(BgPaceListing(MIN_SIZE + 4096), .None)
         let _ = slow.poll(w)
         assert !w.surveys.try_recv().is_ok() && slow.survey_wake_at == 38_500
+        assert slow.findings[0].last_measured == .Some(50)
 
         // Once the folder is quiet, publish only the new exact measurement.
         clock.store(38_499, .Release)
@@ -1151,6 +1155,7 @@ priv fn BgPaceRunBackoff(w: Worker, clock: std.sync.Atomic<u64>) needs { Darwin,
         assert allocated == MIN_SIZE + 4096
         slow.receive(w, .Survey { seq, title, nodes, allocated, bytes: 1_234 }, 38_600)
         assert !slow.findings[0].pending && slow.findings[0].size == 1_234
+        assert slow.findings[0].last_measured.is_none() && slow.findings[0].amount_text() == format_size(1_234)
         assert !w.surveys.try_recv().is_ok()
 
         // Writes that persist through a full minute cannot postpone that deadline.
@@ -1237,7 +1242,9 @@ priv fn BgPaceRunEstimate(w: Worker, clock: std.sync.Atomic<u64>) needs { Darwin
         // 1st background refresh runs promptly (single-edit semantics).
         clock.store(2_000, .Release)
         s.splice(BgPaceListing(MIN_SIZE + 100), .None)
-        assert s.estimate_due
+        assert s.estimate_due && s.collector_frees.is_none()
+        assert s.collector_preview == .Some(MIN_SIZE)
+        assert s.collector_estimate_text() == "Last estimate ${format_size(MIN_SIZE)} · Updating…"
         let _ = s.poll(w)
         assert w.estimates.try_recv().is_ok()
         // While 1st background estimate is running, another refresh arrives -> defers instead of cancelling.
@@ -1247,7 +1254,8 @@ priv fn BgPaceRunEstimate(w: Worker, clock: std.sync.Atomic<u64>) needs { Darwin
         assert s.collector_version == v1 && s.estimate_pace.dirty && !s.estimate_due
         // 1st background estimate finishes at t=2_100 and sets a 5s cooldown without publishing stale bytes.
         s.receive(w, .Estimate { version: v1, bytes: MIN_SIZE + 100 }, 2_100)
-        assert s.collector_frees.is_none()
+        assert s.collector_frees.is_none() && s.collector_preview == .Some(MIN_SIZE + 100)
+        assert s.surveyed_collector_frees().is_none()
         assert s.estimate_pace.backoff_ms == 5_000 && s.estimate_pace.next_at == 7_100 && s.estimate_pace.dirty
 
         // Before 7_100, poll does not launch a new estimate.
@@ -1262,12 +1270,14 @@ priv fn BgPaceRunEstimate(w: Worker, clock: std.sync.Atomic<u64>) needs { Darwin
         let v2 = s.collector_version
         s.receive(w, .Estimate { version: v2, bytes: MIN_SIZE + 200 }, 7_200)
         assert s.estimate_pace.backoff_ms == 10_000 && s.estimate_pace.next_at == 17_200
-        assert s.collector_frees == .Some(MIN_SIZE + 200)
+        assert s.collector_frees == .Some(MIN_SIZE + 200) && s.collector_preview.is_none()
+        assert s.collector_estimate_text() == "${format_size(MIN_SIZE + 200)} reclaimable"
 
         // The Collector also takes an early reading after a burst goes quiet.
         clock.store(8_000, .Release)
         s.splice(BgPaceListing(MIN_SIZE + 300), .None)
         assert s.estimate_pace.dirty && s.collector_frees.is_none()
+        assert s.collector_preview == .Some(MIN_SIZE + 200)
         clock.store(12_999, .Release)
         let _ = s.poll(w)
         assert !w.estimates.try_recv().is_ok()
@@ -1305,9 +1315,11 @@ priv fn BgPaceRunEstimate(w: Worker, clock: std.sync.Atomic<u64>) needs { Darwin
         assert s.estimate_pace.backoff_ms > 0
         clock.store(14_000, .Release)
         s.uncollect(1)
+        assert s.collector_preview.is_none() && s.collector_frees.is_none()
         assert s.estimate_pace.backoff_ms == 0 && s.estimate_pace.next_at == 0 && !s.estimate_due
         s.collect(1)
         assert s.estimate_pace.backoff_ms == 0 && s.estimate_pace.next_at == 0 && s.estimate_due
+        assert s.collector_estimate_text() == "Calculating reclaimable space…"
         let _ = s.poll(w)
         assert w.estimates.try_recv().is_ok()
         assert !w.estimates.try_recv().is_ok()
@@ -1341,6 +1353,9 @@ priv fn BgPaceRunNoRedraws(w: Worker, clock: std.sync.Atomic<u64>) needs { Darwi
         s.receive(w, .Survey { title: "Downloads", nodes: [1], allocated: MIN_SIZE, bytes: MIN_SIZE }, 1_100)
         s.receive(w, .Estimate { version: s.collector_version, bytes: MIN_SIZE }, 1_100)
         assert !s.surveys_due && !s.estimate_due && s.estimate_pace.dirty
+        assert s.collector_frees.is_none() && s.collector_preview == .Some(MIN_SIZE)
+        assert s.findings[0].pending && s.findings[0].last_measured == .Some(MIN_SIZE)
+        assert s.surveyed_collector_frees().is_none()
 
         // Poll repeatedly across the cooldown window: every tick must return false and queue nothing.
         for step in 1..50 {
