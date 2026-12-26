@@ -398,3 +398,96 @@ test "ENOTSUP, EOPNOTSUPP, and EINVAL getattrlistbulk fall back to accurate dire
         assert markers.entries.len() == 3
     }
 }
+
+test "ReclaimMarkers adapts bulk_clones across directories, skips names on pure clones, and handles ext=0" {
+    provide { ScanSys, std.os.Libc, std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("petal-reclaim-markers")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = temp.path()
+        let plain_dir = "$root/plain"
+        let clones_a = "$root/clones_a"
+        let clones_b = "$root/clones_b"
+        std.sys.Fs.make_dir_all(plain_dir)?
+        std.sys.Fs.make_dir_all("$clones_a/sub")?
+        std.sys.Fs.make_dir_all(clones_b)?
+
+        // Plain + hardlink dir with JS markers: bulk_clones must stay false.
+        scan_file("$plain_dir/package.json", 4096)?
+        scan_file("$plain_dir/pnpm-lock.yaml", 4096)?
+        scan_file("$plain_dir/hl_a", 8192)?
+        std.os.link_bytes("$plain_dir/hl_a", "$plain_dir/hl_b")?
+
+        let buf = std.bytes.Bytes.new()
+        let tok = std.sync.Atomic.new(0u64)
+        let flag = std.sync.Atomic.new(false)
+        let d_plain = std.os.DirFd.open_dir_nofollow(plain_dir)?
+        defer std.os.DirFd.close_quiet(move d_plain)
+        let l_plain = list_directory_reclaim(d_plain, .ReclaimMarkers, mut buf, tok, 0, flag, plain_dir)?
+        assert !flag.load(.Relaxed)
+        assert l_plain.has_package && l_plain.has_lock && !l_plain.has_cargo
+        assert l_plain.direct == 8192 && l_plain.entries.len() == 2
+        for e in l_plain.entries {
+            assert !e.is_dir && e.nlink == 2 && e.name.is_empty()
+        }
+
+        // First cloned dir with Cargo.toml flips sticky bulk_clones = true.
+        scan_file("$clones_a/Cargo.toml", 4096)?
+        scan_file("$clones_a/orig", 1 << 20)?
+        let cp1 = std.sys.command("/bin/cp")
+        cp1.args = ["-c", "$clones_a/orig", "$clones_a/c1"]
+        let _ = std.sys.Process.run(cp1)?
+        let d_a = std.os.DirFd.open_dir_nofollow(clones_a)?
+        defer std.os.DirFd.close_quiet(move d_a)
+        let l_a = list_directory_reclaim(d_a, .ReclaimMarkers, mut buf, tok, 0, flag, clones_a)?
+        assert flag.load(.Relaxed)
+        assert l_a.has_cargo && !l_a.has_package && !l_a.has_lock
+
+        // Sibling dir starts directly on 0x1300 via sticky flag: pure clones skip name allocation,
+        // partial clone retains name for PRIVATESIZE lookup, and markers are still detected.
+        scan_file("$clones_b/package.json", 4096)?
+        scan_file("$clones_b/yarn.lock", 4096)?
+        let cp2 = std.sys.command("/bin/cp")
+        cp2.args = ["-c", "$clones_a/orig", "$clones_b/pure1"]
+        let _ = std.sys.Process.run(cp2)?
+        let cp3 = std.sys.command("/bin/cp")
+        cp3.args = ["-c", "$clones_a/orig", "$clones_b/pure2"]
+        let _ = std.sys.Process.run(cp3)?
+        let cp4 = std.sys.command("/bin/cp")
+        cp4.args = ["-c", "$clones_a/orig", "$clones_b/partial"]
+        let _ = std.sys.Process.run(cp4)?
+        {
+            let fd = std.sys.Fs.open("$clones_b/partial", .ReadWriteNoFollow)?
+            let _ = fd.pwrite(Vec.filled(1 << 18, 9u8), 0) catch {
+                std.os.Errno { .. } => { std.sys.Fs.close_quiet(move fd); assert false; return },
+            }
+            std.sys.Fs.close(move fd)?
+        }
+        let d_b = std.os.DirFd.open_dir_nofollow(clones_b)?
+        defer std.os.DirFd.close_quiet(move d_b)
+        let l_b = list_directory_reclaim(d_b, .ReclaimMarkers, mut buf, tok, 0, flag, clones_b)?
+        assert l_b.has_package && l_b.has_lock && !l_b.has_cargo
+        assert l_b.direct == 8192 && l_b.entries.len() == 3
+        let pure_seen: u64 = 0
+        let partial_seen: u64 = 0
+        for e in l_b.entries {
+            assert e.shared
+            if e.refs > 1 {
+                assert e.name.is_empty() && e.clone_id != 0
+                pure_seen += 1
+            } else {
+                assert e.name == "partial"
+                partial_seen += 1
+            }
+        }
+        assert pure_seen == 2 && partial_seen == 1
+
+        // Synthetic non-APFS (ret_ext == 0) record in ReclaimMarkers folds ordinary files,
+        // detects markers, records 0 errors, and leaves bulk_clones false.
+        let non_apfs_flag = std.sync.Atomic.new(false)
+        let rec = build_bulk_rec("package.json", 1, 7, 501, 0, 0, 5, 1, 4096)
+        let non_apfs = Listing {}
+        decode_reclaim_chunk(d_plain, rec, 1, .ReclaimMarkers, mut non_apfs, tok, 0, non_apfs_flag, plain_dir)?
+        assert non_apfs.errors == 0 && non_apfs.has_package && non_apfs.direct == 4096
+        assert non_apfs.entries.is_empty() && !non_apfs_flag.load(.Relaxed)
+    }
+}

@@ -613,3 +613,331 @@ test "pending trash rejects a redirected parent before any notification arrives"
         assert w.requests.try_recv().is_err()
     }
 }
+
+priv fn survey_reuse_wide_session(count: u64) -> Session {
+    let nodes: Vec<Node> = [Node { name: "root", kind: .Dir, size: count * 100, children: [] }]
+    let group: Vec<u64> = []
+    for i in 0..count {
+        let ix = nodes.len()
+        nodes.push(Node { name: "pkg_$i", kind: .Dir, size: 100, parent: .Some(0) })
+        nodes[0].children.push(ix)
+        group.push(ix)
+    }
+    let s = Session { root: "/wide", tree: Tree { root_path: "/wide", nodes }, generation: 1 }
+    s.findings.push(Finding {
+        title: "node_modules", blurb: "", safety: .Safe, fix: .Trash,
+        size: count * 75, allocated: count * 100, nodes: group, pending: false,
+    })
+    s.sync_findings()
+    s
+}
+
+test "surveyed finding reuses exact reclaimable bytes without submitting Estimate" {
+    provide { RealTime, Darwin, UserHome("/fixture"), std.sys.Host, std.os.Libc,
+              AppKit, objc.Runtime, objc.ArcRuntime, objc.TryRuntime, objc.DarwinArc, objc.DarwinAutoreleasePool } {
+        let w = Worker.new()
+        defer Worker.release(move w)
+        defer w.shutdown()
+        let s = chart_example()
+        s.generation = 1
+        w.generation.store(1, .Release)
+        s.findings = [
+            Finding { title: "Downloads", blurb: "", safety: .Review, fix: .Trash, size: 222, allocated: 300, nodes: [2], pending: false },
+            Finding { title: "node_modules", blurb: "", safety: .Safe, fix: .Trash, size: 410, allocated: 500, nodes: [4, 5], pending: false },
+            Finding { title: "Pending", blurb: "", safety: .Safe, fix: .Trash, size: 200, allocated: 200, nodes: [3], pending: true },
+        ]
+        s.sync_findings()
+
+        // Single-node finished finding: immediate reuse, 0 Estimate requests.
+        s.collect_finding(0)
+        assert s.estimate_due && s.collector_frees.is_none()
+        assert s.poll(w)
+        assert !s.estimate_due && s.collector_frees == .Some(222)
+        assert w.estimates.try_recv().is_err()
+        assert w.selection.load(.Acquire) == s.collector_version
+
+        // Multi-node finished finding collected via collect_finding (in-order fast path).
+        s.empty_collector()
+        s.collect_finding(1)
+        assert s.poll(w)
+        assert !s.estimate_due && s.collector_frees == .Some(410)
+        assert w.estimates.try_recv().is_err()
+
+        // Same multi-node finding collected manually in reverse order (unordered set path).
+        s.empty_collector()
+        s.collect(5)
+        s.collect(4)
+        assert s.poll(w)
+        assert !s.estimate_due && s.collector_frees == .Some(410)
+        assert w.estimates.try_recv().is_err()
+
+        // Pending finding still submits Estimate.
+        s.empty_collector()
+        s.collect_finding(2)
+        let _ = s.poll(w)
+        assert !s.estimate_due && s.collector_frees.is_none()
+        let req = w.estimates.try_recv()
+        assert req is .Ok(work) && work.action is .Estimate { .. }
+
+        // Large (>= 16 nodes) multi-node finding: both in-order and reversed order reuse.
+        let wide = survey_reuse_wide_session(24)
+        wide.collect_finding(0)
+        assert wide.poll(w)
+        assert wide.collector_frees == .Some(24 * 75) && w.estimates.try_recv().is_err()
+        wide.empty_collector()
+        let i: u64 = 24
+        while i > 0 {
+            wide.collect(i)
+            i -= 1
+        }
+        assert wide.poll(w)
+        assert wide.collector_frees == .Some(24 * 75) && w.estimates.try_recv().is_err()
+    }
+}
+
+test "survey reuse rejects multi-finding, out_of_date, subset, superset, non-collectable and duplicate nodes" {
+    provide { RealTime, Darwin, UserHome("/fixture"), std.sys.Host, std.os.Libc,
+              AppKit, objc.Runtime, objc.ArcRuntime, objc.TryRuntime, objc.DarwinArc, objc.DarwinAutoreleasePool } {
+        let w = Worker.new()
+        defer Worker.release(move w)
+        defer w.shutdown()
+        let s = chart_example()
+        s.generation = 1
+        w.generation.store(1, .Release)
+        s.findings = [
+            Finding { title: "GroupA", blurb: "", safety: .Safe, fix: .Trash, size: 410, allocated: 500, nodes: [4, 5], pending: false },
+            Finding { title: "SingleB", blurb: "", safety: .Review, fix: .Trash, size: 150, allocated: 200, nodes: [3], pending: false },
+            Finding { title: "DupNode", blurb: "", safety: .Safe, fix: .Trash, size: 999, allocated: 999, nodes: [4, 4], pending: false },
+            Finding { title: "CommandOnly", blurb: "", safety: .Safe, fix: .Command("brew cleanup"), size: 300, allocated: 300, nodes: [2], pending: false },
+        ]
+        s.sync_findings()
+
+        // Two findings collected together must NEVER sum; must submit Estimate.
+        s.collect_finding(0)
+        s.collect_finding(1)
+        let _ = s.poll(w)
+        assert s.collector_frees.is_none()
+        assert w.estimates.try_recv() is .Ok(work) && work.action is .Estimate { .. }
+
+        // Subset of finding nodes ([4] of [4, 5]) must submit Estimate.
+        s.empty_collector()
+        s.collect(4)
+        let _ = s.poll(w)
+        assert s.collector_frees.is_none()
+        assert w.estimates.try_recv() is .Ok(work) && work.action is .Estimate { .. }
+
+        // Superset of finding nodes ([3, 4] vs [3]) must submit Estimate.
+        s.empty_collector()
+        s.collect(3)
+        s.collect(4)
+        let _ = s.poll(w)
+        assert s.collector_frees.is_none()
+        assert w.estimates.try_recv() is .Ok(work) && work.action is .Estimate { .. }
+
+        // Duplicate-node finding ([4, 4]) must not match collector [4, 3].
+        assert s.surveyed_collector_frees().is_none()
+
+        // out_of_date == true must NOT reuse even for an exact single finding.
+        s.empty_collector()
+        s.out_of_date = true
+        s.collect_finding(1)
+        assert s.surveyed_collector_frees().is_none()
+        let _ = s.poll(w)
+        assert s.collector_frees.is_none()
+        assert w.estimates.try_recv() is .Ok(work) && work.action is .Estimate { .. }
+        s.out_of_date = false
+
+        // Non-collectable finding must never be reused.
+        s.empty_collector()
+        s.collector = [2]
+        s.rebuild_collector_index()
+        assert s.surveyed_collector_frees().is_none()
+
+        // Detached node must never be reused.
+        s.empty_collector()
+        s.collect_finding(1)
+        s.tree.nodes[3].parent = .None
+        assert s.surveyed_collector_frees().is_none()
+    }
+}
+
+test "in-flight Survey completion satisfies Collector estimate and cancels stale Estimate" {
+    provide { RealTime, Darwin, UserHome("/fixture"), std.sys.Host, std.os.Libc,
+              AppKit, objc.Runtime, objc.ArcRuntime, objc.TryRuntime, objc.DarwinArc, objc.DarwinAutoreleasePool } {
+        let w = Worker.new()
+        defer Worker.release(move w)
+        defer w.shutdown()
+        let s = chart_example()
+        s.generation = 1
+        w.generation.store(1, .Release)
+        s.findings = [
+            Finding { title: "node_modules", blurb: "", safety: .Safe, fix: .Trash, size: 500, allocated: 500, nodes: [4, 5], pending: true },
+        ]
+        s.sync_findings()
+        s.surveys_due = true
+        let _ = s.poll(w)
+        let .Ok(survey) = w.surveys.try_recv() else { assert false; return }
+        let .Survey { seq, .. } = survey.action else { assert false; return }
+        assert seq != 0
+
+        // User collects finding while Survey is still in flight -> Estimate v1 is submitted.
+        s.collect_finding(0)
+        let v1 = s.collector_version
+        let _ = s.poll(w)
+        assert s.collector_frees.is_none()
+        assert w.estimates.try_recv() is .Ok(work) && work.action is .Estimate { .. }
+
+        // Survey finishes first -> fills collector_frees, bumps collector_version & w.selection.
+        w.send_update(1, .Survey { seq, title: "node_modules", nodes: [4, 5], allocated: 500, bytes: 377 })
+        assert s.poll(w)
+        assert s.collector_frees == .Some(377)
+        assert !s.estimate_due
+        assert s.collector_version > v1
+        assert w.selection.load(.Acquire) == s.collector_version
+
+        // Late cancelled Estimate reply for v1 (0 bytes) must be ignored.
+        w.send_update(1, .Estimate { version: v1, bytes: 0 })
+        let _ = s.poll(w)
+        assert s.collector_frees == .Some(377)
+    }
+}
+
+test "splice invalidates surveyed finding so Collector does not reuse stale size" {
+    provide { RealTime, Darwin, UserHome("/petal-splice-reuse"), std.sys.Host, std.os.Libc,
+              AppKit, objc.Runtime, objc.ArcRuntime, objc.TryRuntime, objc.DarwinArc, objc.DarwinAutoreleasePool } {
+        let w = Worker.new()
+        defer Worker.release(move w)
+        defer w.shutdown()
+        let tree = Tree { root_path: "/petal-splice-reuse", nodes: [
+            Node { name: "petal-splice-reuse", kind: .Dir, size: MIN_SIZE, children: [1], items: 1 },
+            Node { name: "Downloads", kind: .Dir, size: MIN_SIZE, parent: .Some(0), children: [2], items: 1 },
+            Node { name: "archive.zip", kind: .File, size: MIN_SIZE, parent: .Some(1), items: 1 },
+        ] }
+        let s = Session { root: "/petal-splice-reuse", tree, generation: 1 }
+        w.generation.store(1, .Release)
+        s.rebuild_findings()
+        s.findings[0].pending = false
+        s.findings[0].size = 12345
+
+        // Before splice: collecting Downloads reuses 12345 with 0 Estimate.
+        s.collect_finding(0)
+        assert s.poll(w) && s.collector_frees == .Some(12345) && w.estimates.try_recv().is_err()
+
+        // Same-size splice inside Downloads marks the finding pending again.
+        let read = FoldersRead { fresh: [Fresh { ix: 1, nodes: [
+            Node { name: "Downloads", kind: .Dir, size: 0, children: [1] },
+            Node { name: "archive.zip", kind: .File, size: MIN_SIZE, parent: .Some(0), items: 1 },
+        ] }] }
+        s.splice(move read, .None)
+        assert s.findings[0].pending
+        assert s.surveyed_collector_frees().is_none()
+
+        // Re-collecting after splice must submit Estimate, never reuse 12345.
+        s.empty_collector()
+        s.collect_finding(0)
+        let _ = s.poll(w)
+        assert s.collector_frees.is_none()
+        assert w.estimates.try_recv() is .Ok(work) && work.action is .Estimate { .. }
+    }
+}
+
+test "multi-finding cross-sharing still runs frees_of while single finding reuses exact bytes" {
+    provide { RealTime, Darwin, std.sys.Host, std.os.Libc, ScanSys, AdminSys, TrashSys, std.tasks.PoolTasks,
+              AppKit, objc.Runtime, objc.ArcRuntime, objc.TryRuntime, objc.DarwinArc, objc.DarwinAutoreleasePool } {
+        let tmp = std.r#test.TempDir.with_prefix("petal-survey-reuse-disk")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = project_fixture(tmp.path())?
+        defer close_fixture(root)
+        fixture_file(root, "app/package.json")?
+        fixture_file(root, "app/yarn.lock")?
+        fixture_file(root, "app/Cargo.toml")?
+        scan_file("$root/app/node_modules/unique.bin", 65536)?
+        scan_file("$root/app/node_modules/shared_hl.bin", 131072)?
+        scan_file("$root/app/target/unique.bin", 65536)?
+        std.os.link_bytes("$root/app/node_modules/shared_hl.bin", "$root/app/target/shared_hl.bin")?
+        scan_file("$root/app/node_modules/shared_cl.bin", 262144)?
+        let cp = std.sys.command("/bin/cp")
+        cp.args = ["-c", "$root/app/node_modules/shared_cl.bin", "$root/app/target/shared_cl.bin"]
+        let _ = std.sys.Process.run(cp)?
+        provide { UserHome(root.clone()) } {
+            let tree = scan(root)
+            let found = from_tree_min(tree, Bases {}, 1)
+            assert found.len() == 2
+            let w = Worker.new()
+            defer Worker.release(move w)
+            scope {
+                let req_task = fork { process_requests(w, .Estimates) }
+                let surv_task = fork { process_surveys(w) }
+                let s = Session { root: root.clone(), generation: 1 }
+                w.generation.store(1, .Release)
+                s.finish(move tree, move found, now_ms())
+                let deadline = now_ms() + 5000
+                let _ = s.poll(w)
+                while (s.findings[0].pending || s.findings[1].pending) && now_ms() < deadline {
+                    std.sys.Clock.sleep(std.time.millis(2))
+                    let _ = s.poll(w)
+                }
+                assert !s.findings[0].pending && !s.findings[1].pending
+
+                // Single finding reuses exact surveyed bytes on first poll.
+                let f0 = s.findings[0].size
+                let f1 = s.findings[1].size
+                s.collect_finding(0)
+                let _ = s.poll(w)
+                assert s.collector_frees == .Some(f0)
+                assert f0 == frees_of(s.selection_paths())
+
+                // Adding second finding must NOT sum f0 + f1; Estimate computes full shared reclaim.
+                s.collect_finding(1)
+                let _ = s.poll(w)
+                while s.collector_frees.is_none() && now_ms() < deadline {
+                    std.sys.Clock.sleep(std.time.millis(2))
+                    let _ = s.poll(w)
+                }
+                let combined = s.collector_frees ?? 0
+                assert combined == frees_of(s.selection_paths())
+                assert combined > f0 + f1
+
+                w.shutdown()
+                std.tasks.Task.join_ok(move surv_task)
+                std.tasks.Task.join_ok(move req_task)
+            }
+        }
+    }
+}
+
+test "queued folder and file events prevent Collector hints until refresh finishes" {
+    provide { RealTime, Darwin, UserHome("/fixture"), std.sys.Host, std.os.Libc } {
+        let w = Worker.new()
+        defer Worker.release(move w)
+        defer w.shutdown()
+        w.generation.store(1, .Release)
+        let s = chart_example()
+        s.findings = [
+            Finding { title: "Downloads", blurb: "", safety: .Review, fix: .Trash,
+                      size: 300, allocated: 300, nodes: [2], pending: false },
+        ]
+        s.sync_findings()
+        s.tree.nodes[2].exclusive = true
+        s.collect_finding(0)
+        assert s.surveyed_collector_frees() == .Some(300)
+        let _ = s.changes.insert("/chart/Downloads")
+        assert s.surveyed_collector_frees().is_none()
+        s.changes.clear()
+        s.empty_collector()
+        s.receive(w, .Events { folders: [], files: ["/chart/Downloads/file.txt"], lost: false }, now_ms())
+        s.collect_finding(0)
+        assert s.surveyed_collector_frees().is_none()
+        assert s.collector_frees.is_none() && s.estimate_due
+        s.last_refresh = now_ms()
+        let _ = s.poll(w)
+        assert s.collector_frees.is_none()
+        let .Ok(work) = w.estimates.try_recv() else { assert false; return }
+        assert work.action is .Estimate { plan, .. } && plan.paths == ["/chart/Downloads"]
+        s.file_changes.clear()
+        s.refreshing = true
+        assert s.surveyed_collector_frees().is_none()
+        s.refreshing = false
+        assert s.surveyed_collector_frees() == .Some(300)
+    }
+}

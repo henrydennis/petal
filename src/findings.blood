@@ -445,6 +445,9 @@ pub fn FindingsIndex.build(tree: Tree, bases: Bases, home: str, move owner_cache
         for child in tree.nodes[ix].children {
             let node = tree.nodes[child]
             if node.kind == .File {
+                // Once both project types are known, only directories can
+                // affect the index. We still need every nested project.
+                if has_cargo && has_package && has_lock { continue }
                 match project_marker(node.name) {
                     .Cargo => { has_cargo = true },
                     .Package => { has_package = true },
@@ -524,7 +527,7 @@ priv fn findings_and_index_after_scan(tree: Tree, early: Vec<Early>) -> (Vec<Fin
     let index = FindingsIndex.build(tree, bases_with_home(tree.root_path, home), home, Map.new())
     let found = index.findings(tree, MIN_SIZE)
     for f in mut found {
-        if f.pending && verified_finding(f, early) { f.pending = false }
+        if f.pending && (verified_finding(f, early) || nodes_exclusive(tree, f.nodes)) { f.pending = false }
     }
     (move found, move index)
 }

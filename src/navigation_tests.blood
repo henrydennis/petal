@@ -757,6 +757,264 @@ test "refresh_places preserves exact preferred order across all, partial, and ze
     assert zgot == ["One", "Two", "Three", "Four", "Five"]
 }
 
+priv struct SearchFastExpected {
+    hits: Vec<Match>
+    limited: bool
+}
+
+priv fn search_fast_full_scan(s: Session, query: str) -> SearchFastExpected {
+    let needle = std.text.lower(query.trim())
+    let hits: Vec<Match> = []
+    let limited = false
+    if needle.is_empty() { return SearchFastExpected { hits, limited } }
+    for f in 0..s.findings.len() {
+        if !std.text.lower(s.findings[f].title).contains(needle) { continue }
+        if hits.len() >= 100 { limited = true; break }
+        hits.push(.Finding(f))
+    }
+    if !limited {
+        for ix in 0..s.tree.nodes.len() {
+            let n = s.tree.nodes[ix]
+            if n.kind != .Other && (ix == 0 || n.parent.is_some()) && std.text.lower(n.name).contains(needle) && s.tree.is_attached(ix) {
+                if hits.len() >= 100 { limited = true; break }
+                hits.push(.Item(ix))
+            }
+        }
+    }
+    SearchFastExpected { hits, limited }
+}
+
+priv fn search_fast_session() -> Session {
+    let nodes: Vec<Node> = [
+        Node { name: "SearchFastRoot", size: 1000, kind: .Dir, children: [1, 2, 3], items: 12 },
+        Node { name: "RareDir", size: 400, kind: .Dir, parent: .Some(0), children: [4, 5, 6], items: 3 },
+        Node { name: "UnicodeDir", size: 400, kind: .Dir, parent: .Some(0), children: [7, 8, 9, 10, 11, 12], items: 6 },
+        Node { name: "OtherRare", size: 100, kind: .Other, parent: .Some(0) },
+        Node { name: "rare_needle_alpha.bin", size: 150, kind: .File, parent: .Some(1) },
+        Node { name: "rare_needle_beta.bin", size: 150, kind: .File, parent: .Some(1) },
+        Node { name: "plain_ascii_doc.txt", size: 100, kind: .File, parent: .Some(1) },
+        Node { name: "Café_Rare_Notes.txt", size: 80, kind: .File, parent: .Some(2) },
+        Node { name: "Résumé_2026.pdf", size: 80, kind: .File, parent: .Some(2) },
+        Node { name: "🚀_Launch_Notes.md", size: 80, kind: .File, parent: .Some(2) },
+        Node { name: "aİb_fold.txt", size: 60, kind: .File, parent: .Some(2) },
+        Node { name: "300K_kelvin.log", size: 50, kind: .File, parent: .Some(2) },
+        Node { name: "long_ſ_file.txt", size: 50, kind: .File, parent: .Some(2) },
+        Node { name: "rare_tombstone.bin", size: 10, kind: .File, parent: .None },
+    ]
+    let s = Session { root: "/searchfast", tree: Tree { root_path: "/searchfast", nodes }, generation: 1, revision: 1, finding_order: 1 }
+    s.findings.push(Finding {
+        title: "Rare Cache Finding", blurb: "", safety: .Safe, size: 300, allocated: 300, nodes: [1], fix: .Trash
+    })
+    s.findings.push(Finding {
+        title: "Café Temporary Files", blurb: "", safety: .Safe, size: 200, allocated: 200, nodes: [2], fix: .Trash
+    })
+    s.findings.push(Finding {
+        title: "Rare_Needle Finding", blurb: "", safety: .Review, size: 100, allocated: 100, nodes: [4], fix: .Trash
+    })
+    s
+}
+
+test "search progressive narrowing matches full scan across zero hits, rare hits, findings and backspacing" {
+    let s = search_fast_session()
+    let q = Search {}
+
+    // 1. 0-hit progressive typing: char 1 scans; chars 2..5 finish synchronously inside start().
+    q.start(s, "z")
+    assert q.searching(s) && q.next == 0
+    assert q.advance(s) && !q.searching(s) && q.hits.is_empty() && q.next == s.tree.nodes.len()
+    let zero_chain: Vec<str> = ["zz", "zzz", "zzzz", "zzzzz"]
+    for step in zero_chain {
+        q.start(s, step)
+        assert !q.searching(s) && q.next == s.tree.nodes.len() && !q.limited
+        assert !q.advance(s)
+        let exp = search_fast_full_scan(s, step)
+        assert q.hits == exp.hits && q.limited == exp.limited
+    }
+
+    // 2. Rare hits with mixed .Finding + .Item ordering and cursor reset on narrowing.
+    q.start(s, "rare")
+    assert q.searching(s)
+    assert q.advance(s) && !q.searching(s)
+    let exp_rare = search_fast_full_scan(s, "rare")
+    assert q.hits == exp_rare.hits && q.hits.len() == 6
+    assert q.hits[0] == .Finding(0) && q.hits[1] == .Finding(2)
+    q.cursor = 3
+
+    let narrow_chain: Vec<str> = ["rare_", "rare_needle", "rare_needle_a", "rare_needle_ax"]
+    for step in narrow_chain {
+        q.start(s, step)
+        assert !q.searching(s) && q.next == s.tree.nodes.len() && !q.limited && q.cursor == 0
+        let exp = search_fast_full_scan(s, step)
+        assert q.hits == exp.hits && q.limited == exp.limited
+    }
+
+    // 3. Backspacing forces a fresh scan and recovers prior hits.
+    q.start(s, "rare_needle")
+    assert q.searching(s) && q.next == 0
+    assert q.advance(s) && !q.searching(s)
+    assert q.hits == search_fast_full_scan(s, "rare_needle").hits
+
+    // 4. Prepending characters and ASCII -> non-ASCII superstring narrowing both work.
+    q.start(s, "needle")
+    assert q.searching(s) && q.advance(s) && !q.searching(s)
+    q.start(s, "rare_needle")
+    assert !q.searching(s) && q.next == s.tree.nodes.len()
+    assert q.hits == search_fast_full_scan(s, "rare_needle").hits
+
+    q.start(s, "caf")
+    assert q.searching(s) && q.advance(s) && !q.searching(s)
+    q.start(s, "CAFÉ")
+    assert !q.searching(s) && q.next == s.tree.nodes.len()
+    assert q.hits == search_fast_full_scan(s, "CAFÉ").hits
+
+    q.start(s, "é")
+    assert q.searching(s) && q.advance(s) && !q.searching(s)
+    q.start(s, "café_rare")
+    assert !q.searching(s) && q.next == s.tree.nodes.len()
+    assert q.hits == search_fast_full_scan(s, "café_rare").hits
+}
+
+test "search progressive narrowing falls back to full scan on capped, incomplete, and mutated sessions" {
+    // 1. Capped (limited == true) previous search MUST force a full scan so matches past index 100 are found.
+    let cap_nodes: Vec<Node> = [Node { name: "root", size: 1000, kind: .Dir, children: [], items: 125 }]
+    for i in 0..125 {
+        let name = if i == 120 { "common_120_unique.txt" } else { "common_$i.txt" }
+        cap_nodes.push(Node { name: move name, kind: .File, size: 1, parent: .Some(0) })
+    }
+    let s_cap = Session { root: "/cap", tree: Tree { root_path: "/cap", nodes: move cap_nodes }, generation: 1, revision: 1 }
+    let q = Search {}
+    q.start(s_cap, "common")
+    assert q.advance(s_cap) && q.limited && q.hits.len() == 100
+    q.start(s_cap, "common_120_unique")
+    assert q.searching(s_cap) && q.next == 0 && !q.limited
+    assert q.advance(s_cap) && !q.searching(s_cap)
+    assert q.hits == [.Item(121)]
+
+    // 2. Incomplete scan MUST force a full scan on a longer superstring query.
+    let inc_nodes: Vec<Node> = [Node { name: "root", size: 1000, kind: .Dir, children: [], items: 5000 }]
+    for i in 0..5000 {
+        let name = if i == 4800 { "needle_late_match.dat" } else { "item_$i.dat" }
+        inc_nodes.push(Node { name: move name, kind: .File, size: 1, parent: .Some(0) })
+    }
+    let s_inc = Session { root: "/inc", tree: Tree { root_path: "/inc", nodes: move inc_nodes }, generation: 1, revision: 1 }
+    let q_inc = Search {}
+    q_inc.start(s_inc, "needle")
+    assert !q_inc.advance(s_inc, 1000) && q_inc.searching(s_inc) && q_inc.next == 1000
+    q_inc.start(s_inc, "needle_late")
+    assert q_inc.searching(s_inc) && q_inc.next == 0
+    assert q_inc.advance(s_inc) && !q_inc.searching(s_inc)
+    assert q_inc.hits == [.Item(4801)]
+
+    // 3. Revision, finding_order, and generation changes MUST force a full scan.
+    let s_mut = search_fast_session()
+    let q_mut = Search {}
+    q_mut.start(s_mut, "rare")
+    assert q_mut.advance(s_mut) && !q_mut.searching(s_mut)
+
+    s_mut.tree.nodes[6].name = "rare_newly_renamed.txt"
+    s_mut.revision += 1
+    q_mut.start(s_mut, "rare_new")
+    assert q_mut.searching(s_mut) && q_mut.next == 0
+    assert q_mut.advance(s_mut) && q_mut.hits == [.Item(6)]
+
+    // Complete again, then bump finding_order.
+    q_mut.start(s_mut, "rare")
+    assert q_mut.advance(s_mut) && !q_mut.searching(s_mut)
+    s_mut.findings[1].title = "Rare Survey Update"
+    s_mut.finding_order += 1
+    q_mut.start(s_mut, "rare survey")
+    assert q_mut.searching(s_mut) && q_mut.next == 0
+    assert q_mut.advance(s_mut) && q_mut.hits == [.Finding(1)]
+
+    // Complete again, then bump generation.
+    q_mut.start(s_mut, "rare")
+    assert q_mut.advance(s_mut) && !q_mut.searching(s_mut)
+    s_mut.generation += 1
+    q_mut.start(s_mut, "rare_needle")
+    assert q_mut.searching(s_mut) && q_mut.next == 0
+    assert q_mut.advance(s_mut) && q_mut.hits == search_fast_full_scan(s_mut, "rare_needle").hits
+
+    // 4. Direct Tree.remove without revision bump still drops detached hits during narrowing.
+    let s_rm = search_fast_session()
+    let q_rm = Search {}
+    q_rm.start(s_rm, "rare")
+    assert q_rm.advance(s_rm) && !q_rm.searching(s_rm)
+    s_rm.tree.remove(1)
+    q_rm.start(s_rm, "rare_needle")
+    assert !q_rm.searching(s_rm)
+    assert q_rm.hits == search_fast_full_scan(s_rm, "rare_needle").hits
+    assert q_rm.hits == [.Finding(2)]
+}
+
+test "search UTF-8 fast-paths match std.text.lower for non-ASCII queries and Unicode-to-ASCII folding" {
+    let s = search_fast_session()
+    // Non-ASCII queries match UTF-8 names and reject pure-ASCII names.
+    let non_ascii_queries: Vec<str> = ["café", "CAFÉ", "é", "résumé", "🚀", "launch", "über", "日本語"]
+    for query in non_ascii_queries {
+        let q = Search {}
+        q.start(s, query)
+        let _ = q.advance(s)
+        let exp = search_fast_full_scan(s, query)
+        assert q.hits == exp.hits && q.limited == exp.limited
+    }
+
+    // Pure-ASCII tree rejects non-ASCII queries cleanly.
+    let ascii_only = Session {
+        root: "/ascii",
+        tree: Tree {
+            root_path: "/ascii",
+            nodes: [
+                Node { name: "root", size: 100, kind: .Dir, children: [1, 2], items: 2 },
+                Node { name: "cafe_plain.txt", size: 50, kind: .File, parent: .Some(0) },
+                Node { name: "PROJECT_ASSET_123.BIN", size: 50, kind: .File, parent: .Some(0) },
+            ],
+        },
+        generation: 1,
+        revision: 1,
+    }
+    let q_na = Search {}
+    q_na.start(ascii_only, "café")
+    assert !q_na.ascii && !q_na.ascii_direct
+    assert q_na.advance(ascii_only) && q_na.hits.is_empty()
+
+    // Direct UTF-8-tolerant ASCII fast-path (no 'i', 'k', 's') vs folding-aware path ('i', 'k', 's').
+    let direct_queries: Vec<str> = ["z", "zz", "caf", "note", "launch", "_2026", "a", "b", "300", "long_", "fold"]
+    for query in direct_queries {
+        let q = Search {}
+        q.start(s, query)
+        assert q.ascii && q.ascii_direct
+        let _ = q.advance(s)
+        let exp = search_fast_full_scan(s, query)
+        assert q.hits == exp.hits && q.limited == exp.limited
+    }
+
+    // Unicode-to-ASCII folding edge cases: U+0130 ('İ' -> 'i'), U+212A ('K' -> 'k'), U+017F ('ſ' / 's').
+    let fold_queries: Vec<str> = ["i", "ai", "aib", "ib", "k", "0k", "300k", "300k_kelvin", "s", "long_s", "notes", "İ", "K", "ſ"]
+    for query in fold_queries {
+        let q = Search {}
+        q.start(s, query)
+        if q.ascii { assert !q.ascii_direct }
+        let _ = q.advance(s)
+        let exp = search_fast_full_scan(s, query)
+        assert q.hits == exp.hits && q.limited == exp.limited
+    }
+    // Explicit assertions for U+0130 ('İ') -> 'i' and U+212A ('K') -> 'k'.
+    let q_i = Search {}
+    q_i.start(s, "aib")
+    let _ = q_i.advance(s)
+    assert q_i.hits == [.Item(10)]
+
+    let q_k = Search {}
+    q_k.start(s, "300k")
+    let _ = q_k.advance(s)
+    assert q_k.hits == [.Item(11)]
+
+    let q_long_s = Search {}
+    q_long_s.start(s, "ſ")
+    let _ = q_long_s.advance(s)
+    assert q_long_s.hits == [.Item(12)]
+}
+
 @derive(Copy)
 priv struct NavCacheFixture {}
 
