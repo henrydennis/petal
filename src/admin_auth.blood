@@ -137,12 +137,18 @@ priv fn decode_stream_result(stream: AdminStreamRead) -> AdminReply {
     }
 }
 
-priv fn reap_pid_with(pid: i32, max_wait_ms: u64, wait_fn: |i32, i32| -> i32) -> bool needs { std.sys.Clock } {
+priv fn reap_pid_with(pid: i32, max_wait_ms: u64, wait_fn: |i32, i32| -> Result<i32, std.os.Errno>) -> bool
+    needs { std.sys.Clock } {
     let deadline = std.sys.Clock.now() + max_wait_ms * 1_000_000
     loop {
-        let rc = wait_fn(pid, WNOHANG_FLAG)
+        let rc = match wait_fn(pid, WNOHANG_FLAG) {
+            .Ok(v) => v
+            .Err(err) => {
+                if err.code == std.os.EINTR { continue }
+                return false
+            }
+        }
         if rc > 0 { return true }
-        if rc < 0 { return false }
         if std.sys.Clock.now() >= deadline { return false }
         std.sys.Clock.sleep(std.time.millis(10))
     }
@@ -152,6 +158,8 @@ priv fn reap_target_pid(header: Option<AdminHeader>, self_pid: u64) -> i32 {
     if header is .Some(h) {
         // Authorization Services may launch a trampoline as our direct child.
         let child = if h.parent_pid == self_pid { h.helper_pid } else { h.parent_pid }
+        // Never treat PID 0/1 or our own PID as a child process to wait/signal.
+        if child <= 1 || child == self_pid || child > MAX_PID_U64 { return -1 }
         child.to_i32()
     } else {
         // Reap a direct child that crashed before emitting the startup header.
@@ -159,25 +167,56 @@ priv fn reap_target_pid(header: Option<AdminHeader>, self_pid: u64) -> i32 {
     }
 }
 
+priv fn wait_once_nohang(pid: i32, wait_fn: |i32, i32| -> Result<i32, std.os.Errno>) -> i32 {
+    loop {
+        match wait_fn(pid, WNOHANG_FLAG) {
+            .Ok(v) => return v
+            .Err(err) => {
+                if err.code == std.os.EINTR { continue }
+                return -1
+            }
+        }
+    }
+}
+
+priv fn terminate_and_reap_with(target: i32, status: StreamStatus,
+                                wait_fn: |i32, i32| -> Result<i32, std.os.Errno>,
+                                kill_fn: |u64, i32| -> ()) -> bool
+    needs { std.sys.Clock } {
+    if target < 0 {
+        return reap_pid_with(-1, 150, wait_fn)
+    }
+    if status == .Cancelled || status == .TimedOut || status == .TooLarge {
+        // Probe with WNOHANG before signalling: rc == 0 proves target is a live
+        // direct child of this process, preventing signals to spoofed/reused PIDs.
+        let probe = wait_once_nohang(target, wait_fn)
+        if probe > 0 { return true }
+        if probe < 0 { return false }
+        kill_fn(target.to_u64(), SIGTERM_NUM)
+        return reap_pid_with(target, 200, wait_fn)
+    }
+    reap_pid_with(target, 1000, wait_fn)
+}
+
 priv fn reap_admin_child(header: Option<AdminHeader>, status: StreamStatus)
     needs { AdminSys, std.sys.Process, std.sys.Clock } {
     let target = reap_target_pid(header, std.sys.Process.pid().to_u64())
-    let wait_ms: u64 = if target < 0 {
-        150
-    } else if status == .Cancelled || status == .TimedOut || status == .TooLarge {
-        let _ = (try std.sys.Process.kill(target.to_u64(), SIGTERM_NUM)).ok()
-        200
-    } else {
-        1000
-    }
-    let _ = reap_pid_with(target, wait_ms) { p, flags =>
-        let st: i32 = 0
-        AdminSys.wait(p, mut st, flags)
-    }
+    let _ = terminate_and_reap_with(
+        target,
+        status,
+        { p, flags =>
+            let st: i32 = 0
+            try AdminSys.wait(p, mut st, flags)
+        },
+        { pid, sig => let _ = (try std.sys.Process.kill(pid, sig)).ok() },
+    )
 }
 
 priv fn receive_admin_reply(pipe: u64, generation: std.sync.Atomic<u64>, expected: u64) -> AdminReply
     needs { AdminSys, std.sys.Process, std.os.Libc, std.sys.Clock } {
+    // Obtain the raw descriptor before any stdio reads so FILE* has an empty
+    // buffer. fclose(pipe) remains the sole owner of fd (never closed twice)
+    // and performs no writes on this read-only stream, so O_NONBLOCK is safe.
     let fd = AdminSys.fileno(pipe)
     let stream = read_admin_fd(fd, generation, expected, ADMIN_HEADER_TIMEOUT_MS, ADMIN_IDLE_TIMEOUT_MS)
     // Close our pipe end before reaping so any stalled helper sees EPIPE.

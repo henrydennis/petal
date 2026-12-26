@@ -335,6 +335,89 @@ test "binary wire rejects truncation at every boundary, corruption, bogus length
     bad_parent.push_bytes("f")
     assert decode_admin_reply_payload(bad_parent.view_of()).is_none()
 
+    // Non-root node with NO_PARENT_U32 must be rejected so patch() cannot OOB-trap translated[]
+    let none_child = std.bytes.Writer.new()
+    none_child.push_u8(0)
+    none_child.push_u32_le(0)
+    none_child.push_u64_le(0)
+    none_child.push_u32_le(0)
+    none_child.push_u32_le(1)
+    none_child.push_u64_le(0)
+    none_child.push_u8(0)
+    none_child.push_u64_le(0)
+    none_child.push_u32_le(0)
+    none_child.push_u32_le(0)
+    none_child.push_u32_le(3) // 3 nodes
+    none_child.push_u8(0)
+    none_child.push_u32_le(NO_PARENT_U32)
+    none_child.push_u64_le(0)
+    none_child.push_u8(1)
+    none_child.push_bytes("r")
+    none_child.push_u8(1)
+    none_child.push_u32_le(NO_PARENT_U32) // invalid None parent for node 1!
+    none_child.push_u64_le(10)
+    none_child.push_u8(1)
+    none_child.push_bytes("a")
+    none_child.push_u8(1)
+    none_child.push_u32_le(1)
+    none_child.push_u64_le(10)
+    none_child.push_u8(1)
+    none_child.push_bytes("b")
+    assert decode_admin_reply_payload(none_child.view_of()).is_none()
+
+    // u64::MAX payload_len (overflow check) and version/reserved mismatch
+    let u64_max_frame = std.bytes.Writer.new()
+    u64_max_frame.push_bytes(encode_admin_header(10, 9).view_of())
+    u64_max_frame.push_u64_le(std.u64.MAX)
+    u64_max_frame.push_bytes("END!")
+    assert !parse_admin_reply_bytes(u64_max_frame.view_of()).error.is_empty()
+
+    for bad_v in [0u8, 2u8, 255u8] {
+        let h = encode_admin_header(10, 9)
+        let hs = h.slice_mut(0, h.len())
+        hs[4] = bad_v
+        assert parse_admin_header(h.view_of()).is_none()
+        let jb = job_bytes.clone()
+        let js = jb.slice_mut(0, jb.len())
+        js[4] = bad_v
+        assert decode_admin_job(jb.view_of()).is_none()
+    }
+    let bad_res = encode_admin_header(10, 9)
+    let rs = bad_res.slice_mut(0, bad_res.len())
+    rs[5] = 1
+    assert parse_admin_header(bad_res.view_of()).is_none()
+
+    // Empty hardlink device group (count == 0) rejected
+    let empty_group = std.bytes.Writer.new()
+    empty_group.push_bytes("PTLJ")
+    empty_group.push_u8(1)
+    empty_group.push_u32_le(0)
+    empty_group.push_u32_le(0)
+    empty_group.push_u32_le(0)
+    empty_group.push_u32_le(0)
+    empty_group.push_u32_le(0) // total_hl = 0
+    empty_group.push_u32_le(1) // group_count = 1
+    empty_group.push_u64_le(16777233)
+    empty_group.push_u32_le(0) // empty group!
+    assert decode_admin_job(empty_group.view_of()).is_none()
+
+    // Memory amplification check: 256 KiB payload of zeros claiming 18,000 nodes
+    let amp = std.bytes.Writer.new()
+    amp.push_u8(0)
+    amp.push_u32_le(0)
+    amp.push_u64_le(0)
+    amp.push_u32_le(0)
+    amp.push_u32_le(1)
+    amp.push_u64_le(0)
+    amp.push_u8(0)
+    amp.push_u64_le(0)
+    amp.push_u32_le(0)
+    amp.push_u32_le(0)
+    amp.push_u32_le(18000)
+    let zeros = std.bytes.Bytes.zeroed(18000 * 14)
+    amp.push_bytes(zeros.view_of())
+    assert decode_admin_reply_payload(amp.view_of()).is_none()
+
     // Invalid UTF-8 in filename rejected
     let bad_utf8 = std.bytes.Writer.new()
     bad_utf8.push_u8(0)
@@ -513,8 +596,11 @@ test "admin stream reader recovers from mid-stream crash, pre-header crash, time
         let got3 = decode_stream_result(s3)
         assert !got3.error.is_empty()
 
-        // 4. Trampoline PID selection: when parent_pid != self_pid, reap parent_pid
+        // 4. Trampoline & spoofed-PID protection in reap_target_pid
         assert reap_target_pid(.Some(AdminHeader { helper_pid: 9001, parent_pid: 9000 }), self_pid) == 9000
+        assert reap_target_pid(.Some(AdminHeader { helper_pid: self_pid, parent_pid: self_pid }), self_pid) == -1
+        assert reap_target_pid(.Some(AdminHeader { helper_pid: 9001, parent_pid: 1 }), self_pid) == -1
+        assert reap_target_pid(.Some(AdminHeader { helper_pid: 1, parent_pid: self_pid }), self_pid) == -1
 
         // 5. Hung helper times out before header & after header without deadlocking
         let (r4, w4) = std.os.unix_pair()?
@@ -569,7 +655,7 @@ test "admin stream reader recovers from mid-stream crash, pre-header crash, time
         std.os.close_quiet(std.os.from_raw(r7_raw))
         std.os.close_quiet(std.os.from_raw(w7_raw))
 
-        // 8. Bounded WNOHANG reaping handles delayed exit, ECHILD, and hung child without blocking
+        // 8. Bounded WNOHANG reaping handles delayed exit, EINTR retry, ECHILD, hung child, and kernel-verified kill
         let calls: u64 = 0
         let seen_pid: i32 = 0
         let seen_flags: i32 = 0
@@ -577,19 +663,115 @@ test "admin stream reader recovers from mid-stream crash, pre-header crash, time
             calls += 1
             seen_pid = p
             seen_flags = flags
-            if calls < 3 { 0 } else { p }
+            if calls == 1 { return .Err(std.os.Errno { code: std.os.EINTR }) }
+            if calls < 4 { .Ok(0) } else { .Ok(p) }
         }
-        assert ok_delayed && calls == 3 && seen_pid == 7777 && seen_flags == WNOHANG_FLAG
+        assert ok_delayed && calls == 4 && seen_pid == 7777 && seen_flags == WNOHANG_FLAG
 
         let hung_calls: u64 = 0
         let ok_hung = reap_pid_with(7778, 40) { _, _ =>
             hung_calls += 1
-            0
+            .Ok(0)
         }
         assert !ok_hung && hung_calls >= 2
 
-        let ok_echild = reap_pid_with(-1, 200) { _, _ => -1 }
-        assert !ok_echild
+        let echild_calls: u64 = 0
+        let ok_echild = reap_pid_with(-1, 200) { _, _ =>
+            echild_calls += 1
+            .Err(std.os.Errno { code: std.os.ECHILD })
+        }
+        assert !ok_echild && echild_calls == 1
+
+        // Forged/non-child PID (waitpid returns ECHILD) must NEVER be signalled with kill()
+        let forged_killed = false
+        let ok_forged = terminate_and_reap_with(
+            9999,
+            .Cancelled,
+            { _, _ => .Err(std.os.Errno { code: std.os.ECHILD }) },
+            { _, _ => forged_killed = true },
+        )
+        assert !ok_forged && !forged_killed
+
+        // Already-exited child reaps on probe without kill()
+        let exited_killed = false
+        let ok_exited = terminate_and_reap_with(
+            8888,
+            .TimedOut,
+            { p, _ => .Ok(p) },
+            { _, _ => exited_killed = true },
+        )
+        assert ok_exited && !exited_killed
+
+        // Proven live direct child (probe returns 0 after EINTR) gets SIGTERM and reaps
+        let live_killed_pid: u64 = 0
+        let live_killed_sig: i32 = 0
+        let live_waits: u64 = 0
+        let ok_live = terminate_and_reap_with(
+            8889,
+            .Cancelled,
+            { p, _ =>
+                live_waits += 1
+                if live_waits == 1 { return .Err(std.os.Errno { code: std.os.EINTR }) }
+                if live_waits == 2 { .Ok(0) } else { .Ok(p) }
+            },
+            { pid, sig =>
+                live_killed_pid = pid
+                live_killed_sig = sig
+            },
+        )
+        assert ok_live && live_killed_pid == 8889 && live_killed_sig == SIGTERM_NUM
+
+        // 9. POLLHUP with unread bytes still buffered in the kernel: writer closes BEFORE reader starts
+        // Keep payload under macOS AF_UNIX SO_SNDBUF (8 KiB) so write completes synchronously before close.
+        let hup_nodes: Vec<Node> = [Node { name: "hup_root", size: 4096, kind: .Dir, parent: .None, items: 80 }]
+        for i in 0..80 {
+            hup_nodes.push(Node { name: "buffered_entry_${i}_日本語.bin", size: i * 64, kind: .File, parent: .Some(0), items: 1 })
+        }
+        let hup_reply = AdminReply { read: FoldersRead { fresh: [Fresh { ix: 9, own: 4096, nodes: hup_nodes }] } }
+        let .Some(hup_wire) = encode_admin_reply_full(7780, self_pid, hup_reply) else { assert false; return }
+        assert hup_wire.len() > 2048 && hup_wire.len() < 7500
+        let (r8, w8) = std.os.unix_pair()?
+        let r8_raw = std.os.into_raw(move r8)
+        let w8_raw = std.os.into_raw(move w8)
+        let _ = try std.os.write_raw_all(w8_raw, hup_wire.view_of())
+        // Close write end BEFORE calling read_admin_fd so POLLHUP is already set on first poll()
+        std.os.close_quiet(std.os.from_raw(w8_raw))
+        std.sys.Clock.sleep(std.time.millis(15))
+        let s8 = read_admin_fd(r8_raw, gen, 1, 2000, 2000)
+        std.os.close_quiet(std.os.from_raw(r8_raw))
+        assert s8.status == .Complete && s8.bytes.len() == hup_wire.len()
+        let dec8 = decode_stream_result(s8)
+        assert dec8.error.is_empty() && dec8.read.fresh.len() == 1 && dec8.read.fresh[0].nodes.len() == 81
+        assert dec8.read.fresh[0].nodes[80].name == "buffered_entry_79_日本語.bin"
+
+        // 10. Multi-megabyte (> 2 MiB, > 32x macOS pipe buffer) streaming over real unix_pair()
+        let big_count: u64 = 60000
+        let big_nodes: Vec<Node> = Vec.with_capacity(big_count)
+        big_nodes.push(Node { name: "big_root", size: 4096, kind: .Dir, parent: .None, items: big_count - 1 })
+        for i in 1..big_count {
+            big_nodes.push(Node { name: "multi_mb_stream_entry_${i}.dat", size: i * 16, kind: .File, parent: .Some(0), items: 1 })
+        }
+        let big_reply = AdminReply { read: FoldersRead { fresh: [Fresh { ix: 1, own: 4096, nodes: big_nodes }] } }
+        let .Some(big_wire) = encode_admin_reply_full(7781, self_pid, big_reply) else { assert false; return }
+        assert big_wire.len() > 2 * 1024 * 1024
+        let (r9, w9) = std.os.unix_pair()?
+        let r9_raw = std.os.into_raw(move r9)
+        let w9_raw = std.os.into_raw(move w9)
+        let s9 = scope {
+            let writer = fork {
+                let _ = try std.os.write_raw_all(w9_raw, big_wire.view_of())
+                std.os.close_quiet(std.os.from_raw(w9_raw))
+            }
+            let res = read_admin_fd(r9_raw, gen, 1, 5000, 5000)
+            std.tasks.Task.join_ok(move writer)
+            res
+        }
+        std.os.close_quiet(std.os.from_raw(r9_raw))
+        assert s9.status == .Complete && s9.bytes.len() == big_wire.len()
+        let dec9 = decode_stream_result(s9)
+        assert dec9.error.is_empty() && dec9.read.fresh[0].nodes.len() == big_count
+        assert dec9.read.fresh[0].nodes[big_count - 1].name == "multi_mb_stream_entry_${big_count - 1}.dat"
+        assert dec9.read.fresh[0].nodes[big_count - 1].size == (big_count - 1) * 16
     }
 }
 
@@ -629,5 +811,265 @@ test "helper_main emits binary header and framed reply readable by parse_admin_r
         assert decoded.read.fresh[0].ix == 3
         assert decoded.read.fresh[0].nodes.len() == 2
         assert decoded.read.fresh[0].nodes[0].items == 1
+    }
+}
+
+priv fn fresh_node_paths(nodes: Vec<Node>) -> Vec<str> {
+    let paths: Vec<str> = Vec.with_capacity(nodes.len())
+    for i in 0..nodes.len() {
+        let p = if nodes[i].parent is .Some(parent) {
+            "${paths[parent]}/${nodes[i].name}"
+        } else {
+            nodes[i].name.clone()
+        }
+        paths.push(move p)
+    }
+    paths
+}
+
+priv fn assert_reply_parity(a: AdminReply, b: AdminReply) {
+    assert a.cancelled == b.cancelled
+    assert a.error == b.error
+    assert a.read.errors == b.read.errors
+    assert a.read.unreadable == b.read.unreadable
+    assert a.read.fresh.len() == b.read.fresh.len()
+    for i in 0..a.read.fresh.len() {
+        let fa = a.read.fresh[i]
+        let fb = b.read.fresh[i]
+        assert fa.ix == fb.ix
+        assert fa.gone == fb.gone
+        assert fa.recursive == fb.recursive
+        assert fa.own == fb.own
+        assert fa.known_dirs == fb.known_dirs
+        assert fa.linked == fb.linked
+        assert fa.nodes.len() == fb.nodes.len()
+        let paths_a = fresh_node_paths(fa.nodes)
+        let paths_b = fresh_node_paths(fb.nodes)
+        let by_path: Map<str, u64> = Map.new()
+        for k in 0..fa.nodes.len() {
+            by_path.insert(paths_a[k].clone(), k)
+        }
+        assert by_path.len() == fa.nodes.len()
+        for k in 0..fb.nodes.len() {
+            let .Some(ka) = by_path.lookup(paths_b[k]) else { assert false; return }
+            assert fa.nodes[ka].name == fb.nodes[k].name
+            assert fa.nodes[ka].size == fb.nodes[k].size
+            assert fa.nodes[ka].kind == fb.nodes[k].kind
+            assert fa.nodes[ka].items == fb.nodes[k].items
+        }
+    }
+}
+
+priv layer FdStdio(fd: i32): std.sys.Stdio needs { std.os.Libc } {
+    fn read_in(mut _into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } { 0 }
+    fn write_out(bytes: [u8]) fails { std.sys.IoError } {
+        std.os.write_raw_all(fd, bytes) catch {
+            std.os.Errno { code } => fail std.sys.io_of(code, "<stdout>"),
+        }
+    }
+    fn write_err_bytes(_bytes: [u8]) fails { std.sys.IoError } {}
+    fn eprintln(_s: str) {}
+    fn is_tty(_fd: i32) -> bool { false }
+}
+
+test "helper_main over real OS stream matches in-process read_admin bit-for-bit including unicode, hardlinks, unreadable, and error replies" {
+    provide { RealTime, Darwin, UserHome("/tmp"), std.sys.Host, std.os.Libc, ScanSys, AdminSys, std.tasks.PoolTasks } {
+        if AdminSys.effective_uid() == 0 { return }
+        let temp = std.r#test.TempDir.with_prefix("petal-ipc-parity")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = temp.path()
+        let locked = "$root/locked_日本語"
+        let sub_blocked = "$locked/still_blocked"
+        scan_file("$root/open/orig.bin", 16384)?
+        scan_file("$locked/emoji_🎉_\"q\"_tab\t.bin", 32768)?
+        scan_file("$locked/nested/deep/file_a.dat", 12288)?
+        scan_file("$sub_blocked/secret.bin", 4096)?
+        std.os.link_bytes("$root/open/orig.bin", "$locked/orig_hardlink.bin")?
+
+        let lock_fd = std.os.DirFd.open_dir_nofollow(locked)?
+        defer std.os.DirFd.close_quiet(move lock_fd)
+        std.os.fchmod(lock_fd.raw_fd(), 0)?
+        let tree_ipc = scan(root)
+        let tree_direct = scan(root)
+        std.os.fchmod(lock_fd.raw_fd(), 448)?
+
+        // Keep inner subdirectory unreadable so unreadable + errors parity is exercised too
+        let inner_fd = std.os.DirFd.open_dir_nofollow(sub_blocked)?
+        defer std.os.DirFd.close_quiet(move inner_fd)
+        std.os.fchmod(inner_fd.raw_fd(), 0)?
+        defer { let _ = try std.os.fchmod(inner_fd.raw_fd(), 448) }
+
+        let ix = tree_ipc.find(locked) ?? 0
+        assert ix != 0
+        let stale: Vec<Stale> = [
+            tree_ipc.stale(ix, true),
+            Stale { ix: 999999, path: "$root/vanished_dir", recursive: true },
+        ]
+        let job = AdminJob { root: root.clone(), stale, hardlinks: tree_ipc.hardlinks.clone() }
+        let direct = read_admin(job)
+
+        let .Some(job_path) = save_job(job) else { assert false; return }
+        defer remove_job(job_path)
+        let (rfd, wfd) = std.os.unix_pair()?
+        let r_raw = std.os.into_raw(move rfd)
+        let w_raw = std.os.into_raw(move wfd)
+        let gen = std.sync.Atomic.new(1u64)
+        let stream = scope {
+            let helper = fork {
+                let code = provide { FdStdio(w_raw) } { helper_main(job_path) }
+                assert code == 0
+                std.os.close_quiet(std.os.from_raw(w_raw))
+            }
+            let res = read_admin_fd(r_raw, gen, 1, 5000, 5000)
+            std.tasks.Task.join_ok(move helper)
+            res
+        }
+        std.os.close_quiet(std.os.from_raw(r_raw))
+        assert stream.status == .Complete
+        let ipc_reply = decode_stream_result(stream)
+        assert_reply_parity(ipc_reply, direct)
+
+        // Patched trees must match bit-for-bit on size, items, errors, unreadable, cloud_only, and hardlink sizes
+        tree_ipc.errors += ipc_reply.read.errors
+        tree_direct.errors += direct.read.errors
+        let _ = apply_changes(mut tree_ipc, move ipc_reply.read.fresh)
+        let _ = apply_changes(mut tree_direct, move direct.read.fresh)
+        assert tree_ipc.nodes[0].size == tree_direct.nodes[0].size
+        assert tree_ipc.nodes[0].items == tree_direct.nodes[0].items
+        assert tree_ipc.errors == tree_direct.errors
+        assert tree_ipc.cloud_only == tree_direct.cloud_only
+        assert tree_ipc.nodes[tree_ipc.find("$locked/orig_hardlink.bin") ?? 0].size == 0
+
+        // Error reply over real OS stream (missing job file)
+        let (er, ew) = std.os.unix_pair()?
+        let er_raw = std.os.into_raw(move er)
+        let ew_raw = std.os.into_raw(move ew)
+        let err_stream = scope {
+            let helper = fork {
+                let code = provide { FdStdio(ew_raw) } { helper_main("$root/no_such_job") }
+                assert code == 0
+                std.os.close_quiet(std.os.from_raw(ew_raw))
+            }
+            let res = read_admin_fd(er_raw, gen, 1, 5000, 5000)
+            std.tasks.Task.join_ok(move helper)
+            res
+        }
+        std.os.close_quiet(std.os.from_raw(er_raw))
+        assert err_stream.status == .Complete
+        let err_reply = decode_stream_result(err_stream)
+        assert !err_reply.error.is_empty() && !err_reply.cancelled
+    }
+}
+
+priv fn run_admin_via_pipe_subprocess(bin: Option<str>, job_path: str, scratch: str) -> std.bytes.Bytes
+    needs { AdminServices, std.sys.Process, std.sys.Fs } {
+    if bin is .Some(exe) {
+        let cmd = std.sys.command(exe)
+        cmd.args = ["--admin", job_path.clone()]
+        let outs = std.sys.run_capture_batch([cmd], 1) catch {
+            std.sys.IoError { .. } => return std.bytes.Bytes.new(),
+        }
+        if outs.is_empty() || !(outs[0].status is .Code(0)) { return std.bytes.Bytes.new() }
+        return std.bytes.Bytes.from_vec(outs[0].stdout.clone())
+    }
+    // When no prebuilt petal binary is supplied, run helper_main into a temp
+    // file and stream those exact binary bytes through a real OS subprocess pipe.
+    let captured = std.sync.Shared.new_mutex(std.bytes.Bytes.new())
+    defer std.sync.Shared.release_mutex(move captured)
+    let code = provide { CaptureStdio(captured) } { helper_main(job_path) }
+    if code != 0 { return std.bytes.Bytes.new() }
+    let raw = captured.with_mutex { mut buf => std.mem.take(mut buf) }
+    let _ = (try std.sys.Fs.write(scratch, raw.into_vec())).ok()
+    let cmd = std.sys.command("/bin/cat")
+    cmd.args = [scratch.clone()]
+    let outs = std.sys.run_capture_batch([cmd], 1) catch {
+        std.sys.IoError { .. } => return std.bytes.Bytes.new(),
+    }
+    if outs.is_empty() || !(outs[0].status is .Code(0)) { return std.bytes.Bytes.new() }
+    std.bytes.Bytes.from_vec(outs[0].stdout.clone())
+}
+
+test "subprocess pipe IPC matches in-process read_admin across unicode, hardlinks, errors, and multi-MB replies" {
+    provide { RealTime, Darwin, UserHome("/tmp"), std.sys.Host, std.os.Libc, ScanSys, AdminSys, std.tasks.PoolTasks } {
+        if AdminSys.effective_uid() == 0 { return }
+        let bin = std.sys.Env.var("PETAL_ADMIN_TEST_BIN")
+        let temp = std.r#test.TempDir.with_prefix("petal-subproc-e2e")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = temp.path()
+
+        // 1. Unicode, special-char filenames, hardlinks, unreadable subfolder, gone folder
+        let target = "$root/target_日本語"
+        let sub_locked = "$target/blocked"
+        scan_file("$root/base/shared.bin", 16384)?
+        scan_file("$target/emoji_🚀_\"quotes\"_tab\t.bin", 24576)?
+        scan_file("$target/sub/file.dat", 8192)?
+        scan_file("$sub_locked/hidden.bin", 4096)?
+        std.os.link_bytes("$root/base/shared.bin", "$target/shared_link.bin")?
+
+        let target_fd = std.os.DirFd.open_dir_nofollow(target)?
+        defer std.os.DirFd.close_quiet(move target_fd)
+        std.os.fchmod(target_fd.raw_fd(), 0)?
+        let tree_sub = scan(root)
+        let tree_ref = scan(root)
+        std.os.fchmod(target_fd.raw_fd(), 448)?
+
+        let blk_fd = std.os.DirFd.open_dir_nofollow(sub_locked)?
+        defer std.os.DirFd.close_quiet(move blk_fd)
+        std.os.fchmod(blk_fd.raw_fd(), 0)?
+        defer { let _ = try std.os.fchmod(blk_fd.raw_fd(), 448) }
+
+        let ix = tree_sub.find(target) ?? 0
+        let job = AdminJob {
+            root: root.clone(),
+            stale: [tree_sub.stale(ix, true), Stale { ix: 88888, path: "$root/gone_folder", recursive: true }],
+            hardlinks: tree_sub.hardlinks.clone(),
+        }
+        let expected = read_admin(job)
+        let .Some(job_path) = save_job(job) else { assert false; return }
+        defer remove_job(job_path)
+        let raw_main = run_admin_via_pipe_subprocess(bin, job_path, "$root/out_main.bin")
+        let actual = parse_admin_reply_bytes(raw_main.view_of())
+        assert_reply_parity(actual, expected)
+
+        let _ = apply_changes(mut tree_sub, move actual.read.fresh)
+        let _ = apply_changes(mut tree_ref, move expected.read.fresh)
+        assert tree_sub.nodes[0].size == tree_ref.nodes[0].size
+        assert tree_sub.nodes[0].items == tree_ref.nodes[0].items
+        assert tree_sub.cloud_only == tree_ref.cloud_only
+        assert tree_sub.nodes[tree_sub.find("$target/shared_link.bin") ?? 0].size == 0
+
+        // 2. Empty / gone reply from subprocess pipe
+        let gone_job = AdminJob { root: root.clone(), stale: [Stale { ix: 5, path: "$root/does_not_exist", recursive: true }] }
+        let .Some(gone_path) = save_job(gone_job) else { assert false; return }
+        defer remove_job(gone_path)
+        let raw_gone = run_admin_via_pipe_subprocess(bin, gone_path, "$root/out_gone.bin")
+        let gone_reply = parse_admin_reply_bytes(raw_gone.view_of())
+        assert gone_reply.error.is_empty() && gone_reply.read.fresh.len() == 1 && gone_reply.read.fresh[0].gone
+
+        // 3. Error reply from subprocess pipe (missing job file)
+        let raw_err = run_admin_via_pipe_subprocess(bin, "$root/missing_job_file", "$root/out_err.bin")
+        let err_reply = parse_admin_reply_bytes(raw_err.view_of())
+        assert !err_reply.error.is_empty() && !err_reply.cancelled
+
+        // 4. Multi-megabyte reply (> 2 MiB over real OS pipe: 12 buckets x 1,100 files with 160B names)
+        let wide = "$root/wide_pipe"
+        std.sys.Fs.make_dir_all(wide)?
+        let long_prefix = "petal_long_filename_segment_for_real_subprocess_multi_megabyte_pipe_buffer_stress_testing_0123456789_abcdef_0123456789_abcdef_0123456789_xyz"
+        for b in 0..12 {
+            let bucket = "$wide/b_$b"
+            std.sys.Fs.make_dir_all(bucket)?
+            for i in 0..1100 {
+                let f = std.sys.Fs.open("$bucket/${long_prefix}_entry_${i}.dat", .CreateNew)?
+                std.sys.Fs.close_quiet(move f)
+            }
+        }
+        let wide_job = AdminJob { root: root.clone(), stale: [Stale { ix: 1, path: wide.clone(), recursive: true }] }
+        let wide_expected = read_admin(wide_job)
+        let .Some(wide_job_path) = save_job(wide_job) else { assert false; return }
+        defer remove_job(wide_job_path)
+        let raw_wide = run_admin_via_pipe_subprocess(bin, wide_job_path, "$root/out_wide.bin")
+        assert raw_wide.len() > 2 * 1024 * 1024
+        let wide_actual = parse_admin_reply_bytes(raw_wide.view_of())
+        assert_reply_parity(wide_actual, wide_expected)
     }
 }
