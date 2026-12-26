@@ -613,3 +613,292 @@ test "pending trash rejects a redirected parent before any notification arrives"
         assert w.requests.try_recv().is_err()
     }
 }
+
+priv layer BgPaceClock(state: std.sync.Atomic<u64>): TimeControl {
+    fn time(_real_ms: u64) -> u64 { state.load(.Acquire) }
+    fn pause(_real_ms: u64) {}
+    fn resume(_real_ms: u64) {}
+    fn stopped() -> bool { false }
+}
+
+priv const BG_PACE_HOME: str = "/petal-bg-pace-fixture"
+
+priv fn BgPaceSession(bytes: u64) -> Session {
+    let tree = Tree { root_path: BG_PACE_HOME.clone(), nodes: [
+        Node { name: "petal-bg-pace-fixture", kind: .Dir, size: bytes, children: [1], items: 1 },
+        Node { name: "Downloads", kind: .Dir, size: bytes, parent: .Some(0), children: [2], items: 1 },
+        Node { name: "cache.dat", kind: .File, size: bytes, parent: .Some(1), items: 1 },
+    ] }
+    Session { root: BG_PACE_HOME.clone(), tree }
+}
+
+priv fn BgPaceListing(bytes: u64) -> FoldersRead {
+    FoldersRead { fresh: [Fresh { ix: 1, nodes: [
+        Node { name: "Downloads", kind: .Dir, size: 0, children: [1] },
+        Node { name: "cache.dat", kind: .File, size: bytes, parent: .Some(0), items: 1 },
+    ] }] }
+}
+
+priv fn BgPaceRunInitial(w: Worker, clock: std.sync.Atomic<u64>) needs { Darwin, Home, std.sys.Fs, std.sys.Clock, std.sys.Env, std.os.Libc } {
+    provide { BgPaceClock(clock) } {
+        let base = BgPaceSession(MIN_SIZE)
+        let findings: Vec<Finding> = [Finding {
+            title: "Downloads", blurb: "", safety: .Review, size: MIN_SIZE, allocated: MIN_SIZE,
+            nodes: [1], fix: .Trash, pending: true
+        }]
+        let s = Session { root: BG_PACE_HOME.clone(), generation: 1 }
+        w.generation.store(1, .Release)
+        s.finish(move base.tree, move findings, 1_000)
+        assert s.surveys_due && s.findings[0].pending
+        // First poll at the exact finish timestamp submits immediately (0 ms delay).
+        let _ = s.poll(w)
+        assert !s.surveys_due && s.surveying.lookup(1) == .Some(false)
+        assert w.surveys.try_recv().is_ok()
+        assert !w.surveys.try_recv().is_ok()
+    }
+}
+
+test "BgPace initial post-scan survey submits with 0 ms delay" {
+    let clock = std.sync.Atomic.new(1_000u64)
+    let w = Worker.new()
+    defer Worker.release(move w)
+    defer w.shutdown()
+    provide { Darwin, UserHome(BG_PACE_HOME.clone()), std.sys.Host, std.os.Libc,
+              AppKit, objc.Runtime, objc.ArcRuntime, objc.TryRuntime, objc.DarwinArc, objc.DarwinAutoreleasePool } {
+        BgPaceRunInitial(w, clock)
+    }
+}
+
+priv fn BgPaceRunBackoff(w: Worker, clock: std.sync.Atomic<u64>) needs { Darwin, Home, std.sys.Fs, std.sys.Clock, std.sys.Env, std.os.Libc } {
+    provide { BgPaceClock(clock) } {
+        let s = BgPaceSession(MIN_SIZE)
+        s.generation = 1
+        w.generation.store(1, .Release)
+        s.findings = [Finding {
+            title: "Downloads", blurb: "", safety: .Review, size: MIN_SIZE, allocated: MIN_SIZE,
+            nodes: [1], fix: .Trash, pending: true
+        }]
+        s.surveys_due = true
+        let _ = s.poll(w)
+        assert w.surveys.try_recv().is_ok()
+
+        let expected: Vec<u64> = [5_000, 10_000, 20_000, 40_000, 60_000, 60_000]
+        let now: u64 = 1_000
+        for step in 0..expected.len() {
+            // Refresh arrives while survey is in flight.
+            s.surveying.insert(1, true)
+            now += 100
+            clock.store(now, .Release)
+            let bytes = MIN_SIZE - step * 1000
+            s.receive(w, .Survey { title: "Downloads", nodes: [1], allocated: MIN_SIZE, bytes }, now)
+            // Must apply bytes immediately (never livelocked in pending=true).
+            assert !s.findings[0].pending && s.findings[0].size == bytes
+            let pace = s.survey_pace.lookup(1) ?? SurveyPace {}
+            assert pace.dirty && pace.backoff_ms == expected[step]
+            assert pace.next_at == now + expected[step]
+
+            // Polling 1 ms before next_at must NOT submit work.
+            clock.store(pace.next_at - 1, .Release)
+            let _ = s.poll(w)
+            assert !w.surveys.try_recv().is_ok()
+
+            // Polling at next_at submits the paced follow-up survey.
+            now = pace.next_at
+            clock.store(now, .Release)
+            let _ = s.poll(w)
+            assert w.surveys.try_recv().is_ok()
+            assert !w.surveys.try_recv().is_ok()
+        }
+
+        // Verify duty-cycle base = max(5_000, dur * 8) for a slow 2_000 ms walk -> 16_000 ms cooldown.
+        let slow = BgPaceSession(MIN_SIZE)
+        slow.generation = 2
+        w.generation.store(2, .Release)
+        slow.findings = [Finding {
+            title: "Downloads", blurb: "", safety: .Review, size: MIN_SIZE, allocated: MIN_SIZE,
+            nodes: [1], fix: .Trash, pending: true
+        }]
+        slow.surveys_due = true
+        clock.store(10_000, .Release)
+        let _ = slow.poll(w)
+        assert w.surveys.try_recv().is_ok()
+        slow.surveying.insert(1, true)
+        slow.receive(w, .Survey { title: "Downloads", nodes: [1], allocated: MIN_SIZE, bytes: MIN_SIZE }, 12_000)
+        let slow_pace = slow.survey_pace.lookup(1) ?? SurveyPace {}
+        assert slow_pace.last_dur == 2_000 && slow_pace.backoff_ms == 16_000 && slow_pace.next_at == 28_000
+
+        // Growing file while in flight (allocated mismatch) still applies bytes & backs off (no 0 ms loop).
+        clock.store(28_000, .Release)
+        let _ = slow.poll(w)
+        assert w.surveys.try_recv().is_ok()
+        clock.store(28_500, .Release)
+        slow.splice(BgPaceListing(MIN_SIZE + 4096), .None)
+        assert !slow.findings[0].pending && slow.findings[0].allocated == MIN_SIZE + 4096
+        slow.receive(w, .Survey { title: "Downloads", nodes: [1], allocated: MIN_SIZE, bytes: MIN_SIZE + 4096 }, 29_000)
+        assert !slow.findings[0].pending && slow.findings[0].size == MIN_SIZE + 4096 && !slow.surveys_due
+        let grown_pace = slow.survey_pace.lookup(1) ?? SurveyPace {}
+        assert grown_pace.dirty && grown_pace.backoff_ms == 32_000 && grown_pace.next_at == 61_000
+    }
+}
+
+test "BgPace stale survey applies bytes without livelock and backs off exponentially to 60s" {
+    let clock = std.sync.Atomic.new(1_000u64)
+    let w = Worker.new()
+    defer Worker.release(move w)
+    defer w.shutdown()
+    provide { Darwin, UserHome(BG_PACE_HOME.clone()), std.sys.Host, std.os.Libc,
+              AppKit, objc.Runtime, objc.ArcRuntime, objc.TryRuntime, objc.DarwinArc, objc.DarwinAutoreleasePool } {
+        BgPaceRunBackoff(w, clock)
+    }
+}
+
+priv fn BgPaceRunQuietReset(w: Worker, clock: std.sync.Atomic<u64>) needs { Darwin, Home, std.sys.Fs, std.sys.Clock, std.sys.Env, std.os.Libc } {
+    provide { BgPaceClock(clock) } {
+        let s = BgPaceSession(MIN_SIZE)
+        s.generation = 1
+        w.generation.store(1, .Release)
+        s.rebuild_findings()
+        let _ = s.poll(w)
+        assert w.surveys.try_recv().is_ok()
+        // Initial survey finishes cleanly at t = 1_100.
+        s.receive(w, .Survey { title: "Downloads", nodes: [1], allocated: MIN_SIZE, bytes: MIN_SIZE }, 1_100)
+        // First refresh within 60s runs immediately and engages 5s backoff on completion.
+        clock.store(2_000, .Release)
+        s.splice(BgPaceListing(MIN_SIZE), .None)
+        let _ = s.poll(w)
+        assert w.surveys.try_recv().is_ok()
+        s.receive(w, .Survey { title: "Downloads", nodes: [1], allocated: MIN_SIZE, bytes: MIN_SIZE }, 2_100)
+        let p1 = s.survey_pace.lookup(1) ?? SurveyPace {}
+        assert p1.backoff_ms == 5_000 && !p1.dirty
+
+        // Stay completely quiet for 60s (2_100 + 60_000 = 62_100).
+        clock.store(62_100, .Release)
+        s.splice(BgPaceListing(MIN_SIZE + 4096), .None)
+        let p2 = s.survey_pace.lookup(1) ?? SurveyPace {}
+        assert p2.backoff_ms == 0 && p2.next_at == 0 && s.surveys_due
+        let _ = s.poll(w)
+        assert w.surveys.try_recv().is_ok()
+        s.receive(w, .Survey { title: "Downloads", nodes: [1], allocated: MIN_SIZE + 4096, bytes: MIN_SIZE + 4096 }, 62_200)
+        let p3 = s.survey_pace.lookup(1) ?? SurveyPace {}
+        assert p3.backoff_ms == 0 && !p3.dirty
+    }
+}
+
+test "BgPace quiet period of 60s resets survey backoff to 0 for immediate single-edit update" {
+    let clock = std.sync.Atomic.new(1_000u64)
+    let w = Worker.new()
+    defer Worker.release(move w)
+    defer w.shutdown()
+    provide { Darwin, UserHome(BG_PACE_HOME.clone()), std.sys.Host, std.os.Libc,
+              AppKit, objc.Runtime, objc.ArcRuntime, objc.TryRuntime, objc.DarwinArc, objc.DarwinAutoreleasePool } {
+        BgPaceRunQuietReset(w, clock)
+    }
+}
+
+priv fn BgPaceRunEstimate(w: Worker, clock: std.sync.Atomic<u64>) needs { Darwin, Home, std.sys.Fs, std.sys.Clock, std.sys.Env, std.os.Libc } {
+    provide { BgPaceClock(clock) } {
+        let s = BgPaceSession(MIN_SIZE)
+        s.generation = 1
+        w.generation.store(1, .Release)
+        s.collect(1)
+        assert s.estimate_due
+        let _ = s.poll(w)
+        assert w.estimates.try_recv().is_ok()
+        let v0 = s.collector_version
+        s.receive(w, .Estimate { version: v0, bytes: MIN_SIZE }, 1_100)
+        assert s.collector_frees == .Some(MIN_SIZE) && s.estimate_backoff_ms == 0
+
+        // 1st background refresh runs promptly (single-edit semantics).
+        clock.store(2_000, .Release)
+        s.splice(BgPaceListing(MIN_SIZE + 100), .None)
+        assert s.estimate_due
+        let _ = s.poll(w)
+        assert w.estimates.try_recv().is_ok()
+        // While 1st background estimate is running, another refresh arrives -> defers instead of cancelling.
+        let v1 = s.collector_version
+        clock.store(2_050, .Release)
+        s.splice(BgPaceListing(MIN_SIZE + 200), .None)
+        assert s.collector_version == v1 && s.estimate_deferred && !s.estimate_due
+        // 1st background estimate finishes at t=2_100 -> applies bytes, engages 5s backoff.
+        s.receive(w, .Estimate { version: v1, bytes: MIN_SIZE + 100 }, 2_100)
+        assert s.collector_frees == .Some(MIN_SIZE + 100)
+        assert s.estimate_backoff_ms == 5_000 && s.estimate_next_at == 7_100 && s.estimate_deferred
+
+        // Before 7_100, poll does not launch a new estimate.
+        clock.store(7_099, .Release)
+        let _ = s.poll(w)
+        assert !w.estimates.try_recv().is_ok()
+
+        // At 7_100, deferred estimate fires and next completion doubles backoff to 10_000.
+        clock.store(7_100, .Release)
+        let _ = s.poll(w)
+        assert w.estimates.try_recv().is_ok()
+        let v2 = s.collector_version
+        s.receive(w, .Estimate { version: v2, bytes: MIN_SIZE + 200 }, 7_200)
+        assert s.estimate_backoff_ms == 10_000 && s.estimate_next_at == 17_200
+
+        // Mid-backoff (t=8_000 < 17_200), user uncollect + re-collect MUST reset backoff and submit at 0 ms!
+        clock.store(8_000, .Release)
+        s.uncollect(1)
+        assert s.estimate_backoff_ms == 0 && s.estimate_next_at == 0 && !s.estimate_due
+        s.collect(1)
+        assert s.estimate_backoff_ms == 0 && s.estimate_next_at == 0 && s.estimate_due
+        let _ = s.poll(w)
+        assert w.estimates.try_recv().is_ok()
+        assert !w.estimates.try_recv().is_ok()
+    }
+}
+
+test "BgPace collector estimate backs off on background refreshes but user edits run with 0 ms delay" {
+    let clock = std.sync.Atomic.new(1_000u64)
+    let w = Worker.new()
+    defer Worker.release(move w)
+    defer w.shutdown()
+    provide { Darwin, UserHome(BG_PACE_HOME.clone()), std.sys.Host, std.os.Libc,
+              AppKit, objc.Runtime, objc.ArcRuntime, objc.TryRuntime, objc.DarwinArc, objc.DarwinAutoreleasePool } {
+        BgPaceRunEstimate(w, clock)
+    }
+}
+
+priv fn BgPaceRunNoRedraws(w: Worker, clock: std.sync.Atomic<u64>) needs { Darwin, Home, std.sys.Fs, std.sys.Clock, std.sys.Env, std.os.Libc } {
+    provide { BgPaceClock(clock) } {
+        let s = BgPaceSession(MIN_SIZE)
+        s.generation = 1
+        w.generation.store(1, .Release)
+        s.rebuild_findings()
+        s.collect(1)
+        let _ = s.poll(w)
+        assert w.surveys.try_recv().is_ok() && w.estimates.try_recv().is_ok()
+        // Mark both stale / deferred while in flight, then complete at t = 1_100 -> both wait until 6_100.
+        s.surveying.insert(1, true)
+        s.estimate_deferred = true
+        s.receive(w, .Survey { title: "Downloads", nodes: [1], allocated: MIN_SIZE, bytes: MIN_SIZE }, 1_100)
+        s.receive(w, .Estimate { version: s.collector_version, bytes: MIN_SIZE }, 1_100)
+        assert !s.surveys_due && !s.estimate_due && s.estimate_deferred
+
+        // Poll repeatedly across the cooldown window: every tick must return false and queue nothing.
+        for step in 1..50 {
+            clock.store(1_100 + step * 100, .Release)
+            assert !s.poll(w)
+            assert !w.surveys.try_recv().is_ok()
+            assert !w.estimates.try_recv().is_ok()
+        }
+
+        // At t = 6_100, both wake up cleanly.
+        clock.store(6_100, .Release)
+        let _ = s.poll(w)
+        assert w.surveys.try_recv().is_ok()
+        assert w.estimates.try_recv().is_ok()
+    }
+}
+
+test "BgPace Session.poll returns false with zero redraws while waiting on survey and estimate cooldowns" {
+    let clock = std.sync.Atomic.new(1_000u64)
+    let w = Worker.new()
+    defer Worker.release(move w)
+    defer w.shutdown()
+    provide { Darwin, UserHome(BG_PACE_HOME.clone()), std.sys.Host, std.os.Libc,
+              AppKit, objc.Runtime, objc.ArcRuntime, objc.TryRuntime, objc.DarwinArc, objc.DarwinAutoreleasePool } {
+        BgPaceRunNoRedraws(w, clock)
+    }
+}

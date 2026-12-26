@@ -48,6 +48,11 @@ pub fn Session.selection_changed(mut s: Session) {
     s.collector_frees = .None
     s.pending_trash = .None
     s.estimate_due = !s.collector.is_empty()
+    s.estimate_backoff_ms = 0
+    s.estimate_next_at = 0
+    s.estimate_deferred = false
+    s.estimate_deferred_run = false
+    s.estimating = false
 }
 
 pub fn Session.collect(mut s: Session, ix: u64) {
@@ -348,6 +353,7 @@ pub fn Session.trash_result(mut s: Session, reply: TrashReply) needs { Platform 
     s.rebuild_collector_index()
     s.trashing = false
     s.selection_changed()
+    s.survey_pace.clear()
     s.rebuild_findings()
     s.revision += 1
     s.notice = if !reply.reason.is_empty() { "Couldn’t move to Trash: ${reply.reason}" }
