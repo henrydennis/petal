@@ -478,6 +478,12 @@ test "snapshots finds NOT_READABLE at tail, arbitrary index, or absent" {
         a.snapshots()
         assert a.unreadable_size == 420
 
+        // Colliding `.Other` NOT_READABLE slices at tail: forward-first (largest) wins.
+        a.session.tree.nodes.push(Node { name: NOT_READABLE.clone(), size: 100, kind: .Other, parent: .Some(0) })
+        a.session.tree.nodes[0].children.push(5)
+        a.snapshots()
+        assert a.unreadable_size == 420
+
         // Arbitrary earlier position (unsorted fallback).
         a.session.tree.nodes[0].children = [4, 1, 2]
         a.session.tree.nodes[4].size = 777
