@@ -84,8 +84,7 @@ priv fn Petal.file_row(a: Petal, mut v: ui.View<UiMsg>, row: TreeRow, w: f32, co
     let expanded = a.nav.expanded.contains(ix)
     let depth = std.num.min(row.depth, ((columns.name_end - 108.0) / 16.0).to_u64())
     let dx = depth.to_f32() * 16.0
-    let collected = if a.nav.members.is_empty() || a.nav.member_version != s.collector_version { s.is_collected(ix) }
-        else { covered_by_member(s.tree, a.nav.members, ix) }
+    let collected = s.is_collected(ix)
     let pad: f32 = if collected { 22.0 } else { 0.0 }
     v.stack("item-$ix", ui.Box { h: .Fixed(ROW_H), style: fill(mut v, bg, 7.0) }) { mut v =>
         if depth > 0 { mark(mut v, dx - 7.0, 0.0, 1.0, ROW_H, if chosen { p.muted } else { p.line }, 0.0) }
