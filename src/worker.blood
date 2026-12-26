@@ -162,11 +162,13 @@ pub fn Worker.perform(w: Worker, id: u64, move action: Operation) -> Update need
         .Trash(items) => .Trashed(trash_batch(items))
         .Volumes => .Volumes(startup_volumes())
         .DiskPurgeable { paths } => {
-            let entries: Vec<(str, Option<u64>)> = []
-            for path in paths {
-                if w.generation.load(.Acquire) != id { break }
-                entries.push((path.clone(), purgeable(path)))
+            if paths.is_empty() || w.generation.load(.Acquire) != id {
+                return .DiskPurgeable { entries: [] }
             }
+            let values = purgeable_batch(paths, w.generation, id)
+            if w.generation.load(.Acquire) != id { return .DiskPurgeable { entries: [] } }
+            let entries = Vec.with_capacity<(str, Option<u64>)>(paths.len())
+            for i in 0..paths.len() { entries.push((paths[i].clone(), values[i])) }
             .DiskPurgeable { entries }
         }
     }

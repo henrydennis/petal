@@ -269,28 +269,49 @@ priv fn mount_is_local(info: MountInfo) -> bool {
     (info.ids_and_flags[4] & MNT_LOCAL) != 0
 }
 
-priv fn volume_from_mount(name: str, path: str, info: MountInfo, include_purgeable: bool) -> Option<Volume> needs { Darwin } {
+priv const PURGEABLE_WORKERS_MAX: u64 = 8
+
+// Query purgeable capacity across local volume roots concurrently while
+// preserving caller order and honoring cancellation tokens.
+priv fn purgeable_batch(paths: Vec<str>, token: std.sync.Atomic<u64>, expected: u64) -> Vec<Option<u64>>
+    needs { Darwin, std.tasks.Tasks } {
+    let count = paths.len()
+    if count == 0 { return [] }
+    if count == 1 || std.tasks.Tasks.width() <= 1 {
+        let out = Vec.with_capacity<Option<u64>>(count)
+        for path in paths {
+            if token.load(.Acquire) != expected { out.push(.None) }
+            else { out.push(purgeable(path)) }
+        }
+        return out
+    }
+    let workers = std.num.min(count, std.num.min(PURGEABLE_WORKERS_MAX, std.tasks.Tasks.width()))
+    std.tasks.for_n_bounded<Option<u64>>(count, workers) { i =>
+        if token.load(.Acquire) != expected { .None } else { purgeable(paths[i]) }
+    }
+}
+
+priv fn volume_from_mount(name: str, path: str, info: MountInfo) -> Option<Volume> {
     if info.blocks == 0 || info.block_size == 0 { return .None }
     let block_size = info.block_size.to_u64()
     // Purgeable capacity only applies to local volumes; querying CFURL on
     // dropped or hung network/FUSE mounts can block the UI thread.
     let local = mount_is_local(info)
-    let pur: Option<u64> = if include_purgeable && local { purgeable(path) } else { .None }
     .Some(Volume {
         name: name.clone(),
         path: path.clone(),
         total: info.blocks * block_size,
         free: info.available * block_size,
-        purgeable: pur, local,
+        purgeable: .None, local,
     })
 }
 
-priv fn volume(name: str, path: str, include_purgeable: bool) -> Option<Volume> needs { Darwin } {
+priv fn volume_fast(name: str, path: str) -> Option<Volume> needs { Darwin } {
     let info = mount_info(path)?
-    volume_from_mount(name, path, info, include_purgeable)
+    volume_from_mount(name, path, info)
 }
 
-priv fn volumes_from_mounts(mounts: Vec<MountInfo>, root_name: str, include_purgeable: bool = true) -> Vec<Volume> needs { Darwin } {
+priv fn volumes_from_mounts_fast(mounts: Vec<MountInfo>, root_name: str) -> Vec<Volume> needs { Darwin } {
     let root_ix: Option<u64> = .None
     for i in 0..mounts.len() {
         if nul_text(mounts[i].mount) == "/" {
@@ -308,20 +329,44 @@ priv fn volumes_from_mounts(mounts: Vec<MountInfo>, root_name: str, include_purg
         let path = nul_text(mount.mount)
         if (std.path.parent(path) ?? "") != "/Volumes" { continue }
         if startup.is_some() && container_of(nul_text(mount.device)) == startup { continue }
-        if volume_from_mount(mount_label(path), path, mount, include_purgeable) is .Some(v) { others.push(v) }
+        if volume_from_mount(mount_label(path), path, mount) is .Some(v) { others.push(v) }
     }
     others.sort_by { a, b => a.name.cmp(b.name) }
     let all_volumes: Vec<Volume> = []
     let root_vol = if root_ix is .Some(i) && mounts[i].blocks > 0 && mounts[i].block_size > 0 {
-        volume_from_mount(root_name, "/", mounts[i], include_purgeable)
+        volume_from_mount(root_name, "/", mounts[i])
     } else {
-        volume(root_name, "/", include_purgeable)
+        volume_fast(root_name, "/")
     }
     if root_vol is .Some(v) { all_volumes.push(v) }
     for v in move others { all_volumes.push(v) }
     all_volumes
 }
 
-pub fn volumes(include_purgeable: bool = true) -> Vec<Volume> needs { Platform } {
+priv fn volumes_from_mounts(mounts: Vec<MountInfo>, root_name: str, include_purgeable: bool = true) -> Vec<Volume>
+    needs { Darwin, std.tasks.Tasks } {
+    let all_volumes = volumes_from_mounts_fast(mounts, root_name)
+    if !include_purgeable { return all_volumes }
+    let local_ixs: Vec<u64> = []
+    let local_paths: Vec<str> = []
+    for i in 0..all_volumes.len() {
+        if all_volumes[i].local {
+            local_ixs.push(i)
+            local_paths.push(all_volumes[i].path.clone())
+        }
+    }
+    if local_paths.is_empty() { return all_volumes }
+    let results = purgeable_batch(local_paths, std.sync.Atomic.new(0u64), 0)
+    for i in 0..local_ixs.len() {
+        all_volumes[local_ixs[i]].purgeable = results[i]
+    }
+    all_volumes
+}
+
+priv fn volumes_fast() -> Vec<Volume> needs { Platform } {
+    volumes_from_mounts_fast(mount_list(), startup_disk_name())
+}
+
+priv fn volumes(include_purgeable: bool = true) -> Vec<Volume> needs { Platform, std.tasks.Tasks } {
     volumes_from_mounts(mount_list(), startup_disk_name(), include_purgeable)
 }

@@ -1,15 +1,40 @@
 namespace petal
 
-// On APFS, more simultaneous directory opens eventually increase kernel
-// contention. Bound the walk, leaving the process pool free for UI and events.
-priv const SCAN_WORKERS: u64 = 5
+// On APFS, concurrency scales well up to ~12 workers on multi-core Apple
+// Silicon before kernel lock contention rises, while leaving cores free for
+// UI, FSEvents, and OS work. Background surveys stay politely bounded.
+priv const SCAN_WORKERS_MIN: u64 = 5
+priv const SCAN_WORKERS_MAX: u64 = 12
+priv const SURVEY_BUDGET: u64 = 5
+priv const DYNAMIC_CHUNK_PER_WORKER: u64 = 16
+
+priv fn scan_worker_cap_for(width: u64) -> u64 {
+    if width <= 1 { return 1 }
+    let desired = std.num.min(SCAN_WORKERS_MAX, std.num.max(SCAN_WORKERS_MIN, width.saturating_sub(2)))
+    std.num.min(desired, width)
+}
+
+priv fn scan_worker_cap() -> u64 needs { std.tasks.Tasks } {
+    scan_worker_cap_for(std.tasks.Tasks.width())
+}
 
 priv fn scan_slots() -> std.sync.Atomic<u64> needs { std.tasks.Tasks } {
-    std.sync.Atomic.new(std.num.min(SCAN_WORKERS, std.tasks.Tasks.width()).saturating_sub(1))
+    std.sync.Atomic.new(scan_worker_cap().saturating_sub(1))
 }
 
 priv fn survey_budget() -> u64 needs { std.tasks.Tasks } {
-    std.num.min(SCAN_WORKERS, std.num.max(2, std.tasks.Tasks.width()))
+    std.num.min(SURVEY_BUDGET, std.num.max(2, std.tasks.Tasks.width()))
+}
+
+// When a directory only claims a subset of scan_worker_cap() because sibling
+// branches currently hold the rest of the slots, process a bounded chunk and
+// re-evaluate so newly freed slots are reclaimed dynamically.
+priv fn dynamic_chunk(group: ScanGroup, remaining: u64, max_workers: u64, bulk: bool = false) -> u64 {
+    if bulk || !group.uses_slots || group.workers >= max_workers { return remaining }
+    let chunk = group.workers * DYNAMIC_CHUNK_PER_WORKER
+    if remaining <= chunk { return remaining }
+    group.left.store(chunk, .Relaxed)
+    chunk
 }
 
 // Acquire one slot from a shared survey budget while this generation is still

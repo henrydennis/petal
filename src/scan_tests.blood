@@ -768,3 +768,96 @@ test "shallow reports keep catalog hard links in their priority folders" {
         }
     }
 }
+
+priv fn scan_scale_make_skewed(root: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    for s in 0..8 {
+        for j in 0..3 { scan_file("$root/a_sib$s/m$j/f.bin", 4096)? }
+    }
+    for k in 0..72 {
+        scan_file("$root/z_hot/d$k/a.bin", 2048)?
+        scan_file("$root/z_hot/d$k/b.bin", 4096)?
+    }
+}
+
+test "scan_worker_cap scales smoothly across core counts while keeping survey_budget bounded" {
+    assert scan_worker_cap_for(0) == 1
+    assert scan_worker_cap_for(1) == 1
+    assert scan_worker_cap_for(2) == 2
+    assert scan_worker_cap_for(3) == 3
+    assert scan_worker_cap_for(4) == 4
+    assert scan_worker_cap_for(5) == 5
+    assert scan_worker_cap_for(6) == 5
+    assert scan_worker_cap_for(7) == 5
+    assert scan_worker_cap_for(8) == 6
+    assert scan_worker_cap_for(10) == 8
+    assert scan_worker_cap_for(12) == 10
+    assert scan_worker_cap_for(14) == 12
+    assert scan_worker_cap_for(18) == 12
+    assert scan_worker_cap_for(32) == 12
+
+    provide { std.tasks.Tasks = std.tasks.Tasks.Deterministic } {
+        assert scan_worker_cap() == 1
+        let det_slots = scan_slots()
+        assert det_slots.load(.Relaxed) == 0
+        assert survey_budget() == 2
+    }
+    provide { std.tasks.PoolTasks } {
+        let cap = scan_worker_cap()
+        assert cap >= 1 && cap <= SCAN_WORKERS_MAX
+        let par_slots = scan_slots()
+        assert par_slots.load(.Relaxed) == cap.saturating_sub(1)
+        assert survey_budget() >= 2 && survey_budget() <= SURVEY_BUDGET
+    }
+}
+
+test "dynamic_chunk bounds partial-slot claims and skewed scans match deterministic parity" {
+    // Unit-check dynamic_chunk bounds and slot release accounting.
+    let spare = std.sync.Atomic.new(1u64)
+    let partial = scan_group(spare, 100)
+    assert partial.workers == 2 && spare.load(.Relaxed) == 0
+    let chunk_n = dynamic_chunk(partial, 100, 12)
+    assert chunk_n == 2 * DYNAMIC_CHUNK_PER_WORKER && partial.left.load(.Relaxed) == chunk_n
+    for _ in 0..chunk_n { finish_job(partial, spare) }
+    assert spare.load(.Relaxed) == 1
+
+    // Small remainder below chunk threshold is processed in one pass.
+    let small = scan_group(spare, 20)
+    assert dynamic_chunk(small, 20, 12) == 20
+    for _ in 0..20 { finish_job(small, spare) }
+    assert spare.load(.Relaxed) == 1
+
+    // Full-cap, bulk, and non-slot groups never split remaining work.
+    let full_spare = std.sync.Atomic.new(11u64)
+    let full = scan_group(full_spare, 100)
+    assert dynamic_chunk(full, 100, 12) == 100
+    for _ in 0..100 { finish_job(full, full_spare) }
+    assert full_spare.load(.Relaxed) == 11
+
+    let bulk_group = ScanGroup { workers: 2, left: std.sync.Atomic.new(100u64), uses_slots: true }
+    assert dynamic_chunk(bulk_group, 100, 12, true) == 100
+    let pool_only = ScanGroup { workers: 2, left: std.sync.Atomic.new(100u64), uses_slots: false }
+    assert dynamic_chunk(pool_only, 100, 12) == 100
+
+    // End-to-end skewed tree parity across Full, Live, and Report modes.
+    provide { RealTime, Darwin, UserHome("/tmp"), std.sys.Host, std.os.Libc, ScanSys } {
+        let temp = std.r#test.TempDir.with_prefix("petal-scan-scale")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = temp.path()
+        scan_scale_make_skewed(root)?
+
+        let det_full = provide { std.tasks.Tasks = std.tasks.Tasks.Deterministic } { scan_tree(root, .Full) }
+        let par_full = provide { std.tasks.PoolTasks } { scan_tree(root, .Full) }
+        assert fingerprint(par_full) == fingerprint(det_full)
+        assert par_full.nodes.len() == det_full.nodes.len()
+        assert par_full.nodes[0].items == 8 * 3 + 72 * 2
+
+        let det_live = provide { std.tasks.Tasks = std.tasks.Tasks.Deterministic } { scan_tree(root, .Live) }
+        let par_live = provide { std.tasks.PoolTasks } { scan_tree(root, .Live) }
+        assert fingerprint(par_live) == fingerprint(det_live)
+
+        let det_rep = provide { std.tasks.Tasks = std.tasks.Tasks.Deterministic } { scan_tree(root, .Report(1)) }
+        let par_rep = provide { std.tasks.PoolTasks } { scan_tree(root, .Report(1)) }
+        assert fingerprint(par_rep) == fingerprint(det_rep)
+        assert par_rep.folded_folders == det_rep.folded_folders
+    }
+}
