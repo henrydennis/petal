@@ -35,7 +35,7 @@ priv fn read_admin_fd(fd: i32, generation: std.sync.Atomic<u64>, expected: u64,
     let all = std.bytes.Bytes.new()
     if fd < 0 { return AdminStreamRead { bytes: all, header: .None, status: .IoFailed } }
     if (try std.os.Libc.fcntl(fd, std.os.F_GETFL, 0)).ok() is .Some(flags) {
-        let _ = try std.os.Libc.fcntl(fd, std.os.F_SETFL, flags | std.os.O_NONBLOCK)
+        let _ = std.os.Libc.fcntl(fd, std.os.F_SETFL, flags | std.os.O_NONBLOCK) catch { std.os.Errno { .. } => 0 }
     }
     let chunk = std.bytes.Bytes.zeroed(65536)
     let header: Option<AdminHeader> = .None
@@ -165,7 +165,7 @@ priv fn reap_admin_child(header: Option<AdminHeader>, status: StreamStatus)
     let wait_ms: u64 = if target < 0 {
         150
     } else if status == .Cancelled || status == .TimedOut || status == .TooLarge {
-        let _ = try std.sys.Process.kill(target.to_u64(), SIGTERM_NUM)
+        let _ = (try std.sys.Process.kill(target.to_u64(), SIGTERM_NUM)).ok()
         200
     } else {
         1000
@@ -245,9 +245,4 @@ pub fn run_admin_current(job: AdminJob, generation: std.sync.Atomic<u64>, expect
     let result = launch_admin(handle, exe, path, mut pipe)
     if result != 0 || pipe == 0 { return authorization_error(result, "couldn’t start the administrator helper") }
     receive_admin_reply(pipe, generation, expected)
-}
-
-pub fn run_admin(job: AdminJob) -> AdminReply needs { AdminServices } {
-    let token = std.sync.Atomic.new(0u64)
-    run_admin_current(job, token, 0)
 }

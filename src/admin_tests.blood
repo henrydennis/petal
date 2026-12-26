@@ -52,7 +52,8 @@ test "administrator request validation and truncated replies" {
 
 test "invalid administrator jobs are rejected before any authorization" {
     provide { RealTime, Darwin, UserHome("/tmp"), std.sys.Host, std.os.Libc, ScanSys, AdminSys, std.tasks.PoolTasks } {
-        let result = run_admin(AdminJob { device: "invalid", names: ["com.apple.os.update-ABC"] })
+        let token = std.sync.Atomic.new(0u64)
+        let result = run_admin_current(AdminJob { device: "invalid", names: ["com.apple.os.update-ABC"] }, token, 0)
         assert !result.error.is_empty()
     }
 }

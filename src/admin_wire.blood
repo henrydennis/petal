@@ -24,6 +24,7 @@ priv const FRESH_FLAG_GONE: u8 = 1
 priv const FRESH_FLAG_RECURSIVE: u8 = 2
 priv const REPLY_FLAG_CANCELLED: u8 = 1
 
+@derive(Copy)
 pub struct AdminHeader {
     helper_pid: u64
     parent_pid: u64
