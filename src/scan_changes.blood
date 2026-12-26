@@ -51,8 +51,8 @@ priv fn read_one(root: str, stale: Stale, rules: Rules, state: std.sync.Mutex<Wa
     let job = ScanJob { path: listing_path.clone(), name: display_name(stale.path), own, depth: LIVE_DEPTH + 1,
                         live: NO_LIVE, dataless: meta.dataless }
     if stale.recursive || job.dataless {
-        let nodes = walk_batch(job, rules, state, progress, cancelled, buffers)
-        return Fresh { ix: stale.ix, recursive: true, own, nodes }
+        let batch = walk_batch(job, rules, state, progress, cancelled, buffers)
+        return Fresh { ix: stale.ix, recursive: true, own, nodes: batch.nodes }
     }
     let .Some(listing) = read_listing_with(listing_path, .Scan, buffers) else { return gone }
     if listing.errors > 0 { record_failure(progress, stale.path, false, listing.errors) }
@@ -84,8 +84,8 @@ priv fn read_one(root: str, stale: Stale, rules: Rules, state: std.sync.Mutex<Wa
                 path, name: move entry.name, own: entry.size,
                 depth: job.depth + 1, live: NO_LIVE, dataless: entry.dataless,
             }
-            let nodes = walk_batch(sub, rules, state, progress, cancelled, buffers)
-            graft(mut result.nodes, 0, move nodes)
+            let batch = walk_batch(sub, rules, state, progress, cancelled, buffers)
+            graft_nodes(mut result.nodes, 0, move batch.nodes)
         }
     }
     flush_read_hardlinks(mut result.nodes, mut pending, state)
@@ -120,7 +120,7 @@ pub fn read_changes(root: str, stale: Vec<Stale>) -> FoldersRead
 
 /// Rebase new nodes onto the existing folder. Files still present keep their
 /// selection and the original scan's decision about which hard link to count.
-priv fn patch(mut nodes: Vec<Node>, move change: Fresh) {
+priv fn patch(mut nodes: Vec<Node>, mut dir_own: Map<u64, u64>, move change: Fresh) {
     let ix = change.ix
     let old = std.mem.take(mut nodes[ix].children)
     let files: Map<str, u64> = Map.new()
@@ -163,9 +163,16 @@ priv fn patch(mut nodes: Vec<Node>, move change: Fresh) {
     }
     for i in 1..translated.len() {
         let at = translated[i]
-        if nodes[at].kind == Kind.Dir { sort_children(mut nodes, at) }
+        if nodes[at].kind == Kind.Dir {
+            sort_children(mut nodes, at)
+            let sum: u64 = 0
+            for c in nodes[at].children { sum += nodes[c].size }
+            let own = nodes[at].size.saturating_sub(sum)
+            if own > 0 { dir_own.insert(at, own) }
+        }
     }
     finish_folder(mut nodes, ix, change.own)
+    if change.own > 0 { dir_own.insert(ix, change.own) } else { let _ = dir_own.remove(ix) }
 }
 
 pub fn apply_changes(mut tree: Tree, move fresh: Vec<Fresh>) -> u64 {
@@ -181,7 +188,7 @@ pub fn apply_changes(mut tree: Tree, move fresh: Vec<Fresh>) -> u64 {
         let previous = tree.nodes[ix].size
         let old_items = tree.nodes[ix].items
         let parent = tree.nodes[ix].parent
-        patch(mut tree.nodes, move change)
+        patch(mut tree.nodes, mut tree.dir_own, move change)
         let size = tree.nodes[ix].size
         let items = tree.nodes[ix].items
         adjust_parents(mut edits, mut tree.nodes, parent, previous, old_items, size, items)

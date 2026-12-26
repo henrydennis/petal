@@ -375,3 +375,43 @@ test "non-recursive refresh preserves hardlink ownership when a link is replaced
         }
     }
 }
+
+test "unreadable subdirectories record errors and only live scans publish early findings" {
+    provide { RealTime, Darwin, std.sys.Host, std.os.Libc, ScanSys, std.tasks.PoolTasks } {
+        let temp = std.r#test.TempDir.with_prefix("petal-eacces-nonlive")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = temp.path()
+        scan_file("$root/Downloads/a.bin", 4096)?
+        scan_file("$root/Documents/b.bin", 8192)?
+        let locked = "$root/locked"
+        std.sys.Fs.make_dir_all(locked)?
+        let fd = std.os.DirFd.open_dir_nofollow(locked)?
+        defer std.os.DirFd.close_quiet(move fd)
+        std.os.fchmod(fd.raw_fd(), 0)?
+        defer { let _ = try std.os.fchmod(fd.raw_fd(), 448) }
+        provide { UserHome(root.clone()) } {
+            let p_full = std.sync.Mutex.new(Progress {})
+            let cancel = std.sync.Atomic.new(false)
+            let full = scan_with_bases(root, Bases.for_root(root), p_full, cancel, .Full)
+            let st_full = std.sync.Mutex.into_inner(move p_full)
+            assert st_full.early_findings.is_empty()
+            assert full.errors == 1 && full.unreadable.len() == 1 && full.sorted
+
+            let p_live = std.sync.Mutex.new(Progress {})
+            let live = scan_with_bases(root, Bases.for_root(root), p_live, cancel, .Live)
+            let st_live = std.sync.Mutex.into_inner(move p_live)
+            assert !st_live.early_findings.is_empty()
+            assert live.errors == 1 && live.unreadable.len() == 1
+            assert fingerprint(full) == fingerprint(live)
+
+            // Verify sorted partition parity on a real scanned tree
+            let fast = partition(full, 0, RING_COUNT)
+            full.sorted = false
+            let slow = partition(full, 0, RING_COUNT)
+            assert fast.len() == slow.len()
+            for i in 0..fast.len() {
+                assert fast[i].hit == slow[i].hit && fast[i].start == slow[i].start && fast[i].end == slow[i].end
+            }
+        }
+    }
+}

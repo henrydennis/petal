@@ -63,28 +63,28 @@ priv fn hotspots(root: str, bases: Bases, rules: Rules, progress: std.sync.Mutex
 }
 
 priv fn prescan(job: ScanJob, started: u64, rules: Rules, state: std.sync.Mutex<WalkState>,
-                progress: std.sync.Mutex<Progress>, cancelled: std.sync.Atomic<bool>, buffers: BufferPool) -> Vec<Node>
+                progress: std.sync.Mutex<Progress>, cancelled: std.sync.Atomic<bool>, buffers: BufferPool) -> WalkResult
     needs { ScanSys, Platform, std.tasks.Tasks } {
     // The live session can reuse a verified estimate. Workers in a hotspot can
     // invalidate it, after which ordinary scan attributes suffice again.
     let exclusive = std.sync.Atomic.new(job.verify)
-    let nodes = walk_batch(job, rules, state, progress, cancelled, buffers, Bases {}, 0, exclusive)
-    if !cancelled.load(.Relaxed) {
+    let batch = walk_batch(job, rules, state, progress, cancelled, buffers, Bases {}, 0, exclusive)
+    if rules.mode == .Live && !cancelled.load(.Relaxed) {
         let at_ms = now_ms().saturating_sub(started)
         progress.with { mut p =>
             p.early_findings.push(Early {
-                category: job.category ?? 0, path: job.path.clone(), size: nodes[0].size, at_ms,
+                category: job.category ?? 0, path: job.path.clone(), size: batch.nodes[0].size, at_ms,
                 exclusive: exclusive.load(.Relaxed)
             })
         }
     }
-    nodes
+    batch
 }
 
 priv fn early_passes(root: str, listing: Listing, bases: Bases, started: u64, rules: Rules,
                      state: std.sync.Mutex<WalkState>, progress: std.sync.Mutex<Progress>,
                      cancelled: std.sync.Atomic<bool>, buffers: BufferPool)
-    -> Map<str, Vec<Node>> needs { ScanSys, Platform, std.tasks.Tasks } {
+    -> Map<str, WalkResult> needs { ScanSys, Platform, std.tasks.Tasks } {
     let top = if rules.mode == .Live { outline(root, listing, 0, rules, progress) } else { [] }
     let jobs = hotspots(root, bases, rules, progress)
     // When there is no priority work, the main walk starts immediately and
@@ -113,14 +113,14 @@ priv fn early_passes(root: str, listing: Listing, bases: Bases, started: u64, ru
     let outline_ms = std.num.max(now_ms().saturating_sub(started), 1)
     progress.with { mut p => p.outline_done_ms = outline_ms }
     let group = scan_group(rules.spare, jobs.len())
-    let results = std.tasks.for_n_bounded<Vec<Node>>(jobs.len(), group.workers) { i =>
+    let results = std.tasks.for_n_bounded<WalkResult>(jobs.len(), group.workers) { i =>
         defer finish_job(group, rules.spare)
         prescan(jobs[i], started, rules, state, progress, cancelled, buffers)
     }
-    let saved: Map<str, Vec<Node>> = Map.new()
+    let saved: Map<str, WalkResult> = Map.new()
     let i: u64 = 0
-    for nodes in move results {
-        saved.insert(jobs[i].path.clone(), move nodes)
+    for batch in move results {
+        saved.insert(jobs[i].path.clone(), move batch)
         i += 1
     }
     let hot_ms = std.num.max(now_ms().saturating_sub(started), 1)
@@ -146,7 +146,7 @@ pub fn scan_with_bases(root: str, bases: Bases, progress: std.sync.Mutex<Progres
     let live: u64 = if mode == .Live { 0 } else { NO_LIVE }
     let job = ScanJob { path: root.clone(), name: display_name(root), own: 0, live, depth: 0 }
     if metadata(root) is .Some(st) { job.own = st.size; job.dataless = st.dataless }
-    let nodes = walk_batch(job, rules, state, progress, cancelled, buffers, bases, started)
+    let batch = walk_batch(job, rules, state, progress, cancelled, buffers, bases, started)
     let (errors, cloud_only, unreadable) = progress.with { mut p =>
         sync_counters(mut p, rules)
         (p.errors, p.cloud_only, std.mem.take(mut p.unreadable))
@@ -156,7 +156,7 @@ pub fn scan_with_bases(root: str, bases: Bases, progress: std.sync.Mutex<Progres
     if !unreadable.is_empty() {
         for id in result.hardlinks.items_view() { hardlinks.push(id) }
     }
-    Tree { root_path: root.clone(), nodes, errors, cloud_only, unreadable, hardlinks }
+    Tree { root_path: root.clone(), nodes: batch.nodes, errors, cloud_only, unreadable, hardlinks, sorted: true, dir_own: batch.dir_own }
 }
 
 pub fn scan_progress(root: str, progress: std.sync.Mutex<Progress>, cancelled: std.sync.Atomic<bool>,
