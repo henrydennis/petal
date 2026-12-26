@@ -5,7 +5,7 @@ pub enum Kind { Dir, File, Other }
 
 @derive(std.Json)
 pub struct Node {
-    name: str, size: u64, kind: Kind, parent: Option<u64> = .None,
+    name: str, size: u64, kind: Kind, exclusive: bool = false, parent: Option<u64> = .None,
     children: Vec<u64> = [], items: u64 = 0,
 }
 
@@ -19,6 +19,11 @@ pub struct Tree {
     purgeable: Option<u64> = .None,
     sorted: bool = false,
     dir_own: Map<u64, u64> = Map.new(),
+    free_list: Vec<u64> = [],
+    quarantine: Vec<u64> = [],
+    hardlink_dirs: Set<u64> = Set.new(),
+    wide_folders: bool = false,
+    folded_folders: u64 = 0,
 }
 
 pub fn Tree.ancestry(tree: Tree, ix: u64) -> Vec<u64> {
@@ -200,6 +205,61 @@ pub fn Tree.is_ancestor_within(tree: Tree, ancestor: u64, ix: u64, stop: u64) ->
 }
 
 pub fn Tree.is_attached(tree: Tree, ix: u64) -> bool { tree.is_ancestor_or_self(0, ix) }
+
+pub fn FolderLookup.map_path(tree: Tree, path: str) -> Option<str> {
+    if within_scan(tree.root_path, path) { return .Some(path.clone()) }
+    if tree.root_path == "/System/Volumes/Data" && path.starts_with("/") {
+        return .Some("${tree.root_path}$path")
+    }
+    .None
+}
+
+priv fn ascii_differs_only_in_case(a: str, b: str) -> bool {
+    if a.len() != b.len() { return false }
+    let diff = false
+    for i in 0..a.len() {
+        let x = a.byte(i)
+        let y = b.byte(i)
+        if x == y { continue }
+        let lx = x | 32
+        let ly = y | 32
+        if lx == ly && lx >= 'a' && lx <= 'z' { diff = true; continue }
+        return false
+    }
+    diff
+}
+
+priv fn is_ascii_str(s: str) -> bool {
+    for i in 0..s.len() {
+        if s.byte(i) >= 128 { return false }
+    }
+    true
+}
+
+// Return true if `name` cannot safely use a targeted file patch in `parent`:
+// - matches an existing directory or Other slice
+// - differs only in ASCII case from an existing sibling (guards single-event
+//   case-only renames on case-insensitive APFS)
+// - is a newly-appearing non-ASCII name (guards Unicode case-fold / NFC-NFD renames)
+pub fn FolderLookup.needs_full_refresh_for_file(lookup: FolderLookup, tree: Tree, parent: u64, name: str) -> bool {
+    if lookup.folders.get_view(parent) is .Some(index) {
+        if index.lookup_str(name).is_some() { return true }
+    }
+    let ascii = is_ascii_str(name)
+    let exact_file = false
+    for c in tree.nodes[parent].children {
+        let child = tree.nodes[c]
+        if child.name.len() == name.len() {
+            if child.name == name {
+                if child.kind != .File { return true }
+                exact_file = true
+            } else if ascii_differs_only_in_case(child.name, name) {
+                return true
+            }
+        }
+    }
+    !ascii && !exact_file
+}
 
 /// FSEvents reports /Users even when the tree lives on the Data volume.
 pub fn FolderLookup.changed_folder(mut lookup: FolderLookup, tree: Tree, path: str) -> Option<u64> {
@@ -430,6 +490,13 @@ priv fn sort_by_size_desc(nodes: Vec<Node>, mut list: Vec<u64>) {
     }
 }
 
+priv fn child_order(nodes: Vec<Node>, a: u64, b: u64) -> Ordering {
+    let tail_a = nodes[a].kind == Kind.Other && is_remainder(nodes[a].name)
+    let tail_b = nodes[b].kind == Kind.Other && is_remainder(nodes[b].name)
+    if tail_a != tail_b { return if tail_a { .Greater } else { .Less } }
+    nodes[b].size.cmp(nodes[a].size)
+}
+
 pub fn sort_children(mut nodes: Vec<Node>, ix: u64) {
     if nodes[ix].children.len() < 2 { return }
     let children = std.mem.take(mut nodes[ix].children)
@@ -477,12 +544,52 @@ priv fn adjust_parents(mut edits: TreeEdits, mut nodes: Vec<Node>, parent: Optio
     }
 }
 
-priv fn detach_node(mut edits: TreeEdits, mut nodes: Vec<Node>, ix: u64) {
+priv fn clear_exclusive_ancestors(mut nodes: Vec<Node>, parent: Option<u64>) {
+    let at = parent
+    while at is .Some(p) {
+        nodes[p].exclusive = false
+        at = nodes[p].parent
+    }
+}
+
+priv fn alloc_node(mut nodes: Vec<Node>, mut free_list: Vec<u64>, move node: Node) -> u64 {
+    if !free_list.is_empty() {
+        let ix = free_list.pop() ?? 0
+        nodes[ix] = move node
+        ix
+    } else {
+        let ix = nodes.len()
+        nodes.push(move node)
+        ix
+    }
+}
+
+priv fn reclaim_subtree(mut nodes: Vec<Node>, root: u64, mut freed: Vec<u64>,
+                        mut hardlink_dirs: Set<u64>, mut dir_own: Map<u64, u64>) {
+    // Most removed entries are leaves. Allocate a stack only for descendants.
+    let stack: Vec<u64> = []
+    let ix = root
+    while true {
+        let children = std.mem.take(mut nodes[ix].children)
+        for c in children {
+            if nodes[c].parent == .Some(ix) { stack.push(c) }
+        }
+        if !hardlink_dirs.is_empty() { let _ = hardlink_dirs.remove(ix) }
+        if !dir_own.is_empty() { let _ = dir_own.remove(ix) }
+        nodes[ix] = Node { name: "", size: 0, kind: .File, parent: .None, children: [], items: 0 }
+        if ix != 0 { freed.push(ix) }
+        ix = stack.pop() ?? break
+    }
+}
+
+priv fn detach_node(mut edits: TreeEdits, mut nodes: Vec<Node>, ix: u64, mut freed: Vec<u64>,
+                        mut hardlink_dirs: Set<u64>, mut dir_own: Map<u64, u64>) {
     let .Some(parent) = nodes[ix].parent else { return }
-    nodes[ix].parent = .None
-    let _ = edits.detached.insert(parent)
     let size = nodes[ix].size
     let items = nodes[ix].items
+    reclaim_subtree(mut nodes, ix, mut freed, mut hardlink_dirs, mut dir_own)
+    let _ = edits.detached.insert(parent)
+    clear_exclusive_ancestors(mut nodes, .Some(parent))
     if size == 0 && items == 0 { return }
     // Retaining remaining siblings in parent preserves their existing sort order;
     // only parent's own ancestors need reordering because parent's size changed.
@@ -506,9 +613,10 @@ pub fn Tree.remove(mut tree: Tree, ix: u64) {
     let kept = std.mem.take(mut tree.nodes[parent].children)
     kept.retain { c => c != ix }
     tree.nodes[parent].children = move kept
-    tree.nodes[ix].parent = .None
     let size = tree.nodes[ix].size
     let items = tree.nodes[ix].items
+    reclaim_subtree(mut tree.nodes, ix, mut tree.quarantine, mut tree.hardlink_dirs, mut tree.dir_own)
+    clear_exclusive_ancestors(mut tree.nodes, .Some(parent))
     if size == 0 && items == 0 { return }
     tree.nodes[parent].size = tree.nodes[parent].size.saturating_sub(size)
     tree.nodes[parent].items = tree.nodes[parent].items.saturating_sub(items)
@@ -536,10 +644,12 @@ pub fn Tree.remove_all(mut tree: Tree, indices: Vec<u64>) {
         let verified = !detached_dir && (same_parent || deltas.get_view(parent).is_some())
         if !verified && !tree.is_attached(parent) { continue }
         if tree.nodes[ix].kind == Kind.Dir { detached_dir = true }
-        tree.nodes[ix].parent = .None
+        let size = tree.nodes[ix].size
+        let items = tree.nodes[ix].items
+        reclaim_subtree(mut tree.nodes, ix, mut tree.quarantine, mut tree.hardlink_dirs, mut tree.dir_own)
         if same_parent {
-            cur_size += tree.nodes[ix].size
-            cur_items += tree.nodes[ix].items
+            cur_size += size
+            cur_items += items
             continue
         }
         if cur_parent is .Some(prev_p) {
@@ -548,12 +658,13 @@ pub fn Tree.remove_all(mut tree: Tree, indices: Vec<u64>) {
         }
         let _ = edits.detached.insert(parent)
         cur_parent = .Some(parent)
-        cur_size = tree.nodes[ix].size
-        cur_items = tree.nodes[ix].items
+        cur_size = size
+        cur_items = items
     }
     if cur_parent is .Some(prev_p) {
         if deltas.is_empty() {
-            if (!detached_dir || tree.is_attached(prev_p)) && (cur_size > 0 || cur_items > 0) {
+            if !detached_dir || tree.is_attached(prev_p) {
+                clear_exclusive_ancestors(mut tree.nodes, .Some(prev_p))
                 tree.nodes[prev_p].size = tree.nodes[prev_p].size.saturating_sub(cur_size)
                 tree.nodes[prev_p].items = tree.nodes[prev_p].items.saturating_sub(cur_items)
                 let grandparent = tree.nodes[prev_p].parent
@@ -566,6 +677,7 @@ pub fn Tree.remove_all(mut tree: Tree, indices: Vec<u64>) {
     }
     deltas.for_each { parent, delta =>
         if detached_dir && !tree.is_attached(parent) { return }
+        clear_exclusive_ancestors(mut tree.nodes, .Some(parent))
         if delta.size == 0 && delta.items == 0 { return }
         tree.nodes[parent].size = tree.nodes[parent].size.saturating_sub(delta.size)
         tree.nodes[parent].items = tree.nodes[parent].items.saturating_sub(delta.items)
@@ -619,12 +731,20 @@ pub fn add_volume_slices(mut tree: Tree, layout: DiskLayout) {
             }
         }
         let node = Node { name: extra.name.clone(), size: extra.size, kind: .Other, parent: .Some(0) }
-        if ix == tree.nodes.len() { tree.nodes.push(move node) } else { tree.nodes[ix] = move node }
+        if ix == tree.nodes.len() {
+            ix = alloc_node(mut tree.nodes, mut tree.free_list, move node)
+        } else { tree.nodes[ix] = move node }
         tree.nodes[0].children.push(ix)
         total += extra.size
     }
+    for c in existing {
+        if tree.nodes[c].parent.is_none() {
+            reclaim_subtree(mut tree.nodes, c, mut tree.quarantine, mut tree.hardlink_dirs, mut tree.dir_own)
+        }
+    }
     tree.nodes[0].name = layout.name.clone()
     tree.nodes[0].size = total
+    tree.nodes[0].exclusive = false
     tree.snapshots = layout.snapshots.clone()
     sort_children(mut tree.nodes, 0)
 }

@@ -514,6 +514,170 @@ test "dual JS and Rust project ownership deduplicates owner lookup and keeps exa
     }
 }
 
+priv fn survey_reuse_owner_tree(root: str, names: Vec<(str, Kind)>) -> Tree {
+    let nodes: Vec<Node> = [
+        Node { name: display_name(root), kind: .Dir, size: 1, children: [1] },
+        Node { name: "proj", kind: .Dir, size: 1, parent: .Some(0), children: [] },
+    ]
+    for entry in names {
+        let ix = nodes.len()
+        nodes.push(Node { name: entry.0.clone(), kind: entry.1, size: 1, parent: .Some(1) })
+        nodes[1].children.push(ix)
+    }
+    Tree { root_path: root.clone(), nodes }
+}
+
+priv fn indexed_owner(tree: Tree, ix: u64, cargo: bool) -> bool needs { Platform } {
+    let copy = tree.clone()
+    let child = copy.nodes.len()
+    copy.nodes.push(Node {
+        name: if cargo { "target" } else { "node_modules" }, kind: .Dir, size: 1, parent: .Some(ix),
+    })
+    copy.nodes[ix].children.push(child)
+    let index = FindingsIndex.build(copy, Bases.for_root(copy.root_path), "", Map.new())
+    if cargo { index.targets.contains(child) } else { index.modules.contains(child) }
+}
+
+test "indexed project detection preserves parity for JS and Cargo across marker positions" {
+    provide { RealTime, Darwin, UserHome(""), std.sys.Host, std.os.Libc } {
+        let tmp = std.r#test.TempDir.with_prefix("petal-owner-early")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = project_fixture(tmp.path())?
+        defer close_fixture(root)
+        std.sys.Fs.make_dir_all("$root/proj")?
+
+        // JS: package.json + every supported lockfile, both orders and with trailing siblings.
+        for lock in ["package-lock.json", "npm-shrinkwrap.json", "yarn.lock", "pnpm-lock.yaml", "bun.lock", "bun.lockb"] {
+            let t_front = survey_reuse_owner_tree(root, [
+                ("package.json", .File), (lock.clone(), .File), ("extra.txt", .File), ("Cargo.toml", .Dir)
+            ])
+            assert indexed_owner(t_front, 1, false)
+            assert !indexed_owner(t_front, 1, true)
+
+            let t_rev = survey_reuse_owner_tree(root, [
+                ("a.txt", .File), (lock.clone(), .File), ("b.txt", .File), ("package.json", .File), ("c.txt", .File)
+            ])
+            assert indexed_owner(t_rev, 1, false)
+            assert !indexed_owner(t_rev, 1, true)
+        }
+
+        // JS missing lockfile or missing package.json or directory-typed markers.
+        let t_no_lock = survey_reuse_owner_tree(root, [("package.json", .File), ("yarn.lock", .Dir)])
+        assert !indexed_owner(t_no_lock, 1, false)
+        let t_no_pkg = survey_reuse_owner_tree(root, [("package.json", .Dir), ("yarn.lock", .File)])
+        assert !indexed_owner(t_no_pkg, 1, false)
+
+        // Cargo: Cargo.toml without lockfile qualifies; directory Cargo.toml does not; trailing lockfile doesn't affect.
+        let t_cargo = survey_reuse_owner_tree(root, [
+            ("Cargo.toml", .File), ("a.rs", .File), ("b.rs", .File)
+        ])
+        assert indexed_owner(t_cargo, 1, true)
+        assert !indexed_owner(t_cargo, 1, false)
+
+        // Both JS and Cargo in same wide directory (markers at front + 2000 trailing siblings).
+        let wide_entries: Vec<(str, Kind)> = [("package.json", .File), ("Cargo.toml", .File), ("pnpm-lock.yaml", .File)]
+        for i in 0..2000 { wide_entries.push(("sib_$i.txt", .File)) }
+        let t_wide = survey_reuse_owner_tree(root, wide_entries)
+        assert indexed_owner(t_wide, 1, false)
+        assert indexed_owner(t_wide, 1, true)
+
+        // Root node (ix == 0) check with Cargo.toml directly in root.
+        let root_tree = Tree { root_path: root.clone(), nodes: [
+            Node { name: display_name(root), kind: .Dir, size: 1, children: [1, 2] },
+            Node { name: "Cargo.toml", kind: .File, size: 1, parent: .Some(0) },
+            Node { name: "other.txt", kind: .File, size: 1, parent: .Some(0) },
+        ] }
+        assert indexed_owner(root_tree, 0, true)
+        assert !indexed_owner(root_tree, 0, false)
+    }
+}
+
+priv fn cli_bulk_clone_cp(src: str, dst: str) needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let cp = std.sys.command("/bin/cp")
+    cp.args = ["-c", src.clone(), dst.clone()]
+    let _ = std.sys.Process.run(cp)?
+}
+
+test "cli_findings matches full-tree frees_of across multi-subdir APFS clones, partial clones, hardlinks, and ReclaimMarkers" {
+    provide { RealTime, Darwin, std.sys.Host, std.os.Libc, ScanSys, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("petal-cli-bulk-clone")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = project_fixture(tmp.path())?
+        defer close_fixture(root)
+
+        // External sources outside findings so external clones do not complete.
+        scan_file("$root/ext_pure.bin", 1 << 20)?
+        scan_file("$root/ext_part.bin", 2 << 20)?
+
+        // Downloads (ReclaimMarkers): pure clones across subdirs, external clone,
+        // partial clone, cross-subdir hardlink, AND a JS project whose directory
+        // holds both project markers and cloned files.
+        scan_file("$root/Downloads/a/orig.bin", 1 << 20)?
+        std.sys.Fs.make_dir_all("$root/Downloads/b")?
+        std.sys.Fs.make_dir_all("$root/Downloads/c")?
+        std.sys.Fs.make_dir_all("$root/Downloads/d")?
+        std.sys.Fs.make_dir_all("$root/Downloads/e")?
+        cli_bulk_clone_cp("$root/Downloads/a/orig.bin", "$root/Downloads/a/c1.bin")?
+        cli_bulk_clone_cp("$root/Downloads/a/orig.bin", "$root/Downloads/b/c2.bin")?
+        cli_bulk_clone_cp("$root/Downloads/a/orig.bin", "$root/Downloads/c/c3.bin")?
+        cli_bulk_clone_cp("$root/ext_pure.bin", "$root/Downloads/b/ext_copy.bin")?
+        cli_bulk_clone_cp("$root/ext_part.bin", "$root/Downloads/c/partial.bin")?
+        {
+            let fd = std.sys.Fs.open("$root/Downloads/c/partial.bin", .ReadWriteNoFollow)?
+            let _ = fd.pwrite(Vec.filled(1 << 19, 3u8), 0) catch {
+                std.os.Errno { .. } => { std.sys.Fs.close_quiet(move fd); assert false; return },
+            }
+            std.sys.Fs.close(move fd)?
+        }
+        scan_file("$root/Downloads/d/hl1.bin", 65536)?
+        std.os.link_bytes("$root/Downloads/d/hl1.bin", "$root/Downloads/e/hl2.bin")?
+        fixture_file(root, "Downloads/proj/package.json")?
+        fixture_file(root, "Downloads/proj/pnpm-lock.yaml")?
+        cli_bulk_clone_cp("$root/Downloads/a/orig.bin", "$root/Downloads/proj/cloned_in_proj.bin")?
+        std.sys.Fs.make_dir_all("$root/Downloads/proj/node_modules/s0")?
+        std.sys.Fs.make_dir_all("$root/Downloads/proj/node_modules/s1")?
+        scan_file("$root/Downloads/proj/node_modules/s0/local.js", 131072)?
+        cli_bulk_clone_cp("$root/Downloads/proj/node_modules/s0/local.js", "$root/Downloads/proj/node_modules/s1/local_clone.js")?
+
+        // Phase 2 project node_modules + pnpm store with multi-subdir APFS clones & hardlinks.
+        std.sys.Fs.make_dir_all("$root/Library/pnpm/store/v3/00")?
+        std.sys.Fs.make_dir_all("$root/Library/pnpm/store/v3/01")?
+        scan_file("$root/Library/pnpm/store/v3/00/unused_src", 262144)?
+        cli_bulk_clone_cp("$root/Library/pnpm/store/v3/00/unused_src", "$root/Library/pnpm/store/v3/01/unused_clone")?
+        scan_file("$root/Library/pnpm/store/v3/00/used_pkg", 524288)?
+
+        fixture_file(root, "work/app/package.json")?
+        fixture_file(root, "work/app/bun.lock")?
+        for d in 0..4 {
+            std.sys.Fs.make_dir_all("$root/work/app/node_modules/pkg_$d")?
+            cli_bulk_clone_cp("$root/Library/pnpm/store/v3/00/used_pkg", "$root/work/app/node_modules/pkg_$d/used.js")?
+            cli_bulk_clone_cp("$root/ext_pure.bin", "$root/work/app/node_modules/pkg_$d/ext.js")?
+        }
+        scan_file("$root/work/app/node_modules/pkg_0/int_src.js", 262144)?
+        for d in 1..4 {
+            cli_bulk_clone_cp("$root/work/app/node_modules/pkg_0/int_src.js", "$root/work/app/node_modules/pkg_$d/int_clone.js")?
+        }
+        scan_file("$root/work/app/node_modules/pkg_0/hl.js", 32768)?
+        std.os.link_bytes("$root/work/app/node_modules/pkg_0/hl.js", "$root/work/app/node_modules/pkg_3/hl.js")?
+
+        provide { UserHome(root.clone()) } {
+            let full = scan(root)
+            let ref_resolved = resolve_findings(full, from_tree_min(full, Bases.for_root(root), 1))
+            for r in mut ref_resolved {
+                if r.finding.title == "node_modules" || r.finding.title == "Cargo build files" {
+                    r.paths.sort()
+                }
+            }
+            let (effective, fast_resolved) = cli_findings(root, 1)
+            assert effective == root
+            assert fast_resolved.len() == ref_resolved.len()
+            assert fast_resolved.len() == 3
+            assert findings_summary(effective, fast_resolved) == findings_summary(full.root_path, ref_resolved)
+            assert findings_json(effective, fast_resolved) == findings_json(full.root_path, ref_resolved)
+        }
+    }
+}
+
 priv fn fast_tree_add_node(mut nodes: Vec<Node>, parent: u64, name: str, kind: Kind, size: u64) -> u64 {
     let ix = nodes.len()
     nodes[parent].children.push(ix)
