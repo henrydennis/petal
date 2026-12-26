@@ -312,14 +312,23 @@ pub fn Session.receive(mut s: Session, w: Worker, move result: Update, now: u64)
                 s.surveys_due = true
                 return
             }
-            for f in mut s.findings {
+            let matched = for f in mut s.findings {
                 if f.pending && f.title == title && f.nodes == nodes && f.allocated == allocated {
                     f.size = bytes
                     f.pending = false
-                    s.findings.sort_by { a, b => b.size.cmp(a.size) }
-                    s.finding_order += 1
-                    return
+                    break true
                 }
+            } else { false }
+            if matched {
+                s.findings.sort_by { a, b => b.size.cmp(a.size) }
+                s.finding_order += 1
+                if s.collector_frees.is_none() && s.surveyed_collector_frees() is .Some(reclaim) {
+                    s.collector_version += 1
+                    s.collector_frees = .Some(reclaim)
+                    s.estimate_due = false
+                    w.selection.store(s.collector_version, .Release)
+                }
+                return
             }
             // Group membership may have changed while the worker was busy.
             s.surveys_due = true
@@ -381,7 +390,12 @@ pub fn Session.poll(mut s: Session, worker: Worker) -> bool needs { Platform, Di
     if s.estimate_due {
         worker.selection.store(s.collector_version, .Release)
         s.estimate_due = false
-        worker.submit(s.generation, .Estimate { version: s.collector_version, paths: s.selection_paths() })
+        if s.surveyed_collector_frees() is .Some(bytes) {
+            s.collector_frees = .Some(bytes)
+            changed = true
+        } else {
+            worker.submit(s.generation, .Estimate { version: s.collector_version, paths: s.selection_paths() })
+        }
     }
     if s.surveys_due { s.queue_surveys(worker) }
     if !s.refreshing && !s.admin_reading && !s.trashing && !s.deleting_snapshots {

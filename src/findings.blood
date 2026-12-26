@@ -289,9 +289,15 @@ priv fn project_owner(tree: Tree, ix: u64, cargo: bool) -> bool needs { Platform
     for child in tree.nodes[ix].children {
         if tree.nodes[child].kind != .File { continue }
         match project_marker(tree.nodes[child].name) {
-            .Cargo if cargo => { manifest = true },
-            .Package if !cargo => { manifest = true },
-            .Lock => { locked = true },
+            .Cargo if cargo => { manifest = true; break },
+            .Package if !cargo => {
+                manifest = true
+                if locked { break }
+            },
+            .Lock if !cargo => {
+                locked = true
+                if manifest { break }
+            },
             _ => (),
         }
     }
