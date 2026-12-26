@@ -50,7 +50,8 @@ pub fn Petal.show_finding(mut a: Petal, scope: u64, filter: Option<Safety>, inde
     if index is .Some(i) && i < a.session.findings.len() && !a.session.findings[i].nodes.is_empty() {
         a.nav.finding = .Some(a.session.findings[i].nodes[0])
     }
-    if same { a.nav.findings_scroll = scroll } else { a.reveal_finding() }
+    if same { a.nav.findings_scroll = scroll }
+    a.reveal_finding()
 }
 
 pub fn Petal.visit(mut a: Petal, ix: u64) {
