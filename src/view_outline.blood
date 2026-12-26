@@ -1,15 +1,30 @@
 namespace petal
 
-priv fn row_event(move e: ui.InputEvent, ix: u64) -> ui.Reply<UiMsg> {
+pub fn Petal.row_event(a: Petal, move e: ui.InputEvent, ix: u64) -> ui.Reply<UiMsg> {
     let x = e.rect.x + e.x
     let y = e.rect.y + e.y
     match e.kind {
-        .Move => .Send(.Drag(ix, x, y))
+        .Move => {
+            if a.messages.is_empty() && a.tip.is_none() {
+                if a.grab is .Some(g) {
+                    let moved = g.dragging || (x - g.start_x).abs() + (y - g.start_y).abs() > 4.0
+                    if !moved || (g.dragging && g.x == x && g.y == y) { return .Take }
+                } else if a.pointer.is_none() && a.hover == .Some(.Node(ix)) {
+                    return .Take
+                }
+            }
+            .Send(.Drag(ix, x, y))
+        }
         .Wheel { dy, .. } => .Send(.Scroll(dy))
         .Down { .. } => .Send(.Grab(ix, x, y))
         .Up { .. } => .Send(.Drop(x, y))
         .Cancel => .Send(.CancelDrag)
-        .Leave => .Send(.LeaveRow(ix))
+        .Leave => {
+            if a.messages.is_empty() && a.tip.is_none() && a.hover != .Some(.Node(ix)) {
+                return .Take
+            }
+            .Send(.LeaveRow(ix))
+        }
         _ => .Pass
     }
 }
@@ -38,7 +53,7 @@ priv fn columns(w: f32) -> Columns {
     Columns { count, share, name_end: share_x - (if count { 76.0 } else { 8.0 }), share_x, size_x }
 }
 
-priv fn Petal.table_header(a: Petal, mut v: ui.View<UiMsg>, w: f32, cols: Columns) {
+priv fn Petal.table_header(a: Petal, mut v: ui.View<UiMsg>, w: f32, cols: Columns) needs { TipQuery } {
     let p = a.ink()
     let order = a.nav.order
     let names = order == .Name || order == .ReverseName
@@ -69,7 +84,7 @@ pub fn Petal.row_ink(a: Petal, row: TreeRow) -> u32 {
     branch_tint(row.group, std.num.min(3, row.depth)).rgb()
 }
 
-priv fn Petal.file_row(a: Petal, mut v: ui.View<UiMsg>, row: TreeRow, w: f32, columns: Columns) {
+priv fn Petal.file_row(a: Petal, mut v: ui.View<UiMsg>, row: TreeRow, w: f32, columns: Columns) needs { TipQuery } {
     let ix = row.ix
     let s = a.session
     let n = s.tree.nodes[ix]
@@ -103,7 +118,7 @@ priv fn Petal.file_row(a: Petal, mut v: ui.View<UiMsg>, row: TreeRow, w: f32, co
         }
         caption(mut v, "size", columns.size_x - 12.0, 0.0, 79.0, ROW_H, format_size(n.size), 13.5, chosen, if chosen { ink } else { p.dim }, .Right)
         v.spacer("hit", .Fill, .Fill)
-        v.on_input() { move e => row_event(move e, ix) }
+        v.on_input() { move e => a.row_event(move e, ix) }
         let state = if chosen { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }
         v.describe(if expanded { state | ui.EXPANDED } else { state }, "${n.name}, ${format_size(n.size)}")
         if !n.children.is_empty() {
@@ -117,7 +132,7 @@ priv fn Petal.file_row(a: Petal, mut v: ui.View<UiMsg>, row: TreeRow, w: f32, co
     }
 }
 
-pub fn Petal.outline(a: Petal, mut v: ui.View<UiMsg>) {
+pub fn Petal.outline(a: Petal, mut v: ui.View<UiMsg>) needs { TipQuery } {
     let w = a.tree_width()
     let h = a.row_space()
     let p = a.ink()

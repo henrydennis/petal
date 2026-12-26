@@ -8,7 +8,7 @@ pub fn Petal.shared_bytes(a: Petal) -> u64 {
     if shared > size / 100 { shared } else { 0 }
 }
 
-priv fn Petal.collector_item(a: Petal, mut v: ui.View<UiMsg>, ix: u64, width: f32) {
+priv fn Petal.collector_item(a: Petal, mut v: ui.View<UiMsg>, ix: u64, width: f32) needs { TipQuery } {
     let p = a.ink()
     let s = a.session
     let n = s.tree.nodes[ix]
@@ -26,7 +26,7 @@ priv fn Petal.collector_item(a: Petal, mut v: ui.View<UiMsg>, ix: u64, width: f3
     }
 }
 
-pub fn Petal.empty_page(a: Petal, mut v: ui.View<UiMsg>, title: str, lines: (str, str), icon: str, label: str, action: UiMsg) {
+pub fn Petal.empty_page(a: Petal, mut v: ui.View<UiMsg>, title: str, lines: (str, str), icon: str, label: str, action: UiMsg) needs { TipQuery } {
     let p = a.ink()
     let w = a.content_width()
     let top = std.num.max((a.content_height() - 318.0) * 0.43, 10.0)
@@ -39,7 +39,7 @@ pub fn Petal.empty_page(a: Petal, mut v: ui.View<UiMsg>, title: str, lines: (str
     }
 }
 
-pub fn Petal.collector(a: Petal, mut v: ui.View<UiMsg>) {
+pub fn Petal.collector(a: Petal, mut v: ui.View<UiMsg>) needs { TipQuery } {
     let s = a.session
     let p = a.ink()
     let w = a.content_width()

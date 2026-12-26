@@ -115,7 +115,7 @@ pub fn Petal.selection_detail(a: Petal, ix: u64, items: Suggestions) -> (str, u3
     (share_text(s, ix), p.dim)
 }
 
-pub fn Petal.selection_bar(a: Petal, mut v: ui.View<UiMsg>) {
+pub fn Petal.selection_bar(a: Petal, mut v: ui.View<UiMsg>) needs { TipQuery } {
     let p = a.ink()
     let s = a.session
     let ix = a.nav.selected
@@ -149,7 +149,7 @@ pub fn Petal.selection_bar(a: Petal, mut v: ui.View<UiMsg>) {
     }
 }
 
-priv fn Petal.inspector_notes(a: Petal, mut v: ui.View<UiMsg>, ix: u64, w: f32, h: f32) {
+priv fn Petal.inspector_notes(a: Petal, mut v: ui.View<UiMsg>, ix: u64, w: f32, h: f32) needs { TipQuery } {
     let p = a.ink()
     let s = a.session
     let items = a.summary_for(ix)
@@ -191,7 +191,7 @@ priv fn Petal.inspector_notes(a: Petal, mut v: ui.View<UiMsg>, ix: u64, w: f32, 
     }
 }
 
-pub fn Petal.inspector(a: Petal, mut v: ui.View<UiMsg>) {
+pub fn Petal.inspector(a: Petal, mut v: ui.View<UiMsg>) needs { TipQuery } {
     let p = a.ink()
     let s = a.session
     let ix = a.nav.selected

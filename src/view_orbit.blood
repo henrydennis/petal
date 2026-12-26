@@ -85,7 +85,7 @@ priv fn Petal.label_side(a: Petal, mut v: ui.View<UiMsg>, items: Vec<Callout>, l
                     caption(mut v, "name", text_x, 4.0, width - 30.0, 21.0, n.name, if width < 138.0 { 13.5 } else { 15.0 }, true, ink, align)
                     caption(mut v, "size", text_x, 25.0, width - 30.0, 19.0, format_size(n.size), 13.0, false, p.dim, align)
                 }
-                v.on_input() { move e => row_event(move e, ix) }
+                v.on_input() { move e => a.row_event(move e, ix) }
             }
         }
     }
