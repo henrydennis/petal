@@ -182,3 +182,59 @@ test "verified savings skip the initial survey and expire on a same-size refresh
         assert w.surveys.try_recv().is_ok()
     }
 }
+
+test "unreadable refresh retains the folder, counts the failure once and recovers" {
+    provide { RealTime, Darwin, UserHome("/tmp"), std.sys.Host, std.os.Libc, ScanSys, AdminSys, std.tasks.PoolTasks } {
+        if AdminSys.effective_uid() == 0 { return }
+        let temp = std.r#test.TempDir.with_prefix("petal-relist")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = temp.path()
+        let dir = "$root/photos"
+        scan_file("$dir/image", 8192)?
+        let fd = std.os.DirFd.open_dir_nofollow(dir)?
+        defer std.os.DirFd.close_quiet(move fd)
+        let session = Session { tree: scan(root), root: root.clone() }
+        let ix = session.tree.find(dir) ?? 0
+        assert ix != 0
+        session.focus = ix
+        session.collect(ix)
+        std.os.fchmod(fd.raw_fd(), 0)?
+        defer { std.os.fchmod(fd.raw_fd(), 448) ?? () }
+        for _ in 0..2 {
+            let read = read_changes(root, [session.tree.stale(ix, false)])
+            session.splice(move read, .None)
+            assert session.tree.find(dir) == .Some(ix)
+            assert session.focus == ix && session.collector.len() == 1 && session.collector[0] == ix
+            assert session.tree.errors == 1
+            assert session.tree.unreadable.len() == 1
+            assert session.tree.unreadable[0] == Unreadable { path: dir.clone(), whole: true, errors: 1 }
+            assert session.tree.nodes[0].size == scan(root).nodes[0].size
+        }
+        std.os.fchmod(fd.raw_fd(), 448)?
+        let read = read_changes(root, [session.tree.stale(ix, false)])
+        session.splice(move read, .None)
+        assert session.tree.errors == 0 && session.tree.unreadable.is_empty()
+        assert session.tree.find("$dir/image").is_some()
+        assert session.tree.nodes[0].size == scan(root).nodes[0].size
+
+        std.sys.Fs.rename(dir, "$root/moved")?
+        let removed = read_changes(root, [session.tree.stale(ix, false)])
+        session.splice(move removed, .None)
+        assert !session.tree.is_attached(ix)
+        assert session.collector.is_empty() && session.focus == 0
+    }
+}
+
+test "refresh retires errors below a removed folder but preserves unrelated warnings" {
+    provide { RealTime, Darwin, UserHome("/tmp"), std.sys.Host, std.os.Libc } {
+        let s = chart_example()
+        s.tree.errors = 3
+        s.tree.unreadable = [
+            Unreadable { path: "/chart/Music/Albums", whole: false, errors: 2 },
+            Unreadable { path: "/chart/Downloads", whole: true, errors: 1 },
+        ]
+        s.splice(FoldersRead { fresh: [Fresh { ix: 1, gone: true }] }, .None)
+        assert s.tree.errors == 1 && s.tree.unreadable.len() == 1
+        assert s.tree.unreadable[0].path == "/chart/Downloads"
+    }
+}

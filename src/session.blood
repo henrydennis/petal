@@ -212,11 +212,26 @@ pub fn Session.splice(mut s: Session, move read: FoldersRead, volumes: Option<St
             }
         }
     }
+    // A new listing supersedes earlier errors for that folder.
+    // Resolve the old IDs before patching so a detached subtree loses its
+    // stale warnings even if new nodes appear at the same paths.
+    let lookup = FolderLookup { batch: true }
+    let previous: Vec<(Unreadable, Option<u64>)> = []
+    for issue in move std.mem.take(mut s.tree.unreadable) {
+        let ix = lookup.find(s.tree, issue.path)
+        previous.push((move issue, ix))
+    }
+    let changed = apply_changes(mut s.tree, move read.fresh)
+    for pair in move previous {
+        let (issue, ix) = move pair
+        if ix is .Some(at) && (listed.contains(at) || !s.tree.is_attached(at)) {
+            s.tree.errors = s.tree.errors.saturating_sub(issue.errors)
+        } else { s.tree.unreadable.push(move issue) }
+    }
     s.tree.errors += read.errors
     for issue in move read.unreadable {
         if !s.tree.unreadable.contains(issue) { s.tree.unreadable.push(move issue) }
     }
-    let changed = apply_changes(mut s.tree, move read.fresh)
     if volumes is .Some(current) { refresh_volume_slices(mut s.tree, current) }
     if changed == 0 && volumes.is_none() { return }
     if !s.tree.is_attached(s.focus) {
