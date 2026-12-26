@@ -24,13 +24,14 @@ pub shareable extern service ScanSys {
 priv const BULK_BUF_SIZE: u64 = 32768
 priv const MAX_POOLED_BUFFERS: u64 = 32
 
-/// Reusable pool of 32 KiB getattrlistbulk buffers shared across scan workers.
+/// Reusable pool of 32 KiB getattrlistbulk buffers and path scratch buffers shared across scan workers.
 priv struct BufferPool {
     free: std.sync.Mutex<Vec<std.bytes.Bytes>>,
+    paths: std.sync.Mutex<Vec<std.bytes.Bytes>>,
 }
 
 priv fn buffer_pool_new() -> BufferPool {
-    BufferPool { free: std.sync.Mutex.new([]) }
+    BufferPool { free: std.sync.Mutex.new([]), paths: std.sync.Mutex.new([]) }
 }
 
 priv fn buffer_pool_take(pool: BufferPool) -> std.bytes.Bytes {
@@ -49,9 +50,28 @@ priv fn buffer_pool_give(pool: BufferPool, move buf: std.bytes.Bytes) {
     }
 }
 
+priv fn buffer_pool_take_pair(pool: BufferPool) -> (std.bytes.Bytes, std.bytes.Bytes) {
+    let buf = buffer_pool_take(pool)
+    let existing_path = pool.paths.with { mut list =>
+        if list.is_empty() { Option<std.bytes.Bytes>.None }
+        else { Option<std.bytes.Bytes>.Some(list.pop() ?? std.bytes.Bytes.new()) }
+    }
+    let path = if existing_path is .Some(p) { move p } else { std.bytes.Bytes.with_capacity(256) }
+    (move buf, move path)
+}
+
+priv fn buffer_pool_give_pair(pool: BufferPool, move buf: std.bytes.Bytes, move path: std.bytes.Bytes) {
+    buffer_pool_give(pool, move buf)
+    path.clear()
+    pool.paths.with { mut list =>
+        if list.len() < MAX_POOLED_BUFFERS { list.push(std.mem.take(mut path)) }
+    }
+}
+
 priv fn buffer_pool_release(move pool: BufferPool) {
-    let BufferPool { free } = move pool
+    let BufferPool { free, paths } = move pool
     let _ = std.sync.Mutex.into_inner(move free)
+    let _ = std.sync.Mutex.into_inner(move paths)
 }
 
 /// Refuse materialization of dataless files process-wide, even if a provider

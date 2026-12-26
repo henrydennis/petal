@@ -23,6 +23,7 @@ pub struct Tree {
     quarantine: Vec<u64> = [],
     hardlink_dirs: Set<u64> = Set.new(),
     wide_folders: bool = false,
+    folded_folders: u64 = 0,
 }
 
 pub fn Tree.ancestry(tree: Tree, ix: u64) -> Vec<u64> {
