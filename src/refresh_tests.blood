@@ -338,3 +338,66 @@ test "incremental splice findings exactly match fresh from_tree across size cros
         }
     }
 }
+
+test "FastTree patch preserves pre-sorted subdir children and marks Docker.raw creation/removal structural" {
+    provide { RealTime, Darwin, UserHome(REFRESH_HOME.clone()), std.sys.Host, std.os.Libc } {
+        // 1. Pre-sorted subdir in Fresh (as produced by walk_batch) retains exact descending order and dir_own.
+        let tree = Tree { root_path: REFRESH_HOME.clone(), nodes: [
+            Node { name: "root", kind: .Dir, size: 100, children: [1], items: 1 },
+            Node { name: "old.txt", kind: .File, size: 100, parent: .Some(0), items: 1 },
+        ] }
+        let sub_nodes: Vec<Node> = [
+            Node { name: "root", kind: .Dir, size: 0, children: [1, 2] },
+            Node { name: "old.txt", kind: .File, size: 100, parent: .Some(0), items: 1 },
+            // Subdir with children pre-sorted [4 (900), 3 (300), 5 (50)] despite node index order [3, 4, 5].
+            Node { name: "newsub", kind: .Dir, size: 1290, parent: .Some(0), children: [4, 3, 5], items: 3 },
+            Node { name: "mid", kind: .File, size: 300, parent: .Some(2), items: 1 },
+            Node { name: "big", kind: .File, size: 900, parent: .Some(2), items: 1 },
+            Node { name: "tiny", kind: .File, size: 50, parent: .Some(2), items: 1 },
+        ]
+        let sum = apply_changes_detailed(mut tree, [Fresh { ix: 0, own: 16, nodes: move sub_nodes }])
+        assert sum.changed == 1 && sum.structural
+        let sub_ix = tree.find("$REFRESH_HOME/newsub") ?? 0
+        assert sub_ix != 0
+        let ch = tree.nodes[sub_ix].children
+        assert ch.len() == 3
+        assert tree.nodes[ch[0]].name == "big" && tree.nodes[ch[1]].name == "mid" && tree.nodes[ch[2]].name == "tiny"
+        assert (tree.dir_own.lookup(sub_ix) ?? 0) == 40
+        assert (tree.dir_own.lookup(0) ?? 0) == 16
+
+        // 2. Adding or removing Docker.raw triggers structural=true so FindingsIndex refreshes catalog_nodes,
+        // while updating Docker.raw's size in place stays non-structural and updates findings immediately.
+        let s = Session { root: REFRESH_HOME.clone(), tree: Tree { root_path: REFRESH_HOME.clone(), nodes: [
+            Node { name: "root", kind: .Dir, size: 0, children: [1] },
+            Node { name: "Library", kind: .Dir, size: 0, parent: .Some(0), children: [2] },
+            Node { name: "Containers", kind: .Dir, size: 0, parent: .Some(1), children: [3] },
+            Node { name: "com.docker.docker", kind: .Dir, size: 0, parent: .Some(2), children: [4] },
+            Node { name: "Data", kind: .Dir, size: 0, parent: .Some(3), children: [5] },
+            Node { name: "vms", kind: .Dir, size: 0, parent: .Some(4), children: [6] },
+            Node { name: "0", kind: .Dir, size: 0, parent: .Some(5), children: [7] },
+            Node { name: "data", kind: .Dir, size: 0, parent: .Some(6) },
+        ] } }
+        s.rebuild_findings()
+        assert s.findings.is_empty()
+        // Create Docker.raw -> structural splice -> FindingsIndex discovers it!
+        s.splice(FoldersRead { fresh: [Fresh { ix: 7, nodes: [
+            Node { name: "data", kind: .Dir, size: 0 },
+            Node { name: "Docker.raw", kind: .File, size: MIN_SIZE + 4096, parent: .Some(0), items: 1 },
+        ] }] }, .None)
+        assert s.findings.len() == 1 && s.findings[0].title == "Docker disk image"
+        assert_findings_match(s)
+        // Non-structural size change on Docker.raw -> updated via cached catalog_nodes!
+        s.splice(FoldersRead { fresh: [Fresh { ix: 7, nodes: [
+            Node { name: "data", kind: .Dir, size: 0 },
+            Node { name: "Docker.raw", kind: .File, size: MIN_SIZE + 8192, parent: .Some(0), items: 1 },
+        ] }] }, .None)
+        assert s.findings.len() == 1 && s.findings[0].allocated == MIN_SIZE + 8192
+        assert_findings_match(s)
+        // Delete Docker.raw -> structural splice -> finding disappears!
+        s.splice(FoldersRead { fresh: [Fresh { ix: 7, nodes: [
+            Node { name: "data", kind: .Dir, size: 0 },
+        ] }] }, .None)
+        assert s.findings.is_empty()
+        assert_findings_match(s)
+    }
+}

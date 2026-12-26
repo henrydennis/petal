@@ -79,3 +79,194 @@ test "event batches index repeated wide parents and keep exact file and firmlink
     tree.remove_all([5000])
     assert tree.nodes[0].children.len() == 127
 }
+
+priv fn fast_tree_ref_order(nodes: Vec<Node>, a: u64, b: u64) -> Ordering {
+    let tail_a = nodes[a].kind == Kind.Other && is_remainder(nodes[a].name)
+    let tail_b = nodes[b].kind == Kind.Other && is_remainder(nodes[b].name)
+    if tail_a != tail_b { return if tail_a { .Greater } else { .Less } }
+    nodes[b].size.cmp(nodes[a].size)
+}
+
+priv fn fast_tree_assert_sort_bit_exact(nodes: Vec<Node>, ix: u64) {
+    let expected = nodes[ix].children.clone()
+    expected.sort_by { a, b => fast_tree_ref_order(nodes, a, b) }
+    let actual_nodes = nodes.clone()
+    sort_children(mut actual_nodes, ix)
+    assert actual_nodes[ix].children == expected
+}
+
+priv fn fast_tree_lcg(mut seed: u64) -> u64 {
+    seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+    seed
+}
+
+test "sort_children matches reference order bit-exact across ties, 64-bit sizes, remainders and near-sorted cases" {
+    // 1. Small unsorted with ties, 0 sizes, huge >32-bit sizes, non-remainder .Other and remainders at root.
+    let sizes: Vec<u64> = [
+        0, 4096, 1 << 32, 4096, std.u64.MAX, 0, (1 << 50) + 7, 4096,
+        (1 << 40) + 123, 0, std.u64.MAX, 1, 1 << 63, 4096, 999, 0
+    ]
+    let nodes: Vec<Node> = [Node { name: "root", kind: .Dir, size: 0 }]
+    for i in 0..sizes.len() {
+        let c = nodes.len()
+        nodes[0].children.push(c)
+        let kind: Kind = if i == 2 { Kind.Other } else if i == 5 || i == 11 { Kind.Other } else { Kind.File }
+        let name: str = if i == 2 { "macOS" }
+            else if i == 5 { NOT_READABLE.clone() }
+            else if i == 11 { SNAPSHOTS_AND_UNREADABLE.clone() }
+            else { "n$i" }
+        nodes.push(Node { name, kind, size: sizes[i], parent: .Some(0) })
+    }
+    fast_tree_assert_sort_bit_exact(nodes, 0)
+
+    // 2. Near-sorted: <= 32 inversions including dips, raises, ties between kept & outliers, k=1 and k=32.
+    for inv in [0u64, 1, 5, 16, 32, 33, 40] {
+        let ns: Vec<Node> = [Node { name: "root", kind: .Dir, size: 0 }, Node { name: "sub", kind: .Dir, size: 0, parent: .Some(0) }]
+        ns[0].children.push(1)
+        let count: u64 = 320
+        for i in 0..count {
+            let c = ns.len()
+            ns[1].children.push(c)
+            // Deliberately create ties every 4 elements.
+            ns.push(Node { name: "f$i", kind: .File, size: ((count - i) / 4) * 4096, parent: .Some(1) })
+        }
+        // Inject `inv` inversions: mix of shrunken dips and raised spikes hitting tied values.
+        for j in 0..inv {
+            let pos = (j * 7) % count
+            let node_ix = ns[1].children[pos]
+            ns[node_ix].size = if j % 2 == 0 {
+                // Shrink to a tied value present later
+                16 * 4096
+            } else {
+                // Raise to a tied value present earlier
+                ((count - 4) / 4) * 4096
+            }
+        }
+        fast_tree_assert_sort_bit_exact(ns, 1)
+    }
+
+    // 3. Large radix cases (>= 256): 1-byte diff, APFS 4KB-aligned ties, full 64-bit random, all equal.
+    for mode in 0..4 {
+        let ns: Vec<Node> = [Node { name: "root", kind: .Dir, size: 0 }]
+        let count: u64 = 1024
+        let seed: u64 = 0xfeedfacecafebeef ^ (mode + 1)
+        for i in 0..count {
+            let r = fast_tree_lcg(mut seed)
+            let sz: u64 = if mode == 0 {
+                4096 + (r & 0xFF)
+            } else if mode == 1 {
+                (r % 50) * 4096
+            } else if mode == 2 {
+                r
+            } else {
+                4096
+            }
+            let c = ns.len()
+            ns[0].children.push(c)
+            let is_rem = i == 17 || i == 777
+            let kind: Kind = if is_rem { Kind.Other } else { Kind.File }
+            let name: str = if i == 17 { NOT_SCANNED.clone() }
+                else if i == 777 { NOT_READABLE.clone() }
+                else { "x$i" }
+            ns.push(Node { name, kind, size: sz, parent: .Some(0) })
+        }
+        fast_tree_assert_sort_bit_exact(ns, 0)
+    }
+}
+
+test "Tree.remove_all preserves sibling sort order and exact ancestor totals across nested and duplicate removals" {
+    // Build a 3-level sorted tree: root(0) -> [a(1), b(2)], a -> [a1(3), a2(4), a3(5)], b -> [b1(6), b2(7)], a1 -> [leaf(8)]
+    let tree = Tree { root_path: "/rm", nodes: [
+        Node { name: "rm", kind: .Dir, size: 1000, children: [1, 2], items: 6 },
+        Node { name: "a", kind: .Dir, size: 700, parent: .Some(0), children: [3, 4, 5], items: 4 },
+        Node { name: "b", kind: .Dir, size: 300, parent: .Some(0), children: [6, 7], items: 2 },
+        Node { name: "a1", kind: .Dir, size: 400, parent: .Some(1), children: [8], items: 2 },
+        Node { name: "a2", kind: .File, size: 200, parent: .Some(1), items: 1 },
+        Node { name: "a3", kind: .File, size: 100, parent: .Some(1), items: 1 },
+        Node { name: "b1", kind: .File, size: 200, parent: .Some(2), items: 1 },
+        Node { name: "b2", kind: .File, size: 100, parent: .Some(2), items: 1 },
+        Node { name: "leaf", kind: .File, size: 400, parent: .Some(3), items: 2 },
+    ] }
+    // Descendant (8) listed BEFORE its ancestor (3), plus duplicate (4, 4), root (0), out-of-bounds (999), and sibling (7).
+    tree.remove_all([8, 3, 4, 4, 0, 999, 7])
+    assert tree.is_attached(0) && tree.is_attached(1) && tree.is_attached(2) && tree.is_attached(5) && tree.is_attached(6)
+    assert !tree.is_attached(3) && !tree.is_attached(4) && !tree.is_attached(7) && !tree.is_attached(8)
+    // Remaining: a has only a3(100, items=1), b has only b1(200, items=1) -> root children reordered to [b(200), a(100)]!
+    assert tree.nodes[1].size == 100 && tree.nodes[1].items == 1 && tree.nodes[1].children == [5]
+    assert tree.nodes[2].size == 200 && tree.nodes[2].items == 1 && tree.nodes[2].children == [6]
+    assert tree.nodes[0].size == 300 && tree.nodes[0].items == 2 && tree.nodes[0].children == [2, 1]
+
+    // Sibling sort order in a single wide parent is preserved without resorting.
+    let wide = Tree { root_path: "/w", nodes: [Node { name: "w", kind: .Dir, size: 0 }] }
+    let tot: u64 = 0
+    for i in 0..40 {
+        let c = wide.nodes.len()
+        let sz = (40 - i) * 100
+        tot += sz
+        wide.nodes[0].children.push(c)
+        wide.nodes.push(Node { name: "f$i", kind: .File, size: sz, parent: .Some(0), items: 1 })
+    }
+    wide.nodes[0].size = tot
+    wide.nodes[0].items = 40
+    let drop: Vec<u64> = []
+    let expected_keep: Vec<u64> = []
+    let drop_sz: u64 = 0
+    for i in 0..40 {
+        let c = i + 1
+        if i % 3 == 0 { drop.push(c); drop_sz += wide.nodes[c].size }
+        else { expected_keep.push(c) }
+    }
+    wide.remove_all(drop)
+    assert wide.nodes[0].children == expected_keep
+    assert wide.nodes[0].size == tot - drop_sz
+    assert wide.nodes[0].items == expected_keep.len()
+}
+
+priv fn fast_tree_make_chain(root: str, depth: u64) -> (Tree, str) {
+    let nodes: Vec<Node> = [Node { name: "root", kind: .Dir, size: 0 }]
+    let want = root.clone()
+    for d in 1..=depth {
+        let name = "d$d"
+        nodes[d - 1].children.push(d)
+        nodes.push(Node { name: name.clone(), kind: .Dir, size: 0, parent: .Some(d - 1) })
+        if !want.ends_with("/") && !want.is_empty() { want.push("/") }
+        want.push(name)
+    }
+    (Tree { root_path: root.clone(), nodes }, want)
+}
+
+test "Tree.path_of handles depths 0, 1, 15, 64, 100 and edge roots accurately" {
+    for depth in [0u64, 1, 15, 64, 100] {
+        let (t1, want1) = fast_tree_make_chain("/Users/test", depth)
+        assert t1.path_of(depth) == want1
+        let (t2, want2) = fast_tree_make_chain("/", depth)
+        assert t2.path_of(depth) == want2
+        let (t3, want3) = fast_tree_make_chain("", depth)
+        assert t3.path_of(depth) == want3
+        let (t4, want4) = fast_tree_make_chain("/trailing/", depth)
+        assert t4.path_of(depth) == want4
+    }
+}
+
+test "FolderLookup.changed_folder single-pass dir walk handles wide dirs and preserves Tree.find file lookup" {
+    let tree = Tree { root_path: "/wide", nodes: [Node { name: "wide", kind: .Dir, size: 0 }] }
+    tree.nodes[0].children.push(1)
+    tree.nodes.push(Node { name: "keep_dir", kind: .Dir, size: 0, parent: .Some(0) })
+    for i in 0..4200 {
+        let c = tree.nodes.len()
+        tree.nodes[0].children.push(c)
+        tree.nodes.push(Node { name: "file_$i", kind: .File, size: 1, parent: .Some(0) })
+    }
+    // Single-pass dir-only lookup indexes wide dirs even when batch == false.
+    let scalar = FolderLookup { batch: false }
+    assert scalar.changed_folder(tree, "/wide/file_4199") == .Some(0)
+    assert scalar.changed_folder(tree, "/wide/file_4199/") == .Some(0)
+    assert scalar.changed_folder(tree, "/wide/file_4199/sub").is_none()
+    assert scalar.changed_folder(tree, "/wide/keep_dir") == .Some(1)
+    assert scalar.changed_folder(tree, "/wide/keep_dir/new_leaf") == .Some(1)
+    assert scalar.changed_folder(tree, "/wide/missing") == .Some(0)
+    assert scalar.changed_folder(tree, "/wide/missing/nested").is_none()
+    assert scalar.folders.len() == 1
+    // Tree.find (batch == false) must still locate files inside wide directories.
+    assert tree.find("/wide/file_4199") == .Some(4201)
+}

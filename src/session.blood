@@ -278,21 +278,44 @@ pub fn Session.rebuild_findings(mut s: Session) needs { Platform } {
     s.update_findings(true, false)
 }
 
+// Match within_scan(admin, dir) in O(depth) by checking exact path and every
+// '/' prefix boundary against the fallback Set<str> (including "/" and trailing
+// slashes, while never matching sibling prefixes like "/foo" vs "/foobar").
+priv fn covered_by_fallback_admin(fallback: Set<str>, dir: str, has_root: bool,
+                                  has_trailing: bool, has_empty: bool) -> bool {
+    if has_root && dir.starts_with("/") { return true }
+    if has_empty && (dir.is_empty() || dir.starts_with("/")) { return true }
+    if fallback.contains_str(dir) { return true }
+    for i in 1..dir.len() {
+        if dir.byte(i) != '/' { continue }
+        if fallback.contains_str(dir[0..i]) { return true }
+        if has_trailing && i + 1 < dir.len() && fallback.contains_str(dir[0..i + 1]) { return true }
+    }
+    false
+}
+
 // Coalesce file events by the nearest known folder. The ordinary watcher
 // must never replace privileged results with an unprivileged, empty listing.
 pub fn Session.refresh(mut s: Session, w: Worker, now: u64) {
-    let folders: Set<u64> = Set.new()
+    let folders: Set<u64> = Set.with_capacity(s.changes.len())
     let stale: Vec<Stale> = []
     let lookup = FolderLookup { batch: s.changes.len() + s.admin_paths.len() >= 8 }
     let admin_nodes: Set<u64> = Set.new()
-    let fallback_admin: Vec<str> = []
+    let fallback_admin: Set<str> = Set.new()
+    let fallback_root = false
+    let fallback_trailing = false
+    let fallback_empty = false
     for admin in s.admin_paths {
         if (!admin.ends_with("/") || admin == "/") && lookup.find(s.tree, admin) is .Some(admin_ix) {
             let _ = admin_nodes.insert(admin_ix)
         } else {
-            fallback_admin.push(admin.clone())
+            if admin == "/" { fallback_root = true }
+            else if admin.is_empty() { fallback_empty = true }
+            else if admin.ends_with("/") { fallback_trailing = true }
+            let _ = fallback_admin.insert(admin.clone())
         }
     }
+    let has_fallback = !fallback_admin.is_empty()
     for path in s.changes.items_view() {
         let .Some(ix) = lookup.changed_folder(s.tree, path) else { continue }
         if !folders.insert(ix) { continue }
@@ -300,12 +323,14 @@ pub fn Session.refresh(mut s: Session, w: Worker, now: u64) {
             s.out_of_date = true
             continue
         }
-        if !fallback_admin.is_empty() {
+        if has_fallback {
             let dir = s.tree.path_of(ix)
-            let protected = for admin in fallback_admin {
-                if within_scan(admin, dir) { break true }
-            } else { false }
-            if protected { s.out_of_date = true; continue }
+            if covered_by_fallback_admin(fallback_admin, dir, fallback_root, fallback_trailing, fallback_empty) {
+                s.out_of_date = true
+                continue
+            }
+            stale.push(stale_with_path(s.tree, ix, false, move dir))
+            continue
         }
         stale.push(s.tree.stale(ix, false))
     }
