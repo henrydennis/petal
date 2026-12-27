@@ -25,11 +25,14 @@ function fixture() {
 
 async function replay(f) {
   const writes = [];
+  const prs = f.prs ?? [f.pr];
   const responses = new Map([
     [`actions/runs/42/attempts/${f.run.run_attempt}/jobs`, { jobs: f.jobs }],
-    ["check-runs/93/annotations", f.notes],
+    ["check-runs/93/annotations?per_page=100&page=1", f.notes.slice(0, 100)],
+    ["check-runs/93/annotations?per_page=100&page=2", f.notes.slice(100, 200)],
     ["actions/runs/42", f.current],
-    [`commits/${f.run.head_sha}/pulls`, [f.pr]],
+    [`commits/${f.run.head_sha}/pulls?per_page=100&page=1`, prs.slice(0, 100)],
+    [`commits/${f.run.head_sha}/pulls?per_page=100&page=2`, prs.slice(100, 200)],
     ["commits/main", f.main],
   ]);
   await retryMac(f.run, async (path, method = "GET") => {
@@ -53,6 +56,22 @@ test("main only requeues the unassigned job, and only for the latest push", asyn
   assert.deepEqual(await replay(f), ["actions/jobs/81/rerun"]);
   f.main.sha = "b".repeat(40);
   assert.deepEqual(await replay(f), []);
+});
+
+test("a capacity failure after a full page of notices still requeues the Mac", async () => {
+  const f = fixture();
+  const capacity = f.notes[0];
+  f.notes = Array(100).fill({ annotation_level: "notice", message: "Waiting for a runner" });
+  assert.deepEqual(await replay(f), []);
+  f.notes.push(capacity);
+  assert.deepEqual(await replay(f), ["actions/jobs/81/rerun"]);
+});
+
+test("the current PR can appear after a page of closed PRs for the same commit", async () => {
+  const f = fixture();
+  f.prs = Array(100).fill({ state: "closed" });
+  f.prs.push(f.pr);
+  assert.deepEqual(await replay(f), ["actions/jobs/81/rerun"]);
 });
 
 for (const [reason, change] of Object.entries({

@@ -6,10 +6,10 @@ on:
   pull_request:
   workflow_dispatch:
 
-# Keep the newest revision of each PR and main. An old retry must not
-# interrupt a newer run that already has a Mac.
+# First attempts supersede older builds of the same ref. Give reruns a
+# separate group so they cannot replace a newer pending build in that queue.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  group: ${{ github.workflow }}-${{ github.run_attempt == '1' && github.ref || github.run_id }}
   cancel-in-progress: ${{ github.run_attempt == '1' }}
 
 permissions:

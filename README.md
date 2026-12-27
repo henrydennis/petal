@@ -425,7 +425,9 @@ for the method and measurements. Node.js runs the CI checks and npm manages
 ### Continuous integration
 
 [CI](.github/workflows/ci.yml) uses [standard GitHub-hosted runners](https://docs.github.com/en/actions/reference/runners/github-hosted-runners#standard-github-hosted-runners-for-public-repositories),
-which are free for public repositories. A new revision supersedes older runs on the same PR or branch.
+which are free for public repositories. New pushes supersede earlier first attempts
+on the same PR or branch. Reruns use a separate queue so an old retry cannot
+displace a pending check for a newer revision.
 
 1. **checks** runs on Ubuntu ARM64. It verifies version metadata, tests CI recovery,
    checks and lints the Blood sources, and tests and evaluates the trainer.

@@ -4,6 +4,15 @@ import { pathToFileURL } from "node:url";
 const maxAttempts = 4; // Fork approval can consume the first attempt.
 const noRunner = "The job was not acquired by Runner of type hosted even after multiple attempts";
 
+async function anyPage(request, path, matches) {
+  const size = 100;
+  for (let page = 1; ; page++) {
+    const items = await request(`${path}?per_page=${size}&page=${page}`);
+    if (items.some(matches)) return true;
+    if (items.length < size) return false;
+  }
+}
+
 // The check annotation is essential. A cancelled job with no steps could also
 // be a human cancellation or a newer commit replacing this one in the queue.
 export async function retryMac(source, request) {
@@ -24,10 +33,9 @@ export async function retryMac(source, request) {
   // or interpolate a branch name supplied by the triggering workflow.
   const check = job.check_run_url?.match(/\/check-runs\/(\d+)$/)?.[1];
   if (!check || !Number.isSafeInteger(job.id)) return "Missing job or check ID";
-  const notes = await request(`check-runs/${check}/annotations`);
-  if (!notes.some(n => n.annotation_level === "failure" && n.message.includes(noRunner))) {
-    return "GitHub did not report a runner acquisition failure";
-  }
+  const unassigned = await anyPage(request, `check-runs/${check}/annotations`,
+    n => n.annotation_level === "failure" && n.message.includes(noRunner));
+  if (!unassigned) return "GitHub did not report a runner acquisition failure";
 
   const run = await request(`actions/runs/${id}`);
   if (run.run_attempt !== attempt || run.conclusion !== "failure" || run.path !== source.path ||
@@ -36,11 +44,10 @@ export async function retryMac(source, request) {
   if (run.event === "pull_request") {
     // workflow_run.pull_requests can be empty on forks.
     if (!run.head_repository?.id) return "Source repository unavailable";
-    const prs = await request(`commits/${run.head_sha}/pulls`);
-    if (!prs.some(pr => pr.state === "open" && pr.head.sha === run.head_sha &&
-        pr.head.ref === run.head_branch && pr.head.repo?.id === run.head_repository.id)) {
-      return "Pull request closed or superseded";
-    }
+    const current = await anyPage(request, `commits/${run.head_sha}/pulls`,
+      pr => pr.state === "open" && pr.head.sha === run.head_sha &&
+        pr.head.ref === run.head_branch && pr.head.repo?.id === run.head_repository.id);
+    if (!current) return "Pull request closed or superseded";
   } else if (run.event === "push" && run.head_branch === "main") {
     if ((await request("commits/main")).sha !== run.head_sha) return "Main has moved on";
   } else {
