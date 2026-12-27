@@ -475,6 +475,7 @@ priv fn patch(mut tree: Tree, move change: Fresh, owners: Map<Inode, (u64, str)>
         }
         node.parent = .Some(parent)
         node.exclusive = false
+        node.has_exclusive = false
         if !(preserve_subdirs && node.kind == Kind.Dir) { node.children.clear() }
         let child = alloc_node(mut tree.nodes, mut tree.free_list, move node)
         translated.push(child)
@@ -558,6 +559,9 @@ pub fn apply_changes_detailed(mut tree: Tree, move fresh: Vec<Fresh>,
         let items = tree.nodes[ix].items
         adjust_parents(mut edits, mut tree.nodes, parent, previous, old_items, size, items)
         clear_exclusive_ancestors(mut tree.nodes, parent)
+        if tree.nodes[ix].exclusive || tree.nodes[ix].has_exclusive {
+            mark_has_exclusive_ancestors(mut tree.nodes, parent)
+        }
         summary.changed += 1
     }
     finish_edits(edits, mut tree.nodes)

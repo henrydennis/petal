@@ -1561,3 +1561,50 @@ test "SearchNeon: full Search parity across ASCII, mixed UTF-8, Unicode folds, 1
         assert q.hits == exp
     }
 }
+
+test "HexPlan Explorer.back history is capped with LIFO order and bounded sync_selection" {
+    let nodes: Vec<Node> = [Node { name: "root", kind: .Dir, size: 10_000 }]
+    for i in 1..2001 {
+        nodes.push(Node { name: "d$i", kind: .Dir, size: 10, parent: .Some(0) })
+        nodes[0].children.push(i)
+    }
+    let a = Petal { session: Session { root: "/hist", tree: Tree { root_path: "/hist", nodes, sorted: true } } }
+    // Push 1,500 distinct navigation states into back history.
+    for i in 1..1501 {
+        a.session.focus = i
+        a.nav.selected = i
+        a.remember()
+        assert a.nav.back.len() <= HISTORY_TRIM_LIMIT
+    }
+    let kept = a.nav.back.len()
+    assert kept >= MAX_HISTORY && kept <= HISTORY_TRIM_LIMIT
+    // Most recent entry on top of back stack is focus 1500; oldest kept is 1501 - kept.
+    assert a.nav.back[kept - 1].focus == 1500
+    assert a.nav.back[0].focus == 1501 - kept
+
+    // Move to focus 1501, then walk back through every kept location in exact LIFO order.
+    a.session.focus = 1501
+    a.nav.selected = 1501
+    let walked: u64 = 0
+    while !a.nav.back.is_empty() {
+        let expected_focus = 1500 - walked
+        a.history(false)
+        assert a.session.focus == expected_focus
+        assert a.nav.forward.len() <= HISTORY_TRIM_LIMIT
+        walked += 1
+    }
+    assert walked == kept
+
+    // Walking forward stays bounded too and restores the most recent forward targets.
+    assert a.nav.forward.len() >= MAX_HISTORY && a.nav.forward.len() <= HISTORY_TRIM_LIMIT
+    let fwd_top = a.nav.forward[a.nav.forward.len() - 1].focus
+    a.history(true)
+    assert a.session.focus == fwd_top
+
+    // sync_selection prunes detached entries cleanly on a full capped history.
+    let removed = 1499u64
+    a.session.tree.remove(removed)
+    a.sync_selection()
+    for loc in a.nav.back { assert loc.focus != removed }
+    for loc in a.nav.forward { assert loc.focus != removed }
+}

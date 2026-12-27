@@ -197,19 +197,23 @@ priv fn record_failure(progress: std.sync.Mutex<Progress>, path: str, whole: boo
 
 priv fn finish_folder(mut nodes: Vec<Node>, ix: u64, own: u64, folded: u64 = 0, own_ok: bool = false) {
     let exclusive = own_ok
+    let has_exclusive = false
     let size = own
     let items = folded
     let previous = std.u64.MAX
     let ordered = true
     for c in nodes[ix].children {
-        if !nodes[c].exclusive { exclusive = false }
-        let next = nodes[c].size
-        if next > previous || nodes[c].kind == .Other { ordered = false }
+        let child = nodes[c]
+        if !child.exclusive { exclusive = false }
+        if child.kind == .Dir && (child.exclusive || child.has_exclusive) { has_exclusive = true }
+        let next = child.size
+        if next > previous || child.kind == .Other { ordered = false }
         previous = next
         size += next
-        items += nodes[c].items
+        items += child.items
     }
     nodes[ix].exclusive = exclusive
+    nodes[ix].has_exclusive = has_exclusive
     nodes[ix].size = size
     nodes[ix].items = items
     if !ordered { sort_children(mut nodes, ix) }
@@ -530,6 +534,7 @@ priv fn graft_into(mut nodes: Vec<Node>, slot_ix: u64, move batch: Vec<Node>) {
     let root_children = std.mem.take(mut batch[0].children)
     for c in mut root_children { c += offset }
     nodes[slot_ix].exclusive = batch[0].exclusive
+    nodes[slot_ix].has_exclusive = batch[0].has_exclusive
     nodes[slot_ix].size = root_size
     nodes[slot_ix].items = root_items
     nodes[slot_ix].children = move root_children
@@ -552,6 +557,7 @@ priv fn deliver_hotspot(tree: std.sync.Mutex<ScanTree>, h_idx: u64, move batch: 
         if build.pending_slots.remove(h_idx) is .Some(slot_ix) {
             let size = batch.nodes[0].size
             let items = batch.nodes[0].items
+            let child_has_excl = batch.nodes[0].exclusive || batch.nodes[0].has_exclusive
             let offset = build.nodes.len() - 1
             batch.dir_own.for_each { k, v =>
                 build.dir_own.insert(if k == 0 { slot_ix } else { k + offset }, v)
@@ -562,6 +568,7 @@ priv fn deliver_hotspot(tree: std.sync.Mutex<ScanTree>, h_idx: u64, move batch: 
                 if !build.finished_ancestors.contains(p) { break }
                 build.nodes[p].size += size
                 build.nodes[p].items += items
+                if child_has_excl { build.nodes[p].has_exclusive = true }
                 if size > 0 && build.nodes[p].children.len() > 1 {
                     sort_children(mut build.nodes, p)
                 }
@@ -765,6 +772,7 @@ priv fn walk_open(tree: std.sync.Mutex<ScanTree>, mut buffer: std.bytes.Bytes, d
             build.nodes[ix].size = job.own + bytes
             build.nodes[ix].items = files
             build.nodes[ix].exclusive = dir_exclusive && !cancelled.load(.Relaxed)
+            build.nodes[ix].has_exclusive = false
             if own > 0 && !(rules.mode is .Report(_)) { build.dir_own.insert(ix, own) }
             if !ordered { sort_children(mut build.nodes, ix) }
         }
