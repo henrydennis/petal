@@ -123,16 +123,18 @@ test "same-size clone replacements invalidate savings without duplicating survey
         s.findings[0].size = 0
         s.splice(download_listing(MIN_SIZE), .None)
         assert s.findings[0].pending
-        s.queue_surveys(w)
+        s.queue_surveys(w, 900)
         assert w.surveys.try_recv().is_ok()
         s.splice(download_listing(MIN_SIZE), .None)
-        s.queue_surveys(w)
+        s.queue_surveys(w, 950)
         assert !w.surveys.try_recv().is_ok()
         s.receive(w, .Survey { title: "Downloads", nodes: [1], allocated: MIN_SIZE, bytes: 0 }, 1000)
-        assert s.findings[0].pending && s.surveys_due
-        s.queue_surveys(w)
+        assert s.findings[0].pending && !s.surveys_due && s.survey_wake_at == 6000
+        s.queue_surveys(w, 5999)
+        assert !w.surveys.try_recv().is_ok()
+        s.queue_surveys(w, 6000)
         assert w.surveys.try_recv().is_ok()
-        s.receive(w, .Survey { title: "Downloads", nodes: [1], allocated: MIN_SIZE, bytes: MIN_SIZE }, 1200)
+        s.receive(w, .Survey { title: "Downloads", nodes: [1], allocated: MIN_SIZE, bytes: MIN_SIZE }, 6200)
         assert !s.findings[0].pending && s.findings[0].size == MIN_SIZE
         assert !s.surveys_due && !w.surveys.try_recv().is_ok()
     }

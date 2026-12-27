@@ -1,5 +1,12 @@
 namespace petal
 
+pub fn Session.collector_estimate_text(s: Session) -> str {
+    if s.trashing { return "Moving items to the Trash…" }
+    if s.collector_frees is .Some(bytes) { return "${format_size(bytes)} reclaimable" }
+    if s.collector_preview is .Some(bytes) { return "Last estimate ${format_size(bytes)} · Updating…" }
+    "Calculating reclaimable space…"
+}
+
 pub fn Petal.shared_bytes(a: Petal) -> u64 {
     let .Some(frees) = a.session.collector_frees else { return 0 }
     if a.session.trashing { return 0 }
@@ -71,9 +78,7 @@ pub fn Petal.collector(a: Petal, mut v: ui.View<UiMsg>) needs { TipQuery } {
     }
     let total = format_size(s.collected_size())
     let shared = a.shared_bytes()
-    let estimate = if s.trashing { "Moving items to the Trash…" } else if s.collector_frees is .Some(bytes) {
-        "${format_size(bytes)} reclaimable"
-    } else { "Calculating reclaimable space…" }
+    let estimate = s.collector_estimate_text()
     let note = if shared > 0 { "$total selected   ·   ${format_size(shared)} shared with other files" }
         else { "$total selected   ·   Empty the Trash in Finder to free space." }
     v.stack("footer", ui.Box { h: .Fixed(FOOTER), style: fill(mut v, p.panel, 0.0) }) { mut v =>
