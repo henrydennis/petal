@@ -16,7 +16,9 @@ pub fn Session.can_collect(s: Session, ix: u64) -> bool {
         at = s.tree.nodes[at].parent ?? return false
     }
     if has_nc && s.non_collectable.contains(0) { return false }
-    if is_bundle(s.tree.nodes[0].name) || (s.tree.root_path.contains(".") && path_in_bundle(std.path.parent(s.tree.root_path) ?? "")) { return false }
+    if is_bundle(s.tree.nodes[0].name) { return false }
+    if s.root_bundle_path != s.tree.root_path && s.tree.root_path.contains(".") &&
+        path_in_bundle(std.path.parent(s.tree.root_path) ?? "") { return false }
     true
 }
 
@@ -409,10 +411,15 @@ pub fn Session.trash_result(mut s: Session, reply: TrashReply) needs { Platform 
     for ix in reply.failed { let _ = failed_set.insert(ix) }
     let failed: Vec<u64> = []
     let removed: Vec<u64> = []
+    let marker_parents: Set<u64> = Set.new()
     for ix in s.collector {
         if failed_set.contains(ix) {
             failed.push(ix)
             continue
+        }
+        if ix < s.tree.nodes.len() && s.tree.nodes[ix].kind == .File &&
+            project_marker(s.tree.nodes[ix].name) != .Other {
+            if s.tree.nodes[ix].parent is .Some(p) { let _ = marker_parents.insert(p) }
         }
         if s.tree.is_ancestor_or_self(ix, s.focus) { s.focus = s.tree.nodes[ix].parent ?? 0 }
         removed.push(ix)
@@ -425,7 +432,7 @@ pub fn Session.trash_result(mut s: Session, reply: TrashReply) needs { Platform 
     s.selection_changed()
     s.survey_pace.clear()
     s.survey_wake_at = 0
-    s.rebuild_findings()
+    session_update_findings_trash(mut s, marker_parents)
     s.revision += 1
     s.notice = if !reply.reason.is_empty() { "Couldn’t move to Trash: ${reply.reason}" }
         else if moved == 1 { "Moved 1 item to the Trash." }

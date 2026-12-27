@@ -35,3 +35,105 @@ test "bulk finding highlights agree with Collector actions including inherited s
     s.rebuild_collector_index()
     assert !s.finding_collected(0)
 }
+
+priv struct GuiFastDrawCounter {
+    app: Petal
+    draws: std.sync.Atomic<u64>
+}
+
+impl ui.App<UiMsg> for GuiFastDrawCounter {
+    fn draw(w: GuiFastDrawCounter, mut v: ui.View<UiMsg>) {
+        let _ = w.draws.fetch_add(1, .Relaxed)
+        w.app.draw_window(mut v)
+    }
+    fn on(mut w: GuiFastDrawCounter, msg: UiMsg, mut _cmds: ui.Cmds<UiMsg>) {
+        w.app.messages.push(msg.clone())
+    }
+}
+
+priv fn gui_fast_fixture(dirs: u64, files_per_dir: u64) -> Petal {
+    let nodes: Vec<Node> = [Node { name: "root", size: 0, kind: .Dir, children: [], items: 0 }]
+    let total: u64 = 0
+    let items: u64 = 0
+    for d in 0..dirs {
+        let d_ix = nodes.len()
+        nodes[0].children.push(d_ix)
+        nodes.push(Node { name: "folder_alpha_$d", size: 0, kind: .Dir, parent: .Some(0), children: [], items: files_per_dir })
+        let ds: u64 = 0
+        for f in 0..files_per_dir {
+            let f_ix = nodes.len()
+            let sz: u64 = 1_000_000 + (d * 19 + f * 7) * 500_000
+            nodes[d_ix].children.push(f_ix)
+            nodes.push(Node { name: "file_${d}_${f}.bin", size: sz, kind: .File, parent: .Some(d_ix), items: 1 })
+            ds += sz
+        }
+        nodes[d_ix].size = ds
+        total += ds
+        items += files_per_dir
+    }
+    nodes[0].size = total
+    nodes[0].items = items
+    let tree = Tree { root_path: "/sample", nodes }
+    for i in 0..tree.nodes.len() { sort_children(mut tree.nodes, i) }
+    let findings: Vec<Finding> = []
+    for i in 0..20 {
+        let ix = 1 + (i % std.num.max(1, dirs))
+        findings.push(Finding {
+            title: "Finding #$i",
+            blurb: "Long multi-line diagnostic explanation #$i covering build caches, temporary object archives, and reproducible artifacts inside folder_alpha_$i that can be safely reclaimed.",
+            size: tree.nodes[ix].size,
+            allocated: tree.nodes[ix].size,
+            nodes: [ix],
+            safety: .Safe,
+            fix: .Trash,
+        })
+    }
+    let s = Session { root: "/sample", tree, findings }
+    s.sync_findings()
+    let a = Petal { session: s, width: 1400.0, height: 900.0, capture: true }
+    a.sync_selection()
+    a.refresh_workspace()
+    a
+}
+
+test "gui_fast paragraph avoids multi-pass draws and paint_boxes keeps Treemap nodes flat" {
+    provide { ui.WindowHost } {
+        let sh = ui.Window.open(1400.0, 900.0, "gui-fast-view", .Light, .Headless {})
+        if !sh.is_open() { return }
+        defer sh.close()
+
+        // 1. Findings: cycling through 20 distinct long blurbs runs exactly 1 draw per frame.
+        let fa = gui_fast_fixture(25, 4)
+        fa.show_page(.Findings)
+        fa.refresh_workspace()
+        let fscene = ui.Scene.open<UiMsg>(2048, 1400.0, 900.0)
+        let fwrap = GuiFastDrawCounter { app: fa, draws: std.sync.Atomic.new(0) }
+        let _ = fscene.step_host(fwrap, mut sh)
+        fwrap.draws.store(0, .Relaxed)
+        for i in 0..20 {
+            fwrap.app.nav.finding = .Some(fwrap.app.session.findings[i].nodes[0])
+            fscene.invalidate()
+            let _ = fscene.step_host(fwrap, mut sh)
+        }
+        assert fwrap.draws.load(.Relaxed) == 20
+
+        // 2. Treemap: scaling from 10 tiles to 80 tiles keeps retained Decl node count flat via paint_text.
+        let small = gui_fast_fixture(10, 4)
+        small.mode = .Treemap
+        let _ = small.chart.update(small.session, small.mode, small.by, small.chart_width(), small.chart_height(), 100)
+        let _ = small.chart.update(small.session, small.mode, small.by, small.chart_width(), small.chart_height(), 2000)
+        let s_scene = ui.Scene.open<UiMsg>(2048, 1400.0, 900.0)
+        let _ = s_scene.step_host(small, mut sh)
+        let small_nodes = s_scene.node_count()
+
+        let big = gui_fast_fixture(80, 4)
+        big.mode = .Treemap
+        let _ = big.chart.update(big.session, big.mode, big.by, big.chart_width(), big.chart_height(), 100)
+        let _ = big.chart.update(big.session, big.mode, big.by, big.chart_width(), big.chart_height(), 2000)
+        let b_scene = ui.Scene.open<UiMsg>(2048, 1400.0, 900.0)
+        let _ = b_scene.step_host(big, mut sh)
+        let big_nodes = b_scene.node_count()
+        assert big_nodes == small_nodes
+        assert b_scene.slab.v.decl.paint_texts.len() > 20
+    }
+}

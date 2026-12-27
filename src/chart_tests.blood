@@ -893,3 +893,114 @@ test "headless Metal cached ring_mesh has zero BGRA8 pixel diffs vs uncached acr
         assert_metal_zero_pixel_diff(mut sh, mut scene, n_bytes, fold, sf, .Some(.Node(1)), .None)
     }
 }
+
+priv fn live_wide_assert_sectors_eq(a: Vec<Sector>, b: Vec<Sector>) {
+    assert a.len() == b.len()
+    for i in 0..a.len() {
+        assert a[i].hit == b[i].hit
+        assert a[i].kind == b[i].kind
+        assert a[i].first == b[i].first
+        assert a[i].depth == b[i].depth
+        assert a[i].start == b[i].start
+        assert a[i].end == b[i].end
+    }
+}
+
+priv fn live_wide_assert_partition_parity(t: Tree, focus: u64, limit: u64) {
+    let unhinted = t.clone()
+    unhinted.live_visible = []
+    live_wide_assert_sectors_eq(partition(t, focus, limit), partition(unhinted, focus, limit))
+}
+
+test "live_wide divide_sector zero-tail stop matches unhinted partition across live and settled trees" {
+    // 1. Live tree with root .Other slices: test vis == 0, big+zeros+bigOther,
+    //    big+zeros+smallOther+bigOther, small+zeros+smallOther+bigOther, and multi-level recursion.
+    let layout = DiskLayout {
+        name: "Macintosh HD", data_root: "/System/Volumes/Data",
+        container_used: 100_000, data_used: 90_000,
+        extras: [Extra { name: "TinyExtra", size: 250 }, Extra { name: "macOS", size: 10_000 }],
+        snapshots: [], data_device: "/dev/disk3s5",
+    }
+    let opt_layout: Option<DiskLayout> = .Some(move layout)
+    let p = Progress {}
+    let s = Session { root: "/System/Volumes/Data", scanning: true, generation: 1, revision: 1 }
+    let root = live_node(mut p, "/System/Volumes/Data", .None, true, true)
+    let d1_a = live_node(mut p, "/System/Volumes/Data/A", .Some(root), true, true)
+    let d1_b = live_node(mut p, "/System/Volumes/Data/B", .Some(root), true, true)
+    let d1_small = live_node(mut p, "/System/Volumes/Data/Small", .Some(root), true, true)
+    for i in 0..200 {
+        let _ = live_walk_child(mut p, "/System/Volumes/Data/z_$i", "z_$i", root, false)
+    }
+    let sub_a: Vec<u64> = []
+    for i in 0..150 {
+        sub_a.push(live_walk_child(mut p, "/System/Volumes/Data/A/s_$i", "s_$i", d1_a, false))
+    }
+    // Frame 0: vis == 0 everywhere, only .Other volume slices have bytes at root.
+    let b0 = live_drain(mut p)
+    apply_live_batch(mut s.tree, mut s.done, mut s.settled, mut s.live, move b0, "/System/Volumes/Data", opt_layout, 100)
+    assert s.tree.live_visible[0] == 0
+    live_wide_assert_partition_parity(s.tree, 0, RING_COUNT)
+
+    // Frame 1: d1_a gets own bytes only (sub_a all zero -> vis[d1_a] == 0), d1_b gets big bytes.
+    live_record(mut p, d1_a, 20_000, 10, false)
+    live_record(mut p, d1_b, 15_000, 5, false)
+    let b1 = live_drain(mut p)
+    apply_live_batch(mut s.tree, mut s.done, mut s.settled, mut s.live, move b1, "/System/Volumes/Data", opt_layout, 260)
+    assert s.tree.live_visible[0] == 2 && s.tree.live_visible[d1_a] == 0
+    live_wide_assert_partition_parity(s.tree, 0, RING_COUNT)
+    live_wide_assert_partition_parity(s.tree, d1_a, RING_COUNT)
+
+    // Frame 2: small non-zero child at root (merges across zeros into TinyExtra .Other slice)
+    // and both big + small non-zero children inside d1_a (followed by trailing zeros without .Other).
+    live_record(mut p, d1_small, 200, 1, true)
+    live_record(mut p, sub_a[50], 10_000, 2, true)
+    for j in 0..10 {
+        live_record(mut p, sub_a[10 + j * 7], 30, 1, true)
+    }
+    let b2 = live_drain(mut p)
+    apply_live_batch(mut s.tree, mut s.done, mut s.settled, mut s.live, move b2, "/System/Volumes/Data", opt_layout, 420)
+    assert s.tree.live_visible[0] == 3 && s.tree.live_visible[d1_a] == 11
+    live_wide_assert_partition_parity(s.tree, 0, RING_COUNT)
+    live_wide_assert_partition_parity(s.tree, d1_a, RING_COUNT)
+
+    // Verify Chart.update in all 3 projections matches unhinted partition on live tree.
+    let modes: Vec<ChartType> = [.Sunburst, .Icicle, .Treemap]
+    for mode in modes {
+        let c = Chart {}
+        assert c.update(s, mode, .Folder, 900.0, 720.0, 500)
+        let unhinted_s = s.clone()
+        unhinted_s.tree.live_visible = []
+        let c_ref = Chart {}
+        assert c_ref.update(unhinted_s, mode, .Folder, 900.0, 720.0, 500)
+        assert c.parts.len() == c_ref.parts.len()
+        for i in 0..c.parts.len() {
+            assert c.parts[i].sector.hit == c_ref.parts[i].sector.hit
+            assert c.parts[i].sector.start == c_ref.parts[i].sector.start
+            assert c.parts[i].sector.end == c_ref.parts[i].sector.end
+        }
+    }
+
+    // 2. Live tree WITHOUT .Other volume slices (root + depth 1 small run + zeros).
+    let p2 = Progress {}
+    let v2 = LiveView {}
+    let r2 = live_node(mut p2, "/plain", .None, true, true)
+    let big = live_node(mut p2, "/plain/big", .Some(r2), true, true)
+    let sm1 = live_node(mut p2, "/plain/sm1", .Some(r2), true, true)
+    let sm2 = live_node(mut p2, "/plain/sm2", .Some(r2), true, true)
+    for i in 0..200 {
+        let _ = live_walk_child(mut p2, "/plain/zero_$i", "zero_$i", r2, false)
+    }
+    live_record(mut p2, big, 100_000, 10, true)
+    live_record(mut p2, sm1, 200, 1, true)
+    live_record(mut p2, sm2, 200, 1, true)
+    let bp2 = live_drain(mut p2)
+    live_view_apply(mut v2, move bp2, "/plain", .None, 100)
+    assert v2.tree.live_visible[0] == 3
+    live_wide_assert_partition_parity(v2.tree, 0, RING_COUNT)
+
+    // 3. Settled/sorted tree ignores live_visible safely.
+    let settled = v2.tree.clone()
+    settled.sorted = true
+    sort_children(mut settled.nodes, 0)
+    live_wide_assert_partition_parity(settled, 0, RING_COUNT)
+}

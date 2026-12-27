@@ -504,10 +504,10 @@ test "failed walks settle unreached live ancestors without settling in-flight ho
     let p1 = std.sync.Mutex.new(Progress {})
     let (a1, b1, c1, d1) = p1.with { mut p =>
         let root = live_node(mut p, "/root", .None)
-        let a = live_hotspot_node(mut p, "/root/A", root, false)
-        let b = live_hotspot_node(mut p, "/root/A/B", a, false)
-        let c = live_hotspot_node(mut p, "/root/A/B/C", b, false)
-        let d = live_hotspot_node(mut p, "/root/A/B/C/sub", c, false)
+        let a = live_hotspot_node(mut p, "/root/A", root)
+        let b = live_hotspot_node(mut p, "/root/A/B", a)
+        let c = live_hotspot_node(mut p, "/root/A/B/C", b)
+        let d = live_hotspot_node(mut p, "/root/A/B/C/sub", c)
         p.pending_parts[a] += 1
         p.pending_parts[b] += 1
         p.hotspot_root[c] = true
@@ -536,9 +536,9 @@ test "failed walks settle unreached live ancestors without settling in-flight ho
     let p2 = std.sync.Mutex.new(Progress {})
     let (a2, b2, c2) = p2.with { mut p =>
         let root = live_node(mut p, "/root", .None)
-        let a = live_hotspot_node(mut p, "/root/A", root, false)
-        let b = live_hotspot_node(mut p, "/root/A/B", a, false)
-        let c = live_hotspot_node(mut p, "/root/A/B/C", b, false)
+        let a = live_hotspot_node(mut p, "/root/A", root)
+        let b = live_hotspot_node(mut p, "/root/A/B", a)
+        let c = live_hotspot_node(mut p, "/root/A/B/C", b)
         p.pending_parts[a] += 1
         p.pending_parts[b] += 1
         p.hotspot_root[c] = true
@@ -582,7 +582,7 @@ test "an ordinary nested link discovered first still belongs to the live hotspot
         let (a, b) = p.with { mut progress =>
             let _ = live_node(mut progress, root, .None)
             let wa = live_node(mut progress, "$root/Work", .Some(0))
-            let db = live_hotspot_node(mut progress, "$root/Downloads", 0, false)
+            let db = live_hotspot_node(mut progress, "$root/Downloads", 0)
             progress.hotspot_root[db] = true
             (wa, db)
         }
@@ -616,9 +616,9 @@ test "a failed directory listing settles descendants without finishing the curre
     let progress = std.sync.Mutex.new(Progress {})
     let (a, b, c) = progress.with { mut p =>
         let root = live_node(mut p, "/scan", .None)
-        let parent = live_hotspot_node(mut p, "/scan/A", root, false)
-        let mid = live_hotspot_node(mut p, "/scan/A/B", parent, false)
-        let hot = live_hotspot_node(mut p, "/scan/A/B/C", mid, false)
+        let parent = live_hotspot_node(mut p, "/scan/A", root)
+        let mid = live_hotspot_node(mut p, "/scan/A/B", parent)
+        let hot = live_hotspot_node(mut p, "/scan/A/B/C", mid)
         p.pending_parts[parent] += 1
         p.pending_parts[mid] += 1
         p.hotspot_root[hot] = true
@@ -766,5 +766,282 @@ test "shallow reports keep catalog hard links in their priority folders" {
                 assert scan_json(report, depth, 8) == scan_json(full, depth, 8)
             }
         }
+    }
+}
+
+priv fn live_wide_next_seed(seed: u64) -> u64 {
+    (seed * 48271) % 2147483647
+}
+
+priv fn live_wide_run_strided_frames(layout: Option<DiskLayout>) -> u64 {
+    let root = "/System/Volumes/Data"
+    let p = Progress { layout: layout.clone() }
+    let view = LiveView {}
+    let ref_nodes: Vec<Node> = []
+    let ref_done: Vec<bool> = []
+    let ref_settled: Vec<Option<u64>> = []
+    let ref_visible: Vec<u64> = []
+
+    let r = oracle_add(mut p, mut ref_nodes, mut ref_done, mut ref_settled, mut ref_visible, root, .None, true, true)
+    let parents: Vec<u64> = []
+    for b in 0..3 {
+        parents.push(oracle_add(mut p, mut ref_nodes, mut ref_done, mut ref_settled, mut ref_visible,
+                                "$root/bucket_$b", .Some(r), true, true))
+    }
+    let kids: Vec<u64> = []
+    for b in 0..3 {
+        let parent = parents[b]
+        for i in 0..80 {
+            let name = "d_$i"
+            kids.push(oracle_add_walk(mut p, mut ref_nodes, mut ref_done, mut ref_settled, mut ref_visible,
+                                      "$root/bucket_$b/$name", name, parent, false))
+        }
+    }
+    // Depth-3 children under a handful of depth-2 nodes.
+    let deep_kids: Vec<u64> = []
+    for i in 0..12 {
+        let parent = kids[i * 19]
+        for j in 0..5 {
+            let name = "leaf_$j"
+            deep_kids.push(oracle_add_walk(mut p, mut ref_nodes, mut ref_done, mut ref_settled, mut ref_visible,
+                                           "$root/deep/$i/$name", name, parent, false))
+        }
+    }
+    oracle_check(mut p, mut view, mut ref_nodes, ref_done, mut ref_settled, mut ref_visible, root, 100)
+
+    let seed: u64 = 1234567
+    for frame in 0..12 {
+        // Strided + pseudorandom arrivals with deliberate size ties.
+        for step in 0..18 {
+            seed = live_wide_next_seed(seed)
+            let idx = (frame * 17 + step * 37 + (seed % 7)) % kids.len()
+            let bytes = ((seed % 5) + 1) * 1024
+            oracle_record(mut p, mut ref_nodes, mut ref_done, kids[idx], bytes, 1, step % 3 == 0)
+        }
+        // Also record depth-3 deltas that propagate through depth-2 and depth-1.
+        for step in 0..4 {
+            let d_ix = (frame * 5 + step * 11) % deep_kids.len()
+            oracle_record(mut p, mut ref_nodes, mut ref_done, deep_kids[d_ix], 2048, 2, frame >= 6)
+        }
+        // Add new siblings mid-scan to verify child_pos stays valid after swaps.
+        if frame == 3 || frame == 7 {
+            let name = "late_$frame"
+            let late = oracle_add_walk(mut p, mut ref_nodes, mut ref_done, mut ref_settled, mut ref_visible,
+                                       "$root/bucket_1/$name", name, parents[1], false)
+            kids.push(late)
+            oracle_record(mut p, mut ref_nodes, mut ref_done, late, 4096, 3, false)
+        }
+        oracle_check(mut p, mut view, mut ref_nodes, ref_done, mut ref_settled, mut ref_visible, root, 260 + frame * 160)
+    }
+    // Finish remaining zero-sized nodes so every child becomes visible and matches full order.
+    for k in kids {
+        oracle_record(mut p, mut ref_nodes, mut ref_done, k, 512, 1, true)
+    }
+    oracle_check(mut p, mut view, mut ref_nodes, ref_done, mut ref_settled, mut ref_visible, root, 4000)
+    view.tree.nodes[0].size
+}
+
+test "live_wide swap-promote preserves exact visible order and zero-suffix multiset across strided arrivals" {
+    let layout = DiskLayout {
+        name: "Macintosh HD", data_root: "/System/Volumes/Data",
+        container_used: 20_000_000, data_used: 15_000_000,
+        extras: [Extra { name: "macOS", size: 3_000_000 }, Extra { name: "Recovery", size: 250_000 }],
+        snapshots: [], data_device: "/dev/disk3s5",
+    }
+    let plain_total = live_wide_run_strided_frames(.None)
+    let layout_total = live_wide_run_strided_frames(.Some(move layout))
+    assert plain_total > 0 && layout_total == 15_000_000 + 3_000_000 + 250_000
+}
+
+test "live_wide lean p.index handles depth 1..4 hotspots and nested targets with tiny index" {
+    provide { RealTime, Darwin, std.sys.Host, std.os.Libc, ScanSys, std.tasks.PoolTasks } {
+        let temp = std.r#test.TempDir.with_prefix("petal-live-wide-index")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = temp.path()
+        let home = "$root/Users/alex"
+        // Depth 1..4 catalog hotspots from home (and depths 3..6 from root).
+        scan_file("$home/Downloads/archive.zip", 32768)?
+        scan_file("$home/Library/Caches/com.example.app/blob.bin", 24576)?
+        scan_file("$home/Library/pnpm/store/v3/pkg.bin", 16384)?
+        scan_file("$home/Library/Developer/Xcode/DerivedData/Build/obj.o", 12288)?
+        // Wide non-hotspot depth-2 and depth-3 directories that must NOT bloat p.index.
+        for i in 0..300 {
+            scan_file("$home/Projects/pkg_$i/f.txt", 4096)?
+        }
+        for i in 0..150 {
+            scan_file("$home/Library/Other/sub_$i/f.txt", 4096)?
+        }
+        provide { UserHome(home.clone()) } {
+            let cancel = std.sync.Atomic.new(false)
+            // Scan home directly (hotspots at depths 1, 2, 3, 4).
+            let fresh_home = scan(home)
+            let p_home = std.sync.Mutex.new(Progress {})
+            let rep_home = LiveReport {}
+            let view_home = LiveView {}
+            let (live_home, _) = sample_scan(home, std.sys.Clock.now(), p_home, cancel, mut view_home, mut rep_home)
+            let state_home = std.sync.Mutex.into_inner(move p_home)
+            assert fingerprint(fresh_home) == fingerprint(live_home)
+            live_view_sync(mut view_home, mut state_home, home)
+            assert view_home.tree.nodes[0].size == live_home.nodes[0].size
+            assert view_home.tree.nodes[0].items == live_home.nodes[0].items
+            // 450+ non-hotspot depth-2/3 dirs scanned, yet p.index only holds root + depth-1 outline + hotspot chain.
+            assert state_home.live_count > 450
+            assert state_home.index.len() < 25
+            for i in 0..view_home.done.len() {
+                assert view_home.done[i]
+                assert state_home.pending_parts[i] == 0
+            }
+            for ix in rep_home.settled.keys_view() {
+                let initial = rep_home.settled.lookup(ix) ?? 0
+                assert initial == view_home.tree.nodes[ix].size
+            }
+            assert state_home.early_findings.len() >= 4
+            for e in state_home.early_findings {
+                let .Some(ix) = live_home.find(e.path) else { assert false; return }
+                assert e.size == live_home.nodes[ix].size
+            }
+
+            // Scan outer root (hotspots at depths 3, 4, 5, 6).
+            let fresh_root = scan(root)
+            let p_root = std.sync.Mutex.new(Progress {})
+            let rep_root = LiveReport {}
+            let view_root = LiveView {}
+            let (live_root, _) = sample_scan(root, std.sys.Clock.now(), p_root, cancel, mut view_root, mut rep_root)
+            let state_root = std.sync.Mutex.into_inner(move p_root)
+            assert fingerprint(fresh_root) == fingerprint(live_root)
+            live_view_sync(mut view_root, mut state_root, root)
+            assert view_root.tree.nodes[0].size == live_root.nodes[0].size
+            assert view_root.tree.nodes[0].items == live_root.nodes[0].items
+            assert state_root.live_count > 300
+            assert state_root.index.len() < 25
+            for i in 0..view_root.done.len() {
+                assert view_root.done[i]
+                assert state_root.pending_parts[i] == 0
+            }
+            for ix in rep_root.settled.keys_view() {
+                let initial = rep_root.settled.lookup(ix) ?? 0
+                assert initial == view_root.tree.nodes[ix].size
+            }
+            for e in state_root.early_findings {
+                let .Some(ix) = live_root.find(e.path) else { assert false; return }
+                assert e.size == live_root.nodes[ix].size
+            }
+        }
+    }
+}
+
+priv fn scan_scale_make_skewed(root: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    for s in 0..8 {
+        for j in 0..3 { scan_file("$root/a_sib$s/m$j/f.bin", 4096)? }
+    }
+    for k in 0..72 {
+        scan_file("$root/z_hot/d$k/a.bin", 2048)?
+        scan_file("$root/z_hot/d$k/b.bin", 4096)?
+    }
+}
+
+test "scan_worker_cap scales smoothly across core counts while keeping survey_budget bounded" {
+    assert scan_worker_cap_for(0) == 1
+    assert scan_worker_cap_for(1) == 1
+    assert scan_worker_cap_for(2) == 2
+    assert scan_worker_cap_for(3) == 3
+    assert scan_worker_cap_for(4) == 4
+    assert scan_worker_cap_for(5) == 5
+    assert scan_worker_cap_for(6) == 5
+    assert scan_worker_cap_for(7) == 5
+    assert scan_worker_cap_for(8) == 6
+    assert scan_worker_cap_for(10) == 8
+    assert scan_worker_cap_for(12) == 10
+    assert scan_worker_cap_for(14) == 12
+    assert scan_worker_cap_for(18) == 12
+    assert scan_worker_cap_for(32) == 12
+
+    provide { std.tasks.Tasks = std.tasks.Tasks.Deterministic } {
+        assert scan_worker_cap_for(std.tasks.Tasks.width()) == 1
+        let det_slots = scan_slots()
+        assert det_slots.load(.Relaxed) == 0
+        assert survey_budget() == 2
+    }
+    provide { std.tasks.PoolTasks } {
+        let cap = scan_worker_cap_for(std.tasks.Tasks.width())
+        assert cap >= 1 && cap <= SCAN_WORKERS_MAX
+        let par_slots = scan_slots(cap)
+        assert par_slots.load(.Relaxed) == cap.saturating_sub(1)
+        assert survey_budget() >= 2 && survey_budget() <= SURVEY_BUDGET
+    }
+}
+
+test "dynamic_chunk bounds partial-slot claims and skewed scans match deterministic parity" {
+    // Unit-check dynamic_chunk bounds and slot release accounting.
+    let spare = std.sync.Atomic.new(1u64)
+    let partial = scan_group(spare, 100)
+    assert partial.workers == 2 && spare.load(.Relaxed) == 0
+    let chunk_n = dynamic_chunk(partial, 100, 12)
+    assert chunk_n == 2 * DYNAMIC_CHUNK_PER_WORKER && partial.left.load(.Relaxed) == chunk_n
+    for _ in 0..chunk_n { finish_job(partial, spare) }
+    assert spare.load(.Relaxed) == 1
+
+    // Small remainder below chunk threshold is processed in one pass.
+    let small = scan_group(spare, 20)
+    assert dynamic_chunk(small, 20, 12) == 20
+    for _ in 0..20 { finish_job(small, spare) }
+    assert spare.load(.Relaxed) == 1
+
+    // Full-cap, bulk, and non-slot groups never split remaining work.
+    let full_spare = std.sync.Atomic.new(11u64)
+    let full = scan_group(full_spare, 100)
+    assert dynamic_chunk(full, 100, 12) == 100
+    for _ in 0..100 { finish_job(full, full_spare) }
+    assert full_spare.load(.Relaxed) == 11
+
+    let bulk_group = ScanGroup { workers: 2, left: std.sync.Atomic.new(100u64), uses_slots: true }
+    assert dynamic_chunk(bulk_group, 100, 12, true) == 100
+    let pool_only = ScanGroup { workers: 2, left: std.sync.Atomic.new(100u64), uses_slots: false }
+    assert dynamic_chunk(pool_only, 100, 12) == 100
+
+    // End-to-end skewed tree parity across Full, Live, and Report modes.
+    provide { RealTime, Darwin, UserHome("/tmp"), std.sys.Host, std.os.Libc, ScanSys } {
+        let temp = std.r#test.TempDir.with_prefix("petal-scan-scale")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = temp.path()
+        scan_scale_make_skewed(root)?
+
+        let det_full = provide { std.tasks.Tasks = std.tasks.Tasks.Deterministic } { scan_tree(root, .Full) }
+        let par_full = provide { std.tasks.PoolTasks } { scan_tree(root, .Full) }
+        assert fingerprint(par_full) == fingerprint(det_full)
+        assert par_full.nodes.len() == det_full.nodes.len()
+        assert par_full.nodes[0].items == 8 * 3 + 72 * 2
+
+        let det_live = provide { std.tasks.Tasks = std.tasks.Tasks.Deterministic } { scan_tree(root, .Live) }
+        let par_live = provide { std.tasks.PoolTasks } { scan_tree(root, .Live) }
+        assert fingerprint(par_live) == fingerprint(det_live)
+
+        let det_rep = provide { std.tasks.Tasks = std.tasks.Tasks.Deterministic } { scan_tree(root, .Report(1)) }
+        let par_rep = provide { std.tasks.PoolTasks } { scan_tree(root, .Report(1)) }
+        assert fingerprint(par_rep) == fingerprint(det_rep)
+        assert par_rep.folded_folders == det_rep.folded_folders
+    }
+}
+
+test "limited file descriptors bound nested, dense and bulk scan workers" {
+    let common = scan_capacity_for(18, 10240)
+    assert common.workers == 12 && common.bulk == 3 && common.full_pool
+    let tight = scan_capacity_for(18, 256)
+    assert tight.workers == 3 && tight.bulk == 0 && !tight.full_pool
+    assert scan_capacity_for(18, 128).workers == 1
+    assert scan_capacity_for(18, 32).workers == 1
+    assert scan_capacity_for(1, 256).workers == 1
+    provide { std.tasks.PoolTasks } {
+        let rules = Rules { device: 0, data_device: 0, spare: scan_slots(tight.workers),
+                            workers: tight.workers, full_pool: tight.full_pool,
+                            bulk_spare: std.sync.Atomic.new(tight.bulk) }
+        for density in [0u64, 50, 900] {
+            rules.files_per_dir.store(density, .Relaxed)
+            let (group, bulk) = walk_group(rules, 30)
+            assert group.uses_slots && !bulk && group.workers <= tight.workers
+            for _ in 0..30 { finish_job(group, rules.spare) }
+        }
+        let defaults = scan_slots()
+        assert defaults.load(.Relaxed) < SURVEY_BUDGET
     }
 }

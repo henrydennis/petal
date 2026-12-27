@@ -150,7 +150,11 @@ priv fn camera(t: Tree, from: u64, to: u64) -> Option<Camera> {
         if parent.size == 0 { return .None }
         let from_child = from_chain[k + 1]
         let to_child = to_chain[k + 1]
-        if t.sorted {
+        // A narrow interval near the end of a large volume can round to
+        // zero width in Frame's f32 coordinates. The largest spacing in
+        // [0, 1] is 2^-24. Keep the precise span check for those nodes.
+        let min_visible = parent.size >> 24
+        if t.sorted && t.nodes[from].size > min_visible && t.nodes[to].size > min_visible {
             for idx in (k + 1)..from_chain.len() {
                 if t.nodes[from_chain[idx]].size == 0 { return .None }
             }

@@ -468,3 +468,21 @@ test "sorted lateral camera and fast frame_tail match reference across ties, rem
         }
     }
 }
+
+test "lateral camera preserves rounded-away siblings on a terabyte volume" {
+    let giant: u64 = 1 << 40
+    let t = Tree { sorted: true, nodes: [
+        Node { name: "volume", kind: .Dir, size: giant + 12288, children: [1, 2, 3] },
+        Node { name: "archive", kind: .Dir, size: giant, parent: .Some(0) },
+        Node { name: "first", kind: .Dir, size: 8192, parent: .Some(0) },
+        Node { name: "second", kind: .Dir, size: 4096, parent: .Some(0) },
+    ] }
+    for from in 1..4 {
+        for to in 1..4 {
+            if from == to { continue }
+            let expected = cam_snap_reference_camera(t, from, to)
+            assert expected.is_none()
+            cam_snap_assert_camera_map_parity(camera(t, from, to), expected)
+        }
+    }
+}
