@@ -271,6 +271,18 @@ priv fn tri_area2(t: ui.engine.TriInst) -> f32 {
 
 priv fn tri_flags(t: ui.engine.TriInst) -> u32 { std.simd.u32x4.to_array(t.meta)[1] }
 
+priv fn ringaabb_assert_quad_flags(t1: ui.engine.TriInst, t2: ui.engine.TriInst, sharp_start: bool, sharp_end: bool) {
+    let f1 = tri_flags(t1)
+    let f2 = tri_flags(t2)
+    let s_ab: u32 = if sharp_start { ui.engine.TRI_SHARP_AB } else { 0u32 }
+    let e_bc: u32 = if sharp_end { ui.engine.TRI_SHARP_BC } else { 0u32 }
+    let is_ac = f1 == (s_ab | ui.engine.TRI_SHARP_CA) && f2 == (ui.engine.TRI_SHARP_AB | e_bc)
+        && simd2_bits_eq(t1.a, t2.a) && simd2_bits_eq(t1.c, t2.b)
+    let is_bd = f1 == (s_ab | ui.engine.TRI_SHARP_BC) && f2 == (e_bc | ui.engine.TRI_SHARP_CA)
+        && simd2_bits_eq(t1.b, t2.a) && simd2_bits_eq(t1.c, t2.c)
+    assert is_ac || is_bd
+}
+
 test "annular wedge tessellation maintains positive winding, sharp seams, and chord tolerance" {
     let ink = ui.Color.from_rgb(0x407af2, 0.75)
 
@@ -285,14 +297,10 @@ test "annular wedge tessellation maintains positive winding, sharp seams, and ch
     for i in 0..partial.len() {
         assert tri_area2(partial[i]) > 0.0
     }
-    // First segment's start radial edge (AB) and last segment's end radial edge (BC) are AA.
-    assert (tri_flags(partial[0]) & ui.engine.TRI_SHARP_AB) == 0u32
-    assert (tri_flags(partial[0]) & ui.engine.TRI_SHARP_CA) != 0u32
-    assert (tri_flags(partial[0]) & ui.engine.TRI_SHARP_BC) == 0u32
-    let last_t2 = partial[partial.len() - 1]
-    assert (tri_flags(last_t2) & ui.engine.TRI_SHARP_AB) != 0u32
-    assert (tri_flags(last_t2) & ui.engine.TRI_SHARP_BC) == 0u32
-    assert (tri_flags(last_t2) & ui.engine.TRI_SHARP_CA) == 0u32
+    // Every segment quad maintains exact AA/sharp flags regardless of chosen minimal diagonal.
+    for k in 0..segs {
+        ringaabb_assert_quad_flags(partial[k * 2], partial[k * 2 + 1], k > 0, k + 1 < segs)
+    }
     // Interior seam between segment 0 and segment 1 shares bit-exact vertices and sharp flags.
     assert (tri_flags(partial[1]) & ui.engine.TRI_SHARP_BC) != 0u32
     assert (tri_flags(partial[2]) & ui.engine.TRI_SHARP_AB) != 0u32
@@ -321,8 +329,7 @@ test "annular wedge tessellation maintains positive winding, sharp seams, and ch
     let sliver: Vec<ui.engine.TriInst> = []
     append_ring_wedge(mut sliver, 200.0, 200.0, 140.0, 180.0, 0.0, 0.01, false, ink)
     assert sliver.len() == 2 && tri_area2(sliver[0]) > 0.0 && tri_area2(sliver[1]) > 0.0
-    assert tri_flags(sliver[0]) == ui.engine.TRI_SHARP_CA
-    assert tri_flags(sliver[1]) == ui.engine.TRI_SHARP_AB
+    ringaabb_assert_quad_flags(sliver[0], sliver[1], false, false)
 
     // Degenerate / zero-sweep / inverted / transparent wedges emit zero triangles.
     let empty: Vec<ui.engine.TriInst> = []
@@ -1128,4 +1135,210 @@ test "Kind layout stops caching new entries at the limit" {
     assert c.update(s, .Sunburst, .Kind, 800.0, 720.0, 1100)
     assert c.kind_cache.len() == 8192
     nav_opt_assert_chart_kind_parity(c, s, .Sunburst, 800.0, 720.0)
+}
+
+priv fn ringaabb_total_aabb_pt2(tris: Vec<ui.engine.TriInst>) -> f64 {
+    let sum: f64 = 0.0
+    for t in tris {
+        let pa = std.simd.f32x2.to_array(t.a)
+        let pb = std.simd.f32x2.to_array(t.b)
+        let pc = std.simd.f32x2.to_array(t.c)
+        sum += tri_padded_aabb_area(pa[0], pa[1], pb[0], pb[1], pc[0], pc[1]).to_f64()
+    }
+    sum
+}
+
+priv fn ringaabb_legacy_wedge_aabb_pt2(cx: f32, cy: f32, r_in: f32, r_out: f32, start: f32, end: f32, full: bool) -> f64 {
+    let segs = ring_segment_count(r_out, end - start, full)
+    let da = (end - start) / segs.to_f32()
+    let c0 = start.cos()
+    let s0 = start.sin()
+    let ix0 = cx + r_in * c0
+    let iy0 = cy + r_in * s0
+    let ox0 = cx + r_out * c0
+    let oy0 = cy + r_out * s0
+    let ipx = ix0
+    let ipy = iy0
+    let opx = ox0
+    let opy = oy0
+    let sum: f64 = 0.0
+    for k in 0..segs {
+        let last = k + 1 == segs
+        let (inx, iny, onx, ony) = if last && full {
+            (ix0, iy0, ox0, oy0)
+        } else {
+            let ang = if last { end } else { start + (k + 1).to_f32() * da }
+            let ca = ang.cos()
+            let sa = ang.sin()
+            (cx + r_in * ca, cy + r_in * sa, cx + r_out * ca, cy + r_out * sa)
+        }
+        sum += tri_padded_aabb_area(ipx, ipy, opx, opy, onx, ony).to_f64()
+        if r_in > 0.0 {
+            sum += tri_padded_aabb_area(ipx, ipy, onx, ony, inx, iny).to_f64()
+        }
+        ipx = inx
+        ipy = iny
+        opx = onx
+        opy = ony
+    }
+    sum
+}
+
+test "ringaabb exact pre-allocated triangle count and positive winding across radii, angles, and sweeps" {
+    let ink = ui.Color.from_rgb(0x407af2, 0.9)
+    // Radii covering r_in == 0, dr <= 60 (boundary 59, 60), and dr > 60 (61, 80, 120, 180).
+    let rad_cases: Vec<(f32, f32)> = [
+        (0.0, 90.0), (80.0, 100.0), (120.0, 179.0), (120.0, 180.0),
+        (120.0, 181.0), (160.0, 240.0), (220.0, 340.0), (260.0, 440.0),
+    ]
+    // Angles covering cardinals (0, 90, 180, 270 deg) and diagonals (45, 135, 225, 315 deg).
+    let starts: Vec<f32> = [0.0, 0.7853982, 1.5707963, 2.3561945, 3.1415927, 3.9269908, 4.712389, 5.497787]
+    let sweeps: Vec<(f32, bool)> = [(0.008, false), (0.25, false), (1.1, false), (3.1415927, false), (motion.TAU, true)]
+
+    for rc in rad_cases {
+        let (r_in, r_out) = rc
+        for st in starts {
+            for sw in sweeps {
+                let (sweep, full) = sw
+                let end = st + sweep
+                let segs = ring_segment_count(r_out, sweep, full)
+                let expected = ring_wedge_tri_count(r_in, r_out, st, end, full, segs)
+                let out = Vec.with_capacity<ui.engine.TriInst>(expected)
+                append_ring_wedge_segs(mut out, 800.0, 600.0, r_in, r_out, st, end, full, segs, ink)
+                assert out.len() == expected
+                assert out.items.len() == expected
+                if r_in > 0.0 && r_out - r_in <= RING_RADIAL_SPLIT_MIN_DR {
+                    assert expected == segs * 2
+                }
+                for t in out {
+                    assert tri_area2(t) > 0.0
+                }
+            }
+        }
+    }
+
+    // Verify rebuild_ring_mesh exact pre-allocation across small, medium, and 2560x1600 charts.
+    let s = chart_example()
+    let sizes: Vec<(f32, f32)> = [(520.0, 500.0), (910.0, 710.0), (1870.0, 1310.0), (2560.0, 1600.0)]
+    for sz in sizes {
+        let (w, h) = sz
+        let c = Chart {}
+        assert c.update(s, .Sunburst, .Folder, w, h, 100)
+        assert c.update(s, .Sunburst, .Folder, w, h, 2000)
+        // Fresh rebuild into empty Vecs to verify exact capacity with zero reallocation growth.
+        c.ring_mesh = RingMesh {}
+        rebuild_ring_mesh(mut c)
+        let sum_counts: u64 = 0
+        for cnt in c.ring_mesh.counts { sum_counts += cnt }
+        assert sum_counts == c.ring_mesh.tris.len()
+        assert c.ring_mesh.tris.items.len() == sum_counts
+        assert c.ring_mesh.counts.items.len() == c.marks.len()
+        for t in c.ring_mesh.tris { assert tri_area2(t) > 0.0 }
+    }
+}
+
+test "ringaabb padded AABB area strictly decreases on tall diagonal wedges" {
+    let ink = ui.Color.from_rgb(0x407af2, 1.0)
+    // Tall diagonal wedges at 45, 135, 225, 315 degrees (dr = 120pt > 60pt).
+    let diag_starts: Vec<f32> = [0.45, 2.02, 3.59, 5.16]
+    for st in diag_starts {
+        let end = st + 0.65
+        let out: Vec<ui.engine.TriInst> = []
+        append_ring_wedge(mut out, 1280.0, 800.0, 260.0, 380.0, st, end, false, ink)
+        let new_area = ringaabb_total_aabb_pt2(out)
+        let old_area = ringaabb_legacy_wedge_aabb_pt2(1280.0, 800.0, 260.0, 380.0, st, end, false)
+        assert new_area < old_area * 0.65
+    }
+    // Full 360-degree tall ring (dr = 160pt) achieves >40% padded AABB reduction.
+    let full_tall: Vec<ui.engine.TriInst> = []
+    append_ring_wedge(mut full_tall, 1280.0, 800.0, 260.0, 420.0, -1.0, -1.0 + motion.TAU, true, ink)
+    let full_new = ringaabb_total_aabb_pt2(full_tall)
+    let full_old = ringaabb_legacy_wedge_aabb_pt2(1280.0, 800.0, 260.0, 420.0, -1.0, -1.0 + motion.TAU, true)
+    assert full_new < full_old * 0.60
+
+    // Compact ring (dr = 45pt <= 60pt) keeps exact same triangle count while reducing AABB via diagonal choice.
+    let compact: Vec<ui.engine.TriInst> = []
+    append_ring_wedge(mut compact, 640.0, 400.0, 120.0, 165.0, -1.0, -1.0 + motion.TAU, true, ink)
+    assert compact.len() == ring_segment_count(165.0, motion.TAU, true) * 2
+    let comp_new = ringaabb_total_aabb_pt2(compact)
+    let comp_old = ringaabb_legacy_wedge_aabb_pt2(640.0, 400.0, 120.0, 165.0, -1.0, -1.0 + motion.TAU, true)
+    assert comp_new < comp_old
+}
+
+priv struct RingAabbSeamApp {
+    w: f32
+    h: f32
+    tris: Vec<ui.engine.TriInst>
+}
+
+priv fn ringaabb_draw_seam_app(app: RingAabbSeamApp, mut v: ui.View<UiMsg>) {
+    v.stack("root", ui.Box { w: .Fixed(app.w), h: .Fixed(app.h),
+        style: v.style(ui.Style { bg: .Some(ui_rgb(0x101218)), clip_children: true }) }) { mut v =>
+        v.tris(app.tris.view_of())
+    }
+}
+
+priv fn ringaabb_assert_zero_interior_seams(
+    w: f32, h: f32, r_in: f32, r_out: f32, alpha: f32,
+) needs { ui.WindowHost } {
+    let sh = ui.Window.open(w, h, "ringaabb-seam", .Dark, .Headless { scale: .Retina2x })
+    assert sh.is_open()
+    defer sh.close()
+    let sc = ui.Scene.open<UiMsg>(512, w, h)
+    let cx = w * 0.5
+    let cy = h * 0.5
+    let tris: Vec<ui.engine.TriInst> = []
+    append_ring_wedge(mut tris, cx, cy, r_in, r_out, -1.0, -1.0 + motion.TAU, true, ui.Color.from_rgb(0x407af2, alpha))
+    assert tris.len() > ring_segment_count(r_out, motion.TAU, true) * 2
+    sc.invalidate()
+    let frame = sc.step_host_text_with(RingAabbSeamApp { w, h, tris }, mut sh, sh.host_text(), ringaabb_draw_seam_app)
+    let _ = sh.present_offscreen(mut sc, frame, false)
+    let sz = sh.pixel_size()
+    let nb = sz.byte_len()
+    let px = Vec.filled<u8>(nb, 0u8)
+    assert sh.read_pixels(mut px.items.slice_mut(0, nb)) == nb
+
+    let pw = sz.w.to_u64()
+    let ph = sz.h.to_u64()
+    let r_mid = (r_in + r_out) * 0.5
+    let ref_x = ((cx + r_mid) * 2.0).to_u64()
+    let ref_y = (cy * 2.0).to_u64()
+    let ref_i = (ref_y * pw + ref_x) * 4
+    let rb = px[ref_i]
+    let rg = px[ref_i + 1]
+    let rr = px[ref_i + 2]
+    let ra = px[ref_i + 3]
+    // Verify the ring actually rendered (not background 0x101218).
+    assert rb != 0x18u8 || rr != 0x10u8
+    let lo2 = (r_in + 3.0) * (r_in + 3.0)
+    let hi2 = (r_out - 3.0) * (r_out - 3.0)
+    let checked: u64 = 0
+    let bad: u64 = 0
+    for y in 0..ph {
+        let dy = (y.to_f32() + 0.5) * 0.5 - cy
+        let dy2 = dy * dy
+        for x in 0..pw {
+            let dx = (x.to_f32() + 0.5) * 0.5 - cx
+            let r2 = dx * dx + dy2
+            if r2 >= lo2 && r2 <= hi2 {
+                checked += 1
+                let idx = (y * pw + x) * 4
+                if px[idx] != rb || px[idx + 1] != rg || px[idx + 2] != rr || px[idx + 3] != ra {
+                    bad += 1
+                }
+            }
+        }
+    }
+    assert checked > 100_000 && bad == 0
+}
+
+test "ringaabb headless Metal full-circle split rings have zero hairline seams at 2560x1600@2x and 1600x1000@2x" {
+    provide { ui.WindowHost } {
+        if ui.host_capabilities().is_empty() { return }
+        // Opaque full-circle tall rings at 2560x1600@2x and 1600x1000@2x (catches any hairline gap).
+        ringaabb_assert_zero_interior_seams(2560.0, 1600.0, 260.0, 420.0, 1.0)
+        ringaabb_assert_zero_interior_seams(1600.0, 1000.0, 180.0, 290.0, 1.0)
+        // Semi-transparent full-circle tall ring at 1600x1000@2x (catches both gaps and double-blended seams).
+        ringaabb_assert_zero_interior_seams(1600.0, 1000.0, 180.0, 290.0, 0.5)
+    }
 }
