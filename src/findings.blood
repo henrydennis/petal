@@ -394,6 +394,26 @@ priv fn project_dir_owned(tree: Tree, ix: u64, mut owner_cache: Map<u64, bool>) 
     owned
 }
 
+@derive(Copy, Eq)
+priv struct GitLooseEntry {
+    loose: u64
+    git_size: u64
+    git_items: u64
+}
+
+priv fn cached_loose_objects_size(mut git_loose: Map<u64, GitLooseEntry>, tree: Tree, git: u64) -> u64 {
+    let git_size = tree.nodes[git].size
+    let git_items = tree.nodes[git].items
+    if git_loose.lookup(git) is .Some(entry) {
+        if entry.git_size == git_size && entry.git_items == git_items {
+            return entry.loose
+        }
+    }
+    let loose = loose_objects_size(tree, git)
+    git_loose.insert(git, GitLooseEntry { loose, git_size, git_items })
+    loose
+}
+
 pub fn loose_objects_size(tree: Tree, git: u64) -> u64 {
     let size: u64 = 0
     for child in tree.nodes[git].children {
@@ -472,6 +492,7 @@ pub struct FindingsIndex {
     targets: Vec<u64> = []
     gits: Vec<u64> = []
     owner_cache: Map<u64, bool> = Map.new()
+    git_loose: Map<u64, GitLooseEntry> = Map.new()
 }
 
 priv struct PendingCatalog {
@@ -709,6 +730,54 @@ priv fn fi_prune_sorted_descendants(tree: Tree, mut xs: Vec<u64>, ancestor: u64,
     xs.truncate(write)
 }
 
+priv fn fi_prune_sorted_gits(tree: Tree, mut xs: Vec<u64>, mut git_loose: Map<u64, GitLooseEntry>,
+                             ancestor: u64, prefix: str) {
+    if xs.is_empty() { return }
+    let lo = fi_lower_bound_str(tree, xs, prefix)
+    if lo >= xs.len() || !tree.path_of(xs[lo]).starts_with(prefix) { return }
+    let hi = lo + 1
+    while hi < xs.len() && tree.path_of(xs[hi]).starts_with(prefix) { hi += 1 }
+    let write = lo
+    let has_cache = !git_loose.is_empty()
+    for i in lo..hi {
+        let ix = xs[i]
+        if !tree.is_ancestor_or_self(ancestor, ix) {
+            if write != i { xs[write] = ix }
+            write += 1
+        } else if has_cache {
+            let _ = git_loose.remove(ix)
+        }
+    }
+    if write == hi { return }
+    for i in hi..xs.len() {
+        xs[write] = xs[i]
+        write += 1
+    }
+    xs.truncate(write)
+}
+
+priv fn fi_evict_git_loose_from(mut idx: FindingsIndex, tree: Tree, start: u64, mut seen: Set<u64>) {
+    if idx.git_loose.is_empty() || start >= tree.nodes.len() { return }
+    if tree.nodes[start].parent.is_none() && start != 0 {
+        let _ = idx.git_loose.remove(start)
+        return
+    }
+    let cur: Option<u64> = if tree.nodes[start].kind == .Dir { .Some(start) } else { tree.nodes[start].parent }
+    while cur is .Some(at) {
+        if !seen.insert(at) { break }
+        let _ = idx.git_loose.remove(at)
+        cur = tree.nodes[at].parent
+    }
+}
+
+priv fn fi_evict_git_loose_ancestors(mut idx: FindingsIndex, tree: Tree, nodes: Vec<u64>) {
+    if idx.git_loose.is_empty() || nodes.is_empty() { return }
+    let seen: Set<u64> = Set.new()
+    for ix in nodes {
+        fi_evict_git_loose_from(mut idx, tree, ix, mut seen)
+    }
+}
+
 priv fn fi_has_strict_ancestor_in(tree: Tree, ix: u64, ancestors: Set<u64>) -> bool {
     let at = tree.nodes[ix].parent
     while at is .Some(p) {
@@ -795,7 +864,18 @@ priv fn is_project_visitable(tree: Tree, bases: Bases, project_root_ok: bool, ix
 priv fn FindingsIndex.prune_detached(mut idx: FindingsIndex, tree: Tree) {
     idx.modules.retain { ix => tree.is_attached(ix) }
     idx.targets.retain { ix => tree.is_attached(ix) }
-    idx.gits.retain { ix => tree.is_attached(ix) }
+    if idx.git_loose.is_empty() {
+        idx.gits.retain { ix => tree.is_attached(ix) }
+    } else {
+        idx.gits.retain { ix =>
+            if tree.is_attached(ix) {
+                true
+            } else {
+                let _ = idx.git_loose.remove(ix)
+                false
+            }
+        }
+    }
     if !idx.owner_cache.is_empty() {
         let dead: Vec<u64> = []
         for k in idx.owner_cache.keys_view() {
@@ -882,6 +962,9 @@ priv fn FindingsIndex.scan_projects(mut idx: FindingsIndex, tree: Tree, roots: V
     let dummy: Vec<u64> = []
     fi_merge_by_path(tree, mut idx.modules, move new_modules, false, mut dummy)
     fi_merge_by_path(tree, mut idx.targets, move new_targets, false, mut dummy)
+    if !idx.git_loose.is_empty() {
+        for g in new_gits { let _ = idx.git_loose.remove(g) }
+    }
     fi_merge_by_path(tree, mut idx.gits, move new_gits, false, mut dummy)
 }
 
@@ -954,6 +1037,9 @@ priv fn fi_apply_shallow_batch(mut idx: FindingsIndex, tree: Tree, move batch: F
         }
     }
     let dummy: Vec<u64> = []
+    if !idx.git_loose.is_empty() {
+        for g in batch.add_gits { let _ = idx.git_loose.remove(g) }
+    }
     fi_merge_by_path(tree, mut idx.gits, move batch.add_gits, false, mut dummy)
     fi_merge_by_path(tree, mut idx.modules, move batch.add_modules, false, mut dummy)
     let newly_added_targets: Vec<u64> = []
@@ -964,14 +1050,25 @@ priv fn fi_apply_shallow_batch(mut idx: FindingsIndex, tree: Tree, move batch: F
                 let prefix = "${tree.path_of(child)}/"
                 fi_prune_sorted_descendants(tree, mut idx.modules, child, prefix, false)
                 fi_prune_sorted_descendants(tree, mut idx.targets, child, prefix, true)
-                fi_prune_sorted_descendants(tree, mut idx.gits, child, prefix, false)
+                fi_prune_sorted_gits(tree, mut idx.gits, mut idx.git_loose, child, prefix)
             }
         } else {
             let new_set: Set<u64> = Set.with_capacity(newly_added_targets.len())
             for child in newly_added_targets { let _ = new_set.insert(child) }
             idx.modules.retain { m => !fi_has_strict_ancestor_in(tree, m, new_set) }
             idx.targets.retain { t => !fi_has_strict_ancestor_in(tree, t, new_set) }
-            idx.gits.retain { g => !fi_has_strict_ancestor_in(tree, g, new_set) }
+            if idx.git_loose.is_empty() {
+                idx.gits.retain { g => !fi_has_strict_ancestor_in(tree, g, new_set) }
+            } else {
+                idx.gits.retain { g =>
+                    if fi_has_strict_ancestor_in(tree, g, new_set) {
+                        let _ = idx.git_loose.remove(g)
+                        false
+                    } else {
+                        true
+                    }
+                }
+            }
         }
     }
     if !scan_roots.is_empty() && !idx.targets.is_empty() {
@@ -1012,6 +1109,10 @@ priv fn fi_apply_trash(mut idx: FindingsIndex, tree: Tree, marker_parents: Set<u
         }
     }
     idx.prune_detached(tree)
+    if !idx.git_loose.is_empty() && !marker_parents.is_empty() {
+        let seen_anc: Set<u64> = Set.new()
+        for p in marker_parents.items_view() { fi_evict_git_loose_from(mut idx, tree, p, mut seen_anc) }
+    }
     if marker_parents.is_empty() || !idx.project_root_ok { return }
     let scan_roots: Vec<u64> = []
     let batch = FiShallowBatch {}
@@ -1029,6 +1130,14 @@ priv fn fi_apply_trash(mut idx: FindingsIndex, tree: Tree, marker_parents: Set<u
 priv fn fi_apply_splice(mut idx: FindingsIndex, tree: Tree, delta: StructuralDelta) needs { Platform } {
     if tree.nodes.is_empty() || idx.root_in_bundle { return }
     idx.prune_detached(tree)
+    if !idx.git_loose.is_empty() && (!delta.recursive_dirs.is_empty() || !delta.shallow_dirs.is_empty() ||
+        !delta.new_dirs.is_empty() || !delta.new_catalog_files.is_empty()) {
+        let seen_anc: Set<u64> = Set.new()
+        for ix in delta.recursive_dirs { fi_evict_git_loose_from(mut idx, tree, ix, mut seen_anc) }
+        for ix in delta.shallow_dirs { fi_evict_git_loose_from(mut idx, tree, ix, mut seen_anc) }
+        for ix in delta.new_dirs { fi_evict_git_loose_from(mut idx, tree, ix, mut seen_anc) }
+        for ix in delta.new_catalog_files { fi_evict_git_loose_from(mut idx, tree, ix, mut seen_anc) }
+    }
     let changed_paths: Vec<str> = []
     for ix in delta.recursive_dirs {
         if tree.is_attached(ix) { changed_paths.push(tree.path_of(ix)) }
@@ -1152,7 +1261,7 @@ pub fn FindingsIndex.build(tree: Tree, bases: Bases, home: str, move owner_cache
     index
 }
 
-pub fn FindingsIndex.findings(idx: FindingsIndex, tree: Tree, min_size: u64 = MIN_SIZE) -> Vec<Finding> {
+pub fn FindingsIndex.findings(mut idx: FindingsIndex, tree: Tree, min_size: u64 = MIN_SIZE) -> Vec<Finding> {
     let found: Vec<Finding> = []
     if tree.nodes.is_empty() || idx.root_in_bundle { return found }
     let categories = catalog()
@@ -1168,9 +1277,13 @@ pub fn FindingsIndex.findings(idx: FindingsIndex, tree: Tree, min_size: u64 = MI
     project_finding(tree, idx.modules.clone(), false, min_size, mut found)
     project_finding(tree, idx.targets.clone(), true, min_size, mut found)
     let repos: Vec<GitRepo> = []
+    if idx.git_loose.is_empty() && !idx.gits.is_empty() {
+        idx.git_loose = Map.with_capacity(idx.gits.len())
+    }
+    let min_git = min_size / 10
     for git in idx.gits {
-        let loose = loose_objects_size(tree, git)
-        if loose > 0 && loose >= min_size / 10 { repos.push(GitRepo { ix: git, loose }) }
+        let loose = cached_loose_objects_size(mut idx.git_loose, tree, git)
+        if loose > 0 && loose >= min_git { repos.push(GitRepo { ix: git, loose }) }
     }
     repos.sort_by { a, b => b.loose.cmp(a.loose) }
     let size: u64 = 0

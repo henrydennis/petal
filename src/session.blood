@@ -676,6 +676,7 @@ pub fn Session.splice(mut s: Session, move read: FoldersRead, volumes: Option<St
     // and allocation unchanged. Only reuse savings outside the read folders.
     let affected: Set<u64> = Set.new()
     let listed: Set<u64> = Set.new()
+    let evict_git = !s.findings_index.git_loose.is_empty()
     for change in read.fresh {
         if !s.tree.is_attached(change.ix) { continue }
         // The root cannot be detached. A failed read retains its old
@@ -686,7 +687,10 @@ pub fn Session.splice(mut s: Session, move read: FoldersRead, volumes: Option<St
         }
         let _ = listed.insert(change.ix)
         let at = change.ix
-        while affected.insert(at) { at = s.tree.nodes[at].parent ?? break }
+        while affected.insert(at) {
+            if evict_git { let _ = s.findings_index.git_loose.remove(at) }
+            at = s.tree.nodes[at].parent ?? break
+        }
     }
     let selection_changed = for ix in s.collector {
         if affected.contains(ix) || (s.tree.nodes[ix].kind == .File && listed.contains(s.tree.nodes[ix].parent ?? 0)) {
