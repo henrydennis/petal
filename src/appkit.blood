@@ -21,15 +21,10 @@ pub extern service AppKit {
     fn string_class() -> objc.ObjcClass
     @objc_class("NSAlert")
     fn alert_class() -> objc.ObjcClass
-    @objc_class("NSFileManager")
-    fn file_class() -> objc.ObjcClass
-    @objc_class("NSURL")
-    fn url_class() -> objc.ObjcClass
 
     fn create(cls: objc.ObjcClass, sel: objc.ObjcSel) -> objc.Retained<objc.AnyObj> = "objc_msgSend"
     fn singleton(cls: objc.ObjcClass, sel: objc.ObjcSel) -> objc.Id<objc.AnyObj> = "objc_msgSend"
     fn string(cls: objc.ObjcClass, sel: objc.ObjcSel, text: std.ffi.CStr) -> objc.Id<objc.AnyObj> = "objc_msgSend"
-    fn file_url(cls: objc.ObjcClass, sel: objc.ObjcSel, path: objc.Id<objc.AnyObj>) -> objc.Id<objc.AnyObj> = "objc_msgSend"
 
     fn object(obj: objc.Id<objc.AnyObj>, sel: objc.ObjcSel) -> objc.Id<objc.AnyObj> = "objc_msgSend"
     fn number(obj: objc.Id<objc.AnyObj>, sel: objc.ObjcSel) -> u64 = "objc_msgSend"
@@ -40,5 +35,17 @@ pub extern service AppKit {
               action: objc.ObjcSel, key: objc.Id<objc.AnyObj>, index: u64) -> objc.Id<objc.AnyObj> = "objc_msgSend"
     fn button(alert: objc.Id<objc.AnyObj>, sel: objc.ObjcSel, text: objc.Id<objc.AnyObj>) -> objc.Id<objc.AnyObj> = "objc_msgSend"
     fn run(alert: objc.Id<objc.AnyObj>, sel: objc.ObjcSel) -> i64 = "objc_msgSend"
-    fn trash(manager: objc.Id<objc.AnyObj>, sel: objc.ObjcSel, url: objc.Id<objc.AnyObj>, output: u64, error: u64) -> bool = "objc_msgSend"
+}
+
+// Worker-safe Foundation bindings for NSFileManager fallback trashing.
+// Uses a fresh NSFileManager per batch inside per-item autorelease pools.
+pub shareable extern service TrashSys {
+    @objc_class("NSFileManager")
+    fn file_class() -> objc.ObjcClass
+    fn sel_register(name: std.ffi.CStr) -> objc.ObjcSel = "sel_registerName"
+    fn pool_push() -> u64 = "objc_autoreleasePoolPush"
+    fn pool_pop(pool: u64) = "objc_autoreleasePoolPop"
+    fn create(cls: objc.ObjcClass, sel: objc.ObjcSel) -> u64 = "objc_msgSend"
+    fn send_void(obj: u64, sel: objc.ObjcSel) = "objc_msgSend"
+    fn trash(manager: u64, sel: objc.ObjcSel, url: u64, output: u64, error: u64) -> bool = "objc_msgSend"
 }

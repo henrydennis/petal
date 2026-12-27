@@ -295,3 +295,1771 @@ test "the compact findings scan preserves every detector and all allocation tota
         }
     }
 }
+
+test "targeted CLI findings match full-tree findings on nested catalog, projects, hardlinks, clones and exclusions" {
+    provide { RealTime, Darwin, std.sys.Host, std.os.Libc, ScanSys, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("petal-cli-parity")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = project_fixture(tmp.path())?
+        defer close_fixture(root)
+        // Nested catalog (Homebrew inside App caches): internal hardlink + external hardlink outside Caches.
+        scan_file("$root/Library/Caches/Homebrew/bottle.tar", 65536)?
+        scan_file("$root/Library/Caches/Homebrew/shared.bin", 131072)?
+        scan_file("$root/Library/Caches/OtherApp/unique.dat", 32768)?
+        std.os.link_bytes("$root/Library/Caches/Homebrew/bottle.tar", "$root/Library/Caches/Homebrew/bottle-link.tar")?
+        std.sys.Fs.make_dir_all("$root/code")?
+        std.os.link_bytes("$root/Library/Caches/Homebrew/shared.bin", "$root/code/outside-brew-link.bin")?
+        // Single-file catalog (Docker.raw sparse image).
+        fixture_file(root, "Library/Containers/com.docker.docker/Data/vms/0/data/Docker.raw")?
+        {
+            let fd = std.sys.Fs.open("$root/Library/Containers/com.docker.docker/Data/vms/0/data/Docker.raw", .ReadWrite)?
+            defer std.sys.Fs.close_quiet(move fd)
+            std.sys.Fs.truncate(fd, 4 << 30)?
+        }
+        // pnpm store with hardlink to a project node_modules + unused file.
+        scan_file("$root/Library/pnpm/store/unused.bin", 32768)?
+        scan_file("$root/Library/pnpm/store/linked.bin", 131072)?
+        // Projects: dual JS+Rust, second JS with hardlink across node_modules, APFS clone (full & edited).
+        fixture_file(root, "code/app/package.json")?
+        fixture_file(root, "code/app/pnpm-lock.yaml")?
+        fixture_file(root, "code/app/Cargo.toml")?
+        scan_file("$root/code/app/node_modules/pkg/index.js", 65536)?
+        std.os.link_bytes("$root/Library/pnpm/store/linked.bin", "$root/code/app/node_modules/pkg/linked.bin")?
+        scan_file("$root/code/app/target/debug/bin", 1 << 20)?
+        // APFS clone of target/debug/bin outside finding, plus partial edit inside finding.
+        let cp1 = std.sys.command("/bin/cp")
+        cp1.args = ["-c", "$root/code/app/target/debug/bin", "$root/outside-clone"]
+        let _ = std.sys.Process.run(cp1)?
+        scan_file("$root/code/app/target/debug/partial_src", 2 << 20)?
+        let cp2 = std.sys.command("/bin/cp")
+        cp2.args = ["-c", "$root/code/app/target/debug/partial_src", "$root/outside-partial"]
+        let _ = std.sys.Process.run(cp2)?
+        {
+            let fd = std.sys.Fs.open("$root/code/app/target/debug/partial_src", .ReadWriteNoFollow)?
+            let _ = fd.pwrite(Vec.zeroed_u8(1 << 19), 0) catch {
+                std.os.Errno { .. } => { std.sys.Fs.close_quiet(move fd); assert false; return },
+            }
+            std.sys.Fs.close(move fd)?
+        }
+        // Project inside Downloads (non-excluded catalog folder) + git repo inside Downloads!
+        fixture_file(root, "Downloads/demo/package.json")?
+        fixture_file(root, "Downloads/demo/yarn.lock")?
+        scan_file("$root/Downloads/demo/node_modules/a.js", 49152)?
+        std.os.link_bytes("$root/code/app/node_modules/pkg/index.js", "$root/Downloads/demo/node_modules/shared.js")?
+        scan_file("$root/Downloads/demo/.git/objects/ab/loose1", 65536)?
+        scan_file("$root/Downloads/demo/.git/objects/0f", 16384)?
+        scan_file("$root/Downloads/demo/.git/objects/pack/big.pack", 262144)?
+        // Project git repo outside catalog + nested wrong/target/project.
+        scan_file("$root/code/repo/.git/objects/cd/loose2", 98304)?
+        scan_file("$root/code/repo/.git/objects/pack/packed.pack", 262144)?
+        fixture_file(root, "wrong/Cargo.toml/file")?
+        fixture_file(root, "wrong/target/project/Cargo.toml")?
+        scan_file("$root/wrong/target/project/target/app", 65536)?
+        // Excluded areas that must never produce project findings.
+        for excluded in [".cache/hidden", ".t3/work", "Applications/Ed.app/Contents", "code/Rel.app/Contents", "code/H.framework/Res"] {
+            fixture_file(root, "$excluded/package.json")?
+            fixture_file(root, "$excluded/yarn.lock")?
+            scan_file("$root/$excluded/node_modules/ignored.js", 65536)?
+            fixture_file(root, "$excluded/Cargo.toml")?
+            scan_file("$root/$excluded/target/ignored", 65536)?
+            scan_file("$root/$excluded/.git/objects/aa/ignored", 65536)?
+        }
+        provide { UserHome(root.clone()) } {
+            let full = scan(root)
+            let ref_resolved = resolve_findings(full, from_tree_min(full, Bases.for_root(root), 1))
+            for r in mut ref_resolved {
+                if r.finding.title == "node_modules" || r.finding.title == "Cargo build files" {
+                    r.paths.sort()
+                }
+            }
+            let (effective, fast_resolved) = cli_findings(root, 1)
+            assert effective == root
+            assert fast_resolved.len() == ref_resolved.len()
+            assert fast_resolved.len() >= 7
+            assert findings_summary(effective, fast_resolved) == findings_summary(full.root_path, ref_resolved)
+            assert findings_json(effective, fast_resolved) == findings_json(full.root_path, ref_resolved)
+            // Verify Homebrew frees its internal hardlink once, excludes the external link, and App caches includes OtherApp.
+            let caches_frees: u64 = 0
+            let brew_frees: u64 = 0
+            let brew_alloc: u64 = 0
+            for r in fast_resolved {
+                if r.finding.title == "App caches" { caches_frees = r.frees ?? 0 }
+                if r.finding.title == "Homebrew downloads" { brew_frees = r.frees ?? 0; brew_alloc = r.finding.allocated }
+            }
+            assert brew_alloc >= 65536 + 131072 && brew_frees >= 65536 && brew_frees < 65536 + 131072
+            assert caches_frees >= brew_frees + 32768 && caches_frees < brew_frees + 32768 + 131072
+            // Cross-boundary hardlink between Homebrew and sibling OtherApp inside Library/Caches:
+            // deleting Library/Caches frees it, deleting only Homebrew does not.
+            std.sys.Fs.remove_tree("$root/code/outside-brew-link.bin")?
+            std.os.link_bytes("$root/Library/Caches/Homebrew/shared.bin", "$root/Library/Caches/OtherApp/shared.bin")?
+            let (_, cross) = cli_findings(root, 1)
+            let cross_caches_frees: u64 = 0
+            let cross_brew_frees: u64 = 0
+            for r in cross {
+                if r.finding.title == "App caches" { cross_caches_frees = r.frees ?? 0 }
+                if r.finding.title == "Homebrew downloads" { cross_brew_frees = r.frees ?? 0 }
+            }
+            assert cross_brew_frees >= 65536 && cross_brew_frees < 65536 + 131072
+            assert cross_caches_frees >= cross_brew_frees + 131072 + 32768
+        }
+    }
+}
+
+test "targeted CLI findings fast-exit on off-limits roots and honor symlinked project roots" {
+    provide { RealTime, Darwin, std.sys.Host, std.os.Libc, ScanSys, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("petal-offlimits")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = project_fixture(tmp.path())?
+        defer close_fixture(root)
+        let home = "$root/home"
+        let cases: Vec<str> = ["Library/Caches", "Library/Application Support/Tool", ".cache/pkg", "Editor.app/Contents/Resources", "code/app"]
+        for c in cases {
+            let dir = std.path.join(home, c)
+            fixture_file(dir, "package.json")?
+            fixture_file(dir, "bun.lockb")?
+            scan_file("$dir/node_modules/lib.js", 32768)?
+            fixture_file(dir, "Cargo.toml")?
+            scan_file("$dir/target/app", 32768)?
+        }
+        let lib_link = "$root/lib-alias"
+        let app_link = "$root/app-alias"
+        let proj_link = "$root/proj-alias"
+        std.sys.Fs.symlink("$home/Library/Application Support/Tool", lib_link)?
+        std.sys.Fs.symlink("$home/Editor.app/Contents/Resources", app_link)?
+        std.sys.Fs.symlink("$home/code/app", proj_link)?
+        provide { UserHome(home.clone()) } {
+            for blocked in ["$home/Library", "$home/Library/Caches", "$home/.cache/pkg", "$home/Editor.app/Contents/Resources", lib_link, app_link] {
+                let (eff, res) = cli_findings(blocked, 1)
+                assert eff == blocked && res.is_empty()
+            }
+            let (eff, res) = cli_findings(proj_link, 1)
+            assert eff == proj_link && res.len() == 2
+            let full = scan(proj_link)
+            let ref_res = resolve_findings(full, from_tree_min(full, Bases.for_root(proj_link), 1))
+            assert findings_summary(eff, res) == findings_summary(full.root_path, ref_res)
+            assert findings_json(eff, res) == findings_json(full.root_path, ref_res)
+        }
+    }
+}
+
+test "external hardlink outside project matches full-tree allocation and threshold filtering" {
+    provide { RealTime, Darwin, UserHome(""), std.sys.Host, std.os.Libc, ScanSys, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("petal-ext-link")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = project_fixture(tmp.path())?
+        defer close_fixture(root)
+        scan_file("$root/keep", 131072)?
+        fixture_file(root, "project/package.json")?
+        fixture_file(root, "project/yarn.lock")?
+        scan_file("$root/project/node_modules/small.js", 4096)?
+        std.os.link_bytes("$root/keep", "$root/project/node_modules/payload")?
+        let full = scan(root)
+        let bases = Bases.for_root(root)
+        let ref_low = resolve_findings(full, from_tree_min(full, bases, 1))
+        let (eff_low, fast_low) = cli_findings(root, 1)
+        assert fast_low.len() == 1 && ref_low.len() == 1
+        assert fast_low[0].finding.allocated == ref_low[0].finding.allocated
+        assert fast_low[0].finding.allocated < 131072
+        assert fast_low[0].frees == ref_low[0].frees
+        assert findings_summary(eff_low, fast_low) == findings_summary(full.root_path, ref_low)
+        assert findings_json(eff_low, fast_low) == findings_json(full.root_path, ref_low)
+        // Because `keep` was already credited in the root directory, `node_modules` stays below 131072.
+        assert from_tree_min(full, bases, 131072).is_empty()
+        let (_, fast_high) = cli_findings(root, 131072)
+        assert fast_high.is_empty()
+    }
+}
+
+test "zero-alloc is_bundle matches every macOS bundle extension case-insensitively and rejects non-bundles" {
+    let positives: Vec<str> = [
+        "Safari.app", "Safari.APP", "Share.AppEx", "Sparkle.Framework", "Core.BUNDLE",
+        "Audio.Plugin", "Helper.XPC", "Net.KEXT", "Filter.SystemExtension", "USB.Dext",
+        "Preview.QLGenerator", "Index.MDImporter", "Mouse.PrefPane", "Drift.Saver",
+        "Synth.Component", "Eq.VST", "Comp.VST3", "Verb.AAXPlugin", "Cam.Driver",
+        "Build.XCArchive", "Pics.PhotosLibrary", "Tunes.MusicLibrary", "Edit.FCPBundle",
+        "Setup.PKG", "Suite.MPKG", "a..app", "Name.with.dots.App"
+    ]
+    for name in positives { assert is_bundle(name) }
+    let negatives: Vec<str> = [
+        "", ".", ".app", ".framework", "app", "foo.", "MyApp.xcodeproj", "MyApp.xcworkspace",
+        "config.app.md", "node_modules", "v1.2.3", "archive.tar.gz", "lib.dylib",
+        "almost.appx", "short.ap", "long.systemextensions", "fake.vst4", "dir.pkg2"
+    ]
+    for name in negatives { assert !is_bundle(name) }
+}
+
+test "dual JS and Rust project ownership deduplicates owner lookup and keeps exact findings" {
+    provide { RealTime, Darwin, UserHome(""), std.sys.Host, std.os.Libc, ScanSys, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("petal-dual")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = project_fixture(tmp.path())?
+        defer close_fixture(root)
+        fixture_file(root, "dual/package.json")?
+        fixture_file(root, "dual/pnpm-lock.yaml")?
+        fixture_file(root, "dual/node_modules/pkg.js")?
+        fixture_file(root, "dual/Cargo.toml")?
+        fixture_file(root, "dual/target/app.o")?
+        let tree = scan(root)
+        let cache: Map<u64, bool> = Map.new()
+        let index = FindingsIndex.build(tree, Bases {}, "", move cache)
+        assert index.owner_cache.len() == 1
+        assert index.modules.len() == 1 && index.targets.len() == 1
+        let found = index.findings(tree, 1)
+        let fresh = from_tree_min(tree, Bases {}, 1)
+        assert found.len() == 2 && fresh.len() == 2
+        for i in 0..found.len() {
+            assert found[i].title == fresh[i].title && found[i].nodes == fresh[i].nodes
+            assert found[i].allocated == fresh[i].allocated && found[i].size == fresh[i].size
+        }
+    }
+}
+
+priv fn survey_reuse_owner_tree(root: str, names: Vec<(str, Kind)>) -> Tree {
+    let nodes: Vec<Node> = [
+        Node { name: display_name(root), kind: .Dir, size: 1, children: [1] },
+        Node { name: "proj", kind: .Dir, size: 1, parent: .Some(0), children: [] },
+    ]
+    for entry in names {
+        let ix = nodes.len()
+        nodes.push(Node { name: entry.0.clone(), kind: entry.1, size: 1, parent: .Some(1) })
+        nodes[1].children.push(ix)
+    }
+    Tree { root_path: root.clone(), nodes }
+}
+
+priv fn indexed_owner(tree: Tree, ix: u64, cargo: bool) -> bool needs { Platform } {
+    let copy = tree.clone()
+    let child = copy.nodes.len()
+    copy.nodes.push(Node {
+        name: if cargo { "target" } else { "node_modules" }, kind: .Dir, size: 1, parent: .Some(ix),
+    })
+    copy.nodes[ix].children.push(child)
+    let index = FindingsIndex.build(copy, Bases.for_root(copy.root_path), "", Map.new())
+    if cargo { index.targets.contains(child) } else { index.modules.contains(child) }
+}
+
+test "indexed project detection preserves parity for JS and Cargo across marker positions" {
+    provide { RealTime, Darwin, UserHome(""), std.sys.Host, std.os.Libc } {
+        let tmp = std.r#test.TempDir.with_prefix("petal-owner-early")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = project_fixture(tmp.path())?
+        defer close_fixture(root)
+        std.sys.Fs.make_dir_all("$root/proj")?
+
+        // JS: package.json + every supported lockfile, both orders and with trailing siblings.
+        for lock in ["package-lock.json", "npm-shrinkwrap.json", "yarn.lock", "pnpm-lock.yaml", "bun.lock", "bun.lockb"] {
+            let t_front = survey_reuse_owner_tree(root, [
+                ("package.json", .File), (lock.clone(), .File), ("extra.txt", .File), ("Cargo.toml", .Dir)
+            ])
+            assert indexed_owner(t_front, 1, false)
+            assert !indexed_owner(t_front, 1, true)
+
+            let t_rev = survey_reuse_owner_tree(root, [
+                ("a.txt", .File), (lock.clone(), .File), ("b.txt", .File), ("package.json", .File), ("c.txt", .File)
+            ])
+            assert indexed_owner(t_rev, 1, false)
+            assert !indexed_owner(t_rev, 1, true)
+        }
+
+        // JS missing lockfile or missing package.json or directory-typed markers.
+        let t_no_lock = survey_reuse_owner_tree(root, [("package.json", .File), ("yarn.lock", .Dir)])
+        assert !indexed_owner(t_no_lock, 1, false)
+        let t_no_pkg = survey_reuse_owner_tree(root, [("package.json", .Dir), ("yarn.lock", .File)])
+        assert !indexed_owner(t_no_pkg, 1, false)
+
+        // Cargo: Cargo.toml without lockfile qualifies; directory Cargo.toml does not; trailing lockfile doesn't affect.
+        let t_cargo = survey_reuse_owner_tree(root, [
+            ("Cargo.toml", .File), ("a.rs", .File), ("b.rs", .File)
+        ])
+        assert indexed_owner(t_cargo, 1, true)
+        assert !indexed_owner(t_cargo, 1, false)
+
+        // Both JS and Cargo in same wide directory (markers at front + 2000 trailing siblings).
+        let wide_entries: Vec<(str, Kind)> = [("package.json", .File), ("Cargo.toml", .File), ("pnpm-lock.yaml", .File)]
+        for i in 0..2000 { wide_entries.push(("sib_$i.txt", .File)) }
+        let t_wide = survey_reuse_owner_tree(root, wide_entries)
+        assert indexed_owner(t_wide, 1, false)
+        assert indexed_owner(t_wide, 1, true)
+
+        // Root node (ix == 0) check with Cargo.toml directly in root.
+        let root_tree = Tree { root_path: root.clone(), nodes: [
+            Node { name: display_name(root), kind: .Dir, size: 1, children: [1, 2] },
+            Node { name: "Cargo.toml", kind: .File, size: 1, parent: .Some(0) },
+            Node { name: "other.txt", kind: .File, size: 1, parent: .Some(0) },
+        ] }
+        assert indexed_owner(root_tree, 0, true)
+        assert !indexed_owner(root_tree, 0, false)
+    }
+}
+
+priv fn cli_bulk_clone_cp(src: str, dst: str) needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let cp = std.sys.command("/bin/cp")
+    cp.args = ["-c", src.clone(), dst.clone()]
+    let _ = std.sys.Process.run(cp)?
+}
+
+test "cli_findings matches full-tree frees_of across multi-subdir APFS clones, partial clones, hardlinks, and ReclaimMarkers" {
+    provide { RealTime, Darwin, std.sys.Host, std.os.Libc, ScanSys, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("petal-cli-bulk-clone")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = project_fixture(tmp.path())?
+        defer close_fixture(root)
+
+        // External sources outside findings so external clones do not complete.
+        scan_file("$root/ext_pure.bin", 1 << 20)?
+        scan_file("$root/ext_part.bin", 2 << 20)?
+
+        // Downloads (ReclaimMarkers): pure clones across subdirs, external clone,
+        // partial clone, cross-subdir hardlink, AND a JS project whose directory
+        // holds both project markers and cloned files.
+        scan_file("$root/Downloads/a/orig.bin", 1 << 20)?
+        std.sys.Fs.make_dir_all("$root/Downloads/b")?
+        std.sys.Fs.make_dir_all("$root/Downloads/c")?
+        std.sys.Fs.make_dir_all("$root/Downloads/d")?
+        std.sys.Fs.make_dir_all("$root/Downloads/e")?
+        cli_bulk_clone_cp("$root/Downloads/a/orig.bin", "$root/Downloads/a/c1.bin")?
+        cli_bulk_clone_cp("$root/Downloads/a/orig.bin", "$root/Downloads/b/c2.bin")?
+        cli_bulk_clone_cp("$root/Downloads/a/orig.bin", "$root/Downloads/c/c3.bin")?
+        cli_bulk_clone_cp("$root/ext_pure.bin", "$root/Downloads/b/ext_copy.bin")?
+        cli_bulk_clone_cp("$root/ext_part.bin", "$root/Downloads/c/partial.bin")?
+        {
+            let fd = std.sys.Fs.open("$root/Downloads/c/partial.bin", .ReadWriteNoFollow)?
+            let _ = fd.pwrite(Vec.filled(1 << 19, 3u8), 0) catch {
+                std.os.Errno { .. } => { std.sys.Fs.close_quiet(move fd); assert false; return },
+            }
+            std.sys.Fs.close(move fd)?
+        }
+        scan_file("$root/Downloads/d/hl1.bin", 65536)?
+        std.os.link_bytes("$root/Downloads/d/hl1.bin", "$root/Downloads/e/hl2.bin")?
+        fixture_file(root, "Downloads/proj/package.json")?
+        fixture_file(root, "Downloads/proj/pnpm-lock.yaml")?
+        cli_bulk_clone_cp("$root/Downloads/a/orig.bin", "$root/Downloads/proj/cloned_in_proj.bin")?
+        std.sys.Fs.make_dir_all("$root/Downloads/proj/node_modules/s0")?
+        std.sys.Fs.make_dir_all("$root/Downloads/proj/node_modules/s1")?
+        scan_file("$root/Downloads/proj/node_modules/s0/local.js", 131072)?
+        cli_bulk_clone_cp("$root/Downloads/proj/node_modules/s0/local.js", "$root/Downloads/proj/node_modules/s1/local_clone.js")?
+
+        // Phase 2 project node_modules + pnpm store with multi-subdir APFS clones & hardlinks.
+        std.sys.Fs.make_dir_all("$root/Library/pnpm/store/v3/00")?
+        std.sys.Fs.make_dir_all("$root/Library/pnpm/store/v3/01")?
+        scan_file("$root/Library/pnpm/store/v3/00/unused_src", 262144)?
+        cli_bulk_clone_cp("$root/Library/pnpm/store/v3/00/unused_src", "$root/Library/pnpm/store/v3/01/unused_clone")?
+        scan_file("$root/Library/pnpm/store/v3/00/used_pkg", 524288)?
+
+        fixture_file(root, "work/app/package.json")?
+        fixture_file(root, "work/app/bun.lock")?
+        for d in 0..4 {
+            std.sys.Fs.make_dir_all("$root/work/app/node_modules/pkg_$d")?
+            cli_bulk_clone_cp("$root/Library/pnpm/store/v3/00/used_pkg", "$root/work/app/node_modules/pkg_$d/used.js")?
+            cli_bulk_clone_cp("$root/ext_pure.bin", "$root/work/app/node_modules/pkg_$d/ext.js")?
+        }
+        scan_file("$root/work/app/node_modules/pkg_0/int_src.js", 262144)?
+        for d in 1..4 {
+            cli_bulk_clone_cp("$root/work/app/node_modules/pkg_0/int_src.js", "$root/work/app/node_modules/pkg_$d/int_clone.js")?
+        }
+        scan_file("$root/work/app/node_modules/pkg_0/hl.js", 32768)?
+        std.os.link_bytes("$root/work/app/node_modules/pkg_0/hl.js", "$root/work/app/node_modules/pkg_3/hl.js")?
+
+        provide { UserHome(root.clone()) } {
+            let full = scan(root)
+            let ref_resolved = resolve_findings(full, from_tree_min(full, Bases.for_root(root), 1))
+            for r in mut ref_resolved {
+                if r.finding.title == "node_modules" || r.finding.title == "Cargo build files" {
+                    r.paths.sort()
+                }
+            }
+            let (effective, fast_resolved) = cli_findings(root, 1)
+            assert effective == root
+            assert fast_resolved.len() == ref_resolved.len()
+            assert fast_resolved.len() == 3
+            assert findings_summary(effective, fast_resolved) == findings_summary(full.root_path, ref_resolved)
+            assert findings_json(effective, fast_resolved) == findings_json(full.root_path, ref_resolved)
+        }
+    }
+}
+
+priv fn fast_tree_add_node(mut nodes: Vec<Node>, parent: u64, name: str, kind: Kind, size: u64) -> u64 {
+    let ix = nodes.len()
+    nodes[parent].children.push(ix)
+    nodes.push(Node { name: name.clone(), kind, size, parent: .Some(parent), items: if kind == .File { 1 } else { 0 } })
+    ix
+}
+
+test "FastTree FindingsIndex catalog_nodes matches fresh from_tree on wide dirs, Docker.raw and size updates" {
+    provide { RealTime, Darwin, UserHome("/fast-home"), std.sys.Host, std.os.Libc } {
+        // Build a wide home with 4200 files + Downloads + Docker.raw inside a wide data/ dir.
+        let nodes: Vec<Node> = [Node { name: "fast-home", kind: .Dir, size: 0 }]
+        let dl = fast_tree_add_node(mut nodes, 0, "Downloads", .Dir, MIN_SIZE - 1)
+        let lib = fast_tree_add_node(mut nodes, 0, "Library", .Dir, 0)
+        let containers = fast_tree_add_node(mut nodes, lib, "Containers", .Dir, 0)
+        let docker_dir = fast_tree_add_node(mut nodes, containers, "com.docker.docker", .Dir, 0)
+        let data_d = fast_tree_add_node(mut nodes, docker_dir, "Data", .Dir, 0)
+        let vms = fast_tree_add_node(mut nodes, data_d, "vms", .Dir, 0)
+        let v0 = fast_tree_add_node(mut nodes, vms, "0", .Dir, 0)
+        let ddata = fast_tree_add_node(mut nodes, v0, "data", .Dir, 0)
+        // Make both home and Docker's data/ directory exceed wide indexing threshold.
+        for i in 0..4200 {
+            let _ = fast_tree_add_node(mut nodes, 0, "home_file_$i", .File, 1024)
+            let _ = fast_tree_add_node(mut nodes, ddata, "aux_$i", .File, 1024)
+        }
+        let docker_raw = fast_tree_add_node(mut nodes, ddata, "Docker.raw", .File, MIN_SIZE + 8192)
+        let tree = Tree { root_path: "/fast-home", nodes }
+        let bases = Bases { home: .Some("/fast-home") }
+        let idx = FindingsIndex.build(tree, bases, "/fast-home", Map.new())
+
+        // Initial: only Docker.raw >= MIN_SIZE.
+        let got0 = idx.findings(tree, MIN_SIZE)
+        let want0 = from_tree_min(tree, bases, MIN_SIZE)
+        assert got0.len() == 1 && want0.len() == 1
+        assert got0[0].title == "Docker disk image" && got0[0].nodes == [docker_raw]
+        assert got0[0].size == want0[0].size
+
+        // Non-structural size bump on Downloads -> immediately picked up by cached catalog_nodes.
+        tree.nodes[dl].size = MIN_SIZE + 16384
+        let got1 = idx.findings(tree, MIN_SIZE)
+        let want1 = from_tree_min(tree, bases, MIN_SIZE)
+        assert got1.len() == 2 && want1.len() == 2
+        for i in 0..2 {
+            assert got1[i].title == want1[i].title && got1[i].nodes == want1[i].nodes && got1[i].size == want1[i].size
+        }
+
+        // Detaching a cached catalog node without rebuilding safely skips it.
+        tree.remove(docker_raw)
+        let got2 = idx.findings(tree, MIN_SIZE)
+        let want2 = from_tree_min(tree, bases, MIN_SIZE)
+        assert got2.len() == 1 && want2.len() == 1 && got2[0].nodes == [dl]
+    }
+}
+
+priv fn fi_fast_add_node(mut nodes: Vec<Node>, parent: u64, name: str, kind: Kind, size: u64) -> u64 {
+    let ix = nodes.len()
+    nodes[parent].children.push(ix)
+    nodes.push(Node { name: name.clone(), kind, size, parent: .Some(parent), items: if kind == .File { 1 } else { 0 } })
+    ix
+}
+
+priv fn fi_fast_propagate(mut nodes: Vec<Node>) {
+    let i = nodes.len()
+    while i > 1 {
+        i -= 1
+        if nodes[i].parent is .Some(p) {
+            nodes[p].size += nodes[i].size
+            nodes[p].items += nodes[i].items
+        }
+    }
+}
+
+priv fn fi_fast_assert_index_eq(tree: Tree, got: FindingsIndex, want: FindingsIndex) {
+    assert got.valid == want.valid
+    assert got.root_in_bundle == want.root_in_bundle
+    assert got.project_root_ok == want.project_root_ok
+    assert got.catalog_nodes.len() == want.catalog_nodes.len()
+    for i in 0..got.catalog_nodes.len() {
+        assert got.catalog_nodes[i] == want.catalog_nodes[i]
+    }
+    assert got.modules == want.modules
+    assert got.targets == want.targets
+    assert got.gits == want.gits
+    let got_copy = got.clone()
+    let want_copy = want.clone()
+    let gf = got_copy.findings(tree, MIN_SIZE)
+    let wf = want_copy.findings(tree, MIN_SIZE)
+    assert gf.len() == wf.len()
+    for i in 0..gf.len() {
+        assert gf[i].title == wf[i].title
+        assert gf[i].path == wf[i].path
+        assert gf[i].nodes == wf[i].nodes
+        assert gf[i].allocated == wf[i].allocated
+        assert gf[i].size == wf[i].size
+        assert gf[i].safety == wf[i].safety
+        assert gf[i].fix == wf[i].fix
+    }
+}
+
+test "FiFast tail-bounded is_bundle matches every extension boundary and long-name edge case" {
+    let exts: Vec<str> = [
+        "app", "xpc", "vst", "pkg", "kext", "dext", "vst3", "mpkg", "appex", "saver",
+        "bundle", "plugin", "driver", "prefpane", "framework", "fcpbundle", "component",
+        "aaxplugin", "xcarchive", "mdimporter", "qlgenerator", "musiclibrary",
+        "photoslibrary", "systemextension",
+    ]
+    let long_prefix = "very_long_component_name_without_any_dots_at_all_exceeding_sixteen_bytes_easily_1234567890"
+    for ext in exts {
+        assert is_bundle("a.$ext")
+        assert is_bundle("${long_prefix}.$ext")
+        assert is_bundle("multi.dot.prefix.$ext")
+        assert is_bundle("a..$ext")
+        assert !is_bundle(".$ext")
+        assert !is_bundle("$ext")
+        assert !is_bundle("a.${ext}s")
+        assert !is_bundle("a.${ext}n")
+        assert !is_bundle("a.$ext.e")
+        assert !is_bundle("a.$ext.me")
+        assert !is_bundle("a.$ext.")
+    }
+    assert is_bundle("X.SYSTEMEXTENSION")
+    assert is_bundle("Y.PhotosLibrary")
+    assert is_bundle("Z.MusicLibrary")
+    assert is_bundle("Q.QLGenerator")
+    assert !is_bundle(".systemextension")
+    assert !is_bundle("x.systemextensions")
+    assert !is_bundle("x.systemextensionn")
+    assert !is_bundle("${long_prefix}_ending_in_n")
+    assert !is_bundle("${long_prefix}_ending_in_e")
+    assert !is_bundle("${long_prefix}_ending_in_p")
+    assert !is_bundle("${long_prefix}.toolongextensionname")
+    assert !is_bundle("foo.app.e")
+    assert !is_bundle("foo.app.me")
+    assert !is_bundle("foo.app.")
+    assert !is_bundle("a.ap")
+    assert !is_bundle("")
+}
+
+test "FiFast dir-first FindingsIndex.build preserves exact project, non-Cargo target, git, and exclusion rules" {
+    provide { RealTime, Darwin, UserHome(""), std.sys.Host, std.os.Libc } {
+        let tmp = std.r#test.TempDir.with_prefix("petal-pr-fi-cold")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = project_fixture(tmp.path())?
+        defer close_fixture(root)
+        for rel in ["work/js_ok", "work/js_nolock", "work/rust_ok", "work/rust_ok/target/nested_js",
+                    "work/plain_target/target/inner_js", "work/plain_target/target/inner_rust",
+                    "work/dual", "work/App.app/Contents"] {
+            std.sys.Fs.make_dir_all("$root/$rel")?
+        }
+        let nodes: Vec<Node> = [Node { name: display_name(root), kind: .Dir, size: 0 }]
+        let work = fi_fast_add_node(mut nodes, 0, "work", .Dir, 0)
+
+        // Regular dir with many files and no node_modules/target -> markers ignored.
+        let plain = fi_fast_add_node(mut nodes, work, "plain_files", .Dir, 0)
+        let _ = fi_fast_add_node(mut nodes, plain, "package.json", .File, 100)
+        let _ = fi_fast_add_node(mut nodes, plain, "Cargo.toml", .File, 100)
+        let _ = fi_fast_add_node(mut nodes, plain, "yarn.lock", .File, 100)
+
+        // Valid JS project.
+        let js_ok = fi_fast_add_node(mut nodes, work, "js_ok", .Dir, 0)
+        let _ = fi_fast_add_node(mut nodes, js_ok, "package.json", .File, 100)
+        let _ = fi_fast_add_node(mut nodes, js_ok, "bun.lock", .File, 100)
+        let js_ok_nm = fi_fast_add_node(mut nodes, js_ok, "node_modules", .Dir, 0)
+        let _ = fi_fast_add_node(mut nodes, js_ok_nm, "a.js", .File, MIN_SIZE)
+        // Nested project inside node_modules must NOT be indexed.
+        let nm_nested = fi_fast_add_node(mut nodes, js_ok_nm, "nested", .Dir, 0)
+        let _ = fi_fast_add_node(mut nodes, nm_nested, ".git", .Dir, 0)
+
+        // JS project missing lockfile -> node_modules NOT indexed and NOT descended into.
+        let js_nl = fi_fast_add_node(mut nodes, work, "js_nolock", .Dir, 0)
+        let _ = fi_fast_add_node(mut nodes, js_nl, "package.json", .File, 100)
+        let js_nl_nm = fi_fast_add_node(mut nodes, js_nl, "node_modules", .Dir, 0)
+        let _ = fi_fast_add_node(mut nodes, js_nl_nm, ".git", .Dir, 0)
+
+        // Valid Cargo project -> target indexed, nested projects inside target NOT indexed.
+        let rust_ok = fi_fast_add_node(mut nodes, work, "rust_ok", .Dir, 0)
+        let _ = fi_fast_add_node(mut nodes, rust_ok, "Cargo.toml", .File, 100)
+        let rust_tgt = fi_fast_add_node(mut nodes, rust_ok, "target", .Dir, 0)
+        let _ = fi_fast_add_node(mut nodes, rust_tgt, "bin", .File, MIN_SIZE)
+        let hidden_nested = fi_fast_add_node(mut nodes, rust_tgt, "nested_js", .Dir, 0)
+        let _ = fi_fast_add_node(mut nodes, hidden_nested, "package.json", .File, 100)
+        let _ = fi_fast_add_node(mut nodes, hidden_nested, "yarn.lock", .File, 100)
+        let _ = fi_fast_add_node(mut nodes, hidden_nested, "node_modules", .Dir, MIN_SIZE)
+        let _ = fi_fast_add_node(mut nodes, hidden_nested, ".git", .Dir, 0)
+
+        // Non-Cargo "target" dir -> NOT added to targets, MUST descend and find inner JS + inner Rust + git!
+        let pt = fi_fast_add_node(mut nodes, work, "plain_target", .Dir, 0)
+        let pt_tgt = fi_fast_add_node(mut nodes, pt, "target", .Dir, 0)
+        let in_js = fi_fast_add_node(mut nodes, pt_tgt, "inner_js", .Dir, 0)
+        let _ = fi_fast_add_node(mut nodes, in_js, "package.json", .File, 100)
+        let _ = fi_fast_add_node(mut nodes, in_js, "pnpm-lock.yaml", .File, 100)
+        let in_js_nm = fi_fast_add_node(mut nodes, in_js, "node_modules", .Dir, MIN_SIZE)
+        let in_rust = fi_fast_add_node(mut nodes, pt_tgt, "inner_rust", .Dir, 0)
+        let _ = fi_fast_add_node(mut nodes, in_rust, "Cargo.toml", .File, 100)
+        let in_rust_tgt = fi_fast_add_node(mut nodes, in_rust, "target", .Dir, MIN_SIZE)
+        let in_git = fi_fast_add_node(mut nodes, in_rust, ".git", .Dir, 0)
+
+        // Dual JS + Rust dir.
+        let dual = fi_fast_add_node(mut nodes, work, "dual", .Dir, 0)
+        let _ = fi_fast_add_node(mut nodes, dual, "package.json", .File, 100)
+        let _ = fi_fast_add_node(mut nodes, dual, "package-lock.json", .File, 100)
+        let _ = fi_fast_add_node(mut nodes, dual, "Cargo.toml", .File, 100)
+        let dual_nm = fi_fast_add_node(mut nodes, dual, "node_modules", .Dir, MIN_SIZE)
+        let dual_tgt = fi_fast_add_node(mut nodes, dual, "target", .Dir, MIN_SIZE)
+
+        // Bundle exclusion.
+        let app = fi_fast_add_node(mut nodes, work, "App.app", .Dir, 0)
+        let contents = fi_fast_add_node(mut nodes, app, "Contents", .Dir, 0)
+        let _ = fi_fast_add_node(mut nodes, contents, ".git", .Dir, 0)
+
+        fi_fast_propagate(mut nodes)
+        let tree = Tree { root_path: root.clone(), nodes }
+        let idx = FindingsIndex.build(tree, Bases.for_root(root), "", Map.new())
+        assert idx.modules == [dual_nm, js_ok_nm, in_js_nm]
+        assert idx.targets == [dual_tgt, in_rust_tgt, rust_tgt]
+        assert idx.gits == [in_git]
+    }
+}
+
+priv fn cam_snap_baseline_safe_total(found: Vec<Finding>, included: Vec<u64>) -> u64 {
+    let total: u64 = 0
+    for i in included {
+        let f = found[i]
+        if f.safety != .Safe { continue }
+        let nested = false
+        if f.path is .Some(path) {
+            for j in included {
+                let other = found[j]
+                if other.safety == .Safe && other.path is .Some(base) && path != base && at_or_under(path, base) {
+                    nested = true
+                    break
+                }
+            }
+        }
+        if !nested { total += f.size }
+    }
+    total
+}
+
+priv fn cam_snap_mk_finding(path: Option<str>, safety: Safety, size: u64) -> Finding {
+    Finding { title: "t", blurb: "b", safety, size, allocated: size, path: path.clone(), nodes: [], fix: .Trash }
+}
+
+test "safe_total matches quadratic reference across ASCII boundaries, slashes, duplicates, empty paths, and root" {
+    // 1. Adversarial ASCII ordering around '/' (47): ' ' (32), '-' (45), '.' (46) < '/' < '0' (48), '_' (95), 'a' (97).
+    let tricky: Vec<Finding> = [
+        cam_snap_mk_finding(.Some("/a/b"), .Safe, 100),
+        cam_snap_mk_finding(.Some("/a/b-extra"), .Safe, 200),
+        cam_snap_mk_finding(.Some("/a/b-extra/sub"), .Safe, 25),
+        cam_snap_mk_finding(.Some("/a/b.d"), .Safe, 300),
+        cam_snap_mk_finding(.Some("/a/b.d/child"), .Safe, 35),
+        cam_snap_mk_finding(.Some("/a/b space"), .Safe, 400),
+        cam_snap_mk_finding(.Some("/a/b/c"), .Safe, 50),
+        cam_snap_mk_finding(.Some("/a/b/c/d"), .Safe, 10),
+        cam_snap_mk_finding(.Some("/a/bc"), .Safe, 500),
+        cam_snap_mk_finding(.Some("/a/b0"), .Safe, 600),
+        cam_snap_mk_finding(.Some("/a"), .Review, 9999),
+        cam_snap_mk_finding(.Some("/a/b"), .ManageInApp, 8888),
+        cam_snap_mk_finding(.None, .Safe, 77),
+    ]
+    let all_tricky: Vec<u64> = []
+    for i in 0..tricky.len() { all_tricky.push(i) }
+    assert safe_total(tricky, all_tricky) == cam_snap_baseline_safe_total(tricky, all_tricky)
+    assert safe_total(tricky, all_tricky) == 100 + 200 + 300 + 400 + 500 + 600 + 77
+
+    // 2. Trailing slashes, double slashes, duplicates, duplicate indices, empty paths, and root "/".
+    let slashes: Vec<Finding> = [
+        cam_snap_mk_finding(.Some("/t"), .Safe, 10),
+        cam_snap_mk_finding(.Some("/t/"), .Safe, 20),
+        cam_snap_mk_finding(.Some("/t/a"), .Safe, 30),
+        cam_snap_mk_finding(.Some("/t//"), .Safe, 40),
+        cam_snap_mk_finding(.Some("/u/"), .Safe, 50),
+        cam_snap_mk_finding(.Some("/u/x"), .Safe, 60),
+        cam_snap_mk_finding(.Some("/u/-y"), .Safe, 70),
+        cam_snap_mk_finding(.Some("/dup"), .Safe, 80),
+        cam_snap_mk_finding(.Some("/dup"), .Safe, 90),
+        cam_snap_mk_finding(.Some("/dup/child"), .Safe, 100),
+    ]
+    let all_slashes: Vec<u64> = []
+    for i in 0..slashes.len() { all_slashes.push(i) }
+    assert safe_total(slashes, all_slashes) == cam_snap_baseline_safe_total(slashes, all_slashes)
+    // Duplicate indices in included list:
+    let dup_inc: Vec<u64> = [7, 7, 8, 9]
+    assert safe_total(slashes, dup_inc) == cam_snap_baseline_safe_total(slashes, dup_inc)
+    assert safe_total(slashes, [0]) == 10
+    assert safe_total(slashes, []) == 0
+
+    let roots: Vec<Finding> = [
+        cam_snap_mk_finding(.Some(""), .Safe, 3),
+        cam_snap_mk_finding(.Some("/"), .Safe, 5),
+        cam_snap_mk_finding(.Some("/"), .Safe, 7),
+        cam_snap_mk_finding(.Some("/abs"), .Safe, 11),
+        cam_snap_mk_finding(.Some("rel"), .Safe, 13),
+        cam_snap_mk_finding(.Some("rel/sub"), .Safe, 17),
+        cam_snap_mk_finding(.Some("rel-sib"), .Safe, 19),
+    ]
+    // Empty path + root + relative paths in every combination of subsets.
+    let subsets: Vec<Vec<u64>> = [
+        [0, 1, 2, 3, 4, 5, 6],
+        [1, 2, 3, 4, 5, 6],
+        [0, 3, 4, 5, 6],
+        [0, 4, 5, 6],
+        [3, 4, 5, 6],
+    ]
+    for sub in subsets {
+        assert safe_total(roots, sub) == cam_snap_baseline_safe_total(roots, sub)
+    }
+
+    // 3. Deterministic randomized parity across 80 adversarial subsets.
+    let pool: Vec<Option<str>> = [
+        .None, .Some(""), .Some("/"), .Some("/a"), .Some("/a/"), .Some("/a-"),
+        .Some("/a-/x"), .Some("/a.d"), .Some("/a.d/y"), .Some("/a/b"), .Some("/a/b/"),
+        .Some("/a/b-1"), .Some("/a/b-1/z"), .Some("/a/b.2"), .Some("/a/b/c"),
+        .Some("/a/bc"), .Some("/a/b0"), .Some("/a/b_"), .Some("/a/b "),
+        .Some("rel"), .Some("rel/x"), .Some("rel-y"),
+    ]
+    let seed: u64 = 17
+    for _ in 0..80 {
+        let found: Vec<Finding> = []
+        let inc: Vec<u64> = []
+        seed = (seed * 48271) % 2147483647
+        let count = 1 + (seed % 30)
+        for k in 0..count {
+            seed = (seed * 48271) % 2147483647
+            let p_ix = seed % pool.len()
+            seed = (seed * 48271) % 2147483647
+            let s_ix = seed % 4
+            let safety: Safety = if s_ix == 0 { .Review } else if s_ix == 1 { .ManageInApp } else { .Safe }
+            found.push(cam_snap_mk_finding(pool[p_ix].clone(), safety, 17 + k * 13))
+            inc.push(k)
+        }
+        assert safe_total(found, inc) == cam_snap_baseline_safe_total(found, inc)
+    }
+}
+
+priv fn frees_fast_cli_partial(src: str, dst: str, patch_len: u64, fill: u8)
+    needs { std.sys.Fs, std.sys.Process, std.os.Libc } fails { std.sys.IoError, std.sys.Nonzero, std.os.Errno } {
+    cli_bulk_clone_cp(src, dst)?
+    let fd = std.sys.Fs.open(dst, .ReadWriteNoFollow)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let _ = fd.pwrite(Vec.filled(patch_len, fill), 0)?
+}
+
+test "FreesFast cli_findings shares bulk_clones across projects and batches git hardlinks and wide partials" {
+    provide { RealTime, Darwin, std.sys.Host, std.os.Libc, ScanSys, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("petal-ff-cli")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = project_fixture(tmp.path())?
+        defer close_fixture(root)
+
+        // External clone sources so clones stay partial/incomplete unless all members are inside one finding.
+        scan_file("$root/ext_pure.bin", 262144)?
+        scan_file("$root/ext_part.bin", 262144)?
+
+        // 8 JS projects with cloned node_modules (exercises shared bulk_clones across multiple project dirs).
+        for p in 0..8 {
+            fixture_file(root, "ws/app_$p/package.json")?
+            fixture_file(root, "ws/app_$p/pnpm-lock.yaml")?
+            std.sys.Fs.make_dir_all("$root/ws/app_$p/node_modules/pkg")?
+            cli_bulk_clone_cp("$root/ext_pure.bin", "$root/ws/app_$p/node_modules/pkg/ext.js")?
+            if p == 0 {
+                scan_file("$root/ws/app_0/node_modules/pkg/shared.js", 131072)?
+            } else {
+                cli_bulk_clone_cp("$root/ws/app_0/node_modules/pkg/shared.js", "$root/ws/app_$p/node_modules/pkg/shared.js")?
+            }
+        }
+
+        // Rust project with 72 partial clones in target/ (>= PARALLEL_PARTIALS_MIN = 64).
+        fixture_file(root, "ws/rust_app/Cargo.toml")?
+        std.sys.Fs.make_dir_all("$root/ws/rust_app/target/debug")?
+        for i in 0..72 {
+            frees_fast_cli_partial("$root/ext_part.bin", "$root/ws/rust_app/target/debug/obj_$i", 16384, ((i & 127) + 1).to_u8())?
+        }
+
+        // Two git repos with internal AND cross-repo hardlinked loose objects in .git/objects/aa and bb.
+        std.sys.Fs.make_dir_all("$root/ws/repo_a/.git/objects/aa")?
+        std.sys.Fs.make_dir_all("$root/ws/repo_a/.git/objects/bb")?
+        std.sys.Fs.make_dir_all("$root/ws/repo_b/.git/objects/aa")?
+        for i in 0..10 {
+            scan_file("$root/ws/repo_a/.git/objects/aa/obj_$i", 8192)?
+            std.os.link_bytes("$root/ws/repo_a/.git/objects/aa/obj_$i", "$root/ws/repo_a/.git/objects/aa/dup_$i")?
+            if i < 5 {
+                std.os.link_bytes("$root/ws/repo_a/.git/objects/aa/obj_$i", "$root/ws/repo_a/.git/objects/bb/cross_$i")?
+            }
+            scan_file("$root/ws/repo_b/.git/objects/aa/bobj_$i", 12288)?
+            std.os.link_bytes("$root/ws/repo_b/.git/objects/aa/bobj_$i", "$root/ws/repo_b/.git/objects/aa/bdup_$i")?
+        }
+        scan_file("$root/ws/repo_a/.git/objects/pack/p.pack", 131072)?
+
+        provide { UserHome(root.clone()) } {
+            let full = scan(root)
+            let ref_resolved = resolve_findings(full, from_tree_min(full, Bases.for_root(root), 1))
+            for r in mut ref_resolved {
+                if r.finding.title == "node_modules" || r.finding.title == "Cargo build files" {
+                    r.paths.sort()
+                }
+            }
+            let (effective, fast_resolved) = cli_findings(root, 1)
+            assert effective == root
+            assert fast_resolved.len() == ref_resolved.len()
+            assert fast_resolved.len() == 3
+            assert findings_summary(effective, fast_resolved) == findings_summary(full.root_path, ref_resolved)
+            assert findings_json(effective, fast_resolved) == findings_json(full.root_path, ref_resolved)
+        }
+    }
+}
+
+priv fn dir_lookup_findings_add(mut nodes: Vec<Node>, parent: u64, name: str, kind: Kind, size: u64) -> u64 {
+    let ix = nodes.len()
+    nodes[parent].children.push(ix)
+    nodes.push(Node { name: name.clone(), kind, size, parent: .Some(parent), items: if kind == .File { 1 } else { 0 } })
+    ix
+}
+
+test "DirLookup FindingsIndex.build uses dir-only lookup with batched non-dir fallback for Docker.raw and file leaves" {
+    provide { RealTime, Darwin, UserHome("/dl-home"), std.sys.Host, std.os.Libc } {
+        // Wide home (> 4096 files):
+        // - Downloads is a regular .File (matched via fused project-walk non-dir fallback!)
+        // - .cargo/registry is a .Dir (matched in O(1) via folder_lookup_find_dir)
+        // - Docker.raw is a .File inside a wide excluded data/ dir (matched via post-walk single-pass fallback)
+        // - All other catalog entries are missing
+        let nodes: Vec<Node> = [Node { name: "dl-home", kind: .Dir, size: 0 }]
+        let dl_file = dir_lookup_findings_add(mut nodes, 0, "Downloads", .File, MIN_SIZE + 8192)
+        let cargo = dir_lookup_findings_add(mut nodes, 0, ".cargo", .Dir, MIN_SIZE + 4096)
+        let reg = dir_lookup_findings_add(mut nodes, cargo, "registry", .Dir, MIN_SIZE + 4096)
+        let lib = dir_lookup_findings_add(mut nodes, 0, "Library", .Dir, MIN_SIZE + 16384)
+        let containers = dir_lookup_findings_add(mut nodes, lib, "Containers", .Dir, MIN_SIZE + 16384)
+        let ddir = dir_lookup_findings_add(mut nodes, containers, "com.docker.docker", .Dir, MIN_SIZE + 16384)
+        let d1 = dir_lookup_findings_add(mut nodes, ddir, "Data", .Dir, MIN_SIZE + 16384)
+        let vms = dir_lookup_findings_add(mut nodes, d1, "vms", .Dir, MIN_SIZE + 16384)
+        let v0 = dir_lookup_findings_add(mut nodes, vms, "0", .Dir, MIN_SIZE + 16384)
+        let ddata = dir_lookup_findings_add(mut nodes, v0, "data", .Dir, MIN_SIZE + 16384)
+        for i in 0..4200 {
+            let _ = dir_lookup_findings_add(mut nodes, 0, "home_f_$i", .File, 1024)
+            let _ = dir_lookup_findings_add(mut nodes, ddata, "aux_f_$i", .File, 1024)
+        }
+        let docker_raw = dir_lookup_findings_add(mut nodes, ddata, "Docker.raw", .File, MIN_SIZE + 16384)
+        let tree = Tree { root_path: "/dl-home", nodes }
+        let bases = Bases { home: .Some("/dl-home") }
+        let idx = FindingsIndex.build(tree, bases, "/dl-home", Map.new())
+        let found = idx.findings(tree, MIN_SIZE)
+        let fresh = from_tree_min(tree, bases, MIN_SIZE)
+        assert found.len() == 3 && fresh.len() == 3
+        assert found[0].title == "Docker disk image" && found[0].nodes == [docker_raw]
+        assert found[1].title == "Downloads" && found[1].nodes == [dl_file]
+        assert found[2].title == "Cargo registry" && found[2].nodes == [reg]
+        for i in 0..3 {
+            assert found[i].title == fresh[i].title && found[i].nodes == fresh[i].nodes && found[i].size == fresh[i].size
+        }
+
+        // Root path itself matching a dir-only catalog entry (/dl-home/Downloads).
+        let root_dl = Tree { root_path: "/dl-home/Downloads", nodes: [
+            Node { name: "Downloads", kind: .Dir, size: MIN_SIZE + 1024, children: [1], items: 1 },
+            Node { name: "installer.dmg", kind: .File, size: MIN_SIZE + 1024, parent: .Some(0), items: 1 },
+        ] }
+        let root_found = from_tree_min(root_dl, Bases { home: .Some("/dl-home") }, MIN_SIZE)
+        assert root_found.len() == 1 && root_found[0].title == "Downloads" && root_found[0].nodes == [0]
+    }
+}
+
+priv fn fi_batch_add_node(mut nodes: Vec<Node>, parent: u64, name: str, kind: Kind, size: u64) -> u64 {
+    let ix = nodes.len()
+    nodes[parent].children.push(ix)
+    nodes.push(Node { name: name.clone(), kind, size, parent: .Some(parent), items: if kind == .File { 1 } else { 0 } })
+    ix
+}
+
+priv fn fi_batch_remove_child_by_name(mut tree: Tree, parent: u64, name: str) {
+    let found: Option<u64> = .None
+    for c in tree.nodes[parent].children {
+        if tree.nodes[c].name == name { found = .Some(c); break }
+    }
+    if found is .Some(ix) { tree.remove(ix) }
+}
+
+priv fn fi_batch_assert_merge_parity(tree: Tree, base: Vec<u64>, pending: Vec<u64>, track_added: bool) {
+    let got = base.clone()
+    let added: Vec<u64> = []
+    fi_merge_by_path(tree, mut got, pending.clone(), track_added, mut added)
+    let want = base.clone()
+    want.append_move(pending.clone())
+    fi_sort_dedup_by_path(tree, mut want)
+    assert got == want
+    if track_added {
+        let base_set: Set<u64> = Set.new()
+        for ix in base { let _ = base_set.insert(ix) }
+        let expected_new: Set<u64> = Set.new()
+        for ix in pending {
+            if !base_set.contains(ix) { let _ = expected_new.insert(ix) }
+        }
+        assert added.len() == expected_new.len()
+        let seen_added: Set<u64> = Set.new()
+        for ix in added {
+            assert expected_new.contains(ix)
+            assert seen_added.insert(ix)
+        }
+    }
+}
+
+test "FiBatch fi_merge_by_path, fi_sorted_contains and fi_sorted_remove_one match sort-dedup across all regimes" {
+    let nodes: Vec<Node> = [Node { name: "root", kind: .Dir, size: 0 }]
+    let work = fi_batch_add_node(mut nodes, 0, "work", .Dir, 0)
+    // Create 1200 named nodes with interleaved lexicographic names (including front "000_*" and end "zzz_*").
+    let all_ids: Vec<u64> = []
+    for i in 0..1000 {
+        let p = fi_batch_add_node(mut nodes, work, "p_${i}", .Dir, 0)
+        all_ids.push(fi_batch_add_node(mut nodes, p, "node_modules", .Dir, 4096))
+    }
+    let front_ids: Vec<u64> = []
+    let end_ids: Vec<u64> = []
+    let mid_ids: Vec<u64> = []
+    for i in 0..10 {
+        let pf = fi_batch_add_node(mut nodes, work, "000_front_${i}", .Dir, 0)
+        front_ids.push(fi_batch_add_node(mut nodes, pf, "node_modules", .Dir, 4096))
+        let pe = fi_batch_add_node(mut nodes, work, "zzz_end_${i}", .Dir, 0)
+        end_ids.push(fi_batch_add_node(mut nodes, pe, "node_modules", .Dir, 4096))
+        let pm = fi_batch_add_node(mut nodes, work, "p_500_mid_${i}", .Dir, 0)
+        mid_ids.push(fi_batch_add_node(mut nodes, pm, "node_modules", .Dir, 4096))
+    }
+    let tree = Tree { root_path: "/fibatch", nodes }
+
+    // 1. Empty base (cold build path) with duplicates and reverse order.
+    fi_batch_assert_merge_parity(tree, [], [end_ids[2], front_ids[1], end_ids[2], mid_ids[0], front_ids[1]], false)
+    fi_batch_assert_merge_parity(tree, [], [end_ids[2], front_ids[1], end_ids[2], mid_ids[0], front_ids[1]], true)
+
+    // Build sorted 1000-item base.
+    let base_large = all_ids.clone()
+    fi_sort_dedup_by_path(tree, mut base_large)
+
+    // 2. Small regime (K = 1, 2, 4) into 1000-item sorted base: front, middle, end, duplicates.
+    fi_batch_assert_merge_parity(tree, base_large, [front_ids[0]], true)
+    fi_batch_assert_merge_parity(tree, base_large, [end_ids[0]], true)
+    fi_batch_assert_merge_parity(tree, base_large, [base_large[500]], true)
+    fi_batch_assert_merge_parity(tree, base_large, [end_ids[1], front_ids[1]], false)
+    fi_batch_assert_merge_parity(tree, base_large, [mid_ids[2], base_large[0], front_ids[2], mid_ids[2]], true)
+
+    // 3. Medium regime (4 < K < P / 16: K = 5, 10, 50 into P = 1000): multi-inserts at same pos, front, end, duplicates.
+    let med5: Vec<u64> = [end_ids[3], front_ids[3], mid_ids[1], mid_ids[0], base_large[10]]
+    fi_batch_assert_merge_parity(tree, base_large, med5, true)
+    let med10: Vec<u64> = [
+        front_ids[4], front_ids[0], front_ids[2], mid_ids[4], mid_ids[2],
+        end_ids[4], end_ids[0], base_large[0], base_large[999], front_ids[0],
+    ]
+    fi_batch_assert_merge_parity(tree, base_large, med10, true)
+    fi_batch_assert_merge_parity(tree, base_large, med10, false)
+    let med50: Vec<u64> = []
+    for i in 0..10 {
+        med50.push(end_ids[9 - i])
+        med50.push(front_ids[9 - i])
+        med50.push(mid_ids[9 - i])
+        med50.push(base_large[i * 97])
+        med50.push(mid_ids[i])
+    }
+    fi_batch_assert_merge_parity(tree, base_large, med50, true)
+
+    // 4. Large-ratio regime (K * 16 >= P: K = 10 into P = 20, both all-duplicate and mixed).
+    let base_small: Vec<u64> = []
+    for i in 0..20 { base_small.push(all_ids[i]) }
+    fi_sort_dedup_by_path(tree, mut base_small)
+    fi_batch_assert_merge_parity(tree, base_small, med10, true)
+    fi_batch_assert_merge_parity(tree, base_small, med10, false)
+    let all_dups: Vec<u64> = []
+    for i in 0..10 { all_dups.push(base_small[i]) }
+    fi_batch_assert_merge_parity(tree, base_small, all_dups, true)
+
+    // 5. fi_sorted_contains and fi_sorted_remove_one on both small (<= 32) and large (> 32) lists.
+    assert fi_sorted_contains(tree, base_small, base_small[0])
+    assert fi_sorted_contains(tree, base_small, base_small[19])
+    assert !fi_sorted_contains(tree, base_small, front_ids[0])
+    assert fi_sorted_contains(tree, base_large, base_large[0])
+    assert fi_sorted_contains(tree, base_large, base_large[500])
+    assert fi_sorted_contains(tree, base_large, base_large[999])
+    assert !fi_sorted_contains(tree, base_large, front_ids[0])
+    assert !fi_sorted_contains(tree, base_large, end_ids[0])
+
+    let mut_large = base_large.clone()
+    assert !fi_sorted_remove_one(tree, mut mut_large, front_ids[0])
+    assert mut_large.len() == 1000
+    let first_id = mut_large[0]
+    let mid_id = mut_large[500]
+    let last_id = mut_large[999]
+    assert fi_sorted_remove_one(tree, mut mut_large, first_id)
+    assert fi_sorted_remove_one(tree, mut mut_large, mid_id)
+    assert fi_sorted_remove_one(tree, mut mut_large, last_id)
+    assert !fi_sorted_remove_one(tree, mut mut_large, mid_id)
+    assert mut_large.len() == 997
+    assert !fi_sorted_contains(tree, mut_large, first_id)
+    assert !fi_sorted_contains(tree, mut_large, mid_id)
+    assert !fi_sorted_contains(tree, mut_large, last_id)
+    // Verify remaining order matches fi_sort_dedup_by_path.
+    let check_sorted = mut_large.clone()
+    fi_sort_dedup_by_path(tree, mut check_sorted)
+    assert mut_large == check_sorted
+}
+
+test "FiBatch fi_apply_splice parity across K = 1, 2, 4, 5, 10, 50, 200 shallow inserts, duplicates, removals and gits" {
+    provide { RealTime, Darwin, UserHome(""), std.sys.Host, std.os.Libc } {
+        let tmp = std.r#test.TempDir.with_prefix("petal-fi-batch-splice")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = project_fixture(tmp.path())?
+        defer close_fixture(root)
+        std.sys.Fs.make_dir_all("$root/work")?
+
+        let nodes: Vec<Node> = [Node { name: display_name(root), kind: .Dir, size: 0 }]
+        let work = fi_batch_add_node(mut nodes, 0, "work", .Dir, 0)
+        let owner_cache: Map<u64, bool> = Map.new()
+
+        // 400 pre-existing active projects (modules + targets + gits).
+        let active_dirs: Vec<u64> = []
+        for p in 0..400 {
+            let d = fi_batch_add_node(mut nodes, work, "act_${p}", .Dir, 0)
+            let _ = fi_batch_add_node(mut nodes, d, "package.json", .File, 512)
+            let _ = fi_batch_add_node(mut nodes, d, "yarn.lock", .File, 512)
+            let nm = fi_batch_add_node(mut nodes, d, "node_modules", .Dir, 0)
+            let _ = fi_batch_add_node(mut nodes, nm, "a.js", .File, 200_000)
+            let _ = fi_batch_add_node(mut nodes, d, "Cargo.toml", .File, 512)
+            let _ = fi_batch_add_node(mut nodes, d, "target", .Dir, 200_000)
+            let g = fi_batch_add_node(mut nodes, d, ".git", .Dir, 0)
+            let objs = fi_batch_add_node(mut nodes, g, "objects", .Dir, 0)
+            let b0 = fi_batch_add_node(mut nodes, objs, "ab", .Dir, 0)
+            let _ = fi_batch_add_node(mut nodes, b0, "obj", .File, 100_000)
+            owner_cache.insert(d, true)
+            active_dirs.push(d)
+        }
+
+        // 272 inactive candidate projects (missing lockfile and Cargo.toml; no .git yet).
+        let cand_dirs: Vec<u64> = []
+        for c in 0..272 {
+            let d = fi_batch_add_node(mut nodes, work, "act_${c}_cand", .Dir, 0)
+            let _ = fi_batch_add_node(mut nodes, d, "package.json", .File, 512)
+            let nm = fi_batch_add_node(mut nodes, d, "node_modules", .Dir, 0)
+            let _ = fi_batch_add_node(mut nodes, nm, "b.js", .File, 200_000)
+            let _ = fi_batch_add_node(mut nodes, d, "target", .Dir, 200_000)
+            owner_cache.insert(d, true)
+            cand_dirs.push(d)
+        }
+
+        fi_fast_propagate(mut nodes)
+        let tree = Tree { root_path: root.clone(), nodes }
+        let bases = Bases.for_root(root)
+        let idx = FindingsIndex.build(tree, bases, "", owner_cache.clone())
+
+        // Activate candidates in batches of K = 1, 2, 4, 5, 10, 50, 200 (plus duplicate shallow_dirs).
+        let cursor: u64 = 0
+        for k in [1u64, 2, 4, 5, 10, 50, 200] {
+            let shallow: Vec<u64> = []
+            for j in 0..k {
+                let d = cand_dirs[cursor + j]
+                let _ = fi_batch_add_node(mut tree.nodes, d, "pnpm-lock.yaml", .File, 512)
+                let _ = fi_batch_add_node(mut tree.nodes, d, "Cargo.toml", .File, 512)
+                let g = fi_batch_add_node(mut tree.nodes, d, ".git", .Dir, 0)
+                let objs = fi_batch_add_node(mut tree.nodes, g, "objects", .Dir, 0)
+                let b0 = fi_batch_add_node(mut tree.nodes, objs, "cd", .Dir, 0)
+                let _ = fi_batch_add_node(mut tree.nodes, b0, "obj", .File, 100_000)
+                shallow.push(d)
+                // Also test intra-batch duplicate shallow dir and already-indexed active dir.
+                if j == 0 {
+                    shallow.push(d)
+                    shallow.push(active_dirs[0])
+                }
+            }
+            cursor += k
+            fi_apply_splice(mut idx, tree, StructuralDelta { shallow_dirs: shallow })
+            let ref_idx = FindingsIndex.build(tree, bases, "", owner_cache.clone())
+            fi_fast_assert_index_eq(tree, idx, ref_idx)
+        }
+
+        // Mixed inserts + marker removals + detached subtree in a single splice!
+        let mixed_shallow: Vec<u64> = []
+        let mixed_new_dirs: Vec<u64> = []
+        // Remove markers from 10 active dirs (6 lose yarn.lock, 6 lose Cargo.toml).
+        for j in 0..6 {
+            fi_batch_remove_child_by_name(mut tree, active_dirs[j], "yarn.lock")
+            fi_batch_remove_child_by_name(mut tree, active_dirs[j + 3], "Cargo.toml")
+            mixed_shallow.push(active_dirs[j])
+            mixed_shallow.push(active_dirs[j + 3])
+        }
+        // Detach 5 active dirs completely.
+        for j in 20..25 { tree.remove(active_dirs[j]) }
+        // Add a brand new non-Cargo target dir via delta.new_dirs (exercises fi_sorted_contains).
+        let plain_parent = fi_batch_add_node(mut tree.nodes, work, "plain_new", .Dir, 0)
+        owner_cache.insert(plain_parent, true)
+        idx.owner_cache.insert(plain_parent, true)
+        let plain_tgt = fi_batch_add_node(mut tree.nodes, plain_parent, "target", .Dir, 0)
+        let inner = fi_batch_add_node(mut tree.nodes, plain_tgt, "inner_pkg", .Dir, 0)
+        owner_cache.insert(inner, true)
+        idx.owner_cache.insert(inner, true)
+        let _ = fi_batch_add_node(mut tree.nodes, inner, "package.json", .File, 512)
+        let _ = fi_batch_add_node(mut tree.nodes, inner, "bun.lock", .File, 512)
+        let _ = fi_batch_add_node(mut tree.nodes, inner, "node_modules", .Dir, 200_000)
+        mixed_new_dirs.push(plain_tgt)
+
+        fi_apply_splice(mut idx, tree, StructuralDelta {
+            shallow_dirs: mixed_shallow,
+            new_dirs: mixed_new_dirs,
+        })
+        let ref_mixed = FindingsIndex.build(tree, bases, "", owner_cache.clone())
+        fi_fast_assert_index_eq(tree, idx, ref_mixed)
+    }
+}
+
+test "FiBatch newly qualifying Cargo targets prune nested findings in small and batch regimes while keeping ASCII-adjacent siblings" {
+    provide { RealTime, Darwin, UserHome(""), std.sys.Host, std.os.Libc } {
+        let tmp = std.r#test.TempDir.with_prefix("petal-fi-batch-prune")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = project_fixture(tmp.path())?
+        defer close_fixture(root)
+        std.sys.Fs.make_dir_all("$root/work")?
+
+        let nodes: Vec<Node> = [Node { name: display_name(root), kind: .Dir, size: 0 }]
+        let work = fi_batch_add_node(mut nodes, 0, "work", .Dir, 0)
+        let owner_cache: Map<u64, bool> = Map.new()
+
+        // Create 15 parent dirs, each with:
+        // - non-Cargo `target/` containing nested JS, Rust, and Git projects
+        // - ASCII-adjacent sibling dirs around '/' (47): `target-sib` ('-'=45), `target.d` ('.'=46),
+        //   `target0` ('0'=48), `target_2` ('_'=95), each holding a valid JS + Rust + Git project!
+        let parents: Vec<u64> = []
+        for i in 0..15 {
+            let p = fi_batch_add_node(mut nodes, work, "box_${i}", .Dir, 0)
+            owner_cache.insert(p, true)
+            parents.push(p)
+
+            let tgt = fi_batch_add_node(mut nodes, p, "target", .Dir, 0)
+            let inner = fi_batch_add_node(mut nodes, tgt, "nested", .Dir, 0)
+            owner_cache.insert(inner, true)
+            let _ = fi_batch_add_node(mut nodes, inner, "package.json", .File, 512)
+            let _ = fi_batch_add_node(mut nodes, inner, "yarn.lock", .File, 512)
+            let _ = fi_batch_add_node(mut nodes, inner, "node_modules", .Dir, 5_000_000)
+            let _ = fi_batch_add_node(mut nodes, inner, "Cargo.toml", .File, 512)
+            let _ = fi_batch_add_node(mut nodes, inner, "target", .Dir, 5_000_000)
+            let g = fi_batch_add_node(mut nodes, inner, ".git", .Dir, 0)
+            let objs = fi_batch_add_node(mut nodes, g, "objects", .Dir, 0)
+            let b0 = fi_batch_add_node(mut nodes, objs, "aa", .Dir, 0)
+            let _ = fi_batch_add_node(mut nodes, b0, "obj", .File, 5_000_000)
+
+            for sib_name in ["target-sib", "target.d", "target0", "target_2"] {
+                let sib = fi_batch_add_node(mut nodes, p, sib_name, .Dir, 0)
+                owner_cache.insert(sib, true)
+                let _ = fi_batch_add_node(mut nodes, sib, "package.json", .File, 512)
+                let _ = fi_batch_add_node(mut nodes, sib, "yarn.lock", .File, 512)
+                let _ = fi_batch_add_node(mut nodes, sib, "node_modules", .Dir, 5_000_000)
+                let _ = fi_batch_add_node(mut nodes, sib, "Cargo.toml", .File, 512)
+                let _ = fi_batch_add_node(mut nodes, sib, "target", .Dir, 5_000_000)
+                let sg = fi_batch_add_node(mut nodes, sib, ".git", .Dir, 0)
+                let sobjs = fi_batch_add_node(mut nodes, sg, "objects", .Dir, 0)
+                let sb0 = fi_batch_add_node(mut nodes, sobjs, "bb", .Dir, 0)
+                let _ = fi_batch_add_node(mut nodes, sb0, "obj", .File, 5_000_000)
+            }
+        }
+
+        fi_fast_propagate(mut nodes)
+        let tree = Tree { root_path: root.clone(), nodes }
+        let bases = Bases.for_root(root)
+        let idx = FindingsIndex.build(tree, bases, "", owner_cache.clone())
+        assert idx.modules.len() == 15 * 5 && idx.targets.len() == 15 * 5 && idx.gits.len() == 15 * 5
+
+        // Step 1: Small regime (K = 1) adds Cargo.toml -> prunes box_0/target/nested/*, preserves all 4 siblings.
+        let _ = fi_batch_add_node(mut tree.nodes, parents[0], "Cargo.toml", .File, 512)
+        fi_apply_splice(mut idx, tree, StructuralDelta { shallow_dirs: [parents[0]] })
+        let ref1 = FindingsIndex.build(tree, bases, "", owner_cache.clone())
+        fi_fast_assert_index_eq(tree, idx, ref1)
+
+        // Step 2: Small regime boundary (K = 4) adds Cargo.toml to box_1..=box_4.
+        let s4: Vec<u64> = []
+        for i in 1..5 {
+            let _ = fi_batch_add_node(mut tree.nodes, parents[i], "Cargo.toml", .File, 512)
+            s4.push(parents[i])
+        }
+        fi_apply_splice(mut idx, tree, StructuralDelta { shallow_dirs: s4 })
+        let ref2 = FindingsIndex.build(tree, bases, "", owner_cache.clone())
+        fi_fast_assert_index_eq(tree, idx, ref2)
+
+        // Step 3: Batch regime (K = 10 > 4) adds Cargo.toml to box_5..=box_14.
+        let s10: Vec<u64> = []
+        for i in 5..15 {
+            let _ = fi_batch_add_node(mut tree.nodes, parents[i], "Cargo.toml", .File, 512)
+            s10.push(parents[i])
+        }
+        fi_apply_splice(mut idx, tree, StructuralDelta { shallow_dirs: s10 })
+        let ref3 = FindingsIndex.build(tree, bases, "", owner_cache.clone())
+        fi_fast_assert_index_eq(tree, idx, ref3)
+        assert idx.modules.len() == 15 * 4 && idx.targets.len() == 15 * 5 && idx.gits.len() == 15 * 4
+
+        // Step 4: Reverse via small removal (K = 4) then batch removal (K = 11 > 4) -> rediscovers all nested!
+        let r4: Vec<u64> = []
+        for i in 0..4 {
+            fi_batch_remove_child_by_name(mut tree, parents[i], "Cargo.toml")
+            r4.push(parents[i])
+        }
+        fi_apply_splice(mut idx, tree, StructuralDelta { shallow_dirs: r4 })
+        let ref4 = FindingsIndex.build(tree, bases, "", owner_cache.clone())
+        fi_fast_assert_index_eq(tree, idx, ref4)
+
+        let r11: Vec<u64> = []
+        for i in 4..15 {
+            fi_batch_remove_child_by_name(mut tree, parents[i], "Cargo.toml")
+            r11.push(parents[i])
+        }
+        fi_apply_splice(mut idx, tree, StructuralDelta { shallow_dirs: r11 })
+        let ref5 = FindingsIndex.build(tree, bases, "", owner_cache.clone())
+        fi_fast_assert_index_eq(tree, idx, ref5)
+        assert idx.modules.len() == 15 * 5 && idx.targets.len() == 15 * 5 && idx.gits.len() == 15 * 5
+    }
+}
+
+test "FiBatch single splice adding P/Cargo.toml and removing nested Q/Cargo.toml discards hidden rescan while preserving outside rescans" {
+    provide { RealTime, Darwin, UserHome(""), std.sys.Host, std.os.Libc } {
+        let tmp = std.r#test.TempDir.with_prefix("petal-fi-batch-rescan-filter")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = project_fixture(tmp.path())?
+        defer close_fixture(root)
+        std.sys.Fs.make_dir_all("$root/work")?
+
+        // Test both small-batch (N = 1) and large-batch (N = 6 > FI_SMALL_BATCH) regimes,
+        // and both [Q, P] and [P, Q] shallow_dirs orderings.
+        for count in [1u64, 6] {
+            for q_first in [true, false] {
+                let nodes: Vec<Node> = [Node { name: display_name(root), kind: .Dir, size: 0 }]
+                let work = fi_batch_add_node(mut nodes, 0, "work", .Dir, 0)
+                let owner_cache: Map<u64, bool> = Map.new()
+
+                let p_dirs: Vec<u64> = []
+                let p_tgts: Vec<u64> = []
+                let q_dirs: Vec<u64> = []
+                let q_tgts: Vec<u64> = []
+                let hidden_nms: Vec<u64> = []
+                let r_dirs: Vec<u64> = []
+                let r_tgts: Vec<u64> = []
+                let outside_nms: Vec<u64> = []
+
+                for i in 0..count {
+                    // P initially has no Cargo.toml, so P/target is non-Cargo.
+                    // Inside P/target sits Q (Cargo.toml + Q/target), and inside Q/target sits sub/node_modules.
+                    let p = fi_batch_add_node(mut nodes, work, "p_${i}", .Dir, 0)
+                    owner_cache.insert(p, true)
+                    let pt = fi_batch_add_node(mut nodes, p, "target", .Dir, 0)
+                    let q = fi_batch_add_node(mut nodes, pt, "q_${i}", .Dir, 0)
+                    owner_cache.insert(q, true)
+                    let _ = fi_batch_add_node(mut nodes, q, "Cargo.toml", .File, 512)
+                    let qt = fi_batch_add_node(mut nodes, q, "target", .Dir, 0)
+                    let sub = fi_batch_add_node(mut nodes, qt, "sub", .Dir, 0)
+                    owner_cache.insert(sub, true)
+                    let _ = fi_batch_add_node(mut nodes, sub, "package.json", .File, 512)
+                    let _ = fi_batch_add_node(mut nodes, sub, "yarn.lock", .File, 512)
+                    let hnm = fi_batch_add_node(mut nodes, sub, "node_modules", .Dir, MIN_SIZE)
+                    p_dirs.push(p)
+                    p_tgts.push(pt)
+                    q_dirs.push(q)
+                    q_tgts.push(qt)
+                    hidden_nms.push(hnm)
+
+                    // Outside project R (not under P/target) also loses R/Cargo.toml in the same splice:
+                    // its R/target/out_sub/node_modules MUST be discovered by the rescan!
+                    let r = fi_batch_add_node(mut nodes, work, "r_${i}", .Dir, 0)
+                    owner_cache.insert(r, true)
+                    let _ = fi_batch_add_node(mut nodes, r, "Cargo.toml", .File, 512)
+                    let rt = fi_batch_add_node(mut nodes, r, "target", .Dir, 0)
+                    let osub = fi_batch_add_node(mut nodes, rt, "out_sub", .Dir, 0)
+                    owner_cache.insert(osub, true)
+                    let _ = fi_batch_add_node(mut nodes, osub, "package.json", .File, 512)
+                    let _ = fi_batch_add_node(mut nodes, osub, "pnpm-lock.yaml", .File, 512)
+                    let onm = fi_batch_add_node(mut nodes, osub, "node_modules", .Dir, MIN_SIZE)
+                    r_dirs.push(r)
+                    r_tgts.push(rt)
+                    outside_nms.push(onm)
+                }
+
+                fi_fast_propagate(mut nodes)
+                let tree = Tree { root_path: root.clone(), nodes }
+                let bases = Bases.for_root(root)
+                let idx = FindingsIndex.build(tree, bases, "", owner_cache.clone())
+                // Initially Q/target and R/target are indexed, and neither hidden_nms nor outside_nms is indexed.
+                assert idx.targets.len() == count * 2
+                assert idx.modules.is_empty()
+
+                // Single splice: add P/Cargo.toml AND remove Q/Cargo.toml AND remove R/Cargo.toml!
+                let shallow: Vec<u64> = []
+                for i in 0..count {
+                    let _ = fi_batch_add_node(mut tree.nodes, p_dirs[i], "Cargo.toml", .File, 512)
+                    fi_batch_remove_child_by_name(mut tree, q_dirs[i], "Cargo.toml")
+                    fi_batch_remove_child_by_name(mut tree, r_dirs[i], "Cargo.toml")
+                    if q_first {
+                        shallow.push(q_dirs[i])
+                        shallow.push(p_dirs[i])
+                    } else {
+                        shallow.push(p_dirs[i])
+                        shallow.push(q_dirs[i])
+                    }
+                    shallow.push(r_dirs[i])
+                }
+
+                // 1. Single-splice fi_apply_splice parity.
+                let idx_direct = idx.clone()
+                let idx_trash = idx.clone()
+                fi_apply_splice(mut idx, tree, StructuralDelta { shallow_dirs: shallow })
+                let ref_idx = FindingsIndex.build(tree, bases, "", owner_cache.clone())
+                fi_fast_assert_index_eq(tree, idx, ref_idx)
+                for hnm in hidden_nms { assert !idx.modules.contains(hnm) }
+                for onm in outside_nms { assert idx.modules.contains(onm) }
+                for pt in p_tgts { assert idx.targets.contains(pt) }
+                for qt in q_tgts { assert !idx.targets.contains(qt) }
+
+                // 2. Direct fi_apply_shallow_batch where batch explicitly contains both
+                //    add_targets=[P/target] and rem_targets=[Q/target, R/target], plus scan_roots=[P/target].
+                let batch = FiShallowBatch {}
+                let direct_roots: Vec<u64> = []
+                for i in 0..count {
+                    batch.add_targets.push(p_tgts[i])
+                    batch.rem_targets.push(q_tgts[i])
+                    batch.rem_targets.push(r_tgts[i])
+                    direct_roots.push(p_tgts[i])
+                }
+                fi_apply_shallow_batch(mut idx_direct, tree, move batch, mut direct_roots)
+                for qt in q_tgts { assert !direct_roots.contains(qt) }
+                for pt in p_tgts { assert !direct_roots.contains(pt) }
+                assert direct_roots.len() == count
+                for rt in r_tgts { assert direct_roots.contains(rt) }
+
+                // 3. fi_apply_trash with stale owner_cache[P]=false on real dirs so Q queues Q/target
+                //    before P evicts owner_cache[P] and adds P/target in the same batch.
+                let mp: Set<u64> = Set.new()
+                for i in 0..count {
+                    std.sys.Fs.make_dir_all("$root/work/p_${i}")?
+                    std.sys.Fs.make_dir_all("$root/work/r_${i}")?
+                    idx_trash.owner_cache.insert(p_dirs[i], false)
+                    let _ = mp.insert(q_dirs[i])
+                    let _ = mp.insert(p_dirs[i])
+                    let _ = mp.insert(r_dirs[i])
+                }
+                fi_apply_trash(mut idx_trash, tree, mp)
+                fi_fast_assert_index_eq(tree, idx_trash, ref_idx)
+                for hnm in hidden_nms { assert !idx_trash.modules.contains(hnm) }
+                for onm in outside_nms { assert idx_trash.modules.contains(onm) }
+            }
+        }
+    }
+}
+
+test "BulkFb cli_findings flips sticky bulk_fallback and matches APFS output with excluded dirs" {
+    provide { RealTime, Darwin, std.sys.Host, std.os.Libc, ScanSys, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("petal-bf-findings")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = project_fixture(tmp.path())?
+        defer close_fixture(root)
+
+        // Real projects (JS, Rust, Git) + hardlinks + catalog folder.
+        for i in 0..4 {
+            fixture_file(root, "work/js_$i/package.json")?
+            fixture_file(root, "work/js_$i/yarn.lock")?
+            scan_file("$root/work/js_$i/node_modules/pkg/index.js", 16384)?
+            fixture_file(root, "work/rs_$i/Cargo.toml")?
+            scan_file("$root/work/rs_$i/target/debug/bin_$i", 24576)?
+            scan_file("$root/work/repo_$i/.git/objects/aa/obj_$i", 16384)?
+            scan_file("$root/work/repo_$i/.git/objects/bb/obj_$i", 8192)?
+        }
+        scan_file("$root/work/js_0/node_modules/pkg/hl_a", 12288)?
+        std.os.link_bytes("$root/work/js_0/node_modules/pkg/hl_a", "$root/work/js_0/node_modules/pkg/hl_b")?
+        scan_file("$root/Downloads/archive.tar", 65536)?
+        scan_file("$root/Downloads/nested/item.bin", 16384)?
+
+        // Excluded directories that .ProjectScan must skip before fstatat.
+        for excl in [
+            ".cache/fake", ".vscode/ext", "Library/AppSupport/fake",
+            "Applications/App.app/Contents", "work/Editor.app/Contents",
+            "work/Helper.framework/Versions",
+        ] {
+            fixture_file(root, "$excl/package.json")?
+            fixture_file(root, "$excl/yarn.lock")?
+            scan_file("$root/$excl/node_modules/bad.js", 32768)?
+            fixture_file(root, "$excl/Cargo.toml")?
+            scan_file("$root/$excl/target/bad.bin", 32768)?
+        }
+
+        provide { UserHome(root.clone()) } {
+            let (ref_root, ref_resolved) = cli_findings(root, 1)
+            assert ref_resolved.len() == 4
+
+            let fault = BulkFault { err: std.os.ENOTSUP, track_calls: true }
+            let (fb_root, fb_resolved) = cli_findings(root, 1, true, fault)
+            assert fb_root == ref_root
+            assert fb_resolved.len() == ref_resolved.len()
+            assert findings_summary(fb_root, fb_resolved) == findings_summary(ref_root, ref_resolved)
+            assert findings_json(fb_root, fb_resolved) == findings_json(ref_root, ref_resolved)
+            // Phase 1 catalog targets flip sticky bulk_fallback immediately; Phase 2 project
+            // discovery + all nested dirs skip ScanSys.bulk completely.
+            assert fault.calls.load(.Relaxed) >= 1 && fault.calls.load(.Relaxed) <= 4
+        }
+    }
+}
+
+priv fn gitloose_add(mut nodes: Vec<Node>, parent: u64, name: str, kind: Kind, size: u64) -> u64 {
+    let ix = nodes.len()
+    nodes[parent].children.push(ix)
+    nodes.push(Node { name: name.clone(), kind, size, parent: .Some(parent), items: if kind == .File { 1 } else { 0 } })
+    ix
+}
+
+priv fn gitloose_assert_findings_eq(got: Vec<Finding>, want: Vec<Finding>) {
+    assert got.len() == want.len()
+    for i in 0..got.len() {
+        assert got[i].title == want[i].title
+        assert got[i].path == want[i].path
+        assert got[i].nodes == want[i].nodes
+        assert got[i].allocated == want[i].allocated
+        assert got[i].size == want[i].size
+        assert got[i].safety == want[i].safety
+        assert got[i].fix == want[i].fix
+    }
+}
+
+priv fn gitloose_assert_session_parity(s: Session, home: str) needs { Platform } {
+    let bases = bases_with_home(s.tree.root_path, home)
+    let fresh_idx = FindingsIndex.build(s.tree, bases, home, Map.new())
+    fi_fast_assert_index_eq(s.tree, s.findings_index, fresh_idx)
+    let expected = fresh_idx.findings(s.tree, MIN_SIZE)
+    gitloose_assert_findings_eq(s.findings, expected)
+}
+
+@derive(Copy)
+priv struct GitLooseRepoIds {
+    repo: u64
+    git: u64
+    objs: u64
+    ab: u64
+    pack: u64
+}
+
+priv fn gitloose_add_repo(mut nodes: Vec<Node>, work: u64, name: str,
+                          ab_size: u64, cd_size: u64, pack_size: u64) -> GitLooseRepoIds {
+    let repo = gitloose_add(mut nodes, work, name, .Dir, 0)
+    let git = gitloose_add(mut nodes, repo, ".git", .Dir, 0)
+    let _ = gitloose_add(mut nodes, git, "HEAD", .File, 64)
+    let objs = gitloose_add(mut nodes, git, "objects", .Dir, 0)
+    let ab = gitloose_add(mut nodes, objs, "ab", .Dir, 0)
+    let _ = gitloose_add(mut nodes, ab, "obj1", .File, ab_size)
+    let cd = gitloose_add(mut nodes, objs, "cd", .Dir, 0)
+    let _ = gitloose_add(mut nodes, cd, "obj2", .File, cd_size)
+    let pack = gitloose_add(mut nodes, objs, "pack", .Dir, 0)
+    let _ = gitloose_add(mut nodes, pack, "p.pack", .File, pack_size)
+    GitLooseRepoIds { repo, git, objs, ab, pack }
+}
+
+test "GitLoose cache matches cold findings across min_size thresholds, direct mutations, and unrelated edits" {
+    provide { RealTime, Darwin, std.sys.Host, std.os.Libc } {
+        let tmp = std.r#test.TempDir.with_prefix("petal-pr-gitloose-warm")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = project_fixture(tmp.path())?
+        defer close_fixture(root)
+        provide { UserHome(root.clone()) } {
+            let nodes: Vec<Node> = [Node { name: display_name(root), kind: .Dir, size: 0 }]
+            let dl = gitloose_add(mut nodes, 0, "Downloads", .Dir, 0)
+            let _ = gitloose_add(mut nodes, dl, "dl.bin", .File, MIN_SIZE + 4096)
+            let work = gitloose_add(mut nodes, 0, "work", .Dir, 0)
+            let r0 = gitloose_add_repo(mut nodes, work, "r0", 15_000_000, 10_000_000, 30_000_000)
+            let r1 = gitloose_add_repo(mut nodes, work, "r1", 20_000_000, 10_000_000, 20_000_000)
+            let r2 = gitloose_add_repo(mut nodes, work, "r2", 1_000_000, 500_000, 40_000_000)
+            fi_fast_propagate(mut nodes)
+
+            let tree = Tree { root_path: root.clone(), nodes }
+            let bases = bases_with_home(root, root)
+            let idx = FindingsIndex.build(tree, bases, root, Map.new())
+            assert idx.git_loose.is_empty()
+
+            // Cold vs warm parity across different min_size thresholds.
+            let cold_min = idx.findings(tree, MIN_SIZE)
+            assert idx.git_loose.len() == 3
+            assert idx.git_loose.lookup(r2.git) == .Some(GitLooseEntry {
+                loose: 1_500_000,
+                git_size: tree.nodes[r2.git].size,
+                git_items: tree.nodes[r2.git].items,
+            })
+            let warm_min = idx.findings(tree, MIN_SIZE)
+            gitloose_assert_findings_eq(warm_min, cold_min)
+            let fresh_min = from_tree_min(tree, bases, MIN_SIZE)
+            gitloose_assert_findings_eq(warm_min, fresh_min)
+
+            let warm_low = idx.findings(tree, 1)
+            let fresh_low = from_tree_min(tree, bases, 1)
+            gitloose_assert_findings_eq(warm_low, fresh_low)
+
+            // Defense-in-depth: direct size-changing tree mutation without Session.splice
+            // invalidates via `(git_size, git_items)`; an equal-total direct swap requires
+            // explicit ancestor eviction (production paths always evict ancestors explicitly).
+            let tree_direct = tree.clone()
+            let idx_direct = idx.clone()
+            tree_direct.nodes[r0.ab].size += 8192
+            tree_direct.nodes[r0.objs].size += 8192
+            tree_direct.nodes[r0.git].size += 8192
+            let got_direct = idx_direct.findings(tree_direct, MIN_SIZE)
+            let want_direct = from_tree_min(tree_direct, bases, MIN_SIZE)
+            gitloose_assert_findings_eq(got_direct, want_direct)
+            assert idx_direct.git_loose.lookup(r0.git) == .Some(GitLooseEntry {
+                loose: 25_008_192,
+                git_size: tree_direct.nodes[r0.git].size,
+                git_items: tree_direct.nodes[r0.git].items,
+            })
+            let direct_size = tree_direct.nodes[r0.git].size
+            let direct_items = tree_direct.nodes[r0.git].items
+            tree_direct.nodes[r0.ab].size += 4096
+            tree_direct.nodes[r0.pack].size -= 4096
+            assert tree_direct.nodes[r0.git].size == direct_size && tree_direct.nodes[r0.git].items == direct_items
+            fi_evict_git_loose_ancestors(mut idx_direct, tree_direct, [r0.ab])
+            let got_direct_swap = idx_direct.findings(tree_direct, MIN_SIZE)
+            let want_direct_swap = from_tree_min(tree_direct, bases, MIN_SIZE)
+            gitloose_assert_findings_eq(got_direct_swap, want_direct_swap)
+            assert idx_direct.git_loose.lookup(r0.git) == .Some(GitLooseEntry {
+                loose: 25_012_288,
+                git_size: direct_size,
+                git_items: direct_items,
+            })
+
+            // Session.splice unrelated edit in Downloads leaves all git_loose entries warm (verified via sentinel).
+            let s = Session { root: root.clone(), tree: move tree, findings_index: move idx, findings: move cold_min }
+            let r1_orig = s.findings_index.git_loose.lookup(r1.git) ?? GitLooseEntry { loose: 0, git_size: 0, git_items: 0 }
+            let sentinel = GitLooseEntry { loose: r1_orig.loose + 123, git_size: r1_orig.git_size, git_items: r1_orig.git_items }
+            s.findings_index.git_loose.insert(r1.git, sentinel)
+            s.splice(FoldersRead {
+                fresh: [Fresh { ix: dl, targeted: true, files: [FilePatch { name: "dl.bin", present: true, size: MIN_SIZE + 8192 }] }],
+            }, .None)
+            // r1 stayed warm and untouched!
+            assert s.findings_index.git_loose.lookup(r1.git) == .Some(sentinel)
+            // Restore r1 and verify bit-exact parity after another unrelated splice.
+            s.findings_index.git_loose.insert(r1.git, r1_orig)
+            s.splice(FoldersRead {
+                fresh: [Fresh { ix: dl, targeted: true, files: [FilePatch { name: "dl.bin", present: true, size: MIN_SIZE + 12288 }] }],
+            }, .None)
+            assert s.findings_index.git_loose.len() == 3
+            gitloose_assert_session_parity(s, root)
+        }
+    }
+}
+
+test "GitLoose edits and same-size same-item swap inside .git/objects invalidate only that repo with exact parity" {
+    provide { RealTime, Darwin, std.sys.Host, std.os.Libc } {
+        let tmp = std.r#test.TempDir.with_prefix("petal-pr-gitloose-swap")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = project_fixture(tmp.path())?
+        defer close_fixture(root)
+        provide { UserHome(root.clone()) } {
+            let nodes: Vec<Node> = [Node { name: display_name(root), kind: .Dir, size: 0 }]
+            let work = gitloose_add(mut nodes, 0, "work", .Dir, 0)
+            let r0 = gitloose_add_repo(mut nodes, work, "r0", 20_000_000, 10_000_000, 40_000_000)
+            let r1 = gitloose_add_repo(mut nodes, work, "r1", 15_000_000, 10_000_000, 20_000_000)
+            fi_fast_propagate(mut nodes)
+
+            let tree = Tree { root_path: root.clone(), nodes }
+            let bases = bases_with_home(root, root)
+            let idx = FindingsIndex.build(tree, bases, root, Map.new())
+            let f0 = idx.findings(tree, MIN_SIZE)
+            let s = Session { root: root.clone(), tree: move tree, findings_index: move idx, findings: move f0 }
+
+            // Place sentinel on sibling r1 to prove edits inside r0 never evict r1.
+            let r1_orig = s.findings_index.git_loose.lookup(r1.git) ?? GitLooseEntry { loose: 0, git_size: 0, git_items: 0 }
+            let sentinel = GitLooseEntry { loose: r1_orig.loose + 77, git_size: r1_orig.git_size, git_items: r1_orig.git_items }
+            s.findings_index.git_loose.insert(r1.git, sentinel)
+
+            // 1. Size-changing edit inside r0/.git/objects/ab.
+            s.splice(FoldersRead {
+                fresh: [Fresh { ix: r0.ab, targeted: true, files: [FilePatch { name: "obj1", present: true, size: 20_016_384 }] }],
+            }, .None)
+            assert s.findings_index.git_loose.lookup(r1.git) == .Some(sentinel)
+            assert s.findings_index.git_loose.lookup(r0.git) == .Some(GitLooseEntry {
+                loose: 30_016_384,
+                git_size: s.tree.nodes[r0.git].size,
+                git_items: s.tree.nodes[r0.git].items,
+            })
+
+            // 2. Same-size + same-item-count swap: move 5_000_000 bytes from pack/p.pack -> ab/obj1!
+            let size_before = s.tree.nodes[r0.git].size
+            let items_before = s.tree.nodes[r0.git].items
+            s.splice(FoldersRead {
+                fresh: [
+                    Fresh { ix: r0.ab, targeted: true, files: [FilePatch { name: "obj1", present: true, size: 25_016_384 }] },
+                    Fresh { ix: r0.pack, targeted: true, files: [FilePatch { name: "p.pack", present: true, size: 35_000_000 }] },
+                ],
+            }, .None)
+            assert s.tree.nodes[r0.git].size == size_before
+            assert s.tree.nodes[r0.git].items == items_before
+            assert s.findings_index.git_loose.lookup(r1.git) == .Some(sentinel)
+            assert s.findings_index.git_loose.lookup(r0.git) == .Some(GitLooseEntry {
+                loose: 35_016_384,
+                git_size: size_before,
+                git_items: items_before,
+            })
+
+            // Restore r1 sentinel and assert bit-exact parity with fresh FindingsIndex.build.
+            s.findings_index.git_loose.insert(r1.git, r1_orig)
+            s.findings = s.findings_index.findings(s.tree, MIN_SIZE)
+            gitloose_assert_session_parity(s, root)
+        }
+    }
+}
+
+test "GitLoose removing .git/objects, replacing .git with tombstone reuse, and trashing invalidate cleanly" {
+    provide { RealTime, Darwin, std.sys.Host, std.os.Libc } {
+        let tmp = std.r#test.TempDir.with_prefix("petal-pr-gitloose-inv")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = project_fixture(tmp.path())?
+        defer close_fixture(root)
+        provide { UserHome(root.clone()) } {
+            let nodes: Vec<Node> = [Node { name: display_name(root), kind: .Dir, size: 0 }]
+            let dl = gitloose_add(mut nodes, 0, "Downloads", .Dir, 0)
+            let _ = gitloose_add(mut nodes, dl, "dl.bin", .File, MIN_SIZE + 4096)
+            let work = gitloose_add(mut nodes, 0, "work", .Dir, 0)
+            let r0 = gitloose_add_repo(mut nodes, work, "r0", 20_000_000, 10_000_000, 10_000_000)
+            let r1 = gitloose_add_repo(mut nodes, work, "r1", 22_000_000, 10_000_000, 10_000_000)
+            let r2 = gitloose_add_repo(mut nodes, work, "r2", 24_000_000, 10_000_000, 10_000_000)
+            let r3 = gitloose_add_repo(mut nodes, work, "r3", 26_000_000, 10_000_000, 10_000_000)
+            let r4 = gitloose_add_repo(mut nodes, work, "r4", 28_000_000, 10_000_000, 10_000_000)
+            fi_fast_propagate(mut nodes)
+
+            let tree = Tree { root_path: root.clone(), nodes }
+            let bases = bases_with_home(root, root)
+            let idx = FindingsIndex.build(tree, bases, root, Map.new())
+            let f0 = idx.findings(tree, MIN_SIZE)
+            let s = Session { root: root.clone(), tree: move tree, findings_index: move idx, findings: move f0 }
+            assert s.findings_index.git_loose.len() == 5
+
+            // 1. Remove r0/.git/objects via Session.splice (gone: true).
+            s.splice(FoldersRead { fresh: [Fresh { ix: r0.objs, gone: true }] }, .None)
+            assert s.findings_index.git_loose.lookup(r0.git) == .Some(GitLooseEntry {
+                loose: 0,
+                git_size: s.tree.nodes[r0.git].size,
+                git_items: s.tree.nodes[r0.git].items,
+            })
+            gitloose_assert_session_parity(s, root)
+
+            // 2. Replace r1/.git with tombstone index reuse across two splice cycles:
+            //    Cycle A detaches r1/.git -> evicted from git_loose, queued in quarantine.
+            s.splice(FoldersRead { fresh: [Fresh { ix: r1.git, gone: true }] }, .None)
+            assert s.findings_index.git_loose.lookup(r1.git).is_none()
+            gitloose_assert_session_parity(s, root)
+            //    Cycle B unrelated splice flushes quarantine into free_list.
+            s.splice(FoldersRead {
+                fresh: [Fresh { ix: dl, targeted: true, files: [FilePatch { name: "dl.bin", present: true, size: MIN_SIZE + 8192 }] }],
+            }, .None)
+            assert !s.tree.free_list.is_empty()
+            //    Cycle C creates a fresh r1/.git reusing freed node slots with different loose size.
+            let new_git_nodes: Vec<Node> = [
+                Node { name: "r1", kind: .Dir, size: 12_000_000, children: [1], items: 1 },
+                Node { name: ".git", kind: .Dir, size: 12_000_000, parent: .Some(0), children: [2], items: 1 },
+                Node { name: "objects", kind: .Dir, size: 12_000_000, parent: .Some(1), children: [3], items: 1 },
+                Node { name: "ff", kind: .Dir, size: 12_000_000, parent: .Some(2), children: [4], items: 1 },
+                Node { name: "fresh_obj", kind: .File, size: 12_000_000, parent: .Some(3), items: 1 },
+            ]
+            s.splice(FoldersRead { fresh: [Fresh { ix: r1.repo, nodes: move new_git_nodes }] }, .None)
+            let new_r1_git = s.tree.find("$root/work/r1/.git") ?? 0
+            assert new_r1_git != 0 && s.findings_index.gits.contains(new_r1_git)
+            assert s.findings_index.git_loose.lookup(new_r1_git) == .Some(GitLooseEntry {
+                loose: 12_000_000,
+                git_size: 12_000_000,
+                git_items: 1,
+            })
+            gitloose_assert_session_parity(s, root)
+
+            // 3. Trash r2/.git/objects/ab via Session.trash_result (while r2/.git stays attached).
+            let r3_orig = s.findings_index.git_loose.lookup(r3.git) ?? GitLooseEntry { loose: 0, git_size: 0, git_items: 0 }
+            let r3_sentinel = GitLooseEntry { loose: r3_orig.loose + 55, git_size: r3_orig.git_size, git_items: r3_orig.git_items }
+            s.findings_index.git_loose.insert(r3.git, r3_sentinel)
+            s.collector = [r2.ab]
+            s.rebuild_collector_index()
+            s.trash_result(TrashReply {})
+            assert s.findings_index.git_loose.lookup(r3.git) == .Some(r3_sentinel)
+            assert s.findings_index.git_loose.lookup(r2.git) == .Some(GitLooseEntry {
+                loose: 10_000_000,
+                git_size: s.tree.nodes[r2.git].size,
+                git_items: s.tree.nodes[r2.git].items,
+            })
+            s.findings_index.git_loose.insert(r3.git, r3_orig)
+            s.findings = s.findings_index.findings(s.tree, MIN_SIZE)
+            gitloose_assert_session_parity(s, root)
+
+            // 4. Trash r3/.git directly and r4 (ancestor of r4/.git) via Session.trash_result.
+            s.collector = [r3.git, r4.repo]
+            s.rebuild_collector_index()
+            s.trash_result(TrashReply {})
+            assert s.findings_index.git_loose.lookup(r3.git).is_none()
+            assert s.findings_index.git_loose.lookup(r4.git).is_none()
+            assert s.findings_index.git_loose.len() == 3
+            gitloose_assert_session_parity(s, root)
+        }
+    }
+}
+
+test "GitLoose pruning nested .git under newly qualifying Cargo targets evicts git_loose in small and batch regimes" {
+    provide { RealTime, Darwin, UserHome(""), std.sys.Host, std.os.Libc } {
+        let tmp = std.r#test.TempDir.with_prefix("petal-pr-gitloose-prune")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = project_fixture(tmp.path())?
+        defer close_fixture(root)
+        std.sys.Fs.make_dir_all("$root/work")?
+
+        let nodes: Vec<Node> = [Node { name: display_name(root), kind: .Dir, size: 0 }]
+        let work = gitloose_add(mut nodes, 0, "work", .Dir, 0)
+        let owner_cache: Map<u64, bool> = Map.new()
+        let parents: Vec<u64> = []
+        let nested_gits: Vec<u64> = []
+        for i in 0..8 {
+            let p = gitloose_add(mut nodes, work, "p_$i", .Dir, 0)
+            owner_cache.insert(p, true)
+            parents.push(p)
+            let tgt = gitloose_add(mut nodes, p, "target", .Dir, 0)
+            let sub = gitloose_add_repo(mut nodes, tgt, "sub", 10_000_000, 5_000_000, 1_000_000)
+            nested_gits.push(sub.git)
+        }
+        fi_fast_propagate(mut nodes)
+        let tree = Tree { root_path: root.clone(), nodes }
+        let bases = Bases.for_root(root)
+        let idx = FindingsIndex.build(tree, bases, "", owner_cache.clone())
+        let _ = idx.findings(tree, MIN_SIZE)
+        assert idx.git_loose.len() == 8
+
+        // Small regime (K = 1): p_0 becomes Cargo project -> nested_gits[0] pruned from gits and git_loose.
+        let _ = gitloose_add(mut tree.nodes, parents[0], "Cargo.toml", .File, 256)
+        fi_apply_splice(mut idx, tree, StructuralDelta { shallow_dirs: [parents[0]] })
+        assert idx.git_loose.lookup(nested_gits[0]).is_none()
+        assert idx.git_loose.len() == 7
+        fi_fast_assert_index_eq(tree, idx, FindingsIndex.build(tree, bases, "", owner_cache.clone()))
+
+        // Batch regime (K = 6 > FI_SMALL_BATCH): p_1..=p_6 become Cargo projects -> nested_gits[1..=6] pruned.
+        let batch: Vec<u64> = []
+        for i in 1..7 {
+            let _ = gitloose_add(mut tree.nodes, parents[i], "Cargo.toml", .File, 256)
+            batch.push(parents[i])
+        }
+        fi_apply_splice(mut idx, tree, StructuralDelta { shallow_dirs: batch })
+        for i in 0..7 { assert idx.git_loose.lookup(nested_gits[i]).is_none() }
+        assert idx.git_loose.lookup(nested_gits[7]).is_some()
+        assert idx.git_loose.len() == 1
+        fi_fast_assert_index_eq(tree, idx, FindingsIndex.build(tree, bases, "", owner_cache.clone()))
+    }
+}
+
+test "GitLoose shallow marker splice and trash preserve warm cache for unchanged sibling .git" {
+    provide { RealTime, Darwin, std.sys.Host, std.os.Libc } {
+        let tmp = std.r#test.TempDir.with_prefix("petal-pr-gitloose-shallow")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = project_fixture(tmp.path())?
+        defer close_fixture(root)
+        std.sys.Fs.make_dir_all("$root/work/r0")?
+        provide { UserHome(root.clone()) } {
+            let nodes: Vec<Node> = [Node { name: display_name(root), kind: .Dir, size: 0 }]
+            let work = gitloose_add(mut nodes, 0, "work", .Dir, 0)
+            let r0 = gitloose_add_repo(mut nodes, work, "r0", 20_000_000, 10_000_000, 10_000_000)
+            let tgt = gitloose_add(mut nodes, r0.repo, "target", .Dir, 0)
+            let _ = gitloose_add(mut nodes, tgt, "bin", .File, MIN_SIZE + 4096)
+            fi_fast_propagate(mut nodes)
+
+            let tree = Tree { root_path: root.clone(), nodes }
+            let bases = bases_with_home(root, root)
+            let idx = FindingsIndex.build(tree, bases, root, Map.new())
+            let f0 = idx.findings(tree, MIN_SIZE)
+            let s = Session { root: root.clone(), tree: move tree, findings_index: move idx, findings: move f0 }
+
+            let orig = s.findings_index.git_loose.lookup(r0.git) ?? GitLooseEntry { loose: 0, git_size: 0, git_items: 0 }
+            let sentinel = GitLooseEntry { loose: orig.loose + 99, git_size: orig.git_size, git_items: orig.git_items }
+            s.findings_index.git_loose.insert(r0.git, sentinel)
+
+            // Adding Cargo.toml beside unchanged r0/.git triggers shallow rediscovery of r0/.git,
+            // which must NOT evict its warm git_loose entry.
+            s.splice(FoldersRead {
+                fresh: [Fresh { ix: r0.repo, targeted: true, files: [FilePatch { name: "Cargo.toml", present: true, size: 256 }] }],
+            }, .None)
+            assert s.findings_index.targets.contains(tgt)
+            assert s.findings_index.gits.contains(r0.git)
+            assert s.findings_index.git_loose.lookup(r0.git) == .Some(sentinel)
+
+            // Trashing Cargo.toml beside unchanged r0/.git triggers fi_apply_trash shallow rediscovery,
+            // which must also preserve r0/.git's warm git_loose entry.
+            let cargo_ix = s.tree.find("$root/work/r0/Cargo.toml") ?? 0
+            assert cargo_ix != 0
+            s.collector = [cargo_ix]
+            s.rebuild_collector_index()
+            s.trash_result(TrashReply {})
+            assert !s.findings_index.targets.contains(tgt)
+            assert s.findings_index.gits.contains(r0.git)
+            assert s.findings_index.git_loose.lookup(r0.git) == .Some(sentinel)
+
+            // Restore sentinel and verify bit-exact parity with cold FindingsIndex.build.
+            s.findings_index.git_loose.insert(r0.git, orig)
+            s.findings = s.findings_index.findings(s.tree, MIN_SIZE)
+            gitloose_assert_session_parity(s, root)
+        }
+    }
+}

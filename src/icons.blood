@@ -106,7 +106,8 @@ priv fn storage_stack(mut v: ui.View<UiMsg>, key: str, x: f32, y: f32, size: f32
                     c.line(bottom, br, stroke)
                 }
             }
-            glyph(mut v, "symbol", cx - r * 0.23, cy - r * 0.23, r * 0.46, symbol, r * 0.31, if p.base == 0xffffff { 0x577bb9 } else { 0xa5c1fa })
+            let symbol_pt = std.num.max(1.0, (r * 0.31).round())
+            glyph(mut v, "symbol", cx - r * 0.23, cy - r * 0.23, r * 0.46, symbol, symbol_pt, if p.base == 0xffffff { 0x577bb9 } else { 0xa5c1fa })
         }
     }
 }

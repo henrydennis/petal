@@ -10,71 +10,630 @@ priv struct Family {
 
 priv struct Shares { links: Map<Inode, Family> = Map.new(), clones: Map<Inode, Family> = Map.new() }
 
-priv fn complete_family(mut families: Map<Inode, Family>, id: Inode, total: u64, size: u64) -> bool {
+priv fn complete_family(mut families: Map<Inode, Family>, id: Inode, total: u64, size: u64) -> Option<u64> {
     let family = families.lookup(id) ?? Family { total, size }
     family.found += 1
     family.size = std.num.max(family.size, size)
     families.insert(id, family)
-    family.found == family.total
+    if family.found == family.total { .Some(family.size) } else { .None }
+}
+
+// Evaluate a hard-link or pure-clone entry while already holding `Shares`.
+// Returns (freed_bytes, needs_private_size). Never performs syscalls under lock.
+priv fn reclaim_shared_locked(mut s: Shares, entry: ScanEntry) -> (u64, bool) {
+    if entry.nlink > 1 {
+        if complete_family(mut s.links, entry.id, entry.nlink, entry.size).is_none() { return (0, false) }
+    }
+    if !entry.shared { return (entry.size, false) }
+    if entry.refs > 1 {
+        let id = Inode { dev: entry.id.dev, ino: entry.clone_id }
+        return (complete_family(mut s.clones, id, entry.refs, entry.size) ?? 0, false)
+    }
+    (0, entry.size > 0)
 }
 
 priv fn reclaim_file(entry: ScanEntry, fd: i32, path: str, shares: std.sync.Mutex<Shares>) -> u64 needs { ScanSys } {
-    if entry.nlink > 1 {
-        let complete = shares.with { mut s => complete_family(mut s.links, entry.id, entry.nlink, entry.size) }
-        if !complete { return 0 }
-    }
-    if !entry.shared { return entry.size }
-    if entry.refs > 1 {
-        let id = Inode { dev: entry.id.dev, ino: entry.clone_id }
-        return shares.with { mut s =>
-            if complete_family(mut s.clones, id, entry.refs, entry.size) {
-                let family = s.clones.lookup(id) ?? Family { total: entry.refs, size: entry.size }
-                family.size
-            } else { 0 }
-        }
+    if entry.nlink > 1 || (entry.shared && entry.refs > 1) {
+        let (freed, need_private) = shares.with { mut s => reclaim_shared_locked(mut s, entry) }
+        if !need_private { return freed }
+    } else if !entry.shared {
+        return entry.size
+    } else if entry.size == 0 {
+        return 0
     }
     let private_bytes = allocation_at(fd, path, true) ?? entry.size
     std.num.min(private_bytes, entry.size)
 }
 
+// Compact immutable skeleton of boundary exclusive subdirectories under
+// non-exclusive roots. Intermediate directories with no exclusive descendants
+// allocate nothing; boundary exclusive directories store their exact pre-verified
+// subtree size so reclaim_dir skips opening and walking them.
+priv struct PrunedDir {
+    children: Map<str, u64> = Map.new()
+    exclusive: Map<str, u64> = Map.new()
+}
+
+priv struct PrunedTree {
+    dirs: Vec<PrunedDir> = []
+    roots: Vec<Option<u64>> = []
+}
+
+priv struct ReclaimPlan {
+    known_freed: u64 = 0
+    paths: Vec<str> = []
+    pruned: PrunedTree = PrunedTree {}
+}
+
+priv fn has_replacement_char(name: str) -> bool {
+    let n = name.len()
+    if n < 3 { return false }
+    let i: u64 = 0
+    while i + 2 < n {
+        if name.byte(i) == 0xEF && name.byte(i + 1) == 0xBF && name.byte(i + 2) == 0xBD {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn nodes_exclusive(tree: Tree, nodes: Vec<u64>) -> bool {
+    if nodes.is_empty() { return false }
+    if nodes.len() < 8 {
+        for ix in nodes {
+            if ix >= tree.nodes.len() || !tree.nodes[ix].exclusive || !tree.is_attached(ix) { return false }
+        }
+        return true
+    }
+    let attached: Set<u64> = Set.new()
+    let trail: Vec<u64> = []
+    for ix in nodes {
+        if ix >= tree.nodes.len() || !tree.nodes[ix].exclusive { return false }
+        if ix == 0 || attached.contains(ix) { continue }
+        trail.clear()
+        let at = ix
+        loop {
+            if at == 0 || attached.contains(at) { break }
+            if at >= tree.nodes.len() { return false }
+            trail.push(at)
+            at = tree.nodes[at].parent ?? return false
+        }
+        for n in trail { let _ = attached.insert(n) }
+    }
+    true
+}
+
+priv fn add_pruned_root(mut pruned: PrunedTree, tree: Tree, root_ix: u64) -> Option<u64> {
+    let tracked = tree.has_exclusive_tracked
+    if tracked && !tree.nodes[root_ix].has_exclusive { return .None }
+    let order: Vec<u64> = [root_ix]
+    let pos: u64 = 0
+    while pos < order.len() {
+        let ix = order[pos]
+        pos += 1
+        for c in tree.nodes[ix].children {
+            let child = tree.nodes[c]
+            if child.kind == .Dir && !child.exclusive && (!tracked || child.has_exclusive) &&
+                !has_replacement_char(child.name) {
+                order.push(c)
+            }
+        }
+    }
+    let dir_id: Map<u64, u64> = Map.new()
+    let k = order.len()
+    while k > 0 {
+        k -= 1
+        let ix = order[k]
+        let has_children = !dir_id.is_empty()
+        let pd = PrunedDir {}
+        for c in tree.nodes[ix].children {
+            let child = tree.nodes[c]
+            if child.kind != .Dir { continue }
+            if child.exclusive {
+                if !has_replacement_char(child.name) {
+                    pd.exclusive.insert(child.name.clone(), child.size)
+                }
+            } else if has_children {
+                if dir_id.lookup(c) is .Some(child_di) {
+                    pd.children.insert(child.name.clone(), child_di)
+                }
+            }
+        }
+        if !pd.exclusive.is_empty() || !pd.children.is_empty() {
+            let di = pruned.dirs.len()
+            pruned.dirs.push(move pd)
+            dir_id.insert(ix, di)
+        }
+    }
+    dir_id.lookup(root_ix)
+}
+
+priv struct PlanAttachCache {
+    attached: Set<u64> = Set.new()
+    detached: Set<u64> = Set.new()
+    trail: Vec<u64> = []
+    last_parent: Option<u64> = .None
+    last_ok: bool = false
+}
+
+priv fn plan_is_attached_cached(tree: Tree, ix: u64, mut cache: PlanAttachCache) -> bool {
+    let len = tree.nodes.len()
+    if ix >= len { return false }
+    if ix == 0 { return true }
+    let .Some(parent) = tree.nodes[ix].parent else { return false }
+    if parent == 0 { return true }
+    if parent >= len { return false }
+    if cache.last_parent is .Some(lp) && lp == parent { return cache.last_ok }
+    let has_attached = !cache.attached.is_empty()
+    let has_detached = !cache.detached.is_empty()
+    if has_attached && cache.attached.contains(parent) {
+        cache.last_parent = .Some(parent)
+        cache.last_ok = true
+        return true
+    }
+    if has_detached && cache.detached.contains(parent) {
+        cache.last_parent = .Some(parent)
+        cache.last_ok = false
+        return false
+    }
+    cache.trail.clear()
+    let at = parent
+    let result = false
+    loop {
+        if at == 0 { result = true; break }
+        if at >= len { break }
+        if has_attached && cache.attached.contains(at) { result = true; break }
+        if has_detached && cache.detached.contains(at) { break }
+        if cache.trail.len() >= len { break }
+        cache.trail.push(at)
+        let .Some(next) = tree.nodes[at].parent else { break }
+        at = next
+    }
+    if result {
+        for n in cache.trail { let _ = cache.attached.insert(n) }
+    } else {
+        for n in cache.trail { let _ = cache.detached.insert(n) }
+    }
+    cache.last_parent = .Some(parent)
+    cache.last_ok = result
+    result
+}
+
+priv struct PlanCoverCache {
+    covered: Set<u64> = Set.new()
+    uncovered: Set<u64> = Set.new()
+    trail: Vec<u64> = []
+    last_parent: Option<u64> = .None
+    last_covered: bool = false
+}
+
+priv fn plan_has_present_ancestor(tree: Tree, ix: u64, present: Set<u64>, mut cache: PlanCoverCache) -> bool {
+    let .Some(parent) = tree.nodes[ix].parent else { return false }
+    if cache.last_parent is .Some(lp) && lp == parent { return cache.last_covered }
+    if present.contains(parent) {
+        cache.last_parent = .Some(parent)
+        cache.last_covered = true
+        return true
+    }
+    if parent == 0 && tree.nodes[0].parent.is_none() {
+        cache.last_parent = .Some(0)
+        cache.last_covered = false
+        return false
+    }
+    let has_covered = !cache.covered.is_empty()
+    let has_uncovered = !cache.uncovered.is_empty()
+    if has_covered && cache.covered.contains(parent) {
+        cache.last_parent = .Some(parent)
+        cache.last_covered = true
+        return true
+    }
+    if has_uncovered && cache.uncovered.contains(parent) {
+        cache.last_parent = .Some(parent)
+        cache.last_covered = false
+        return false
+    }
+    let max_steps = tree.nodes.len()
+    cache.trail.clear()
+    cache.trail.push(parent)
+    let at = tree.nodes[parent].parent
+    let result = false
+    while at is .Some(p) {
+        if present.contains(p) || (has_covered && cache.covered.contains(p)) {
+            result = true
+            break
+        }
+        if has_uncovered && cache.uncovered.contains(p) {
+            break
+        }
+        if cache.trail.len() >= max_steps { break }
+        cache.trail.push(p)
+        at = tree.nodes[p].parent
+    }
+    if result {
+        for n in cache.trail { let _ = cache.covered.insert(n) }
+    } else {
+        for n in cache.trail { let _ = cache.uncovered.insert(n) }
+    }
+    cache.last_parent = .Some(parent)
+    cache.last_covered = result
+    result
+}
+
+priv struct PlanPathCache {
+    last_parent: Option<u64> = .None
+    last_parent_path: str = ""
+    prev_hit: Option<u64> = .None
+    dir_paths: Map<u64, str> = Map.new()
+    seen_anc: Set<u64> = Set.new()
+    stack: Vec<u64> = []
+}
+
+priv fn plan_join_child_path(parent_path: str, name: str) -> str {
+    let need_slash = !parent_path.is_empty() && !parent_path.ends_with("/")
+    let extra: u64 = if need_slash { 1 } else { 0 }
+    let out = std.bytes.Bytes.with_capacity(parent_path.len() + extra + name.len())
+    out.push_str(parent_path)
+    if need_slash { out.push_byte('/') }
+    out.push_str(name)
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+priv fn plan_build_path_from(tree: Tree, base_path: str, trail: Vec<u64>) -> str {
+    let total_len = base_path.len()
+    let k = trail.len()
+    while k > 0 {
+        k -= 1
+        total_len += tree.nodes[trail[k]].name.len() + 1
+    }
+    let out = std.bytes.Bytes.with_capacity(total_len)
+    out.push_str(base_path)
+    let need_slash = !base_path.is_empty() && !base_path.ends_with("/")
+    let i = trail.len()
+    while i > 0 {
+        i -= 1
+        let name = tree.nodes[trail[i]].name
+        if need_slash { out.push_byte('/') }
+        out.push_str(name)
+        if !name.is_empty() { need_slash = name.byte(name.len() - 1) != '/' }
+        else if need_slash { need_slash = false }
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+priv fn plan_compute_dir_path(tree: Tree, dir_ix: u64, mut cache: PlanPathCache) -> str {
+    cache.stack.clear()
+    let has_map = !cache.dir_paths.is_empty()
+    let at = dir_ix
+    loop {
+        let .Some(p) = tree.nodes[at].parent else {
+            return plan_build_path_from(tree, tree.root_path, cache.stack)
+        }
+        if has_map {
+            if cache.dir_paths.get_view(at) is .Some(base_path) {
+                return plan_build_path_from(tree, base_path, cache.stack)
+            }
+        }
+        if at != dir_ix && !cache.seen_anc.insert(at) {
+            let anc_stack: Vec<u64> = [at]
+            let anc = p
+            let shared_path = loop {
+                let .Some(ap) = tree.nodes[anc].parent else {
+                    break plan_build_path_from(tree, tree.root_path, anc_stack)
+                }
+                if has_map {
+                    if cache.dir_paths.get_view(anc) is .Some(base_path) {
+                        break plan_build_path_from(tree, base_path, anc_stack)
+                    }
+                }
+                anc_stack.push(anc)
+                anc = ap
+            }
+            let result = plan_build_path_from(tree, shared_path, cache.stack)
+            cache.dir_paths.insert(at, move shared_path)
+            return result
+        }
+        cache.stack.push(at)
+        at = p
+    }
+}
+
+priv fn plan_path_of_cached(tree: Tree, ix: u64, mut cache: PlanPathCache) -> str {
+    let .Some(parent) = tree.nodes[ix].parent else { return tree.root_path.clone() }
+    let name = tree.nodes[ix].name
+    if parent == 0 || tree.nodes[parent].parent.is_none() {
+        return plan_join_child_path(tree.root_path, name)
+    }
+    if cache.last_parent is .Some(lp) && lp == parent {
+        return plan_join_child_path(cache.last_parent_path, name)
+    }
+    if !cache.dir_paths.is_empty() {
+        if cache.dir_paths.get_view(parent) is .Some(parent_path) {
+            let result = plan_join_child_path(parent_path, name)
+            if cache.prev_hit is .Some(ph) && ph == parent {
+                cache.last_parent_path = parent_path.to_owned()
+                cache.last_parent = .Some(parent)
+                cache.prev_hit = .None
+            } else {
+                cache.prev_hit = .Some(parent)
+            }
+            return result
+        }
+    }
+    cache.prev_hit = .None
+    let parent_path = if cache.last_parent.is_none() {
+        tree.path_of(parent)
+    } else {
+        plan_compute_dir_path(tree, parent, mut cache)
+    }
+    // Contiguous siblings only need the last path. Keep a second copy
+    // in the map once this directory recurs in a different group.
+    if !cache.seen_anc.insert(parent) {
+        cache.dir_paths.insert(parent, parent_path.clone())
+    }
+    let result = plan_join_child_path(parent_path, name)
+    cache.last_parent = .Some(parent)
+    cache.last_parent_path = move parent_path
+    result
+}
+
+priv fn plan_emit_root_with_path(mut plan: ReclaimPlan, tree: Tree, ix: u64, move path: str) {
+    plan.paths.push(move path)
+    let di: Option<u64> = if tree.nodes[ix].kind == .Dir { add_pruned_root(mut plan.pruned, tree, ix) } else { .None }
+    plan.pruned.roots.push(di)
+}
+
+priv fn build_reclaim_plan(tree: Tree, nodes: Vec<u64>, allow_hints: bool) -> ReclaimPlan {
+    let plan = ReclaimPlan {}
+    let n = nodes.len()
+    if n == 0 { return plan }
+    if !allow_hints {
+        plan.paths = Vec.with_capacity<str>(n)
+        if n <= 4 {
+            for ix in nodes { plan.paths.push(tree.path_of(ix)) }
+            return plan
+        }
+        let path_cache = PlanPathCache {}
+        for ix in nodes {
+            plan.paths.push(plan_path_of_cached(tree, ix, mut path_cache))
+        }
+        return plan
+    }
+    let node_count = tree.nodes.len()
+    if n == 1 {
+        let ix = nodes[0]
+        if ix < node_count && tree.is_attached(ix) {
+            if tree.nodes[ix].exclusive {
+                plan.known_freed = tree.nodes[ix].size
+            } else {
+                plan_emit_root_with_path(mut plan, tree, ix, tree.path_of(ix))
+            }
+        }
+        return plan
+    }
+    if n <= 4 {
+        let kept: [u64; 4] = [0; 4]
+        let kept_len: u64 = 0
+        for ix in nodes {
+            if ix >= node_count { continue }
+            let dup = for j in 0..kept_len {
+                if kept[j] == ix { break true }
+            } else { false }
+            if dup { continue }
+            if tree.is_attached(ix) {
+                kept[kept_len] = ix
+                kept_len += 1
+            }
+        }
+        for i in 0..kept_len {
+            let ix = kept[i]
+            let covered = false
+            if kept_len > 1 {
+                let at = tree.nodes[ix].parent
+                while at is .Some(p) {
+                    let hit = for j in 0..kept_len {
+                        if kept[j] == p { break true }
+                    } else { false }
+                    if hit { covered = true; break }
+                    at = tree.nodes[p].parent
+                }
+            }
+            if !covered {
+                if tree.nodes[ix].exclusive {
+                    plan.known_freed += tree.nodes[ix].size
+                } else {
+                    plan_emit_root_with_path(mut plan, tree, ix, tree.path_of(ix))
+                }
+            }
+        }
+        return plan
+    }
+    let present = Set.with_capacity<u64>(n)
+    let unique = Vec.with_capacity<u64>(n)
+    let attach_cache = PlanAttachCache {}
+    for ix in nodes {
+        if plan_is_attached_cached(tree, ix, mut attach_cache) && present.insert(ix) {
+            unique.push(ix)
+        }
+    }
+    if unique.is_empty() { return plan }
+    if present.contains(0) && tree.nodes[0].parent.is_none() {
+        if tree.nodes[0].exclusive {
+            plan.known_freed = tree.nodes[0].size
+        } else {
+            plan_emit_root_with_path(mut plan, tree, 0, tree.root_path.clone())
+        }
+        return plan
+    }
+    let cover_cache = PlanCoverCache {}
+    let path_cache = PlanPathCache {}
+    for ix in unique {
+        if plan_has_present_ancestor(tree, ix, present, mut cover_cache) { continue }
+        if tree.nodes[ix].exclusive {
+            plan.known_freed += tree.nodes[ix].size
+        } else {
+            let path = plan_path_of_cached(tree, ix, mut path_cache)
+            plan_emit_root_with_path(mut plan, tree, ix, move path)
+        }
+    }
+    plan
+}
+
+priv fn pruned_root(pruned: PrunedTree, ix: u64) -> Option<u64> {
+    if ix < pruned.roots.len() { pruned.roots[ix] } else { .None }
+}
+
+// The estimate and the concurrent survey pool walk the same pruned tree.
+// Only skip verified subtrees on the same device. Other entries retain the
+// normal per-directory allocation and clone/hardlink accounting.
+priv fn reclaim_folder(move entry: ScanEntry, device: u64, pruned: PrunedTree, node: Option<u64>,
+                       mut folders: Vec<(str, Option<u64>)>) -> u64 {
+    if entry.id.dev != device { return 0 }
+    if entry.dataless || (entry.empty_readable && !is_tcc_candidate(entry.name)) { return entry.size }
+    let next_node: Option<u64> = .None
+    if node is .Some(di) {
+        if pruned.dirs[di].exclusive.lookup_str(entry.name) is .Some(size) { return size }
+        next_node = pruned.dirs[di].children.lookup_str(entry.name)
+    }
+    let size = entry.size
+    folders.push((move entry.name, next_node))
+    size
+}
+
+priv struct PartialClone { name: str, size: u64 }
+
+priv const PARALLEL_PARTIALS_MIN: u64 = 64
+priv const BULK_SELECT_MIN_GROUP: u64 = 32
+priv const BULK_SELECT_DENSITY_MULT: u64 = 4
+
+priv fn resolve_partial_clones(fd: i32, partials: Vec<PartialClone>, token: std.sync.Atomic<u64>,
+                               expected: u64, spare: std.sync.Atomic<u64>) -> u64
+    needs { ScanSys, std.tasks.Tasks } {
+    if partials.is_empty() || token.load(.Relaxed) != expected { return 0 }
+    if partials.len() >= PARALLEL_PARTIALS_MIN {
+        let group = scan_group(spare, partials.len())
+        if group.workers > 1 {
+            let chunk_count = std.num.min(partials.len(), group.workers * 4)
+            group.left.store(chunk_count, .Relaxed)
+            let totals = std.tasks.for_n_bounded<u64>(chunk_count, group.workers) { c =>
+                defer finish_job(group, spare)
+                let start = c * partials.len() / chunk_count
+                let end = (c + 1) * partials.len() / chunk_count
+                let sub: u64 = 0
+                for idx in start..end {
+                    if ((idx - start) & 31) == 0 && token.load(.Relaxed) != expected { return 0 }
+                    let private_bytes = allocation_at(fd, partials[idx].name, true) ?? partials[idx].size
+                    sub += std.num.min(private_bytes, partials[idx].size)
+                }
+                sub
+            }
+            if token.load(.Relaxed) != expected { return 0 }
+            let freed: u64 = 0
+            for size in totals { freed += size }
+            return freed
+        }
+    }
+    let freed: u64 = 0
+    for p in partials {
+        if token.load(.Relaxed) != expected { return 0 }
+        let private_bytes = allocation_at(fd, p.name, true) ?? p.size
+        freed += std.num.min(private_bytes, p.size)
+    }
+    freed
+}
+
 // Keep the parent open while its children are in flight. Each descendant
 // open resolves just one component, without following a substituted symlink.
-priv fn reclaim_child(parent: std.os.DirFd, name: str, device: u64, shares: std.sync.Mutex<Shares>,
-                      token: std.sync.Atomic<u64>, expected: u64, spare: std.sync.Atomic<u64>, mut data: std.bytes.Bytes) -> u64
-    needs { ScanSys, std.os.Libc, std.tasks.Tasks } {
+priv fn reclaim_child(parent: std.os.DirFd, dir_path: str, name: str, device: u64, pruned: PrunedTree, node: Option<u64>,
+                      shares: std.sync.Mutex<Shares>,
+                      token: std.sync.Atomic<u64>, expected: u64, bulk_clones: std.sync.Atomic<bool>,
+                      bulk_fallback: std.sync.Atomic<bool>, bulk_fault: BulkFault,
+                      spare: std.sync.Atomic<u64>, buffers: BufferPool, mut data: std.bytes.Bytes) -> u64
+    needs { ScanSys, std.os.Libc, std.tasks.Tasks, SurveyHook } {
     if token.load(.Relaxed) != expected { return 0 }
     let dir = parent.open_dir_at_nofollow(name) ?? return 0
     defer std.os.DirFd.close_quiet(move dir)
-    reclaim_dir(dir, device, shares, token, expected, spare, mut data)
+    reclaim_dir(dir, std.path.join(dir_path, name), device, pruned, node, shares, token, expected, bulk_clones, bulk_fallback, bulk_fault, spare, buffers, mut data)
 }
 
-priv fn reclaim_dir(dir: std.os.DirFd, device: u64, shares: std.sync.Mutex<Shares>,
-                    token: std.sync.Atomic<u64>, expected: u64, spare: std.sync.Atomic<u64>, mut data: std.bytes.Bytes) -> u64
-    needs { ScanSys, std.os.Libc, std.tasks.Tasks } {
-    let listing = list_directory(dir, .Reclaim, mut data) ?? return 0
-    let folders: Vec<str> = []
+priv fn reclaim_dir(dir: std.os.DirFd, dir_path: str, device: u64, pruned: PrunedTree, node: Option<u64>,
+                      shares: std.sync.Mutex<Shares>,
+                    token: std.sync.Atomic<u64>, expected: u64, bulk_clones: std.sync.Atomic<bool>,
+                    bulk_fallback: std.sync.Atomic<bool>, bulk_fault: BulkFault,
+                    spare: std.sync.Atomic<u64>, buffers: BufferPool, mut data: std.bytes.Bytes) -> u64
+    needs { ScanSys, std.os.Libc, std.tasks.Tasks, SurveyHook } {
+    if token.load(.Relaxed) != expected { return 0 }
+    let listing = list_directory_reclaim(dir, .Reclaim, mut data, token, expected, bulk_clones, dir_path, bulk_fallback, bulk_fault) ?? return 0
+    SurveyHook.on_dir()
+    if token.load(.Relaxed) != expected { return 0 }
+    let folders: Vec<(str, Option<u64>)> = []
+    let partials: Vec<PartialClone> = []
     let freed = listing.direct
-    for entry in move listing.entries {
-        if !entry.is_dir {
-            freed += reclaim_file(entry, dir.raw_fd(), entry.name, shares)
-        } else if entry.id.dev == device {
-            freed += entry.size
-            if !entry.dataless { folders.push(move entry.name) }
+    let checked_entries: u64 = 0
+    let has_shared = for entry in listing.entries {
+        if (checked_entries & 63) == 0 && token.load(.Relaxed) != expected { return 0 }
+        checked_entries += 1
+        if !entry.is_dir && (entry.nlink > 1 || (entry.shared && entry.refs > 1)) {
+            break true
         }
+    } else { false }
+    if has_shared {
+        // Batch all hard-link and clone-family accounting under a single mutex
+        // acquisition per directory; defer PRIVATESIZE syscalls until unlock.
+        freed += shares.with { mut s =>
+            let sub: u64 = 0
+            let batched_entries: u64 = 0
+            for entry in move listing.entries {
+                if (batched_entries & 63) == 0 && token.load(.Relaxed) != expected { break }
+                batched_entries += 1
+                if entry.is_dir {
+                    sub += reclaim_folder(move entry, device, pruned, node, mut folders)
+                } else if entry.nlink > 1 || (entry.shared && entry.refs > 1) {
+                    let (bytes, need_private) = reclaim_shared_locked(mut s, entry)
+                    sub += bytes
+                    if need_private { partials.push(PartialClone { name: move entry.name, size: entry.size }) }
+                } else if entry.shared {
+                    if entry.size > 0 { partials.push(PartialClone { name: move entry.name, size: entry.size }) }
+                } else {
+                    sub += entry.size
+                }
+            }
+            sub
+        }
+    } else {
+        let direct_entries: u64 = 0
+        for entry in move listing.entries {
+            if (direct_entries & 63) == 0 && token.load(.Relaxed) != expected { return 0 }
+            direct_entries += 1
+            if entry.is_dir {
+                freed += reclaim_folder(move entry, device, pruned, node, mut folders)
+            } else if entry.shared {
+                if entry.size > 0 { partials.push(PartialClone { name: move entry.name, size: entry.size }) }
+            } else {
+                freed += entry.size
+            }
+        }
+    }
+    if token.load(.Relaxed) != expected { return 0 }
+    if !partials.is_empty() {
+        freed += resolve_partial_clones(dir.raw_fd(), partials, token, expected, spare)
+        if token.load(.Relaxed) != expected { return 0 }
     }
     let next: u64 = 0
     while next < folders.len() && token.load(.Relaxed) == expected {
         let remaining = folders.len() - next
         let group = scan_group(spare, remaining)
         if group.workers == 1 {
-            freed += reclaim_child(dir, folders[next], device, shares, token, expected, spare, mut data)
+            freed += reclaim_child(dir, dir_path, folders[next].0, device, pruned, folders[next].1, shares, token, expected, bulk_clones, bulk_fallback, bulk_fault, spare, buffers, mut data)
             next += 1
             continue
         }
         let totals = std.tasks.for_n_bounded<u64>(remaining, group.workers) { i =>
             defer finish_job(group, spare)
-            let buffer = std.bytes.Bytes.new()
-            reclaim_child(dir, folders[next + i], device, shares, token, expected, spare, mut buffer)
+            let buffer = buffer_pool_take(buffers)
+            let sub = reclaim_child(dir, dir_path, folders[next + i].0, device, pruned, folders[next + i].1, shares, token, expected, bulk_clones, bulk_fallback, bulk_fault, spare, buffers, mut buffer)
+            buffer_pool_give(buffers, move buffer)
+            sub
         }
         for size in totals { freed += size }
         break
@@ -82,26 +641,127 @@ priv fn reclaim_dir(dir: std.os.DirFd, device: u64, shares: std.sync.Mutex<Share
     freed
 }
 
-priv fn reclaim_path(path: str, shares: std.sync.Mutex<Shares>, spare: std.sync.Atomic<u64>, token: std.sync.Atomic<u64>, expected: u64) -> u64
-    needs { ScanSys, std.os.Libc, std.tasks.Tasks } {
-    if token.load(.Relaxed) != expected { return 0 }
-    let .Some(meta) = metadata(path) else { return 0 }
-    if meta.is_dir {
-        let own = allocation(path, false) ?? meta.size
-        if meta.dataless { return own }
-        let dir = std.os.DirFd.open_dir_nofollow(path) ?? return own
-        defer std.os.DirFd.close_quiet(move dir)
-        let data = std.bytes.Bytes.new()
-        return own + reclaim_dir(dir, meta.id.dev, shares, token, expected, spare, mut data)
-    }
-    if selected_file(path, mut meta) { return reclaim_file(meta, std.os.AT_FDCWD, path, shares) }
-    let parent = std.path.parent(path) ?? "."
-    if read_listing(parent, .Sharing) is .Some(listing) {
-        for entry in listing.entries {
-            if entry.name == meta.name { return reclaim_file(entry, std.os.AT_FDCWD, path, shares) }
+priv struct FallbackFile {
+    path: str,
+    parent: str,
+    meta: ScanEntry,
+}
+
+priv struct FallbackGroup {
+    parent: str,
+    files: Vec<FallbackFile> = [],
+}
+
+priv fn reclaim_dir_entry(path: str, own: u64, dev: u64, dataless: bool, pruned: PrunedTree, node: Option<u64>,
+                          shares: std.sync.Mutex<Shares>,
+                          token: std.sync.Atomic<u64>, expected: u64, bulk_clones: std.sync.Atomic<bool>,
+                          bulk_fault: BulkFault,
+                          spare: std.sync.Atomic<u64>, buffers: BufferPool) -> u64
+    needs { ScanSys, std.os.Libc, std.tasks.Tasks, SurveyHook } {
+    if dataless { return own }
+    let dir = std.os.DirFd.open_dir_nofollow(path) ?? return own
+    defer std.os.DirFd.close_quiet(move dir)
+    let data = buffer_pool_take(buffers)
+    // Selected roots can live on different volumes. A fallback listing has
+    // no clone metadata, so reuse that decision only below this root.
+    let bulk_fallback = std.sync.Atomic.new(false)
+    let sub = reclaim_dir(dir, path, dev, pruned, node, shares, token, expected, bulk_clones, bulk_fallback, bulk_fault, spare, buffers, mut data)
+    buffer_pool_give(buffers, move data)
+    own + sub
+}
+
+priv fn reclaim_root(path: str, pruned: PrunedTree, node: Option<u64>, shares: std.sync.Mutex<Shares>, spare: std.sync.Atomic<u64>,
+                     token: std.sync.Atomic<u64>, expected: u64, bulk_clones: std.sync.Atomic<bool>,
+                     bulk_fault: BulkFault,
+                     buffers: BufferPool, direct_attrs: bool) -> (u64, Option<FallbackFile>)
+    needs { ScanSys, std.os.Libc, std.tasks.Tasks, SurveyHook } {
+    if token.load(.Relaxed) != expected { return (0, .None) }
+    if direct_attrs {
+        if selected_entry(path, bulk_clones) is .Some(entry) {
+            if entry.is_dir {
+                return (reclaim_dir_entry(path, entry.size, entry.id.dev, entry.dataless, pruned, node, shares, token, expected, bulk_clones, bulk_fault, spare, buffers), .None)
+            }
+            return (reclaim_file(entry, std.os.AT_FDCWD, path, shares), .None)
         }
     }
-    reclaim_file(meta, std.os.AT_FDCWD, path, shares)
+    let .Some(meta) = metadata(path) else { return (0, .None) }
+    if meta.is_dir {
+        let own = allocation(path, false) ?? meta.size
+        return (reclaim_dir_entry(path, own, meta.id.dev, meta.dataless, pruned, node, shares, token, expected, bulk_clones, bulk_fault, spare, buffers), .None)
+    }
+    if direct_attrs && selected_file(path, mut meta) {
+        return (reclaim_file(meta, std.os.AT_FDCWD, path, shares), .None)
+    }
+    let parent = std.path.parent(path) ?? "."
+    (0, .Some(FallbackFile { path: path.clone(), parent: parent.clone(), meta }))
+}
+
+priv fn reclaim_fallback_group(group: FallbackGroup, shares: std.sync.Mutex<Shares>,
+                               token: std.sync.Atomic<u64>, expected: u64, bulk_clones: std.sync.Atomic<bool>,
+                               bulk_fault: BulkFault, buffers: BufferPool) -> u64
+    needs { ScanSys, std.os.Libc } {
+    if token.load(.Relaxed) != expected { return 0 }
+    let freed: u64 = 0
+    if read_listing_reclaim(group.parent, .Sharing, token, expected, bulk_clones, buffers, bulk_fault) is .Some(listing) {
+        if token.load(.Relaxed) != expected { return 0 }
+        let wanted = Map.with_capacity<str, u64>(group.files.len())
+        let matched = Vec.filled(group.files.len(), false)
+        for i in 0..group.files.len() {
+            wanted.insert(group.files[i].meta.name.clone(), i)
+        }
+        for entry in listing.entries {
+            if token.load(.Relaxed) != expected { return 0 }
+            if wanted.lookup(entry.name) is .Some(ix) && !matched[ix] {
+                matched[ix] = true
+                freed += reclaim_file(entry, std.os.AT_FDCWD, group.files[ix].path, shares)
+            }
+        }
+        for i in 0..group.files.len() {
+            if token.load(.Relaxed) != expected { return 0 }
+            if !matched[i] {
+                freed += reclaim_file(group.files[i].meta, std.os.AT_FDCWD, group.files[i].path, shares)
+            }
+        }
+        return freed
+    }
+    if token.load(.Relaxed) != expected { return 0 }
+    for f in group.files {
+        if token.load(.Relaxed) != expected { return 0 }
+        freed += reclaim_file(f.meta, std.os.AT_FDCWD, f.path, shares)
+    }
+    freed
+}
+
+priv fn reclaim_fallbacks(move fallbacks: Vec<FallbackFile>, shares: std.sync.Mutex<Shares>,
+                          spare: std.sync.Atomic<u64>, token: std.sync.Atomic<u64>, expected: u64,
+                          bulk_clones: std.sync.Atomic<bool>,
+                          bulk_fault: BulkFault, buffers: BufferPool) -> u64
+    needs { ScanSys, std.os.Libc, std.tasks.Tasks } {
+    if fallbacks.is_empty() || token.load(.Relaxed) != expected { return 0 }
+    let by_parent: Map<str, u64> = Map.new()
+    let groups: Vec<FallbackGroup> = []
+    for f in move fallbacks {
+        if by_parent.lookup(f.parent) is .Some(ix) {
+            groups[ix].files.push(move f)
+        } else {
+            let ix = groups.len()
+            by_parent.insert(f.parent.clone(), ix)
+            let g = FallbackGroup { parent: f.parent.clone() }
+            g.files.push(move f)
+            groups.push(move g)
+        }
+    }
+    if groups.len() == 1 {
+        return reclaim_fallback_group(groups[0], shares, token, expected, bulk_clones, bulk_fault, buffers)
+    }
+    let work = scan_group(spare, groups.len())
+    let totals = std.tasks.for_n_bounded<u64>(groups.len(), work.workers) { i =>
+        defer finish_job(work, spare)
+        reclaim_fallback_group(groups[i], shares, token, expected, bulk_clones, bulk_fault, buffers)
+    }
+    let freed: u64 = 0
+    for size in totals { freed += size }
+    freed
 }
 
 pub fn frees_of(paths: Vec<str>) -> u64 needs { ScanSys, std.os.Libc, std.tasks.Tasks } {
@@ -109,34 +769,291 @@ pub fn frees_of(paths: Vec<str>) -> u64 needs { ScanSys, std.os.Libc, std.tasks.
     frees_while_current(paths, token, 0)
 }
 
-// A later selection or a new scan invalidates a running estimate. Stop at
-// directory boundaries rather than making the next request wait for the walk.
+// A later selection or a new scan invalidates a running estimate. Stop within
+// wide directories and between folders rather than making the next request wait.
 priv fn frees_while_current(paths: Vec<str>, token: std.sync.Atomic<u64>, expected: u64) -> u64
     needs { ScanSys, std.os.Libc, std.tasks.Tasks } {
     if token.load(.Acquire) != expected { return 0 }
-    disable_cloud_downloads()
     let spare = scan_slots()
-    estimate_paths(paths, token, expected, spare)
+    provide { NoSurveyHook } { frees_while_current_with(paths, token, expected, spare) }
+}
+
+priv fn frees_while_current_with(paths: Vec<str>, token: std.sync.Atomic<u64>, expected: u64,
+                                 spare: std.sync.Atomic<u64>) -> u64
+    needs { ScanSys, std.os.Libc, std.tasks.Tasks, SurveyHook } {
+    if token.load(.Acquire) != expected { return 0 }
+    disable_cloud_downloads()
+    estimate_paths_hooked(paths, token, expected, spare, true)
+}
+
+priv fn frees_with_plan(plan: ReclaimPlan, token: std.sync.Atomic<u64>, expected: u64) -> u64
+    needs { ScanSys, std.os.Libc, std.tasks.Tasks } {
+    if token.load(.Acquire) != expected { return 0 }
+    if plan.paths.is_empty() { return plan.known_freed }
+    let spare = scan_slots()
+    provide { NoSurveyHook } { frees_plan_hooked(plan, token, expected, spare) }
+}
+
+priv fn frees_plan_hooked(plan: ReclaimPlan, token: std.sync.Atomic<u64>, expected: u64,
+                          spare: std.sync.Atomic<u64>) -> u64
+    needs { ScanSys, std.os.Libc, std.tasks.Tasks, SurveyHook } {
+    if token.load(.Acquire) != expected { return 0 }
+    if plan.paths.is_empty() { return plan.known_freed }
+    disable_cloud_downloads()
+    let walked = estimate_paths_hooked(plan.paths, token, expected, spare, true, plan.pruned)
+    if token.load(.Acquire) != expected { return 0 }
+    plan.known_freed + walked
+}
+
+@derive(Copy)
+priv struct SelRootKey { prefix: u64, idx: u64 }
+
+@derive(Copy)
+priv struct SelRootSpan { start: u64, end: u64, offset: u64 }
+
+priv const SELROOTS_SMALL_SPAN: u64 = 32
+
+// Bijection on 0..=255 placing '/' (0x2F) at rank 0 (unique minimum).
+// Ordering '/' before all other bytes keeps every strict descendant of a kept
+// root P immediately contiguous after P even when siblings use ASCII bytes
+// below '/' such as '-', '.', ' ', or '!'.
+priv fn selroots_byte_rank(b: u8) -> u8 {
+    if b == '/' { 0 } else if b < '/' { b + 1 } else { b }
+}
+
+priv fn selroots_prefix_key(s: str, offset: u64) -> u64 {
+    let len = s.len()
+    if offset >= len { return 0 }
+    let rem = len - offset
+    if rem >= 8 {
+        return (selroots_byte_rank(s.byte(offset)).to_u64() << 56)
+            | (selroots_byte_rank(s.byte(offset + 1)).to_u64() << 48)
+            | (selroots_byte_rank(s.byte(offset + 2)).to_u64() << 40)
+            | (selroots_byte_rank(s.byte(offset + 3)).to_u64() << 32)
+            | (selroots_byte_rank(s.byte(offset + 4)).to_u64() << 24)
+            | (selroots_byte_rank(s.byte(offset + 5)).to_u64() << 16)
+            | (selroots_byte_rank(s.byte(offset + 6)).to_u64() << 8)
+            | selroots_byte_rank(s.byte(offset + 7)).to_u64()
+    }
+    let key: u64 = 0
+    for i in 0..rem {
+        key |= selroots_byte_rank(s.byte(offset + i)).to_u64() << ((7 - i) * 8)
+    }
+    key
+}
+
+priv fn selroots_common_prefix_from(a: str, b: str, start: u64, limit: u64) -> u64 {
+    let max_l = std.num.min(limit, b.len())
+    let off = start
+    while off + 8 <= max_l && std.bytes.load_u64_le(a, off) == std.bytes.load_u64_le(b, off) {
+        off += 8
+    }
+    if off + 4 <= max_l && std.bytes.load_u32_le(a, off) == std.bytes.load_u32_le(b, off) {
+        off += 4
+    }
+    while off < max_l && a.byte(off) == b.byte(off) { off += 1 }
+    off
+}
+
+priv fn selroots_eq_range(a: str, b: str, start: u64, end: u64) -> bool {
+    let len = end - start
+    if len == 0 { return true }
+    if len >= 8 {
+        if std.bytes.load_u64_le(a, end - 8) != std.bytes.load_u64_le(b, end - 8) { return false }
+        let off = start
+        while off + 8 < end {
+            if std.bytes.load_u64_le(a, off) != std.bytes.load_u64_le(b, off) { return false }
+            off += 8
+        }
+        return true
+    }
+    if len >= 4 {
+        return std.bytes.load_u32_le(a, end - 4) == std.bytes.load_u32_le(b, end - 4)
+            && std.bytes.load_u32_le(a, start) == std.bytes.load_u32_le(b, start)
+    }
+    let off = start
+    while off < end {
+        if a.byte(off) != b.byte(off) { return false }
+        off += 1
+    }
+    true
+}
+
+priv fn selroots_cmp_from(a: str, b: str, start: u64) -> Ordering {
+    let min_len = std.num.min(a.len(), b.len())
+    let off = start
+    while off + 8 <= min_len && std.bytes.load_u64_le(a, off) == std.bytes.load_u64_le(b, off) {
+        off += 8
+    }
+    if off + 4 <= min_len && std.bytes.load_u32_le(a, off) == std.bytes.load_u32_le(b, off) {
+        off += 4
+    }
+    while off < min_len {
+        let ba = a.byte(off)
+        let bb = b.byte(off)
+        if ba != bb {
+            return selroots_byte_rank(ba).cmp(selroots_byte_rank(bb))
+        }
+        off += 1
+    }
+    a.len().cmp(b.len())
 }
 
 // Test only component boundaries, including selected roots with a trailing
 // slash. A lexical neighbour such as "proj-old" cannot cover "proj/file".
-priv fn selected_ancestor(selected: Set<str>, path: str) -> bool {
-    for i in 0..path.len() {
-        if path.byte(i) != '/' { continue }
-        if selected.contains_str(path[0..i]) { return true }
-        if i + 1 < path.len() && selected.contains_str(path[0..i + 1]) { return true }
+priv fn selroots_covers_or_eq(parent: str, child: str, lcp: u64) -> bool {
+    let plen = parent.len()
+    let clen = child.len()
+    if clen < plen { return false }
+    if clen > plen {
+        let at_boundary = child.byte(plen) == '/' || (plen > 0 && parent.byte(plen - 1) == '/')
+        if !at_boundary { return false }
     }
-    false
+    selroots_eq_range(parent, child, lcp, plen)
+}
+
+// Iterative LCP-skipping 8-byte key sort in '/'-smallest lexicographical order.
+// Computing each bucket's local LCP once avoids O(depth * log N) repeated scans
+// of shared ancestor prefixes on deep path sets.
+priv fn selroots_sort_keys(mut keys: Vec<SelRootKey>, paths: Vec<str>, global_lcp: u64) {
+    let n = keys.len()
+    if n < 2 { return }
+    let stack: Vec<SelRootSpan> = [SelRootSpan { start: 0, end: n, offset: global_lcp }]
+    while !stack.is_empty() {
+        let span = stack.pop() ?? break
+        let start = span.start
+        let end = span.end
+        let offset = span.offset
+        let count = end - start
+        if count < 2 { continue }
+        if count <= SELROOTS_SMALL_SPAN {
+            let slice = keys.items.slice_mut(start, end)
+            slice.sort_unstable_by { a, b =>
+                let cmp = selroots_cmp_from(paths[a.idx], paths[b.idx], offset)
+                if cmp != .Equal { cmp } else { a.idx.cmp(b.idx) }
+            }
+            continue
+        }
+        let lcp = if start == 0 && end == n {
+            offset
+        } else {
+            let first = paths[keys[start].idx]
+            let cur = first.len()
+            for k in (start + 1)..end {
+                cur = selroots_common_prefix_from(first, paths[keys[k].idx], offset, cur)
+                if cur == offset { break }
+            }
+            cur
+        }
+        // Compute 8-byte ranked prefix keys at `lcp` while checking whether any
+        // path in [start..end) has length == lcp (exact span prefix P).
+        let root_idx = n
+        let root_pos = start
+        for k in start..end {
+            let idx = keys[k].idx
+            let p = paths[idx]
+            if p.len() == lcp {
+                keys[k].prefix = 0
+                if idx < root_idx {
+                    root_idx = idx
+                    root_pos = k
+                }
+            } else {
+                keys[k].prefix = selroots_prefix_key(p, lcp)
+            }
+        }
+        if root_idx < n {
+            if root_pos != start {
+                let tmp = keys[start]
+                keys[start] = keys[root_pos]
+                keys[root_pos] = tmp
+            }
+            let trailing_slash = lcp > 0 && paths[root_idx].byte(lcp - 1) == '/'
+            let alive = start + 1
+            for k in (start + 1)..end {
+                let idx = keys[k].idx
+                let p = paths[idx]
+                if p.len() == lcp || trailing_slash || p.byte(lcp) == '/' { continue }
+                if alive != k { keys[alive] = keys[k] }
+                alive += 1
+            }
+            for k in alive..end { keys[k].idx = n }
+            if alive - (start + 1) >= 2 {
+                stack.push(SelRootSpan { start: start + 1, end: alive, offset: lcp })
+            }
+            continue
+        }
+        let key_end = lcp + 8
+        let slice = keys.items.slice_mut(start, end)
+        slice.sort_unstable_by { a, b => a.prefix.cmp(b.prefix) }
+        let run_start = start
+        while run_start < end {
+            let pfx = keys[run_start].prefix
+            let run_end = run_start + 1
+            while run_end < end && keys[run_end].prefix == pfx { run_end += 1 }
+            if run_end - run_start >= 2 {
+                // Within an equal-prefix run, any string with len < lcp + 8 is a
+                // prefix of any longer string in the run, and every longer string
+                // has '/' at byte `short.len()` (since its prefix byte there is 0).
+                // Thus the shortest string (lowest idx on tie) covers the entire run!
+                let best_len = key_end
+                let best_idx = n
+                for k in run_start..run_end {
+                    let idx = keys[k].idx
+                    let plen = paths[idx].len()
+                    if plen < best_len || (plen == best_len && plen < key_end && idx < best_idx) {
+                        best_len = plen
+                        best_idx = idx
+                    }
+                }
+                if best_idx < n {
+                    keys[run_start] = SelRootKey { prefix: pfx, idx: best_idx }
+                    for k in (run_start + 1)..run_end { keys[k].idx = n }
+                } else {
+                    stack.push(SelRootSpan { start: run_start, end: run_end, offset: key_end })
+                }
+            }
+            run_start = run_end
+        }
+    }
 }
 
 priv fn selection_roots(paths: Vec<str>) -> Vec<u64> {
-    let selected = Set.with_capacity<str>(paths.len())
-    let roots = Vec.with_capacity<u64>(paths.len())
-    for i in 0..paths.len() {
-        if selected.insert_str_view(paths[i]) { roots.push(i) }
+    let n = paths.len()
+    if n == 0 { return [] }
+    if n == 1 { return [0] }
+    if n == 2 {
+        if selroots_covers_or_eq(paths[0], paths[1], 0) { return [0] }
+        if selroots_covers_or_eq(paths[1], paths[0], 0) { return [1] }
+        return [0, 1]
     }
-    roots.retain { i => !selected_ancestor(selected, paths[i]) }
+    let lcp = paths[0].len()
+    for i in 1..n {
+        lcp = selroots_common_prefix_from(paths[0], paths[i], 0, lcp)
+        if lcp == 0 { break }
+    }
+    let keys = Vec.with_capacity<SelRootKey>(n)
+    for i in 0..n {
+        keys.push(SelRootKey { prefix: 0, idx: i })
+    }
+    selroots_sort_keys(mut keys, paths, lcp)
+    let keep = Vec.filled(n, false)
+    let last_idx = n
+    let kept: u64 = 0
+    for k in 0..n {
+        let idx = keys[k].idx
+        if idx == n { continue }
+        if last_idx == n || !selroots_covers_or_eq(paths[last_idx], paths[idx], lcp) {
+            keep[idx] = true
+            last_idx = idx
+            kept += 1
+        }
+    }
+    if kept == 1 { return [last_idx] }
+    let roots = Vec.with_capacity<u64>(kept)
+    for i in 0..n {
+        if keep[i] { roots.push(i) }
+    }
     roots
 }
 
@@ -144,17 +1061,252 @@ priv fn selection_roots(paths: Vec<str>) -> Vec<u64> {
 // accounting: two different findings are never a single deletion.
 priv fn estimate_paths(paths: Vec<str>, token: std.sync.Atomic<u64>, expected: u64, spare: std.sync.Atomic<u64>) -> u64
     needs { ScanSys, std.os.Libc, std.tasks.Tasks } {
-    if paths.is_empty() { return 0 }
-    let shares = std.sync.Mutex.new(Shares {})
-    defer { let _ = std.sync.Mutex.into_inner(move shares) }
-    if paths.len() == 1 { return reclaim_path(paths[0], shares, spare, token, expected) }
-    let roots = selection_roots(paths)
+    estimate_paths_mode(paths, token, expected, spare, true)
+}
+
+priv fn estimate_paths_mode(paths: Vec<str>, token: std.sync.Atomic<u64>, expected: u64,
+                            spare: std.sync.Atomic<u64>, direct_attrs: bool) -> u64
+    needs { ScanSys, std.os.Libc, std.tasks.Tasks } {
+    provide { NoSurveyHook } { estimate_paths_hooked(paths, token, expected, spare, direct_attrs) }
+}
+
+priv struct ParentBatch {
+    parent: str,
+    name_start: u64,
+    indices: Vec<u64> = [],
+}
+
+priv struct BulkGroupResult {
+    freed: u64 = 0,
+    deferred: Vec<u64> = [],
+    fallbacks: Vec<FallbackFile> = [],
+}
+
+priv fn parent_split(path: str) -> Option<u64> {
+    let n = path.len()
+    if n < 2 || path.byte(n - 1) == '/' { return .None }
+    let i = n - 1
+    while i > 0 && path.byte(i) != '/' { i -= 1 }
+    if path.byte(i) != '/' { return .None }
+    if i > 0 && path.byte(i - 1) == '/' { return .None }
+    let name = path[i + 1..n]
+    if name == "." || name == ".." { return .None }
+    .Some(i)
+}
+
+priv fn reclaim_batch_inline(batch: ParentBatch, paths: Vec<str>, pruned: PrunedTree,
+                             shares: std.sync.Mutex<Shares>, spare: std.sync.Atomic<u64>,
+                             token: std.sync.Atomic<u64>, expected: u64,
+                             bulk_clones: std.sync.Atomic<bool>,
+                             bulk_fault: BulkFault, buffers: BufferPool) -> BulkGroupResult
+    needs { ScanSys, std.os.Libc, std.tasks.Tasks, SurveyHook } {
+    let freed: u64 = 0
+    let fallbacks: Vec<FallbackFile> = []
+    for root_ix in batch.indices {
+        if token.load(.Relaxed) != expected { return BulkGroupResult {} }
+        let (size, fb) = reclaim_root(paths[root_ix], pruned, pruned_root(pruned, root_ix), shares, spare, token, expected, bulk_clones, bulk_fault, buffers, true)
+        freed += size
+        if fb is .Some(f) { fallbacks.push(move f) }
+    }
+    BulkGroupResult { freed, fallbacks }
+}
+
+priv fn reclaim_selected_parent(batch: ParentBatch, paths: Vec<str>, pruned: PrunedTree,
+                                shares: std.sync.Mutex<Shares>, spare: std.sync.Atomic<u64>,
+                                token: std.sync.Atomic<u64>, expected: u64,
+                                bulk_clones: std.sync.Atomic<bool>,
+                                bulk_fault: BulkFault, buffers: BufferPool, inline_sparse: bool) -> BulkGroupResult
+    needs { ScanSys, std.os.Libc, std.tasks.Tasks, SurveyHook } {
+    if token.load(.Relaxed) != expected { return BulkGroupResult {} }
+    let .Some(entry_count) = dir_entry_count(batch.parent) else {
+        if inline_sparse {
+            return reclaim_batch_inline(batch, paths, pruned, shares, spare, token, expected, bulk_clones, bulk_fault, buffers)
+        }
+        return BulkGroupResult { deferred: batch.indices.clone() }
+    }
+    if entry_count > batch.indices.len() * BULK_SELECT_DENSITY_MULT {
+        if inline_sparse {
+            return reclaim_batch_inline(batch, paths, pruned, shares, spare, token, expected, bulk_clones, bulk_fault, buffers)
+        }
+        return BulkGroupResult { deferred: batch.indices.clone() }
+    }
+    let dir = std.os.DirFd.open_dir_nofollow(batch.parent) catch {
+        std.os.Errno { .. } => {
+            if inline_sparse {
+                return reclaim_batch_inline(batch, paths, pruned, shares, spare, token, expected, bulk_clones, bulk_fault, buffers)
+            }
+            return BulkGroupResult { deferred: batch.indices.clone() }
+        },
+    }
+    defer std.os.DirFd.close_quiet(move dir)
+    let wanted = Map.with_capacity<str, u64>(batch.indices.len())
+    for k in 0..batch.indices.len() {
+        let p = paths[batch.indices[k]]
+        wanted.insert(p[batch.name_start..p.len()].clone(), k)
+    }
+    let data = buffer_pool_take(buffers)
+    let bulk = list_selected_reclaim(dir, wanted, batch.indices.len(), mut data, token, expected, bulk_clones, bulk_fault)
+    buffer_pool_give(buffers, move data)
+    if token.load(.Relaxed) != expected { return BulkGroupResult {} }
+    let freed = bulk.direct
+    let partials: Vec<PartialClone> = []
+    if !bulk.shared.is_empty() {
+        let has_shared = for entry in bulk.shared {
+            if entry.nlink > 1 || (entry.shared && entry.refs > 1) { break true }
+        } else { false }
+        if has_shared {
+            freed += shares.with { mut s =>
+                let sub: u64 = 0
+                let idx: u64 = 0
+                for entry in move bulk.shared {
+                    if (idx & 63) == 0 && token.load(.Relaxed) != expected { break }
+                    idx += 1
+                    if entry.nlink > 1 || (entry.shared && entry.refs > 1) {
+                        let (bytes, need_private) = reclaim_shared_locked(mut s, entry)
+                        sub += bytes
+                        if need_private { partials.push(PartialClone { name: move entry.name, size: entry.size }) }
+                    } else if entry.shared && entry.size > 0 {
+                        partials.push(PartialClone { name: move entry.name, size: entry.size })
+                    } else {
+                        sub += entry.size
+                    }
+                }
+                sub
+            }
+        } else {
+            for entry in move bulk.shared {
+                if entry.shared && entry.size > 0 {
+                    partials.push(PartialClone { name: move entry.name, size: entry.size })
+                } else {
+                    freed += entry.size
+                }
+            }
+        }
+    }
+    if token.load(.Relaxed) != expected { return BulkGroupResult {} }
+    if !partials.is_empty() {
+        freed += resolve_partial_clones(dir.raw_fd(), partials, token, expected, spare)
+        if token.load(.Relaxed) != expected { return BulkGroupResult {} }
+    }
+    let deferred: Vec<u64> = []
+    if bulk.matched_count < batch.indices.len() {
+        for k in 0..batch.indices.len() {
+            if !bulk.matched[k] { deferred.push(batch.indices[k]) }
+        }
+    }
+    BulkGroupResult { freed, deferred }
+}
+
+priv fn reclaim_roots_parallel(paths: Vec<str>, roots: Vec<u64>, pruned: PrunedTree,
+                               shares: std.sync.Mutex<Shares>, spare: std.sync.Atomic<u64>,
+                               token: std.sync.Atomic<u64>, expected: u64, bulk_clones: std.sync.Atomic<bool>,
+                               bulk_fault: BulkFault,
+                               buffers: BufferPool, direct_attrs: bool) -> u64
+    needs { ScanSys, std.os.Libc, std.tasks.Tasks, SurveyHook } {
+    if roots.is_empty() || token.load(.Relaxed) != expected { return 0 }
+    if roots.len() == 1 {
+        let (freed, fb) = reclaim_root(paths[roots[0]], pruned, pruned_root(pruned, roots[0]), shares, spare, token, expected, bulk_clones, bulk_fault, buffers, direct_attrs)
+        if fb is .Some(f) { return freed + reclaim_fallbacks([move f], shares, spare, token, expected, bulk_clones, bulk_fault, buffers) }
+        return freed
+    }
     let group = scan_group(spare, roots.len())
-    let totals = std.tasks.for_n_bounded<u64>(roots.len(), group.workers) { i =>
+    let results = std.tasks.for_n_bounded<(u64, Option<FallbackFile>)>(roots.len(), group.workers) { i =>
         defer finish_job(group, spare)
-        reclaim_path(paths[roots[i]], shares, spare, token, expected)
+        reclaim_root(paths[roots[i]], pruned, pruned_root(pruned, roots[i]), shares, spare, token, expected, bulk_clones, bulk_fault, buffers, direct_attrs)
     }
     let freed: u64 = 0
-    for size in totals { freed += size }
-    freed
+    let pending: Vec<FallbackFile> = []
+    for item in move results {
+        let (size, fb) = move item
+        freed += size
+        if fb is .Some(f) { pending.push(move f) }
+    }
+    freed + reclaim_fallbacks(move pending, shares, spare, token, expected, bulk_clones, bulk_fault, buffers)
+}
+
+priv fn estimate_paths_hooked(paths: Vec<str>, token: std.sync.Atomic<u64>, expected: u64,
+                              spare: std.sync.Atomic<u64>, direct_attrs: bool, pruned: PrunedTree = PrunedTree {},
+                              bulk_fault: BulkFault = BulkFault {}) -> u64
+    needs { ScanSys, std.os.Libc, std.tasks.Tasks, SurveyHook } {
+    if paths.is_empty() || token.load(.Acquire) != expected { return 0 }
+    let buffers = buffer_pool_new()
+    defer buffer_pool_release(move buffers)
+    let bulk_clones = std.sync.Atomic.new(false)
+    let shares = std.sync.Mutex.new(Shares {})
+    defer { let _ = std.sync.Mutex.into_inner(move shares) }
+    if paths.len() == 1 {
+        let (freed, fb) = reclaim_root(paths[0], pruned, pruned_root(pruned, 0), shares, spare, token, expected, bulk_clones, bulk_fault, buffers, direct_attrs)
+        if fb is .Some(f) { return freed + reclaim_fallbacks([move f], shares, spare, token, expected, bulk_clones, bulk_fault, buffers) }
+        return freed
+    }
+    let roots = selection_roots(paths)
+    if roots.len() == 1 {
+        let (freed, fb) = reclaim_root(paths[roots[0]], pruned, pruned_root(pruned, roots[0]), shares, spare, token, expected, bulk_clones, bulk_fault, buffers, direct_attrs)
+        if fb is .Some(f) { return freed + reclaim_fallbacks([move f], shares, spare, token, expected, bulk_clones, bulk_fault, buffers) }
+        return freed
+    }
+    if direct_attrs && roots.len() >= BULK_SELECT_MIN_GROUP * 2 {
+        let by_parent: Map<str, u64> = Map.new()
+        let groups: Vec<ParentBatch> = []
+        let individual: Vec<u64> = []
+        let last_gi: Option<u64> = .None
+        for root_ix in roots {
+            if pruned_root(pruned, root_ix).is_some() {
+                individual.push(root_ix)
+                continue
+            }
+            let path = paths[root_ix]
+            let .Some(split) = parent_split(path) else {
+                individual.push(root_ix)
+                continue
+            }
+            let parent_view = if split == 0 { "/" } else { path[0..split] }
+            let name_start = split + 1
+            if last_gi is .Some(gi) && groups[gi].parent == parent_view {
+                groups[gi].indices.push(root_ix)
+                continue
+            }
+            if by_parent.lookup_str(parent_view) is .Some(gi) {
+                groups[gi].indices.push(root_ix)
+                last_gi = .Some(gi)
+            } else {
+                let gi = groups.len()
+                let parent_owned = parent_view.clone()
+                by_parent.insert(parent_owned.clone(), gi)
+                let batch = ParentBatch { parent: move parent_owned, name_start }
+                batch.indices.push(root_ix)
+                groups.push(move batch)
+                last_gi = .Some(gi)
+            }
+        }
+        if groups.len() >= 2 {
+            let bulk_groups: Vec<ParentBatch> = []
+            for g in move groups {
+                if g.indices.len() >= BULK_SELECT_MIN_GROUP {
+                    bulk_groups.push(move g)
+                } else {
+                    for ix in g.indices { individual.push(ix) }
+                }
+            }
+            if bulk_groups.len() >= 2 {
+                let group = scan_group(spare, bulk_groups.len())
+                let inline_sparse = bulk_groups.len() >= group.workers
+                let results = std.tasks.for_n_bounded<BulkGroupResult>(bulk_groups.len(), group.workers) { i =>
+                    defer finish_job(group, spare)
+                    reclaim_selected_parent(bulk_groups[i], paths, pruned, shares, spare, token, expected, bulk_clones, bulk_fault, buffers, inline_sparse)
+                }
+                if token.load(.Relaxed) != expected { return 0 }
+                let freed: u64 = 0
+                let pending: Vec<FallbackFile> = []
+                for res in move results {
+                    freed += res.freed
+                    for ix in res.deferred { individual.push(ix) }
+                    for fb in move res.fallbacks { pending.push(move fb) }
+                }
+                freed += reclaim_roots_parallel(paths, individual, pruned, shares, spare, token, expected, bulk_clones, bulk_fault, buffers, direct_attrs)
+                return freed + reclaim_fallbacks(move pending, shares, spare, token, expected, bulk_clones, bulk_fault, buffers)
+            }
+        }
+    }
+    reclaim_roots_parallel(paths, roots, pruned, shares, spare, token, expected, bulk_clones, bulk_fault, buffers, direct_attrs)
 }

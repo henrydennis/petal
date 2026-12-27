@@ -34,6 +34,7 @@ test "app-managed and command-only data stay out of the collector" {
         Finding { title: "Packed", blurb: "", safety: .Review, size: 300, allocated: 300, nodes: [2], fix: .GitGc },
         Finding { title: "Local", blurb: "", safety: .Review, size: 200, allocated: 200, nodes: [3], fix: .Trash }
     ]
+    s.sync_findings()
     s.collect_finding(0)
     s.collect_finding(1)
     s.collect(4)
@@ -157,7 +158,7 @@ test "trash completion detaches selections and moves focus to the surviving pare
         s.collect(1)
         s.collect(3)
         s.trashing = true
-        s.trash_result("")
+        s.trash_result(TrashReply {})
         assert s.focus == 0 && s.tree.nodes[0].size == 300
         assert s.collector.is_empty() && !s.trashing && !s.tree.is_attached(7)
         assert s.notice.contains("Moved 2")
@@ -235,4 +236,2347 @@ test "batch detach updates ancestor sizes once and ignores detached descendants"
     assert tree.nodes[1].children == [5] && tree.nodes[1].size == 100
     assert tree.nodes[2].children.is_empty() && tree.nodes[2].size == 0
     assert !tree.is_attached(4) && !tree.is_attached(8) && tree.is_attached(5)
+}
+
+test "non-collectable findings block exact roots and deep descendants without blocking siblings" {
+    let s = Session { root: "/work" }
+    s.tree.root_path = "/work"
+    // 0: /work
+    // 1: /work/repo
+    // 2: /work/repo/.git
+    // 3: /work/repo/.git/objects
+    // 4: /work/repo/.git/objects/packfile
+    // 5: /work/repo/node_modules
+    // 6: /work/repo/node_modules/pkg
+    // 7: /work/managed
+    // 8: /work/managed/sub
+    s.tree.nodes = [
+        Node { name: "work", kind: .Dir, size: 1000, children: [1, 7] },
+        Node { name: "repo", kind: .Dir, size: 700, parent: .Some(0), children: [2, 5] },
+        Node { name: ".git", kind: .Dir, size: 300, parent: .Some(1), children: [3] },
+        Node { name: "objects", kind: .Dir, size: 300, parent: .Some(2), children: [4] },
+        Node { name: "packfile", kind: .File, size: 300, parent: .Some(3) },
+        Node { name: "node_modules", kind: .Dir, size: 400, parent: .Some(1), children: [6] },
+        Node { name: "pkg", kind: .Dir, size: 400, parent: .Some(5) },
+        Node { name: "managed", kind: .Dir, size: 300, parent: .Some(0), children: [8] },
+        Node { name: "sub", kind: .File, size: 300, parent: .Some(7) },
+    ]
+    s.findings = [
+        Finding { title: "Unpacked Git data", blurb: "", safety: .Review, size: 300, allocated: 300, nodes: [2], fix: .GitGc },
+        Finding { title: "Command tool", blurb: "", safety: .Safe, size: 300, allocated: 300, nodes: [7], fix: .Command("tool prune") },
+        Finding { title: "node_modules", blurb: "", safety: .Safe, size: 400, allocated: 400, nodes: [5, 4, 8], fix: .Trash },
+    ]
+    s.sync_findings()
+    assert !s.can_collect(2) && !s.can_collect(3) && !s.can_collect(4)
+    assert !s.can_collect(7) && !s.can_collect(8)
+    assert s.can_collect(1) && s.can_collect(5) && s.can_collect(6)
+    s.collect_finding(2)
+    assert s.collector == [5] && s.is_collected(5) && s.is_collected(6)
+    assert !s.is_collected(2) && !s.is_collected(4) && !s.is_collected(8)
+    // Root itself in non_collectable blocks every descendant.
+    s.findings.push(Finding { title: "Root managed", blurb: "", safety: .ManageInApp, size: 1000, allocated: 1000, nodes: [0], fix: .InApp })
+    s.sync_findings()
+    assert !s.can_collect(1) && !s.can_collect(5) && !s.can_collect(6)
+}
+
+test "collector index stays exact across nested superseding, uncollect and undo" {
+    let a = Petal { session: chart_example(), now: 1000 }
+    // Collect leaf 7 (under 4 -> 1) and sibling 3, then supersede 7 with 4, then uncollect 4,
+    // then collect 7 again and supersede with 1.
+    a.session.collect(7)
+    a.session.collect(3)
+    assert a.session.collector == [7, 3] && a.session.is_collected(7) && a.session.is_collected(3)
+    assert !a.session.is_collected(4) && !a.session.is_collected(5)
+    a.session.collect(4)
+    assert a.session.collector == [3, 4] && a.session.is_collected(7) && a.session.is_collected(4)
+    assert !a.session.collector_set.contains(7) && a.session.collector_set.contains(4)
+    a.session.uncollect(4)
+    assert a.session.collector == [3] && !a.session.is_collected(7) && !a.session.is_collected(4)
+    a.session.collect(7)
+    a.session.collect(5)
+    assert a.session.collector == [3, 7, 5]
+    a.session.collect(1)
+    assert a.session.collector == [3, 1] && a.session.is_collected(7) && a.session.is_collected(5)
+    assert a.session.collector_set.len() == 2
+
+    // Undo restores prior snapshot and keeps index exact for subsequent superseding.
+    a.save_undo([7, 5])
+    a.session.empty_collector()
+    assert a.session.collector_set.is_empty() && a.session.collected_ancestors.is_empty()
+    a.undo_collector()
+    assert a.session.collector == [7, 5] && a.session.is_collected(7) && a.session.is_collected(5)
+    assert !a.session.is_collected(1) && !a.session.is_collected(4)
+    a.session.collect(4)
+    assert a.session.collector == [5, 4] && a.session.is_collected(7) && a.session.collector_set.len() == 2
+}
+
+test "collect_finding supersedes descendants regardless of node ordering" {
+    let s = chart_example()
+    // Child before parent and parent before child inside the same finding.
+    s.findings = [
+        Finding { title: "Child first", blurb: "", safety: .Safe, size: 500, allocated: 500, nodes: [7, 4, 1], fix: .Trash },
+        Finding { title: "Parent first", blurb: "", safety: .Safe, size: 500, allocated: 500, nodes: [1, 4, 7], fix: .Trash },
+    ]
+    s.sync_findings()
+    s.collect_finding(0)
+    assert s.collector == [1] && s.collector_set.len() == 1 && s.finding_collected(0) && s.finding_collected(1)
+    s.empty_collector()
+    s.collect_finding(1)
+    assert s.collector == [1] && s.collector_set.len() == 1 && s.finding_collected(0) && s.finding_collected(1)
+}
+
+test "splice deduplicates large unreadable lists while preserving distinct records" {
+    provide { RealTime, Darwin, UserHome("/fixture"), std.sys.Host, std.os.Libc } {
+        let s = chart_example()
+        for i in 0..40 {
+            s.tree.unreadable.push(Unreadable { path: "/chart/u$i", whole: true, errors: 1 })
+        }
+        let incoming: Vec<Unreadable> = []
+        // Duplicates of existing entries
+        for i in 0..20 {
+            incoming.push(Unreadable { path: "/chart/u$i", whole: true, errors: 1 })
+        }
+        // Same path as u0 but different whole flag -> distinct record
+        incoming.push(Unreadable { path: "/chart/u0", whole: false, errors: 1 })
+        // Duplicate of the distinct record inside the same batch
+        incoming.push(Unreadable { path: "/chart/u0", whole: false, errors: 1 })
+        // Brand new entries (with intra-batch duplicate)
+        incoming.push(Unreadable { path: "/chart/new1", whole: true, errors: 2 })
+        incoming.push(Unreadable { path: "/chart/new1", whole: true, errors: 2 })
+        s.splice(FoldersRead { unreadable: incoming }, .None)
+        assert s.tree.unreadable.len() == 42
+        assert s.tree.unreadable.contains(Unreadable { path: "/chart/u0", whole: false, errors: 1 })
+        assert s.tree.unreadable.contains(Unreadable { path: "/chart/new1", whole: true, errors: 2 })
+    }
+}
+
+test "send_admin resolves wide unreadable batches accurately and skips non-directories" {
+    provide { RealTime, Darwin, UserHome("/fixture"), std.sys.Host, std.os.Libc } {
+        let root = "/wide"
+        let nodes: Vec<Node> = [Node { name: "wide", kind: .Dir, size: 0 }]
+        for i in 0..100 {
+            nodes[0].children.push(i + 1)
+            nodes.push(Node { name: "d$i", kind: if i == 99 { Kind.File } else { Kind.Dir }, size: 0, parent: .Some(0) })
+        }
+        let tree = Tree { root_path: root.clone(), nodes }
+        for i in 0..100 {
+            tree.unreadable.push(Unreadable { path: "$root/d$i", whole: i % 2 == 0, errors: 1 })
+        }
+        tree.unreadable.push(Unreadable { path: "$root/missing", whole: true, errors: 1 })
+        let s = Session { root: root.clone(), tree }
+        let w = Worker.new()
+        defer Worker.release(move w)
+        defer w.shutdown()
+        s.send_admin(w)
+        // d0..d98 are directories (99); d99 is a file and missing is absent.
+        assert s.asked.len() == 99
+        assert s.asked[0].ix == 1 && s.asked[0].recursive
+        assert s.asked[1].ix == 2 && !s.asked[1].recursive
+        assert s.asked[98].ix == 99 && s.asked[98].recursive
+    }
+}
+
+test "refresh filters nested and fallback admin_paths without false positives" {
+    let w = Worker.new()
+    defer Worker.release(move w)
+    defer w.shutdown()
+    let s = chart_example()
+    // Attached admin path + detached/non-existent admin path + prefix-similar sibling
+    s.admin_paths = ["/chart/Music", "/chart/Gone/Sub"]
+    let _ = s.changes.insert("/chart/Music")
+    let _ = s.changes.insert("/chart/Music/Albums")
+    let _ = s.changes.insert("/chart/Music/Albums/song.flac")
+    let _ = s.changes.insert("/chart/Downloads")
+    s.refresh(w, 3000)
+    assert s.out_of_date && s.refreshing
+    let .Ok(req) = w.requests.try_recv() else { assert false; return }
+    let .Refresh { stale, .. } = req.action else { assert false; return }
+    assert stale.len() == 1 && stale[0].ix == 2
+}
+
+test "parent-cached trash validation matches security checks for siblings, symlinks, bundles and bad names" {
+    provide { RealTime, Darwin, UserHome(""), std.sys.Host, std.os.Libc, ScanSys, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("petal-trash-cache")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+        scan_file("$root/sub/a.txt", 4096)?
+        scan_file("$root/sub/b.txt", 4096)?
+        scan_file("$root/sub/nested/c.txt", 4096)?
+        scan_file("$root/App.app/Contents/Info.plist", 4096)?
+        scan_file("$root/other/target", 4096)?
+
+        let s = Session {}
+        s.start(root)
+        s.finish(scan(root), [], 0)
+
+        let a = s.tree.find("$root/sub/a.txt") ?? 0
+        let b = s.tree.find("$root/sub/b.txt") ?? 0
+        let c = s.tree.find("$root/sub/nested/c.txt") ?? 0
+        let app = s.tree.find("$root/App.app") ?? 0
+        let plist = s.tree.find("$root/App.app/Contents/Info.plist") ?? 0
+        assert a != 0 && b != 0 && c != 0 && app != 0 && plist != 0
+
+        // Valid sibling files + nested file + whole app bundle resolve cleanly in one batch.
+        s.collect(a)
+        s.collect(b)
+        s.collect(c)
+        s.collect(app)
+        let .Some(paths) = s.trash_paths() else { assert false; return }
+        assert paths.len() == 4
+        assert paths[0] == (canonical_path("$root/sub/a.txt") ?? "")
+        assert paths[1] == (canonical_path("$root/sub/b.txt") ?? "")
+        assert paths[2] == (canonical_path("$root/sub/nested/c.txt") ?? "")
+        assert paths[3] == (canonical_path("$root/App.app") ?? "")
+        assert prepare_trash_items(s).is_some()
+
+        // Non-collectable findings reject descendants in prepare_trash_items(s).
+        let sub = s.tree.find("$root/sub") ?? 0
+        s.findings.push(Finding {
+            title: "Managed", blurb: "", safety: .ManageInApp, size: 12288, allocated: 12288,
+            nodes: [sub], fix: .InApp
+        })
+        assert prepare_trash_items(s).is_none()
+        s.findings.clear()
+
+        // Bundle interior is rejected.
+        s.collector.push(plist)
+        assert s.trash_path(plist).is_none()
+        assert s.trash_paths().is_none()
+        let _ = s.collector.pop()?
+
+        // Invalid names (dot, parent-dot, slash, lossy UTF-8) are rejected.
+        let orig_name = s.tree.nodes[b].name.clone()
+        for bad in [".", "..", "", "x/y", "bad\u{fffd}"] {
+            s.tree.nodes[b].name = bad.clone()
+            assert s.trash_path(b).is_none()
+            assert s.trash_paths().is_none()
+        }
+        s.tree.nodes[b].name = orig_name
+
+        // Redirecting an intermediate directory to a symlink must be rejected even with caching.
+        std.sys.Fs.remove("$root/sub/nested/c.txt")?
+        std.sys.Fs.remove("$root/sub/nested")?
+        std.sys.Fs.symlink("$root/other", "$root/sub/nested")?
+        assert s.trash_path(c).is_none()
+        assert s.trash_paths().is_none()
+        assert prepare_trash_items(s).is_none()
+
+        // Siblings under untouched parent still resolve once redirected item is removed.
+        s.uncollect(c)
+        assert s.trash_paths().is_some()
+    }
+}
+
+test "off-UI trash fallback preserves partial Finder moves and keeps failures in collector" {
+    provide { RealTime, Darwin, UserHome("/fixture"), std.sys.Host, std.os.Libc } {
+        let tmp = std.r#test.TempDir.with_prefix("petal-trash-fallback")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = std.sys.Fs.resolve(tmp.path())?
+        std.sys.write_text("$root/manager_ok", "ok")?
+        std.sys.write_text("$root/manager_fail", "fail")?
+
+        let tree = Tree { root_path: root.clone(), nodes: [
+            Node { name: "root", kind: .Dir, size: 300, children: [1, 2, 3], items: 3 },
+            Node { name: "finder_moved", kind: .File, size: 100, parent: .Some(0), items: 1 },
+            Node { name: "manager_ok", kind: .File, size: 100, parent: .Some(0), items: 1 },
+            Node { name: "manager_fail", kind: .File, size: 100, parent: .Some(0), items: 1 },
+        ] }
+        let s = Session { root: root.clone(), resolved_root: canonical_path(root) ?? root.clone(), tree }
+        s.focus = 2
+        s.collect(1)
+        s.collect(2)
+        s.collect(3)
+        s.trashing = true
+
+        // Item 1 is already missing on disk (Finder moved it before failing).
+        // Item 2 succeeds via manager fallback. Item 3 fails via manager fallback.
+        let items: Vec<TrashItem> = [
+            TrashItem { ix: 1, path: "$root/finder_moved" },
+            TrashItem { ix: 2, path: "$root/manager_ok" },
+            TrashItem { ix: 3, path: "$root/manager_fail" },
+        ]
+        let manager_calls: Vec<str> = []
+        let ids: Vec<Option<Inode>> = []
+        for item in items { ids.push(trash_identity(item.path)) }
+        let outcome = FinderOutcome { reason: "Finder error", retryable: true }
+        let reply = trash_fallback_with(items, ids, outcome) { path, is_dir =>
+            assert !is_dir
+            manager_calls.push(path.clone())
+            path.ends_with("manager_ok")
+        }
+        // Item 1 was already gone, so manager was only called for items 2 and 3.
+        assert manager_calls.len() == 2
+        assert reply.failed == [3]
+        assert reply.reason.contains("manager_fail") && reply.reason.contains("Finder error")
+
+        s.trash_result(reply)
+        assert !s.trashing
+        assert s.collector == [3]
+        assert !s.tree.is_attached(1) && !s.tree.is_attached(2) && s.tree.is_attached(3)
+        assert s.focus == 0 && s.tree.nodes[0].size == 100
+        assert s.notice.contains("Couldn’t move to Trash:")
+        assert s.estimate_due
+    }
+}
+
+test "pending trash rechecks confirmed items and cancels obsolete estimates" {
+    provide { RealTime, Darwin, UserHome(""), std.sys.Host, std.os.Libc, ScanSys, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("petal-pending-trash")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+        scan_file("$root/a", 4096)?
+        let s = Session {}
+        s.start(root)
+        s.finish(scan(root), [], 0)
+        let ix = s.tree.find("$root/a") ?? 0
+        s.collect(ix)
+        let .Some(items) = prepare_trash_items(s) else { assert false; return }
+
+        let w = Worker.new()
+        defer Worker.release(move w)
+        defer w.shutdown()
+
+        // An unchanged batch can be dispatched after revalidation.
+        s.pending_trash = .Some(PendingTrash {
+            revision: s.revision, collector_version: s.collector_version, items: move items,
+        })
+        let before_ver = s.collector_version
+        s.trashing = true
+        s.trash_due = true
+        let _ = s.poll(w)
+        assert s.pending_trash.is_none() && !s.estimate_due
+        assert s.collector_version > before_ver && w.selection.load(.Acquire) == s.collector_version
+        let .Ok(work) = w.requests.try_recv() else { assert false; return }
+        let .Trash(sent) = work.action else { assert false; return }
+        assert sent.len() == 1 && sent[0].ix == ix
+
+        // Revalidation catches a swapped root with a pending event.
+        s.trashing = false
+        let link = "$root/link"
+        std.sys.Fs.make_dir_all("$root/real")?
+        scan_file("$root/real/f", 4096)?
+        std.sys.Fs.symlink("$root/real", link)?
+        s.start(link)
+        s.finish(scan(link), [], 0)
+        let fix = s.tree.find("$link/f") ?? 0
+        s.collect(fix)
+        let .Some(cached) = prepare_trash_items(s) else { assert false; return }
+        s.pending_trash = .Some(PendingTrash {
+            revision: s.revision, collector_version: s.collector_version, items: move cached,
+        })
+        // Simulate an FSEvent arriving while the confirmation dialog was open and link changed.
+        std.sys.Fs.remove(link)?
+        std.sys.Fs.symlink(root, link)?
+        let _ = s.changes.insert(link.clone())
+        s.trashing = true
+        s.trash_due = true
+        let _ = s.poll(w)
+        assert !s.trashing && s.notice.contains("Rescan")
+        if w.requests.try_recv() is .Ok(req) {
+            assert req.action is .Refresh
+        }
+    }
+}
+
+test "pending trash rejects a redirected parent before any notification arrives" {
+    provide { RealTime, Darwin, UserHome(""), std.sys.Host, std.os.Libc, ScanSys, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("petal-pending-parent")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+        scan_file("$root/original/a", 4096)?
+        scan_file("$root/other/a", 8192)?
+        let s = Session {}
+        s.start(root)
+        s.finish(scan(root), [], 0)
+        let ix = s.tree.find("$root/original/a") ?? 0
+        s.collect(ix)
+        let .Some(items) = prepare_trash_items(s) else { assert false; return }
+        s.pending_trash = .Some(PendingTrash {
+            revision: s.revision, collector_version: s.collector_version, items: move items,
+        })
+        let selected = s.trash_path(ix) ?? ""
+        assert !selected.is_empty()
+        let checked: Set<str> = Set.new()
+        assert trash_parent_matches(selected, mut checked)
+        std.sys.Fs.rename("$root/original", "$root/saved")?
+        std.sys.Fs.symlink("$root/other", "$root/original")?
+        let outcome = FinderOutcome { reason: "Finder error", retryable: true }
+        let reply = trash_fallback_with([TrashItem { ix, path: selected }], [.None], outcome) { _, _ =>
+            assert false
+            false
+        }
+        assert reply.failed == [ix]
+        let w = Worker.new()
+        defer Worker.release(move w)
+        defer w.shutdown()
+        s.trashing = true
+        s.trash_due = true
+        assert s.changes.is_empty()
+        let _ = s.poll(w)
+        assert !s.trashing && s.notice.contains("Rescan")
+        assert w.requests.try_recv().is_err()
+    }
+}
+
+priv fn survey_reuse_wide_session(count: u64) -> Session {
+    let nodes: Vec<Node> = [Node { name: "root", kind: .Dir, size: count * 100, children: [] }]
+    let group: Vec<u64> = []
+    for i in 0..count {
+        let ix = nodes.len()
+        nodes.push(Node { name: "pkg_$i", kind: .Dir, size: 100, parent: .Some(0) })
+        nodes[0].children.push(ix)
+        group.push(ix)
+    }
+    let s = Session { root: "/wide", tree: Tree { root_path: "/wide", nodes }, generation: 1 }
+    s.findings.push(Finding {
+        title: "node_modules", blurb: "", safety: .Safe, fix: .Trash,
+        size: count * 75, allocated: count * 100, nodes: group, pending: false,
+    })
+    s.sync_findings()
+    s
+}
+
+test "surveyed finding reuses exact reclaimable bytes without submitting Estimate" {
+    provide { RealTime, Darwin, UserHome("/fixture"), std.sys.Host, std.os.Libc,
+              AppKit, objc.Runtime, objc.ArcRuntime, objc.TryRuntime, objc.DarwinArc, objc.DarwinAutoreleasePool } {
+        let w = Worker.new()
+        defer Worker.release(move w)
+        defer w.shutdown()
+        let s = chart_example()
+        s.generation = 1
+        w.generation.store(1, .Release)
+        s.findings = [
+            Finding { title: "Downloads", blurb: "", safety: .Review, fix: .Trash, size: 222, allocated: 300, nodes: [2], pending: false },
+            Finding { title: "node_modules", blurb: "", safety: .Safe, fix: .Trash, size: 410, allocated: 500, nodes: [4, 5], pending: false },
+            Finding { title: "Pending", blurb: "", safety: .Safe, fix: .Trash, size: 200, allocated: 200, nodes: [3], pending: true },
+        ]
+        s.sync_findings()
+
+        // Single-node finished finding: immediate reuse, 0 Estimate requests.
+        s.collect_finding(0)
+        assert s.estimate_due && s.collector_frees.is_none()
+        assert s.poll(w)
+        assert !s.estimate_due && s.collector_frees == .Some(222)
+        assert w.estimates.try_recv().is_err()
+        assert w.selection.load(.Acquire) == s.collector_version
+
+        // Multi-node finished finding collected via collect_finding (in-order fast path).
+        s.empty_collector()
+        s.collect_finding(1)
+        assert s.poll(w)
+        assert !s.estimate_due && s.collector_frees == .Some(410)
+        assert w.estimates.try_recv().is_err()
+
+        // Same multi-node finding collected manually in reverse order (unordered set path).
+        s.empty_collector()
+        s.collect(5)
+        s.collect(4)
+        assert s.poll(w)
+        assert !s.estimate_due && s.collector_frees == .Some(410)
+        assert w.estimates.try_recv().is_err()
+
+        // Pending finding still submits Estimate.
+        s.empty_collector()
+        s.collect_finding(2)
+        let _ = s.poll(w)
+        assert !s.estimate_due && s.collector_frees.is_none()
+        let req = w.estimates.try_recv()
+        assert req is .Ok(work) && work.action is .Estimate { .. }
+
+        // Large (>= 16 nodes) multi-node finding: both in-order and reversed order reuse.
+        let wide = survey_reuse_wide_session(24)
+        wide.collect_finding(0)
+        assert wide.poll(w)
+        assert wide.collector_frees == .Some(24 * 75) && w.estimates.try_recv().is_err()
+        wide.empty_collector()
+        let i: u64 = 24
+        while i > 0 {
+            wide.collect(i)
+            i -= 1
+        }
+        assert wide.poll(w)
+        assert wide.collector_frees == .Some(24 * 75) && w.estimates.try_recv().is_err()
+    }
+}
+
+test "survey reuse rejects multi-finding, out_of_date, subset, superset, non-collectable and duplicate nodes" {
+    provide { RealTime, Darwin, UserHome("/fixture"), std.sys.Host, std.os.Libc,
+              AppKit, objc.Runtime, objc.ArcRuntime, objc.TryRuntime, objc.DarwinArc, objc.DarwinAutoreleasePool } {
+        let w = Worker.new()
+        defer Worker.release(move w)
+        defer w.shutdown()
+        let s = chart_example()
+        s.generation = 1
+        w.generation.store(1, .Release)
+        s.findings = [
+            Finding { title: "GroupA", blurb: "", safety: .Safe, fix: .Trash, size: 410, allocated: 500, nodes: [4, 5], pending: false },
+            Finding { title: "SingleB", blurb: "", safety: .Review, fix: .Trash, size: 150, allocated: 200, nodes: [3], pending: false },
+            Finding { title: "DupNode", blurb: "", safety: .Safe, fix: .Trash, size: 999, allocated: 999, nodes: [4, 4], pending: false },
+            Finding { title: "CommandOnly", blurb: "", safety: .Safe, fix: .Command("brew cleanup"), size: 300, allocated: 300, nodes: [2], pending: false },
+        ]
+        s.sync_findings()
+
+        // Two findings collected together must NEVER sum; must submit Estimate.
+        s.collect_finding(0)
+        s.collect_finding(1)
+        let _ = s.poll(w)
+        assert s.collector_frees.is_none()
+        assert w.estimates.try_recv() is .Ok(work) && work.action is .Estimate { .. }
+
+        // Subset of finding nodes ([4] of [4, 5]) must submit Estimate.
+        s.empty_collector()
+        s.collect(4)
+        let _ = s.poll(w)
+        assert s.collector_frees.is_none()
+        assert w.estimates.try_recv() is .Ok(work) && work.action is .Estimate { .. }
+
+        // Superset of finding nodes ([3, 4] vs [3]) must submit Estimate.
+        s.empty_collector()
+        s.collect(3)
+        s.collect(4)
+        let _ = s.poll(w)
+        assert s.collector_frees.is_none()
+        assert w.estimates.try_recv() is .Ok(work) && work.action is .Estimate { .. }
+
+        // Duplicate-node finding ([4, 4]) must not match collector [4, 3].
+        assert s.surveyed_collector_frees().is_none()
+
+        // out_of_date == true must NOT reuse even for an exact single finding.
+        s.empty_collector()
+        s.out_of_date = true
+        s.collect_finding(1)
+        assert s.surveyed_collector_frees().is_none()
+        let _ = s.poll(w)
+        assert s.collector_frees.is_none()
+        assert w.estimates.try_recv() is .Ok(work) && work.action is .Estimate { .. }
+        s.out_of_date = false
+
+        // Non-collectable finding must never be reused.
+        s.empty_collector()
+        s.collector = [2]
+        s.rebuild_collector_index()
+        assert s.surveyed_collector_frees().is_none()
+
+        // Detached node must never be reused.
+        s.empty_collector()
+        s.collect_finding(1)
+        s.tree.nodes[3].parent = .None
+        assert s.surveyed_collector_frees().is_none()
+    }
+}
+
+test "in-flight Survey completion satisfies Collector estimate and cancels stale Estimate" {
+    provide { RealTime, Darwin, UserHome("/fixture"), std.sys.Host, std.os.Libc,
+              AppKit, objc.Runtime, objc.ArcRuntime, objc.TryRuntime, objc.DarwinArc, objc.DarwinAutoreleasePool } {
+        let w = Worker.new()
+        defer Worker.release(move w)
+        defer w.shutdown()
+        let s = chart_example()
+        s.generation = 1
+        w.generation.store(1, .Release)
+        s.findings = [
+            Finding { title: "node_modules", blurb: "", safety: .Safe, fix: .Trash, size: 500, allocated: 500, nodes: [4, 5], pending: true },
+        ]
+        s.sync_findings()
+        s.surveys_due = true
+        let _ = s.poll(w)
+        let .Ok(survey) = w.surveys.try_recv() else { assert false; return }
+        let .Survey { seq, .. } = survey.action else { assert false; return }
+        assert seq != 0
+
+        // User collects finding while Survey is still in flight -> Estimate v1 is submitted.
+        s.collect_finding(0)
+        let v1 = s.collector_version
+        let _ = s.poll(w)
+        assert s.collector_frees.is_none()
+        assert w.estimates.try_recv() is .Ok(work) && work.action is .Estimate { .. }
+
+        // Survey finishes first -> fills collector_frees, bumps collector_version & w.selection.
+        w.send_update(1, .Survey { seq, title: "node_modules", nodes: [4, 5], allocated: 500, bytes: 377 })
+        assert s.poll(w)
+        assert s.collector_frees == .Some(377)
+        assert !s.estimate_due
+        assert s.collector_version > v1
+        assert w.selection.load(.Acquire) == s.collector_version
+
+        // Late cancelled Estimate reply for v1 (0 bytes) must be ignored.
+        w.send_update(1, .Estimate { version: v1, bytes: 0 })
+        let _ = s.poll(w)
+        assert s.collector_frees == .Some(377)
+    }
+}
+
+test "splice invalidates surveyed finding so Collector does not reuse stale size" {
+    provide { RealTime, Darwin, UserHome("/petal-splice-reuse"), std.sys.Host, std.os.Libc,
+              AppKit, objc.Runtime, objc.ArcRuntime, objc.TryRuntime, objc.DarwinArc, objc.DarwinAutoreleasePool } {
+        let w = Worker.new()
+        defer Worker.release(move w)
+        defer w.shutdown()
+        let tree = Tree { root_path: "/petal-splice-reuse", nodes: [
+            Node { name: "petal-splice-reuse", kind: .Dir, size: MIN_SIZE, children: [1], items: 1 },
+            Node { name: "Downloads", kind: .Dir, size: MIN_SIZE, parent: .Some(0), children: [2], items: 1 },
+            Node { name: "archive.zip", kind: .File, size: MIN_SIZE, parent: .Some(1), items: 1 },
+        ] }
+        let s = Session { root: "/petal-splice-reuse", tree, generation: 1 }
+        w.generation.store(1, .Release)
+        s.rebuild_findings()
+        s.findings[0].pending = false
+        s.findings[0].size = 12345
+
+        // Before splice: collecting Downloads reuses 12345 with 0 Estimate.
+        s.collect_finding(0)
+        assert s.poll(w) && s.collector_frees == .Some(12345) && w.estimates.try_recv().is_err()
+
+        // Same-size splice inside Downloads marks the finding pending again.
+        let read = FoldersRead { fresh: [Fresh { ix: 1, nodes: [
+            Node { name: "Downloads", kind: .Dir, size: 0, children: [1] },
+            Node { name: "archive.zip", kind: .File, size: MIN_SIZE, parent: .Some(0), items: 1 },
+        ] }] }
+        s.splice(move read, .None)
+        assert s.findings[0].pending
+        assert s.surveyed_collector_frees().is_none()
+
+        // Re-collecting after splice must submit Estimate, never reuse 12345.
+        s.empty_collector()
+        s.collect_finding(0)
+        let _ = s.poll(w)
+        assert s.collector_frees.is_none()
+        assert w.estimates.try_recv() is .Ok(work) && work.action is .Estimate { .. }
+    }
+}
+
+test "multi-finding cross-sharing still runs frees_of while single finding reuses exact bytes" {
+    provide { RealTime, Darwin, std.sys.Host, std.os.Libc, ScanSys, AdminSys, TrashSys, std.tasks.PoolTasks,
+              AppKit, objc.Runtime, objc.ArcRuntime, objc.TryRuntime, objc.DarwinArc, objc.DarwinAutoreleasePool } {
+        let tmp = std.r#test.TempDir.with_prefix("petal-survey-reuse-disk")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = project_fixture(tmp.path())?
+        defer close_fixture(root)
+        fixture_file(root, "app/package.json")?
+        fixture_file(root, "app/yarn.lock")?
+        fixture_file(root, "app/Cargo.toml")?
+        scan_file("$root/app/node_modules/unique.bin", 65536)?
+        scan_file("$root/app/node_modules/shared_hl.bin", 131072)?
+        scan_file("$root/app/target/unique.bin", 65536)?
+        std.os.link_bytes("$root/app/node_modules/shared_hl.bin", "$root/app/target/shared_hl.bin")?
+        scan_file("$root/app/node_modules/shared_cl.bin", 262144)?
+        let cp = std.sys.command("/bin/cp")
+        cp.args = ["-c", "$root/app/node_modules/shared_cl.bin", "$root/app/target/shared_cl.bin"]
+        let _ = std.sys.Process.run(cp)?
+        provide { UserHome(root.clone()) } {
+            let tree = scan(root)
+            let found = from_tree_min(tree, Bases {}, 1)
+            assert found.len() == 2
+            let w = Worker.new()
+            defer Worker.release(move w)
+            scope {
+                let req_task = fork { process_requests(w, .Estimates) }
+                let surv_task = fork { process_surveys(w) }
+                let s = Session { root: root.clone(), generation: 1 }
+                w.generation.store(1, .Release)
+                s.finish(move tree, move found, now_ms())
+                let deadline = now_ms() + 5000
+                let _ = s.poll(w)
+                while (s.findings[0].pending || s.findings[1].pending) && now_ms() < deadline {
+                    std.sys.Clock.sleep(std.time.millis(2))
+                    let _ = s.poll(w)
+                }
+                assert !s.findings[0].pending && !s.findings[1].pending
+
+                // Single finding reuses exact surveyed bytes on first poll.
+                let f0 = s.findings[0].size
+                let f1 = s.findings[1].size
+                s.collect_finding(0)
+                let _ = s.poll(w)
+                assert s.collector_frees == .Some(f0)
+                assert f0 == frees_of(s.selection_paths())
+
+                // Adding second finding must NOT sum f0 + f1; Estimate computes full shared reclaim.
+                s.collect_finding(1)
+                let _ = s.poll(w)
+                while s.collector_frees.is_none() && now_ms() < deadline {
+                    std.sys.Clock.sleep(std.time.millis(2))
+                    let _ = s.poll(w)
+                }
+                let combined = s.collector_frees ?? 0
+                assert combined == frees_of(s.selection_paths())
+                assert combined > f0 + f1
+
+                w.shutdown()
+                std.tasks.Task.join_ok(move surv_task)
+                std.tasks.Task.join_ok(move req_task)
+            }
+        }
+    }
+}
+
+test "queued folder and file events prevent Collector hints until refresh finishes" {
+    provide { RealTime, Darwin, UserHome("/fixture"), std.sys.Host, std.os.Libc } {
+        let w = Worker.new()
+        defer Worker.release(move w)
+        defer w.shutdown()
+        w.generation.store(1, .Release)
+        let s = chart_example()
+        s.findings = [
+            Finding { title: "Downloads", blurb: "", safety: .Review, fix: .Trash,
+                      size: 300, allocated: 300, nodes: [2], pending: false },
+        ]
+        s.sync_findings()
+        s.tree.nodes[2].exclusive = true
+        s.collect_finding(0)
+        assert s.surveyed_collector_frees() == .Some(300)
+        let _ = s.changes.insert("/chart/Downloads")
+        assert s.surveyed_collector_frees().is_none()
+        s.changes.clear()
+        s.empty_collector()
+        s.receive(w, .Events { folders: [], files: ["/chart/Downloads/file.txt"], lost: false }, now_ms())
+        s.collect_finding(0)
+        assert s.surveyed_collector_frees().is_none()
+        assert s.collector_frees.is_none() && s.estimate_due
+        s.last_refresh = now_ms()
+        let _ = s.poll(w)
+        assert s.collector_frees.is_none()
+        let .Ok(work) = w.estimates.try_recv() else { assert false; return }
+        assert work.action is .Estimate { plan, .. } && plan.paths == ["/chart/Downloads"]
+        s.file_changes.clear()
+        s.refreshing = true
+        assert s.surveyed_collector_frees().is_none()
+        s.refreshing = false
+        assert s.surveyed_collector_frees() == .Some(300)
+    }
+}
+
+priv fn fast_tree_fallback_session() -> Session {
+    let tree = Tree { root_path: "/scan", nodes: [
+        Node { name: "scan", kind: .Dir, size: 0, children: [1, 3, 4] },
+        Node { name: "foo", kind: .Dir, size: 0, parent: .Some(0), children: [2] },
+        Node { name: "sub", kind: .Dir, size: 0, parent: .Some(1) },
+        Node { name: "foobar", kind: .Dir, size: 0, parent: .Some(0) },
+        Node { name: "bar", kind: .Dir, size: 0, parent: .Some(0), children: [5] },
+        Node { name: "sub", kind: .Dir, size: 0, parent: .Some(4) },
+    ] }
+    Session { root: "/scan", tree }
+}
+
+test "FastTree fallback_admin prefix matching handles root, trailing slash, sibling prefixes and admin_paths dedup" {
+    provide { RealTime, Darwin, UserHome(""), std.sys.Host, std.os.Libc } {
+        let w = Worker.new()
+        defer Worker.release(move w)
+        defer w.shutdown()
+
+        // Case 1: Trailing slash "/scan/bar/" protects "/scan/bar/sub" but NOT "/scan/bar" itself;
+        // sibling prefix "/scan/foo" (even if detached/fallback) must NOT protect "/scan/foobar".
+        let s1 = fast_tree_fallback_session()
+        s1.admin_paths = ["/scan/bar/", "/scan/foo/"]
+        let _ = s1.changes.insert("/scan/bar")
+        let _ = s1.changes.insert("/scan/bar/sub")
+        let _ = s1.changes.insert("/scan/foo")
+        let _ = s1.changes.insert("/scan/foo/sub")
+        let _ = s1.changes.insert("/scan/foobar")
+        s1.refresh(w, 2000)
+        assert s1.out_of_date && s1.refreshing
+        let .Ok(req1) = w.requests.try_recv() else { assert false; return }
+        let .Refresh { stale: st1, .. } = req1.action else { assert false; return }
+        let got1: Set<u64> = Set.new()
+        for item in st1 { let _ = got1.insert(item.ix) }
+        // Only /scan/bar (4), /scan/foo (1), and /scan/foobar (3) should refresh; sub dirs (2, 5) are protected!
+        assert got1.len() == 3 && got1.contains(1) && got1.contains(3) && got1.contains(4)
+
+        // Case 2: Non-attached fallback prefix "/scan/fo" must NOT match "/scan/foo" or "/scan/foobar".
+        let s2 = fast_tree_fallback_session()
+        s2.admin_paths = ["/scan/fo"]
+        let _ = s2.changes.insert("/scan/foo")
+        let _ = s2.changes.insert("/scan/foobar")
+        s2.refresh(w, 2000)
+        assert !s2.out_of_date && s2.refreshing
+        let .Ok(req2) = w.requests.try_recv() else { assert false; return }
+        let .Refresh { stale: st2, .. } = req2.action else { assert false; return }
+        assert st2.len() == 2
+
+        // Case 3: Root "/" fallback protects every directory under "/scan".
+        let s3 = fast_tree_fallback_session()
+        s3.admin_paths = ["/"]
+        let _ = s3.changes.insert("/scan/foobar")
+        let _ = s3.changes.insert("/scan/bar/sub")
+        s3.refresh(w, 2000)
+        assert s3.out_of_date && !s3.refreshing
+        assert w.requests.try_recv().is_err()
+
+        // Case 4: Session.admin_result deduplicates repeated s.admin_paths entries.
+        let s4 = fast_tree_fallback_session()
+        s4.admin_paths = ["/scan/foo"]
+        s4.asked = [s4.tree.stale(1, false), s4.tree.stale(4, false), s4.tree.stale(4, false)]
+        s4.admin_result(AdminReply {}, .None, 3000)
+        assert s4.admin_paths == ["/scan/foo", "/scan/bar"]
+    }
+}
+
+priv layer BgPaceClock(state: std.sync.Atomic<u64>): TimeControl {
+    fn time(_real_ms: u64) -> u64 { state.load(.Acquire) }
+    fn pause(_real_ms: u64) {}
+    fn resume(_real_ms: u64) {}
+    fn stopped() -> bool { false }
+}
+
+priv const BG_PACE_HOME: str = "/petal-bg-pace-fixture"
+
+priv fn BgPaceSession(bytes: u64) -> Session {
+    let tree = Tree { root_path: BG_PACE_HOME.clone(), nodes: [
+        Node { name: "petal-bg-pace-fixture", kind: .Dir, size: bytes, children: [1], items: 1 },
+        Node { name: "Downloads", kind: .Dir, size: bytes, parent: .Some(0), children: [2], items: 1 },
+        Node { name: "cache.dat", kind: .File, size: bytes, parent: .Some(1), items: 1 },
+    ] }
+    Session { root: BG_PACE_HOME.clone(), tree }
+}
+
+priv fn BgPaceListing(bytes: u64) -> FoldersRead {
+    FoldersRead { fresh: [Fresh { ix: 1, nodes: [
+        Node { name: "Downloads", kind: .Dir, size: 0, children: [1] },
+        Node { name: "cache.dat", kind: .File, size: bytes, parent: .Some(0), items: 1 },
+    ] }] }
+}
+
+priv fn BgPaceRunInitial(w: Worker, clock: std.sync.Atomic<u64>) needs { Darwin, Home, std.sys.Fs, std.sys.Clock, std.sys.Env, std.os.Libc } {
+    provide { BgPaceClock(clock) } {
+        let base = BgPaceSession(MIN_SIZE)
+        let findings: Vec<Finding> = [Finding {
+            title: "Downloads", blurb: "", safety: .Review, size: MIN_SIZE, allocated: MIN_SIZE,
+            nodes: [1], fix: .Trash, pending: true
+        }]
+        let s = Session { root: BG_PACE_HOME.clone(), generation: 1 }
+        w.generation.store(1, .Release)
+        s.finish(move base.tree, move findings, 1_000)
+        assert s.surveys_due && s.findings[0].pending
+        // First poll at the exact finish timestamp submits immediately (0 ms delay).
+        let _ = s.poll(w)
+        assert !s.surveys_due && s.surveying.lookup(1).is_some()
+        assert w.surveys.try_recv().is_ok()
+        assert !w.surveys.try_recv().is_ok()
+    }
+}
+
+test "BgPace initial post-scan survey submits with 0 ms delay" {
+    let clock = std.sync.Atomic.new(1_000u64)
+    let w = Worker.new()
+    defer Worker.release(move w)
+    defer w.shutdown()
+    provide { Darwin, UserHome(BG_PACE_HOME.clone()), std.sys.Host, std.os.Libc,
+              AppKit, objc.Runtime, objc.ArcRuntime, objc.TryRuntime, objc.DarwinArc, objc.DarwinAutoreleasePool } {
+        BgPaceRunInitial(w, clock)
+    }
+}
+
+priv fn BgPaceRunBackoff(w: Worker, clock: std.sync.Atomic<u64>) needs { Darwin, Home, std.sys.Fs, std.sys.Clock, std.sys.Env, std.os.Libc } {
+    provide { BgPaceClock(clock) } {
+        let s = BgPaceSession(MIN_SIZE)
+        s.generation = 1
+        w.generation.store(1, .Release)
+        s.findings = [Finding {
+            title: "Downloads", blurb: "", safety: .Review, size: MIN_SIZE, allocated: MIN_SIZE,
+            nodes: [1], fix: .Trash, pending: true
+        }]
+        s.surveys_due = true
+        let _ = s.poll(w)
+        assert w.surveys.try_recv().is_ok()
+
+        let expected: Vec<u64> = [5_000, 10_000, 20_000, 40_000, 60_000, 60_000]
+        let now: u64 = 1_000
+        for step in 0..expected.len() {
+            // Refresh arrives while survey is in flight.
+            let .Some(track) = s.surveying.lookup(1) else { assert false; return }
+            s.surveying.insert(1, SurveyTrack { seq: track.seq, stale: true })
+            now += 100
+            clock.store(now, .Release)
+            let bytes = MIN_SIZE - step * 1000
+            s.receive(w, .Survey { title: "Downloads", nodes: [1], allocated: MIN_SIZE, bytes }, now)
+            // An invalidated result must not become an exact estimate during cooldown.
+            assert s.findings[0].pending && s.findings[0].size == MIN_SIZE
+            assert s.findings[0].last_measured == .Some(bytes)
+            assert s.findings[0].amount_text() == "≈${format_size(bytes)}"
+            let pace = s.survey_pace.lookup(1) ?? SurveyPace {}
+            assert pace.dirty && pace.backoff_ms == expected[step]
+            assert pace.next_at == now + expected[step]
+
+            // Polling 1 ms before next_at must NOT submit work.
+            clock.store(pace.next_at - 1, .Release)
+            let _ = s.poll(w)
+            assert !w.surveys.try_recv().is_ok()
+
+            // Polling at next_at submits the paced follow-up survey.
+            now = pace.next_at
+            clock.store(now, .Release)
+            let _ = s.poll(w)
+            assert w.surveys.try_recv().is_ok()
+            assert !w.surveys.try_recv().is_ok()
+        }
+
+        // Verify duty-cycle base = max(5_000, dur * 8) for a slow 2_000 ms walk -> 16_000 ms cooldown.
+        let slow = BgPaceSession(MIN_SIZE)
+        slow.generation = 2
+        w.generation.store(2, .Release)
+        slow.findings = [Finding {
+            title: "Downloads", blurb: "", safety: .Review, size: MIN_SIZE, allocated: MIN_SIZE,
+            nodes: [1], fix: .Trash, pending: true
+        }]
+        slow.surveys_due = true
+        clock.store(10_000, .Release)
+        let _ = slow.poll(w)
+        assert w.surveys.try_recv().is_ok()
+        let .Some(track) = slow.surveying.lookup(1) else { assert false; return }
+        slow.surveying.insert(1, SurveyTrack { seq: track.seq, stale: true })
+        slow.receive(w, .Survey { title: "Downloads", nodes: [1], allocated: MIN_SIZE, bytes: MIN_SIZE }, 12_000)
+        let slow_pace = slow.survey_pace.lookup(1) ?? SurveyPace {}
+        assert slow_pace.backoff_ms == 16_000 && slow_pace.next_at == 28_000
+
+        // A growing file invalidates the measured allocation and uses the same backoff.
+        clock.store(28_000, .Release)
+        let _ = slow.poll(w)
+        assert w.surveys.try_recv().is_ok()
+        clock.store(28_500, .Release)
+        slow.splice(BgPaceListing(MIN_SIZE + 4096), .None)
+        assert slow.findings[0].pending && slow.findings[0].allocated == MIN_SIZE + 4096
+        slow.receive(w, .Survey { title: "Downloads", nodes: [1], allocated: MIN_SIZE, bytes: 50 }, 29_000)
+        assert slow.findings[0].pending && slow.findings[0].size != 50 && !slow.surveys_due
+        assert slow.findings[0].last_measured == .Some(50)
+        let grown_pace = slow.survey_pace.lookup(1) ?? SurveyPace {}
+        assert grown_pace.dirty && grown_pace.backoff_ms == 32_000 && grown_pace.next_at == 61_000
+        assert slow.survey_wake_at == 34_000
+
+        // Another write defers the early retry.
+        clock.store(33_500, .Release)
+        slow.splice(BgPaceListing(MIN_SIZE + 4096), .None)
+        let _ = slow.poll(w)
+        assert !w.surveys.try_recv().is_ok() && slow.survey_wake_at == 38_500
+        assert slow.findings[0].last_measured == .Some(50)
+
+        // Once the folder is quiet, publish only the new exact measurement.
+        clock.store(38_499, .Release)
+        assert !slow.poll(w) && !w.surveys.try_recv().is_ok()
+        clock.store(38_500, .Release)
+        let _ = slow.poll(w)
+        let .Ok(fresh) = w.surveys.try_recv() else { assert false; return }
+        let .Survey { seq, title, nodes, allocated, .. } = fresh.action else { assert false; return }
+        assert allocated == MIN_SIZE + 4096
+        slow.receive(w, .Survey { seq, title, nodes, allocated, bytes: 1_234 }, 38_600)
+        assert !slow.findings[0].pending && slow.findings[0].size == 1_234
+        assert slow.findings[0].last_measured.is_none() && slow.findings[0].amount_text() == format_size(1_234)
+        assert !w.surveys.try_recv().is_ok()
+
+        // Writes that persist through a full minute cannot postpone that deadline.
+        for step in 1..60 {
+            clock.store(38_600 + step * 1_000, .Release)
+            slow.splice(BgPaceListing(MIN_SIZE + 4096), .None)
+            let _ = slow.poll(w)
+            assert !w.surveys.try_recv().is_ok()
+        }
+        assert slow.survey_wake_at == 98_600
+        clock.store(98_600, .Release)
+        let _ = slow.poll(w)
+        assert w.surveys.try_recv().is_ok() && !w.surveys.try_recv().is_ok()
+    }
+}
+
+test "BgPace discards stale survey bytes and backs off exponentially to 60s" {
+    let clock = std.sync.Atomic.new(1_000u64)
+    let w = Worker.new()
+    defer Worker.release(move w)
+    defer w.shutdown()
+    provide { Darwin, UserHome(BG_PACE_HOME.clone()), std.sys.Host, std.os.Libc,
+              AppKit, objc.Runtime, objc.ArcRuntime, objc.TryRuntime, objc.DarwinArc, objc.DarwinAutoreleasePool } {
+        BgPaceRunBackoff(w, clock)
+    }
+}
+
+priv fn BgPaceRunQuietReset(w: Worker, clock: std.sync.Atomic<u64>) needs { Darwin, Home, std.sys.Fs, std.sys.Clock, std.sys.Env, std.os.Libc } {
+    provide { BgPaceClock(clock) } {
+        let s = BgPaceSession(MIN_SIZE)
+        s.generation = 1
+        w.generation.store(1, .Release)
+        s.rebuild_findings()
+        let _ = s.poll(w)
+        assert w.surveys.try_recv().is_ok()
+        // Initial survey finishes cleanly at t = 1_100.
+        s.receive(w, .Survey { title: "Downloads", nodes: [1], allocated: MIN_SIZE, bytes: MIN_SIZE }, 1_100)
+        // First refresh within 60s runs immediately and engages 5s backoff on completion.
+        clock.store(2_000, .Release)
+        s.splice(BgPaceListing(MIN_SIZE), .None)
+        let _ = s.poll(w)
+        assert w.surveys.try_recv().is_ok()
+        s.receive(w, .Survey { title: "Downloads", nodes: [1], allocated: MIN_SIZE, bytes: MIN_SIZE }, 2_100)
+        let p1 = s.survey_pace.lookup(1) ?? SurveyPace {}
+        assert p1.backoff_ms == 5_000 && !p1.dirty
+
+        // Stay completely quiet for 60s (2_100 + 60_000 = 62_100).
+        clock.store(62_100, .Release)
+        s.splice(BgPaceListing(MIN_SIZE + 4096), .None)
+        let p2 = s.survey_pace.lookup(1) ?? SurveyPace {}
+        assert p2.backoff_ms == 0 && p2.next_at == 0 && s.surveys_due
+        let _ = s.poll(w)
+        assert w.surveys.try_recv().is_ok()
+        s.receive(w, .Survey { title: "Downloads", nodes: [1], allocated: MIN_SIZE + 4096, bytes: MIN_SIZE + 4096 }, 62_200)
+        let p3 = s.survey_pace.lookup(1) ?? SurveyPace {}
+        assert p3.backoff_ms == 0 && !p3.dirty
+    }
+}
+
+test "BgPace quiet period of 60s resets survey backoff to 0 for immediate single-edit update" {
+    let clock = std.sync.Atomic.new(1_000u64)
+    let w = Worker.new()
+    defer Worker.release(move w)
+    defer w.shutdown()
+    provide { Darwin, UserHome(BG_PACE_HOME.clone()), std.sys.Host, std.os.Libc,
+              AppKit, objc.Runtime, objc.ArcRuntime, objc.TryRuntime, objc.DarwinArc, objc.DarwinAutoreleasePool } {
+        BgPaceRunQuietReset(w, clock)
+    }
+}
+
+priv fn BgPaceRunEstimate(w: Worker, clock: std.sync.Atomic<u64>) needs { Darwin, Home, std.sys.Fs, std.sys.Clock, std.sys.Env, std.os.Libc } {
+    provide { BgPaceClock(clock) } {
+        let s = BgPaceSession(MIN_SIZE)
+        s.generation = 1
+        w.generation.store(1, .Release)
+        s.collect(1)
+        assert s.estimate_due
+        let _ = s.poll(w)
+        assert w.estimates.try_recv().is_ok()
+        let v0 = s.collector_version
+        s.receive(w, .Estimate { version: v0, bytes: MIN_SIZE }, 1_100)
+        assert s.collector_frees == .Some(MIN_SIZE) && s.estimate_pace.backoff_ms == 0
+
+        // 1st background refresh runs promptly (single-edit semantics).
+        clock.store(2_000, .Release)
+        s.splice(BgPaceListing(MIN_SIZE + 100), .None)
+        assert s.estimate_due && s.collector_frees.is_none()
+        assert s.collector_preview == .Some(MIN_SIZE)
+        assert s.collector_estimate_text() == "Last estimate ${format_size(MIN_SIZE)} · Updating…"
+        let _ = s.poll(w)
+        assert w.estimates.try_recv().is_ok()
+        // While 1st background estimate is running, another refresh arrives -> defers instead of cancelling.
+        let v1 = s.collector_version
+        clock.store(2_050, .Release)
+        s.splice(BgPaceListing(MIN_SIZE + 200), .None)
+        assert s.collector_version == v1 && s.estimate_pace.dirty && !s.estimate_due
+        // 1st background estimate finishes at t=2_100 and sets a 5s cooldown without publishing stale bytes.
+        s.receive(w, .Estimate { version: v1, bytes: MIN_SIZE + 100 }, 2_100)
+        assert s.collector_frees.is_none() && s.collector_preview == .Some(MIN_SIZE + 100)
+        assert s.surveyed_collector_frees().is_none()
+        assert s.estimate_pace.backoff_ms == 5_000 && s.estimate_pace.next_at == 7_100 && s.estimate_pace.dirty
+
+        // Before 7_100, poll does not launch a new estimate.
+        clock.store(7_099, .Release)
+        let _ = s.poll(w)
+        assert !w.estimates.try_recv().is_ok()
+
+        // At 7_100, deferred estimate fires and next completion doubles backoff to 10_000.
+        clock.store(7_100, .Release)
+        let _ = s.poll(w)
+        assert w.estimates.try_recv().is_ok()
+        let v2 = s.collector_version
+        s.receive(w, .Estimate { version: v2, bytes: MIN_SIZE + 200 }, 7_200)
+        assert s.estimate_pace.backoff_ms == 10_000 && s.estimate_pace.next_at == 17_200
+        assert s.collector_frees == .Some(MIN_SIZE + 200) && s.collector_preview.is_none()
+        assert s.collector_estimate_text() == "${format_size(MIN_SIZE + 200)} reclaimable"
+
+        // The Collector also takes an early reading after a burst goes quiet.
+        clock.store(8_000, .Release)
+        s.splice(BgPaceListing(MIN_SIZE + 300), .None)
+        assert s.estimate_pace.dirty && s.collector_frees.is_none()
+        assert s.collector_preview == .Some(MIN_SIZE + 200)
+        clock.store(12_999, .Release)
+        let _ = s.poll(w)
+        assert !w.estimates.try_recv().is_ok()
+        clock.store(13_000, .Release)
+        let _ = s.poll(w)
+        assert w.estimates.try_recv().is_ok()
+        s.receive(w, .Estimate { version: s.collector_version, bytes: MIN_SIZE + 300 }, 13_100)
+        assert s.collector_frees == .Some(MIN_SIZE + 300)
+        assert s.estimate_pace.next_at > 14_000
+
+        // A protected directory can disappear while its request is queued.
+        // No AdminReply will arrive to restart a deferred estimate in that case.
+        clock.store(13_200, .Release)
+        s.splice(BgPaceListing(MIN_SIZE + 400), .None)
+        assert s.estimate_pace.dirty && s.collector_frees.is_none()
+        s.tree.unreadable.push(Unreadable { path: "$BG_PACE_HOME/missing", whole: true, errors: 1 })
+        s.read_as_admin()
+        let old_version = s.collector_version
+        let _ = s.poll(w)
+        assert !s.admin_reading && !s.admin_due && s.asked.is_empty()
+        let .Ok(retry) = w.estimates.try_recv() else { assert false; return }
+        let .Estimate { version, .. } = retry.action else { assert false; return }
+        assert version > old_version
+        s.receive(w, .Estimate { version: old_version, bytes: 1 }, 13_250)
+        assert s.collector_frees.is_none()
+        s.receive(w, .Estimate { version, bytes: MIN_SIZE + 400 }, 13_300)
+        assert s.collector_frees == .Some(MIN_SIZE + 400)
+
+        // A manual selection change still bypasses the remaining cooldown.
+        clock.store(13_450, .Release)
+        s.splice(BgPaceListing(MIN_SIZE + 500), .None)
+        let _ = s.poll(w)
+        assert w.estimates.try_recv().is_ok()
+        s.receive(w, .Estimate { version: s.collector_version, bytes: MIN_SIZE + 500 }, 13_500)
+        assert s.estimate_pace.backoff_ms > 0
+        clock.store(14_000, .Release)
+        s.uncollect(1)
+        assert s.collector_preview.is_none() && s.collector_frees.is_none()
+        assert s.estimate_pace.backoff_ms == 0 && s.estimate_pace.next_at == 0 && !s.estimate_due
+        s.collect(1)
+        assert s.estimate_pace.backoff_ms == 0 && s.estimate_pace.next_at == 0 && s.estimate_due
+        assert s.collector_estimate_text() == "Calculating reclaimable space…"
+        let _ = s.poll(w)
+        assert w.estimates.try_recv().is_ok()
+        assert !w.estimates.try_recv().is_ok()
+    }
+}
+
+test "BgPace collector estimate backs off on background refreshes but user edits run with 0 ms delay" {
+    let clock = std.sync.Atomic.new(1_000u64)
+    let w = Worker.new()
+    defer Worker.release(move w)
+    defer w.shutdown()
+    provide { Darwin, UserHome(BG_PACE_HOME.clone()), std.sys.Host, std.os.Libc,
+              AppKit, objc.Runtime, objc.ArcRuntime, objc.TryRuntime, objc.DarwinArc, objc.DarwinAutoreleasePool } {
+        BgPaceRunEstimate(w, clock)
+    }
+}
+
+priv fn BgPaceRunNoRedraws(w: Worker, clock: std.sync.Atomic<u64>) needs { Darwin, Home, std.sys.Fs, std.sys.Clock, std.sys.Env, std.os.Libc } {
+    provide { BgPaceClock(clock) } {
+        let s = BgPaceSession(MIN_SIZE)
+        s.generation = 1
+        w.generation.store(1, .Release)
+        s.rebuild_findings()
+        s.collect(1)
+        let _ = s.poll(w)
+        assert w.surveys.try_recv().is_ok() && w.estimates.try_recv().is_ok()
+        // Mark both stale / deferred while in flight, then complete at t = 1_100 -> both wait until 6_100.
+        let .Some(track) = s.surveying.lookup(1) else { assert false; return }
+        s.surveying.insert(1, SurveyTrack { seq: track.seq, stale: true })
+        s.estimate_pace.dirty = true
+        s.receive(w, .Survey { title: "Downloads", nodes: [1], allocated: MIN_SIZE, bytes: MIN_SIZE }, 1_100)
+        s.receive(w, .Estimate { version: s.collector_version, bytes: MIN_SIZE }, 1_100)
+        assert !s.surveys_due && !s.estimate_due && s.estimate_pace.dirty
+        assert s.collector_frees.is_none() && s.collector_preview == .Some(MIN_SIZE)
+        assert s.findings[0].pending && s.findings[0].last_measured == .Some(MIN_SIZE)
+        assert s.surveyed_collector_frees().is_none()
+
+        // Poll repeatedly across the cooldown window: every tick must return false and queue nothing.
+        for step in 1..50 {
+            clock.store(1_100 + step * 100, .Release)
+            assert !s.poll(w)
+            assert !w.surveys.try_recv().is_ok()
+            assert !w.estimates.try_recv().is_ok()
+        }
+
+        // At t = 6_100, both wake up cleanly.
+        clock.store(6_100, .Release)
+        let _ = s.poll(w)
+        assert w.surveys.try_recv().is_ok()
+        assert w.estimates.try_recv().is_ok()
+    }
+}
+
+test "BgPace Session.poll returns false with zero redraws while waiting on survey and estimate cooldowns" {
+    let clock = std.sync.Atomic.new(1_000u64)
+    let w = Worker.new()
+    defer Worker.release(move w)
+    defer w.shutdown()
+    provide { Darwin, UserHome(BG_PACE_HOME.clone()), std.sys.Host, std.os.Libc,
+              AppKit, objc.Runtime, objc.ArcRuntime, objc.TryRuntime, objc.DarwinArc, objc.DarwinAutoreleasePool } {
+        BgPaceRunNoRedraws(w, clock)
+    }
+}
+
+test "can_collect reuses cached root bundle check on dot-containing roots and rejects bundle interiors" {
+    // 1. Dot-containing ordinary root (after finish): cached root_bundle_path avoids reparsing and allows collection.
+    let dot_tree = Tree { root_path: "/Users/dev.user/v1.2/project", nodes: [
+        Node { name: "project", kind: .Dir, size: 8192, children: [1, 2], items: 2 },
+        Node { name: "main.blood", kind: .File, size: 4096, parent: .Some(0), items: 1 },
+        Node { name: "Helper.app", kind: .Dir, size: 4096, parent: .Some(0), children: [3], items: 1 },
+        Node { name: "Info.plist", kind: .File, size: 4096, parent: .Some(2), items: 1 },
+    ] }
+    let s1 = Session { root: "/Users/dev.user/v1.2/project" }
+    s1.finish(move dot_tree, [], 100)
+    assert !s1.root_in_bundle && s1.root_bundle_path == "/Users/dev.user/v1.2/project"
+    assert s1.can_collect(1) && s1.can_collect(2) && !s1.can_collect(3)
+
+    // Mutating tree.root_path into a bundle interior invalidates the cached path check.
+    s1.tree.root_path = "/Users/dev.user/Editor.app/Contents/Resources"
+    assert !s1.can_collect(1)
+
+    // 2. Root already inside a bundle (via finish): sets root_in_bundle = true.
+    let bundle_tree = Tree { root_path: "/Users/dev.user/Editor.app/Contents/MacOS", nodes: [
+        Node { name: "MacOS", kind: .Dir, size: 4096, children: [1], items: 1 },
+        Node { name: "binary", kind: .File, size: 4096, parent: .Some(0), items: 1 },
+    ] }
+    let s2 = Session { root: "/Users/dev.user/Editor.app/Contents/MacOS" }
+    s2.finish(move bundle_tree, [], 200)
+    assert s2.root_in_bundle && !s2.can_collect(1)
+
+    // 3. Synthetic Session without finish still rejects bundle-interior root_path.
+    let s3 = Session { root: "/tmp/App.app/Contents", tree: Tree { root_path: "/tmp/App.app/Contents", nodes: [
+        Node { name: "Contents", kind: .Dir, size: 4096, children: [1], items: 1 },
+        Node { name: "Info.plist", kind: .File, size: 4096, parent: .Some(0), items: 1 },
+    ] } }
+    assert !s3.can_collect(1)
+}
+
+test "splice quarantine owner_cache cleanup evicts detached entries in both small and large quarantine paths" {
+    provide { RealTime, Darwin, UserHome("/qhome"), std.sys.Host, std.os.Libc } {
+        // Branch A: quarantine.len() <= owner_cache.len() (1 detached dir, 6 cached dirs).
+        let nodes_a: Vec<Node> = [Node { name: "root", kind: .Dir, size: 0 }]
+        let cache_a: Map<u64, bool> = Map.new()
+        for i in 0..6 {
+            let ix = nodes_a.len()
+            nodes_a[0].children.push(ix)
+            nodes_a.push(Node { name: "d$i", kind: .Dir, size: 0, parent: .Some(0) })
+            cache_a.insert(ix, true)
+        }
+        let sa = Session { root: "/qroot", tree: Tree { root_path: "/qroot", nodes: nodes_a } }
+        sa.findings_index = FindingsIndex { valid: true, root: "/qroot", home: "/qhome", owner_cache: move cache_a }
+        sa.splice(FoldersRead { fresh: [Fresh { ix: 1, gone: true }] }, .None)
+        assert sa.tree.quarantine.len() == 1
+        assert sa.findings_index.owner_cache.lookup(1).is_none()
+        for ix in 2..=6 { assert sa.findings_index.owner_cache.lookup(ix) == .Some(true) }
+
+        // Branch B: quarantine.len() > owner_cache.len() (120 quarantined nodes, 5 cached dirs where 2 are detached).
+        let nodes_b: Vec<Node> = [
+            Node { name: "root", kind: .Dir, size: 0, children: [1] },
+            Node { name: "drop", kind: .Dir, size: 0, parent: .Some(0) },
+        ]
+        let cache_b: Map<u64, bool> = Map.new()
+        cache_b.insert(1, true)
+        // Nested dir inside drop (will also be detached & quarantined).
+        let nested_ix = nodes_b.len()
+        nodes_b[1].children.push(nested_ix)
+        nodes_b.push(Node { name: "nested", kind: .Dir, size: 0, parent: .Some(1) })
+        cache_b.insert(nested_ix, true)
+        for i in 0..118 {
+            let fx = nodes_b.len()
+            nodes_b[1].children.push(fx)
+            nodes_b.push(Node { name: "f$i", kind: .File, size: 0, parent: .Some(1), items: 1 })
+        }
+        let kept_ids: Vec<u64> = []
+        for i in 0..3 {
+            let kx = nodes_b.len()
+            nodes_b[0].children.push(kx)
+            nodes_b.push(Node { name: "keep$i", kind: .Dir, size: 0, parent: .Some(0) })
+            cache_b.insert(kx, true)
+            kept_ids.push(kx)
+        }
+        let sb = Session { root: "/qroot", tree: Tree { root_path: "/qroot", nodes: nodes_b } }
+        sb.findings_index = FindingsIndex { valid: true, root: "/qroot", home: "/qhome", owner_cache: move cache_b }
+        sb.splice(FoldersRead { fresh: [Fresh { ix: 1, gone: true }] }, .None)
+        assert sb.tree.quarantine.len() == 120
+        assert sb.findings_index.owner_cache.lookup(1).is_none()
+        assert sb.findings_index.owner_cache.lookup(nested_ix).is_none()
+        for kx in kept_ids { assert sb.findings_index.owner_cache.lookup(kx) == .Some(true) }
+    }
+}
+
+priv fn fi_fast_assert_session_parity(s: Session) needs { Platform } {
+    let home = home_path()
+    let fresh = FindingsIndex.build(s.tree, bases_with_home(s.tree.root_path, home), home, Map.new())
+    fi_fast_assert_index_eq(s.tree, s.findings_index, fresh)
+    let expected = fresh.findings(s.tree, MIN_SIZE)
+    assert s.findings.len() == expected.len()
+    for i in 0..expected.len() {
+        assert s.findings[i].title == expected[i].title
+        assert s.findings[i].path == expected[i].path
+        assert s.findings[i].nodes == expected[i].nodes
+        assert s.findings[i].allocated == expected[i].allocated
+        assert s.findings[i].safety == expected[i].safety
+        assert s.findings[i].fix == expected[i].fix
+    }
+}
+
+priv fn fi_fast_trash_nodes(mut s: Session, ids: Vec<u64>, failed: Vec<u64> = []) needs { Platform } {
+    s.collector = ids.clone()
+    s.rebuild_collector_index()
+    s.trashing = true
+    s.trash_result(TrashReply { failed: failed.clone() })
+}
+
+test "FiFast Session.trash_result incremental FindingsIndex has exact parity across every Trash case" {
+    provide { RealTime, Darwin, std.sys.Host, std.os.Libc } {
+        let tmp = std.r#test.TempDir.with_prefix("petal-pr-fi-trash")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = project_fixture(tmp.path())?
+        defer close_fixture(root)
+        for rel in ["work/js_dual_lock", "work/js_pkg", "work/rust_nested",
+                    "work/rust_nested/target/inner_js", "work/rust_direct", "work/git_repo",
+                    "work/nested_parent/sub_proj", "work/App.app/Contents"] {
+            std.sys.Fs.make_dir_all("$root/$rel")?
+        }
+
+        provide { UserHome(root.clone()) } {
+            let nodes: Vec<Node> = [Node { name: display_name(root), kind: .Dir, size: 0 }]
+
+            // Catalog folder: Downloads + regular file inside.
+            let dl = fi_fast_add_node(mut nodes, 0, "Downloads", .Dir, 0)
+            let dl_keep = fi_fast_add_node(mut nodes, dl, "keep.dmg", .File, MIN_SIZE)
+            let dl_drop = fi_fast_add_node(mut nodes, dl, "drop.dmg", .File, 4096)
+
+            // Catalog file: Docker.raw.
+            let lib = fi_fast_add_node(mut nodes, 0, "Library", .Dir, 0)
+            let cont = fi_fast_add_node(mut nodes, lib, "Containers", .Dir, 0)
+            let dock = fi_fast_add_node(mut nodes, cont, "com.docker.docker", .Dir, 0)
+            let ddata0 = fi_fast_add_node(mut nodes, dock, "Data", .Dir, 0)
+            let vms = fi_fast_add_node(mut nodes, ddata0, "vms", .Dir, 0)
+            let v0 = fi_fast_add_node(mut nodes, vms, "0", .Dir, 0)
+            let ddata = fi_fast_add_node(mut nodes, v0, "data", .Dir, 0)
+            let docker_raw = fi_fast_add_node(mut nodes, ddata, "Docker.raw", .File, MIN_SIZE + 1024)
+
+            let work = fi_fast_add_node(mut nodes, 0, "work", .Dir, 0)
+
+            // 1. JS project with TWO lockfiles (trashing one keeps node_modules; trashing second removes it).
+            let js_dual = fi_fast_add_node(mut nodes, work, "js_dual_lock", .Dir, 0)
+            let _ = fi_fast_add_node(mut nodes, js_dual, "package.json", .File, 1024)
+            let lock1 = fi_fast_add_node(mut nodes, js_dual, "yarn.lock", .File, 2048)
+            let lock2 = fi_fast_add_node(mut nodes, js_dual, "pnpm-lock.yaml", .File, 2048)
+            let js_dual_nm = fi_fast_add_node(mut nodes, js_dual, "node_modules", .Dir, 0)
+            let _ = fi_fast_add_node(mut nodes, js_dual_nm, "lib.js", .File, MIN_SIZE)
+
+            // 2. JS project where package.json is trashed.
+            let js_pkg = fi_fast_add_node(mut nodes, work, "js_pkg", .Dir, 0)
+            let pkg_file = fi_fast_add_node(mut nodes, js_pkg, "package.json", .File, 1024)
+            let _ = fi_fast_add_node(mut nodes, js_pkg, "bun.lock", .File, 1024)
+            let js_pkg_nm = fi_fast_add_node(mut nodes, js_pkg, "node_modules", .Dir, 0)
+            let _ = fi_fast_add_node(mut nodes, js_pkg_nm, "dep.js", .File, MIN_SIZE)
+
+            // 3. Rust project whose target/ hides a nested JS project AND a nested .git repo!
+            // Trashing Cargo.toml must remove target/ AND expose the nested findings inside target/.
+            let rn = fi_fast_add_node(mut nodes, work, "rust_nested", .Dir, 0)
+            let rn_cargo = fi_fast_add_node(mut nodes, rn, "Cargo.toml", .File, 1024)
+            let rn_tgt = fi_fast_add_node(mut nodes, rn, "target", .Dir, 0)
+            let _ = fi_fast_add_node(mut nodes, rn_tgt, "artifact.o", .File, MIN_SIZE)
+            let inner_js = fi_fast_add_node(mut nodes, rn_tgt, "inner_js", .Dir, 0)
+            let _ = fi_fast_add_node(mut nodes, inner_js, "package.json", .File, 512)
+            let _ = fi_fast_add_node(mut nodes, inner_js, "yarn.lock", .File, 512)
+            let inner_js_nm = fi_fast_add_node(mut nodes, inner_js, "node_modules", .Dir, 0)
+            let _ = fi_fast_add_node(mut nodes, inner_js_nm, "mod.js", .File, MIN_SIZE)
+            let inner_git = fi_fast_add_node(mut nodes, inner_js, ".git", .Dir, 0)
+            let inner_objs = fi_fast_add_node(mut nodes, inner_git, "objects", .Dir, 0)
+            let inner_ab = fi_fast_add_node(mut nodes, inner_objs, "ab", .Dir, 0)
+            let _ = fi_fast_add_node(mut nodes, inner_ab, "deadbeef", .File, MIN_SIZE)
+
+            // 4. Rust project where target/ itself is trashed.
+            let rd = fi_fast_add_node(mut nodes, work, "rust_direct", .Dir, 0)
+            let _ = fi_fast_add_node(mut nodes, rd, "Cargo.toml", .File, 1024)
+            let rd_tgt = fi_fast_add_node(mut nodes, rd, "target", .Dir, 0)
+            let _ = fi_fast_add_node(mut nodes, rd_tgt, "bin", .File, MIN_SIZE)
+
+            // 5. Git repo: trash loose object first, then .git dir.
+            let gr = fi_fast_add_node(mut nodes, work, "git_repo", .Dir, 0)
+            let gr_git = fi_fast_add_node(mut nodes, gr, ".git", .Dir, 0)
+            let gr_objs = fi_fast_add_node(mut nodes, gr_git, "objects", .Dir, 0)
+            let gr_cd = fi_fast_add_node(mut nodes, gr_objs, "cd", .Dir, 0)
+            let gr_loose = fi_fast_add_node(mut nodes, gr_cd, "012345", .File, MIN_SIZE)
+
+            // 6. Nested project parent folder trashed as a whole.
+            let np = fi_fast_add_node(mut nodes, work, "nested_parent", .Dir, 0)
+            let sp = fi_fast_add_node(mut nodes, np, "sub_proj", .Dir, 0)
+            let _ = fi_fast_add_node(mut nodes, sp, "package.json", .File, 512)
+            let _ = fi_fast_add_node(mut nodes, sp, "package-lock.json", .File, 512)
+            let sp_nm = fi_fast_add_node(mut nodes, sp, "node_modules", .Dir, 0)
+            let _ = fi_fast_add_node(mut nodes, sp_nm, "a.js", .File, MIN_SIZE)
+
+            // 7. Bundle containing node_modules.
+            let app = fi_fast_add_node(mut nodes, work, "App.app", .Dir, 0)
+            let app_c = fi_fast_add_node(mut nodes, app, "Contents", .Dir, 0)
+            let _ = fi_fast_add_node(mut nodes, app_c, "node_modules", .Dir, MIN_SIZE)
+
+            fi_fast_propagate(mut nodes)
+            let s = Session { root: root.clone(), tree: Tree { root_path: root.clone(), nodes } }
+            s.rebuild_findings()
+            fi_fast_assert_session_parity(s)
+
+            // Case 1: regular file inside Downloads (with partial failure for dl_keep).
+            fi_fast_trash_nodes(mut s, [dl_drop, dl_keep], [dl_keep])
+            assert s.collector == [dl_keep]
+            fi_fast_assert_session_parity(s)
+
+            // Case 2: trash first of two lockfiles -> js_dual_nm stays indexed.
+            fi_fast_trash_nodes(mut s, [lock1])
+            assert s.findings_index.modules.contains(js_dual_nm)
+            fi_fast_assert_session_parity(s)
+
+            // Case 3: trash second lockfile -> js_dual_nm removed, owner_cache cleared for js_dual.
+            fi_fast_trash_nodes(mut s, [lock2])
+            assert !s.findings_index.modules.contains(js_dual_nm)
+            assert s.findings_index.owner_cache.lookup(js_dual).is_none()
+            fi_fast_assert_session_parity(s)
+
+            // Case 4: trash package.json -> js_pkg_nm removed, owner_cache cleared for js_pkg.
+            fi_fast_trash_nodes(mut s, [pkg_file])
+            assert !s.findings_index.modules.contains(js_pkg_nm)
+            assert s.findings_index.owner_cache.lookup(js_pkg).is_none()
+            fi_fast_assert_session_parity(s)
+
+            // Case 5: trash Cargo.toml -> rn_tgt removed AND inner_js_nm + inner_git DISCOVERED!
+            assert !s.findings_index.modules.contains(inner_js_nm)
+            assert !s.findings_index.gits.contains(inner_git)
+            fi_fast_trash_nodes(mut s, [rn_cargo])
+            assert !s.findings_index.targets.contains(rn_tgt)
+            assert s.findings_index.modules.contains(inner_js_nm)
+            assert s.findings_index.gits.contains(inner_git)
+            fi_fast_assert_session_parity(s)
+
+            // Case 6: trash target/ directly.
+            fi_fast_trash_nodes(mut s, [rd_tgt])
+            assert !s.findings_index.targets.contains(rd_tgt)
+            fi_fast_assert_session_parity(s)
+
+            // Case 7: trash loose git object, then .git dir.
+            fi_fast_trash_nodes(mut s, [gr_loose])
+            fi_fast_assert_session_parity(s)
+            fi_fast_trash_nodes(mut s, [gr_git])
+            assert !s.findings_index.gits.contains(gr_git)
+            fi_fast_assert_session_parity(s)
+
+            // Case 8: trash bundle, nested project parent, Docker.raw, and Downloads.
+            fi_fast_trash_nodes(mut s, [app])
+            fi_fast_assert_session_parity(s)
+            fi_fast_trash_nodes(mut s, [np])
+            assert !s.findings_index.modules.contains(sp_nm)
+            assert s.findings_index.owner_cache.lookup(sp).is_none()
+            fi_fast_assert_session_parity(s)
+            fi_fast_trash_nodes(mut s, [docker_raw])
+            fi_fast_assert_session_parity(s)
+            fi_fast_trash_nodes(mut s, [dl])
+            fi_fast_assert_session_parity(s)
+
+            // Case 9: root-is-project (ix == 0) marker trash.
+            let rtmp = std.r#test.TempDir.with_prefix("petal-pr-fi-trash-root")?
+            defer std.r#test.TempDir.close_quiet(move rtmp)
+            let rroot = project_fixture(rtmp.path())?
+            defer close_fixture(rroot)
+            let rnodes: Vec<Node> = [Node { name: display_name(rroot), kind: .Dir, size: 0 }]
+            let rpkg = fi_fast_add_node(mut rnodes, 0, "package.json", .File, 512)
+            let _ = fi_fast_add_node(mut rnodes, 0, "yarn.lock", .File, 512)
+            let rnm = fi_fast_add_node(mut rnodes, 0, "node_modules", .Dir, 0)
+            let _ = fi_fast_add_node(mut rnodes, rnm, "x.js", .File, MIN_SIZE)
+            fi_fast_propagate(mut rnodes)
+            let rs = Session { root: rroot.clone(), tree: Tree { root_path: rroot.clone(), nodes: rnodes } }
+            rs.rebuild_findings()
+            assert rs.findings_index.modules == [rnm]
+            fi_fast_trash_nodes(mut rs, [rpkg])
+            assert rs.findings_index.modules.is_empty()
+            fi_fast_assert_session_parity(rs)
+        }
+    }
+}
+
+priv fn hex_plan_deep_collect_tree() -> (Tree, Vec<u64>, Vec<u64>, u64, u64, u64, u64) {
+    let nodes: Vec<Node> = [Node { name: "root", kind: .Dir, size: 1_000_000 }]
+    // Build a depth-100 clean spine: 0 -> 1 -> ... -> 99
+    let cur: u64 = 0
+    for d in 1..100 {
+        let ix = nodes.len()
+        nodes.push(Node { name: "lvl_$d", kind: .Dir, size: 500_000, parent: .Some(cur) })
+        nodes[cur].children.push(ix)
+        cur = ix
+    }
+    let deep_dir = cur
+    let valid_leaves: Vec<u64> = []
+    for i in 0..120 {
+        let ix = nodes.len()
+        nodes.push(Node { name: "cache_$i.bin", kind: .File, size: 4096, parent: .Some(deep_dir), items: 1 })
+        nodes[deep_dir].children.push(ix)
+        valid_leaves.push(ix)
+    }
+    // Bundle at depth 100 (collectable itself) + items strictly inside bundle (NOT collectable).
+    let bundle_ix = nodes.len()
+    nodes.push(Node { name: "Tool.app", kind: .Dir, size: 8192, parent: .Some(deep_dir) })
+    nodes[deep_dir].children.push(bundle_ix)
+    let bundle_child = nodes.len()
+    nodes.push(Node { name: "Contents", kind: .Dir, size: 8192, parent: .Some(bundle_ix) })
+    nodes[bundle_ix].children.push(bundle_child)
+    let bundle_deep = nodes.len()
+    nodes.push(Node { name: "bin", kind: .File, size: 8192, parent: .Some(bundle_child), items: 1 })
+    nodes[bundle_child].children.push(bundle_deep)
+
+    // Non-collectable branch off level 80.
+    let nc_dir = nodes.len()
+    nodes.push(Node { name: "managed", kind: .Dir, size: 4096, parent: .Some(80) })
+    nodes[80].children.push(nc_dir)
+    let nc_child = nodes.len()
+    nodes.push(Node { name: "sub", kind: .Dir, size: 4096, parent: .Some(nc_dir) })
+    nodes[nc_dir].children.push(nc_child)
+    let nc_leaf = nodes.len()
+    nodes.push(Node { name: "blob", kind: .File, size: 4096, parent: .Some(nc_child), items: 1 })
+    nodes[nc_child].children.push(nc_leaf)
+
+    // Lossy/invalid name ancestor and invalid leaf names.
+    let bad_dir = nodes.len()
+    nodes.push(Node { name: "bad\u{fffd}dir", kind: .Dir, size: 4096, parent: .Some(90) })
+    nodes[90].children.push(bad_dir)
+    let bad_dir_leaf = nodes.len()
+    nodes.push(Node { name: "good.txt", kind: .File, size: 4096, parent: .Some(bad_dir), items: 1 })
+    nodes[bad_dir].children.push(bad_dir_leaf)
+    let bad_leaf = nodes.len()
+    nodes.push(Node { name: "a/b", kind: .File, size: 4096, parent: .Some(deep_dir), items: 1 })
+    nodes[deep_dir].children.push(bad_leaf)
+
+    // Detached node and .Other slice.
+    let detached = nodes.len()
+    nodes.push(Node { name: "orphan", kind: .File, size: 4096, parent: .None, items: 1 })
+    let other_ix = nodes.len()
+    nodes.push(Node { name: "Other", kind: .Other, size: 4096, parent: .Some(0) })
+    nodes[0].children.push(other_ix)
+
+    let mixed: Vec<u64> = [
+        0, other_ix, detached, bad_leaf, bad_dir_leaf, nc_leaf, nc_dir,
+        bundle_deep, bundle_child, bundle_ix, bundle_child, bundle_ix,
+    ]
+    for leaf in valid_leaves { mixed.push(leaf) }
+    let tree = Tree { root_path: "/tmp/hex-deep", nodes, sorted: true }
+    (move tree, move mixed, move valid_leaves, deep_dir, nc_dir, bundle_ix, bundle_deep)
+}
+
+priv fn dir_lookup_deep_tree(root: str, depth: u64, per_branch: u64) -> (Tree, Vec<u64>, Vec<u64>, u64, u64) {
+    let nodes: Vec<Node> = [Node { name: display_name(root), kind: .Dir, size: 0 }]
+    // Branch A (kept)
+    let cur_a: u64 = 0
+    for d in 0..depth {
+        let ix = nodes.len()
+        nodes[cur_a].children.push(ix)
+        nodes.push(Node { name: "a$d", kind: .Dir, size: per_branch * 1024, parent: .Some(cur_a), items: per_branch })
+        cur_a = ix
+    }
+    let keep_nodes: Vec<u64> = []
+    for i in 0..per_branch {
+        let ix = nodes.len()
+        nodes[cur_a].children.push(ix)
+        let kind: Kind = if i % 5 == 0 { .Dir } else { .File }
+        nodes.push(Node { name: "keep_$i", kind, size: 1024, parent: .Some(cur_a), items: 1 })
+        keep_nodes.push(ix)
+    }
+    // Branch B (mid ancestor will be detached)
+    let cur_b: u64 = 0
+    let drop_mid: u64 = 0
+    for d in 0..depth {
+        let ix = nodes.len()
+        nodes[cur_b].children.push(ix)
+        nodes.push(Node { name: "b$d", kind: .Dir, size: per_branch * 1024, parent: .Some(cur_b), items: per_branch })
+        if d == depth / 2 { drop_mid = ix }
+        cur_b = ix
+    }
+    let drop_nodes: Vec<u64> = []
+    for i in 0..per_branch {
+        let ix = nodes.len()
+        nodes[cur_b].children.push(ix)
+        let kind: Kind = if i % 5 == 0 { .Dir } else { .File }
+        nodes.push(Node { name: "drop_$i", kind, size: 1024, parent: .Some(cur_b), items: 1 })
+        drop_nodes.push(ix)
+    }
+    // Unrelated depth-1 folder for triggering non-structural splice.
+    let other_dir = nodes.len()
+    nodes[0].children.push(other_dir)
+    nodes.push(Node { name: "other", kind: .Dir, size: 1024, parent: .Some(0), children: [other_dir + 1], items: 1 })
+    nodes.push(Node { name: "ping.txt", kind: .File, size: 1024, parent: .Some(other_dir), items: 1 })
+    (Tree { root_path: root.clone(), nodes }, keep_nodes, drop_nodes, drop_mid, other_dir)
+}
+
+test "DirLookup selection_paths matches Tree.path_of bit-for-bit across root formats, depths, and mixed kinds" {
+    for root in ["/", "/tmp/foo", "/tmp/foo/", ""] {
+        let (tree, keep_nodes, drop_nodes, _, other_dir) = dir_lookup_deep_tree(root, 200, 25)
+        // Add depth-1 file & dir, depth-64 node (overflow boundary), detached node, and child of detached parent.
+        let top_file = tree.nodes.len()
+        tree.nodes[0].children.push(top_file)
+        tree.nodes.push(Node { name: "top.txt", kind: .File, size: 10, parent: .Some(0), items: 1 })
+        let top_dir = tree.nodes.len()
+        tree.nodes[0].children.push(top_dir)
+        tree.nodes.push(Node { name: "topdir", kind: .Dir, size: 10, parent: .Some(0), items: 1 })
+        let detached_solo = tree.nodes.len()
+        tree.nodes.push(Node { name: "orphan", kind: .File, size: 10, parent: .None, items: 1 })
+        let detached_parent = tree.nodes.len()
+        tree.nodes.push(Node { name: "gone_parent", kind: .Dir, size: 10, parent: .None })
+        let child_of_detached = tree.nodes.len()
+        tree.nodes.push(Node { name: "child_of_gone", kind: .File, size: 10, parent: .Some(detached_parent), items: 1 })
+
+        // Small collector (<= 16) and large collector (> 16, memoized path).
+        let small: Vec<u64> = [0, top_file, top_dir, 64, 65, keep_nodes[0], drop_nodes[0], detached_solo, child_of_detached]
+        let s_small = Session { root: root.clone(), tree: tree.clone(), collector: small.clone() }
+        let got_small = s_small.selection_paths()
+        assert got_small.len() == small.len()
+        for i in 0..small.len() { assert got_small[i] == tree.path_of(small[i]) }
+
+        let large: Vec<u64> = [0, top_file, top_dir, other_dir, 1, 63, 64, 65, 199, detached_solo, child_of_detached]
+        for ix in keep_nodes { large.push(ix) }
+        for ix in drop_nodes { large.push(ix) }
+        assert large.len() > 16
+        let s_large = Session { root: root.clone(), tree: tree.clone(), collector: large.clone() }
+        let got_large = s_large.selection_paths()
+        assert got_large.len() == large.len()
+        for i in 0..large.len() { assert got_large[i] == tree.path_of(large[i]) }
+        if root == "/" {
+            assert got_large[0] == "/"
+            assert got_large[1] == "/top.txt"
+            assert got_large[2] == "/topdir"
+        } else if root == "/tmp/foo" {
+            assert got_large[0] == "/tmp/foo"
+            assert got_large[1] == "/tmp/foo/top.txt"
+            assert got_large[2] == "/tmp/foo/topdir"
+        }
+    }
+}
+
+test "DirLookup exact_node_set memoized attachment matches scalar across ordered, unordered, duplicates, and detached subtrees" {
+    let (tree, keep_nodes, drop_nodes, drop_mid, _) = dir_lookup_deep_tree("/eroot", 200, 24)
+    let all_nodes: Vec<u64> = []
+    for ix in keep_nodes { all_nodes.push(ix) }
+    for ix in drop_nodes { all_nodes.push(ix) }
+    assert all_nodes.len() == 48
+
+    let s = Session { root: "/eroot", tree: tree.clone(), collector: all_nodes.clone() }
+    s.rebuild_collector_index()
+    let rev = all_nodes.clone()
+    rev.reverse()
+    let empty_set: Set<u64> = Set.new()
+
+    // Attached: ordered & unordered, with valid collector_set and with empty collector_set.
+    assert exact_node_set(s.tree, s.collector, s.collector_set, all_nodes)
+    assert exact_node_set(s.tree, s.collector, empty_set, all_nodes)
+    assert exact_node_set(s.tree, s.collector, s.collector_set, rev)
+    assert exact_node_set(s.tree, s.collector, empty_set, rev)
+
+    // Duplicate in nodes -> false in both ordered & unordered.
+    let dup_nodes = rev.clone()
+    dup_nodes[dup_nodes.len() - 1] = dup_nodes[0]
+    assert !exact_node_set(s.tree, s.collector, s.collector_set, dup_nodes)
+    assert !exact_node_set(s.tree, s.collector, empty_set, dup_nodes)
+
+    // Boundary n == 16 and n == 17.
+    let b16: Vec<u64> = []
+    let b17: Vec<u64> = []
+    for i in 0..16 { b16.push(keep_nodes[i]) }
+    for i in 0..17 { b17.push(keep_nodes[i]) }
+    let s16 = Session { root: "/eroot", tree: tree.clone(), collector: b16.clone() }
+    s16.rebuild_collector_index()
+    let s17 = Session { root: "/eroot", tree: tree.clone(), collector: b17.clone() }
+    s17.rebuild_collector_index()
+    let rev16 = b16.clone(); rev16.reverse()
+    let rev17 = b17.clone(); rev17.reverse()
+    assert exact_node_set(s16.tree, s16.collector, s16.collector_set, rev16)
+    assert exact_node_set(s17.tree, s17.collector, s17.collector_set, rev17)
+
+    // surveyed_collector_frees end-to-end with > 16 nodes at depth 200.
+    s.findings = [Finding {
+        title: "node_modules", blurb: "", safety: .Safe, size: 123456, allocated: 123456,
+        nodes: rev.clone(), pending: false, fix: .Trash,
+    }]
+    assert s.surveyed_collector_frees() == .Some(123456)
+
+    // Partially detached subtree (mid-chain ancestor detached while descendants still point to it).
+    s.tree.nodes[drop_mid].parent = .None
+    assert !exact_node_set(s.tree, s.collector, s.collector_set, all_nodes)
+    assert !exact_node_set(s.tree, s.collector, empty_set, all_nodes)
+    assert !exact_node_set(s.tree, s.collector, s.collector_set, rev)
+    assert !exact_node_set(s.tree, s.collector, empty_set, rev)
+    assert s.surveyed_collector_frees().is_none()
+
+    // Keeping only the attached branch still succeeds.
+    let s_keep = Session { root: "/eroot", tree: s.tree.clone(), collector: keep_nodes.clone() }
+    s_keep.rebuild_collector_index()
+    assert exact_node_set(s_keep.tree, s_keep.collector, s_keep.collector_set, keep_nodes)
+
+    // Single directly-detached leaf under an attached parent -> false.
+    s_keep.tree.nodes[keep_nodes[10]].parent = .None
+    assert !exact_node_set(s_keep.tree, s_keep.collector, s_keep.collector_set, keep_nodes)
+}
+
+test "DirLookup Session.splice memoized collector retention handles partially detached deep subtrees" {
+    provide { RealTime, Darwin, UserHome("/shome"), std.sys.Host, std.os.Libc } {
+        let (tree, keep_nodes, drop_nodes, drop_mid, other_dir) = dir_lookup_deep_tree("/sroot", 200, 25)
+        let top_keep = tree.nodes.len()
+        tree.nodes[0].children.push(top_keep)
+        tree.nodes.push(Node { name: "top_keep.bin", kind: .File, size: 512, parent: .Some(0), items: 1 })
+        let top_drop = tree.nodes.len()
+        tree.nodes[0].children.push(top_drop)
+        tree.nodes.push(Node { name: "top_drop.bin", kind: .File, size: 512, parent: .Some(0), items: 1 })
+
+        let col: Vec<u64> = [top_keep, top_drop]
+        for i in 0..25 {
+            col.push(keep_nodes[i])
+            col.push(drop_nodes[i])
+        }
+        assert col.len() == 52
+        let s = Session { root: "/sroot", tree: move tree, collector: col }
+        s.rebuild_collector_index()
+        s.collector_frees = .Some(99999)
+
+        // Detach drop_mid (taking all 25 drop_nodes with it) and delete top_drop via targeted root patch.
+        let read = FoldersRead { fresh: [
+            Fresh { ix: drop_mid, gone: true },
+            Fresh { ix: 0, targeted: true, files: [FilePatch { name: "top_drop.bin", present: false }] },
+        ] }
+        s.splice(move read, .None)
+
+        let expected: Vec<u64> = [top_keep]
+        for ix in keep_nodes { expected.push(ix) }
+        assert s.collector == expected
+        assert s.collector_set.len() == expected.len()
+        for ix in expected { assert s.collector_set.contains(ix) }
+        for ix in drop_nodes { assert !s.collector_set.contains(ix) }
+        assert !s.collector_set.contains(top_drop)
+        assert s.collector_frees.is_none()
+
+        // Synthetic partially detached ancestor (ancestor.parent = .None while children still point up)
+        // plus one directly detached leaf under an attached parent during an unrelated splice.
+        let cut_anc = s.tree.nodes[keep_nodes[0]].parent ?? 0
+        assert cut_anc != 0
+        let anc_parent = s.tree.nodes[cut_anc].parent ?? 0
+        s.tree.nodes[anc_parent].parent = .None
+        let read2 = FoldersRead { fresh: [
+            Fresh { ix: other_dir, targeted: true, files: [FilePatch { name: "ping.txt", present: true, size: 2048 }] },
+        ] }
+        s.splice(move read2, .None)
+        assert s.collector == [top_keep]
+        assert s.collector_set.len() == 1 && s.collector_set.contains(top_keep)
+    }
+}
+
+test "DirLookup selection paths stay exact at the cache threshold and after a deep parent rename" {
+    let (tree, keep, _, _, _) = dir_lookup_deep_tree("/example/", 4600, 20)
+    let s = Session { root: "/example/", tree }
+    for i in 0..17 {
+        s.collector.push(keep[i])
+        if i >= 15 {
+            let paths = s.selection_paths()
+            assert paths.len() == i + 1
+            for j in 0..paths.len() { assert paths[j] == s.tree.path_of(keep[j]) }
+        }
+    }
+    s.tree.nodes[1].name = "café"
+    s.tree.nodes[4600].name = "资料"
+    let after = s.selection_paths()
+    for i in 0..after.len() { assert after[i] == s.tree.path_of(keep[i]) }
+}
+
+test "HexPlan memoized collect_finding and undo_collector match can_collect exactly on deep-100 trees" {
+    let (tree, mixed, valid_leaves, deep_dir, nc_dir, bundle_ix, bundle_deep) = hex_plan_deep_collect_tree()
+
+    // Reference session using single-item collect().
+    let ref_s = Session {
+        root: "/tmp/hex-deep",
+        tree: Tree { root_path: tree.root_path.clone(), nodes: tree.nodes.clone(), sorted: true },
+    }
+    let _ = ref_s.non_collectable.insert(nc_dir)
+    for ix in mixed { ref_s.collect(ix) }
+
+    // Batch session using memoized collect_finding().
+    let batch_s = Session {
+        root: "/tmp/hex-deep",
+        tree: Tree { root_path: tree.root_path.clone(), nodes: tree.nodes.clone(), sorted: true },
+    }
+    let _ = batch_s.non_collectable.insert(nc_dir)
+    batch_s.findings.push(Finding {
+        title: "Mixed Deep", blurb: "", safety: .Safe, fix: .Trash, nodes: mixed.clone(),
+        allocated: 1_000_000, size: 1_000_000, pending: false,
+    })
+    batch_s.collect_finding(0)
+    assert batch_s.collector == ref_s.collector
+    assert batch_s.collector_set.contains(bundle_ix)
+    assert !batch_s.collector_set.contains(bundle_deep)
+    assert batch_s.collector.len() == valid_leaves.len() + 1
+
+    // Superseding parent added after descendants clears uncovered cache and collapses descendants.
+    let super_nodes = valid_leaves.clone()
+    super_nodes.push(deep_dir)
+    super_nodes.push(valid_leaves[0])
+    batch_s.empty_collector()
+    batch_s.findings.push(Finding {
+        title: "Supersede", blurb: "", safety: .Safe, fix: .Trash, nodes: super_nodes,
+        allocated: 500_000, size: 500_000, pending: false,
+    })
+    batch_s.collect_finding(1)
+    assert batch_s.collector == [deep_dir]
+
+    // undo_collector parity: valid deep batch succeeds; single invalid/bundle-child rejects whole undo; empty prior succeeds.
+    let a = Petal { session: Session { root: "/tmp/hex-deep", tree, revision: 3 }, now: 1000 }
+    let _ = a.session.non_collectable.insert(nc_dir)
+    let ok_prior = valid_leaves.clone()
+    ok_prior.push(bundle_ix)
+    a.save_undo(ok_prior.clone())
+    a.undo_collector()
+    assert a.session.collector == ok_prior
+
+    // Adding bundle_deep invalidates the undo and leaves collector unchanged.
+    let bad_prior = ok_prior.clone()
+    bad_prior.push(bundle_deep)
+    a.session.empty_collector()
+    a.save_undo(bad_prior)
+    a.undo_collector()
+    assert a.session.collector.is_empty()
+
+    // Empty prior restores empty collector cleanly even if root_in_bundle were true.
+    a.session.collect(bundle_ix)
+    assert a.session.collector == [bundle_ix]
+    a.save_undo([])
+    a.undo_collector()
+    assert a.session.collector.is_empty()
+}
+
+priv fn nav_opt_collector_session() -> Session {
+    let nodes: Vec<Node> = [
+        Node { name: "root", kind: .Dir, size: 1000, children: [1, 2, 3], items: 5 },
+        Node { name: "work", kind: .Dir, size: 500, parent: .Some(0), children: [4, 5], items: 2 },
+        Node { name: "other", kind: .Dir, size: 300, parent: .Some(0), children: [6], items: 1 },
+        Node { name: "solo.bin", kind: .File, size: 200, parent: .Some(0), exclusive: true },
+        Node { name: "a.bin", kind: .File, size: 350, parent: .Some(1), exclusive: true },
+        Node { name: "b.bin", kind: .File, size: 150, parent: .Some(1), exclusive: true },
+        Node { name: "c.bin", kind: .File, size: 300, parent: .Some(2), exclusive: true },
+    ]
+    Session { root: "/nav-col", tree: Tree { root_path: "/nav-col", nodes }, generation: 1, revision: 1 }
+}
+
+priv fn check_collector_total(mut a: Petal, expected: u64) {
+    assert a.session.collected_size() == expected
+    assert collector_display_size(a) == expected
+    a.refresh_workspace()
+    assert collector_total_matches(a.nav.collector_total, a.session)
+    assert collector_display_size(a) == expected
+}
+
+test "Collector parity: footer follows selection, refresh, partial Trash, and generation" {
+    provide { std.sys.Host, std.os.Libc, Darwin, RealTime, UserHome("/Users/navopt") } {
+        let a = Petal { session: nav_opt_collector_session() }
+        a.nav.page = .Collector
+        check_collector_total(mut a, 0)
+        a.session.collect(4)
+        check_collector_total(mut a, 350)
+        a.session.collect(5)
+        a.session.collect(3)
+        check_collector_total(mut a, 700)
+        a.session.collect(1)
+        assert a.session.collector == [3, 1]
+        check_collector_total(mut a, 700)
+        a.session.uncollect(3)
+        check_collector_total(mut a, 500)
+        a.session.empty_collector()
+        check_collector_total(mut a, 0)
+        a.session.collect(4)
+        a.session.collect(3)
+        check_collector_total(mut a, 550)
+        a.session.collector_frees = .Some(200)
+        assert a.shared_bytes(.Some(collector_display_size(a))) == 350
+        let fresh_unrelated = Fresh {
+            ix: 2,
+            nodes: [
+                Node { name: "other", kind: .Dir, size: 420, children: [1, 2], items: 2 },
+                Node { name: "c.bin", kind: .File, size: 300, parent: .Some(0) },
+                Node { name: "d.bin", kind: .File, size: 120, parent: .Some(0) },
+            ],
+        }
+        a.session.splice(FoldersRead { fresh: [fresh_unrelated] }, .None)
+        check_collector_total(mut a, 550)
+        let fresh_related = Fresh {
+            ix: 1,
+            nodes: [
+                Node { name: "work", kind: .Dir, size: 750, children: [1, 2], items: 2 },
+                Node { name: "a.bin", kind: .File, size: 600, parent: .Some(0) },
+                Node { name: "b.bin", kind: .File, size: 150, parent: .Some(0) },
+            ],
+        }
+        a.session.splice(FoldersRead { fresh: [fresh_related] }, .None)
+        check_collector_total(mut a, 800)
+        a.session.trash_result(TrashReply { failed: [3] })
+        check_collector_total(mut a, 200)
+        a.session.generation += 1
+        a.session.tree.nodes[3].size = 180
+        assert !collector_total_matches(a.nav.collector_total, a.session)
+        check_collector_total(mut a, 180)
+        a.session.collector_version += 1
+        assert !collector_total_matches(a.nav.collector_total, a.session)
+        check_collector_total(mut a, 180)
+        a.session.revision += 1
+        assert !collector_total_matches(a.nav.collector_total, a.session)
+        check_collector_total(mut a, 180)
+    }
+}
+
+test "Collector parity: equal and opposite size edits leave the root total unchanged" {
+    let s = nav_opt_collector_session()
+    s.collect(4)
+    assert s.collected_size() == 350
+    s.tree.nodes[4].size = 400
+    s.tree.nodes[5].size = 100
+    assert s.collected_size() == 400
+}
+
+test "Collector parity: replacing the middle item keeps both endpoints and length" {
+    let s = nav_opt_collector_session()
+    s.collect(4)
+    s.collect(5)
+    s.collect(3)
+    assert s.collected_size() == 700
+    s.collector[1] = 6
+    assert s.collected_size() == 850
+}
+
+test "Collector parity: changing the estimate epoch cannot revive stale totals" {
+    let s = nav_opt_collector_session()
+    s.collect(1)
+    assert s.collected_size() == 500
+    s.tree.remove(4)
+    assert s.collected_size() == 150
+    s.collector_version += 1
+    assert s.collected_size() == 150
+}
+
+priv fn fi_batch_session_parity(s: Session, owner_cache: Map<u64, bool>) needs { Platform } {
+    let home = home_path()
+    let fresh = FindingsIndex.build(s.tree, bases_with_home(s.tree.root_path, home), home, owner_cache.clone())
+    fi_fast_assert_index_eq(s.tree, s.findings_index, fresh)
+    let expected = fresh.findings(s.tree, MIN_SIZE)
+    assert s.findings.len() == expected.len()
+    for i in 0..expected.len() {
+        assert s.findings[i].title == expected[i].title
+        assert s.findings[i].path == expected[i].path
+        assert s.findings[i].nodes == expected[i].nodes
+        assert s.findings[i].allocated == expected[i].allocated
+        assert s.findings[i].safety == expected[i].safety
+        assert s.findings[i].fix == expected[i].fix
+    }
+}
+
+test "FiBatch Session.splice and Session.trash_result stay bit-exact across K = 1, 4, 5, 50, 200 batches" {
+    provide { RealTime, Darwin, std.sys.Host, std.os.Libc } {
+        let tmp = std.r#test.TempDir.with_prefix("petal-fi-batch-session")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = project_fixture(tmp.path())?
+        defer close_fixture(root)
+        std.sys.Fs.make_dir_all("$root/work")?
+
+        provide { UserHome("") } {
+            let nodes: Vec<Node> = [Node { name: display_name(root), kind: .Dir, size: 0 }]
+            let work = fi_batch_add_node(mut nodes, 0, "work", .Dir, 0)
+            let owner_cache: Map<u64, bool> = Map.new()
+
+            // 120 pre-existing active projects (with nested JS inside every 10th Rust target/)
+            // so trashing Cargo.toml in batch exercises both batched rem_targets AND scan_subtrees!
+            let active_pkgs: Vec<u64> = []
+            let active_cargos: Vec<u64> = []
+            for p in 0..120 {
+                let d = fi_batch_add_node(mut nodes, work, "proj_${p}", .Dir, 0)
+                owner_cache.insert(d, true)
+                let pkg = fi_batch_add_node(mut nodes, d, "package.json", .File, 512)
+                let _ = fi_batch_add_node(mut nodes, d, "yarn.lock", .File, 512)
+                let nm = fi_batch_add_node(mut nodes, d, "node_modules", .Dir, 0)
+                let _ = fi_batch_add_node(mut nodes, nm, "lib.js", .File, 600_000)
+                let cargo = fi_batch_add_node(mut nodes, d, "Cargo.toml", .File, 512)
+                let tgt = fi_batch_add_node(mut nodes, d, "target", .Dir, 0)
+                let _ = fi_batch_add_node(mut nodes, tgt, "bin", .File, 600_000)
+                if p % 10 == 0 {
+                    let inner = fi_batch_add_node(mut nodes, tgt, "inner_js", .Dir, 0)
+                    owner_cache.insert(inner, true)
+                    let _ = fi_batch_add_node(mut nodes, inner, "package.json", .File, 512)
+                    let _ = fi_batch_add_node(mut nodes, inner, "bun.lock", .File, 512)
+                    let _ = fi_batch_add_node(mut nodes, inner, "node_modules", .Dir, 600_000)
+                }
+                active_pkgs.push(pkg)
+                active_cargos.push(cargo)
+            }
+
+            // 260 candidate projects without lockfile/Cargo.toml, activated via Session.splice in K = 1, 4, 5, 50, 200.
+            let cand_dirs: Vec<u64> = []
+            for c in 0..260 {
+                let d = fi_batch_add_node(mut nodes, work, "proj_${c}_new", .Dir, 0)
+                owner_cache.insert(d, true)
+                let _ = fi_batch_add_node(mut nodes, d, "package.json", .File, 512)
+                let nm = fi_batch_add_node(mut nodes, d, "node_modules", .Dir, 0)
+                let _ = fi_batch_add_node(mut nodes, nm, "dep.js", .File, 600_000)
+                let _ = fi_batch_add_node(mut nodes, d, "target", .Dir, 600_000)
+                cand_dirs.push(d)
+            }
+
+            fi_fast_propagate(mut nodes)
+            let tree = Tree { root_path: root.clone(), nodes }
+            let bases = Bases.for_root(root)
+            let idx = FindingsIndex.build(tree, bases, "", owner_cache.clone())
+            let s = Session { root: root.clone(), tree, findings_index: idx }
+            s.findings = s.findings_index.findings(s.tree, MIN_SIZE)
+            s.sync_findings()
+            fi_batch_session_parity(s, owner_cache)
+
+            // 1. E2E Session.splice activating K = 1, 4, 5, 50, 200 projects.
+            let cursor: u64 = 0
+            for k in [1u64, 4, 5, 50, 200] {
+                let fresh: Vec<Fresh> = []
+                for j in 0..k {
+                    fresh.push(Fresh {
+                        ix: cand_dirs[cursor + j],
+                        targeted: true,
+                        files: [
+                            FilePatch { name: "yarn.lock", present: true, size: 512 },
+                            FilePatch { name: "Cargo.toml", present: true, size: 512 },
+                        ],
+                    })
+                }
+                cursor += k
+                s.splice(FoldersRead { fresh }, .None)
+                fi_batch_session_parity(s, owner_cache)
+            }
+
+            // 2. E2E Session.trash_result removing markers across K = 1, 4, 5, 50, 60 marker parents.
+            // Create real directories on disk for the trashed marker parents because fi_apply_trash
+            // evicts owner_cache[p] and calls owned_by_user(tree.path_of(p)) via lstat!
+            for p in 0..120 {
+                std.sys.Fs.make_dir_all("$root/work/proj_${p}")?
+                if p % 10 == 0 {
+                    std.sys.Fs.make_dir_all("$root/work/proj_${p}/target/inner_js")?
+                }
+            }
+            let tcur: u64 = 0
+            for k in [1u64, 4, 5, 50, 60] {
+                let col: Vec<u64> = []
+                for j in 0..k {
+                    col.push(active_pkgs[tcur + j])
+                    col.push(active_cargos[tcur + j])
+                }
+                tcur += k
+                fi_fast_trash_nodes(mut s, col)
+                fi_batch_session_parity(s, owner_cache)
+            }
+        }
+    }
+}
+
+priv fn csel_add_node(mut nodes: Vec<Node>, parent: u64, name: str, kind: Kind, size: u64) -> u64 {
+    let ix = nodes.len()
+    nodes.push(Node { name: name.clone(), kind, size, parent: .Some(parent), items: if kind == .File { 1 } else { 0 } })
+    nodes[parent].children.push(ix)
+    ix
+}
+
+priv fn csel_build_chain(mut nodes: Vec<Node>, start: u64, depth: u64, prefix: str) -> u64 {
+    let cur = start
+    for d in 0..depth {
+        cur = csel_add_node(mut nodes, cur, "${prefix}_d$d", .Dir, 0)
+    }
+    cur
+}
+
+priv fn csel_ref_finding_collected(s: Session, i: u64) -> bool {
+    if i >= s.findings.len() || !s.findings[i].collectable() || s.findings[i].nodes.is_empty() { return false }
+    if s.collector_set.is_empty() { return false }
+    for ix in s.findings[i].nodes {
+        if !covered_by_member(s.tree, s.collector_set, ix) { return false }
+    }
+    true
+}
+
+priv fn csel_ref_trash_focus(s: Session, failed: Vec<u64>) -> u64 {
+    let failed_set = Set.with_capacity<u64>(failed.len())
+    for ix in failed { let _ = failed_set.insert(ix) }
+    let focus = s.focus
+    for ix in s.collector {
+        if failed_set.contains(ix) { continue }
+        if s.tree.is_ancestor_or_self(ix, focus) { focus = s.tree.nodes[ix].parent ?? 0 }
+    }
+    focus
+}
+
+test "csel memoized finding_collected, collect_finding, uncollect_finding, and collect supersede match reference across deep, wide, mixed, detached, and tombstone trees" {
+    let nodes: Vec<Node> = [Node { name: "root", kind: .Dir, size: 0 }]
+    let work = csel_add_node(mut nodes, 0, "work", .Dir, 0)
+    let org = csel_add_node(mut nodes, work, "org", .Dir, 0)
+    let mono = csel_add_node(mut nodes, org, "monorepo", .Dir, 0)
+    let sib = csel_add_node(mut nodes, org, "sibling_repo", .Dir, 0)
+
+    let mono_branch_dirs: Vec<u64> = []
+    let mono_leaves: Vec<u64> = []
+    for b in 0..30u64 {
+        let leaf_dir = csel_build_chain(mut nodes, mono, 42, "m$b")
+        mono_branch_dirs.push(leaf_dir)
+        for k in 0..40u64 {
+            mono_leaves.push(csel_add_node(mut nodes, leaf_dir, "f$k", .File, 1024))
+        }
+    }
+
+    let sib_branch_dirs: Vec<u64> = []
+    let sib_leaves: Vec<u64> = []
+    for b in 0..10u64 {
+        let leaf_dir = csel_build_chain(mut nodes, sib, 42, "s$b")
+        sib_branch_dirs.push(leaf_dir)
+        for k in 0..20u64 {
+            sib_leaves.push(csel_add_node(mut nodes, leaf_dir, "sf$k", .File, 512))
+        }
+    }
+
+    // Detached subtree and tombstone node.
+    let detached_root = nodes.len()
+    nodes.push(Node { name: "detached", kind: .Dir, size: 0, parent: .None })
+    let detached_child = csel_add_node(mut nodes, detached_root, "dleaf", .File, 100)
+    let tomb_dir = csel_add_node(mut nodes, mono, "tomb", .Dir, 0)
+    let tomb_leaf = csel_add_node(mut nodes, tomb_dir, "tleaf", .File, 100)
+
+    let tree = Tree { root_path: "/sample", nodes }
+    tree.remove_all([tomb_dir])
+
+    let mixed_nodes: Vec<u64> = []
+    for j in 0..100u64 { mixed_nodes.push(mono_leaves[j]) }
+    for j in 0..50u64 { mixed_nodes.push(sib_leaves[j]) }
+
+    let detached_nodes: Vec<u64> = []
+    let tomb_nodes: Vec<u64> = []
+    let oob_nodes: Vec<u64> = []
+    for j in 0..20u64 {
+        detached_nodes.push(mono_leaves[j])
+        tomb_nodes.push(mono_leaves[j])
+        oob_nodes.push(mono_leaves[j])
+    }
+    detached_nodes.push(detached_root)
+    detached_nodes.push(detached_child)
+    tomb_nodes.push(tomb_dir)
+    tomb_nodes.push(tomb_leaf)
+    oob_nodes.push(999_999)
+
+    let s = Session { root: "/sample", tree }
+    s.findings = [
+        Finding { title: "empty", blurb: "", safety: .Safe, size: 0, allocated: 0, nodes: [], fix: .Trash },
+        Finding { title: "one", blurb: "", safety: .Safe, size: 1024, allocated: 1024, nodes: [mono_leaves[0]], fix: .Trash },
+        Finding { title: "two", blurb: "", safety: .Safe, size: 2048, allocated: 2048, nodes: [mono_leaves[0], mono_leaves[1]], fix: .Trash },
+        Finding { title: "mono_all", blurb: "", safety: .Safe, size: 1_200_000, allocated: 1_200_000, nodes: mono_leaves.clone(), fix: .Trash },
+        Finding { title: "sib_all", blurb: "", safety: .Safe, size: 200_000, allocated: 200_000, nodes: sib_leaves.clone(), fix: .Trash },
+        Finding { title: "mixed", blurb: "", safety: .Safe, size: 150_000, allocated: 150_000, nodes: mixed_nodes, fix: .Trash },
+        Finding { title: "detached", blurb: "", safety: .Safe, size: 100, allocated: 100, nodes: detached_nodes, fix: .Trash },
+        Finding { title: "tombstone", blurb: "", safety: .Safe, size: 100, allocated: 100, nodes: tomb_nodes, fix: .Trash },
+        Finding { title: "oob", blurb: "", safety: .Safe, size: 100, allocated: 100, nodes: oob_nodes, fix: .Trash },
+    ]
+    s.sync_findings()
+
+    // 1. Empty collector: all finding_collected == false, uncollect_finding is a no-op.
+    for i in 0..s.findings.len() {
+        assert s.finding_collected(i) == csel_ref_finding_collected(s, i)
+        assert !s.finding_collected(i)
+    }
+    s.notice = ""
+    s.uncollect_finding(3)
+    assert s.notice.is_empty() && s.collector.is_empty()
+
+    // 2. Ancestor `mono` collected: covers mono_all, one, two; not sib_all, mixed, detached, tombstone, oob.
+    s.collect(mono)
+    for i in 0..s.findings.len() {
+        assert s.finding_collected(i) == csel_ref_finding_collected(s, i)
+    }
+    assert !s.finding_collected(0) && s.finding_collected(1) && s.finding_collected(2)
+    assert s.finding_collected(3) && !s.finding_collected(4) && !s.finding_collected(5)
+    assert !s.finding_collected(6) && !s.finding_collected(7) && !s.finding_collected(8)
+
+    // uncollect_finding on `sib_all` (200 uncovered nodes while `mono` is collected): no notice!
+    s.notice = ""
+    s.uncollect_finding(4)
+    assert s.notice.is_empty() && s.collector == [mono]
+
+    // uncollect_finding on `mono_all` (1200 nodes covered by `mono`): sets parent-folder notice!
+    s.notice = ""
+    s.uncollect_finding(3)
+    assert !s.notice.is_empty() && s.collector == [mono]
+
+    // uncollect_finding on `two` (<= 2 nodes covered by `mono`): sets parent-folder notice!
+    s.notice = ""
+    s.uncollect_finding(2)
+    assert !s.notice.is_empty() && s.collector == [mono]
+
+    // 3. Partial branch coverage (half of mono branches collected).
+    s.empty_collector()
+    for b in 0..15u64 { s.collect(mono_branch_dirs[b]) }
+    for i in 0..s.findings.len() {
+        assert s.finding_collected(i) == csel_ref_finding_collected(s, i)
+    }
+    assert s.finding_collected(1) && s.finding_collected(2) && !s.finding_collected(3)
+
+    // 4. Small collect supersede (<= 8 members): 5 mono leaves + 2 sib leaves -> collect(mono).
+    s.empty_collector()
+    for k in 0..5u64 { s.collect(mono_leaves[k]) }
+    s.collect(sib_leaves[0])
+    s.collect(sib_leaves[1])
+    assert s.collector.len() == 7
+    s.collect(mono)
+    assert s.collector == [sib_leaves[0], sib_leaves[1], mono]
+    assert s.collector_set.len() == 3 && s.collector_set.contains(mono)
+
+    // 5. Large collect supersede (> 8 members): 1200 mono leaves + 200 sib leaves -> collect(mono).
+    s.empty_collector()
+    s.collect_finding(3)
+    s.collect_finding(4)
+    assert s.collector.len() == 1400 && s.collector_set.len() == 1400
+    for i in 0..s.findings.len() {
+        assert s.finding_collected(i) == csel_ref_finding_collected(s, i)
+    }
+    assert s.finding_collected(3) && s.finding_collected(4) && s.finding_collected(5)
+    s.collect(mono)
+    assert s.collector.len() == 201 && s.collector_set.len() == 201
+    assert s.collector[200] == mono && s.collector_set.contains(mono)
+    for k in 0..200u64 {
+        assert s.collector[k] == sib_leaves[k] && s.collector_set.contains(sib_leaves[k])
+    }
+    assert s.finding_collected(3) && s.finding_collected(4) && s.finding_collected(5)
+
+    // 6. collect_finding supersede path (> 8 members): finding has descendants then ancestor.
+    s.empty_collector()
+    for k in 0..15u64 { s.collect(mono_leaves[k]) }
+    for k in 0..5u64 { s.collect(sib_leaves[k]) }
+    let sup_nodes: Vec<u64> = []
+    for k in 15..30u64 { sup_nodes.push(mono_leaves[k]) }
+    sup_nodes.push(mono)
+    sup_nodes.push(mono_leaves[35])
+    let sup_idx = s.findings.len()
+    s.findings.push(Finding { title: "sup", blurb: "", safety: .Safe, size: 1000, allocated: 1000, nodes: sup_nodes, fix: .Trash })
+    s.collect_finding(sup_idx)
+    assert s.collector.len() == 6 && s.collector_set.len() == 6
+    for k in 0..5u64 { assert s.collector[k] == sib_leaves[k] }
+    assert s.collector[5] == mono && s.collector_set.contains(mono)
+
+    // 7. uncollect_finding removes direct members and leaves siblings untouched with no notice.
+    s.empty_collector()
+    s.collect_finding(3)
+    s.collect_finding(4)
+    s.notice = ""
+    s.uncollect_finding(3)
+    assert s.notice.is_empty() && s.collector.len() == 200 && s.collector_set.len() == 200
+    assert !s.finding_collected(3) && s.finding_collected(4)
+}
+
+priv fn csel_make_trash_session() -> (Session, Vec<u64>, Vec<u64>, u64, u64, u64) {
+    let nodes: Vec<Node> = [Node { name: "root", kind: .Dir, size: 0 }]
+    let focus_chain: Vec<u64> = [0]
+    let cur: u64 = 0
+    for d in 0..48u64 {
+        cur = csel_add_node(mut nodes, cur, "f_$d", .Dir, 0)
+        focus_chain.push(cur)
+    }
+    let wide_branch = csel_build_chain(mut nodes, 0, 47, "w")
+    let wide_leaves: Vec<u64> = []
+    for k in 0..1200u64 {
+        wide_leaves.push(csel_add_node(mut nodes, wide_branch, "wl_$k", .File, 64))
+    }
+    let det_root = nodes.len()
+    nodes.push(Node { name: "det_root", kind: .Dir, size: 0, parent: .None })
+    let det_child = csel_add_node(mut nodes, det_root, "det_child", .Dir, 0)
+    let sib = csel_add_node(mut nodes, 0, "sib", .Dir, 0)
+    let tree = Tree { root_path: "/sample", nodes }
+    let s = Session { root: "/sample", tree }
+    (s, focus_chain, wide_leaves, det_root, det_child, sib)
+}
+
+test "csel Session.trash_result focus_ancestors matches reference across empty, small, deep-48, wide-1k, multi-ancestor, failed, detached, and OOB focus" {
+    provide { RealTime, Darwin, std.sys.Host, std.os.Libc, UserHome("") } {
+        // Case A: empty collector.
+        let (s0, fc0, _, _, _, _) = csel_make_trash_session()
+        s0.focus = fc0[48]
+        let exp0 = csel_ref_trash_focus(s0, [])
+        s0.trash_result(TrashReply {})
+        assert s0.focus == exp0 && s0.focus == fc0[48]
+
+        // Case B: 1-node collector (direct uncached path): focus inside removed ancestor.
+        let (s1, fc1, _, _, _, _) = csel_make_trash_session()
+        s1.focus = fc1[48]
+        s1.collector = [fc1[20]]
+        s1.rebuild_collector_index()
+        let exp1 = csel_ref_trash_focus(s1, [])
+        s1.trash_result(TrashReply {})
+        assert s1.focus == exp1 && s1.focus == fc1[19]
+
+        // Case C: 2-node collector: focus inside second node.
+        let (s2, fc2, _, _, _, sib2) = csel_make_trash_session()
+        s2.focus = fc2[48]
+        s2.collector = [sib2, fc2[30]]
+        s2.rebuild_collector_index()
+        let exp2 = csel_ref_trash_focus(s2, [])
+        s2.trash_result(TrashReply {})
+        assert s2.focus == exp2 && s2.focus == fc2[29]
+
+        // Case D: 1,200 wide leaves + ancestor at depth 24, focus at depth 48 -> moves to depth 23.
+        let (s3, fc3, wl3, _, _, _) = csel_make_trash_session()
+        s3.focus = fc3[48]
+        let col3 = wl3.clone()
+        col3.push(fc3[24])
+        s3.collector = col3
+        s3.rebuild_collector_index()
+        let exp3 = csel_ref_trash_focus(s3, [])
+        s3.trash_result(TrashReply {})
+        assert s3.focus == exp3 && s3.focus == fc3[23]
+
+        // Case E: same as D, but ancestor at depth 24 FAILED to trash -> focus stays at depth 48.
+        let (s4, fc4, wl4, _, _, _) = csel_make_trash_session()
+        s4.focus = fc4[48]
+        let col4 = wl4.clone()
+        col4.push(fc4[24])
+        s4.collector = col4
+        s4.rebuild_collector_index()
+        let exp4 = csel_ref_trash_focus(s4, [fc4[24]])
+        s4.trash_result(TrashReply { failed: [fc4[24]] })
+        assert s4.focus == exp4 && s4.focus == fc4[48]
+
+        // Case F: multiple ancestors in collector (> 16 items), child-before-parent order [fc[30], fc[10]].
+        let (s5, fc5, wl5, _, _, _) = csel_make_trash_session()
+        s5.focus = fc5[48]
+        let col5: Vec<u64> = []
+        for k in 0..20u64 { col5.push(wl5[k]) }
+        col5.push(fc5[30])
+        col5.push(wl5[20])
+        col5.push(fc5[10])
+        col5.push(wl5[21])
+        s5.collector = col5
+        s5.rebuild_collector_index()
+        let exp5 = csel_ref_trash_focus(s5, [])
+        s5.trash_result(TrashReply {})
+        assert s5.focus == exp5 && s5.focus == fc5[9]
+
+        // Case G: multiple ancestors in collector (> 16 items), parent-before-child order [fc[10], fc[30]].
+        let (s6, fc6, wl6, _, _, _) = csel_make_trash_session()
+        s6.focus = fc6[48]
+        let col6: Vec<u64> = []
+        for k in 0..20u64 { col6.push(wl6[k]) }
+        col6.push(fc6[10])
+        col6.push(wl6[20])
+        col6.push(fc6[30])
+        col6.push(wl6[21])
+        s6.collector = col6
+        s6.rebuild_collector_index()
+        let exp6 = csel_ref_trash_focus(s6, [])
+        s6.trash_result(TrashReply {})
+        assert s6.focus == exp6 && s6.focus == fc6[9]
+
+        // Case H: detached focus chain (> 16 items) — trashing detached root resets focus to 0.
+        let (s7, _, wl7, det_root7, det_child7, _) = csel_make_trash_session()
+        s7.focus = det_child7
+        let col7: Vec<u64> = []
+        for k in 0..20u64 { col7.push(wl7[k]) }
+        col7.push(det_root7)
+        col7.push(wl7[20])
+        s7.collector = col7
+        s7.rebuild_collector_index()
+        let exp7 = csel_ref_trash_focus(s7, [])
+        s7.trash_result(TrashReply {})
+        assert s7.focus == exp7 && s7.focus == 0
+
+        // Case I: detached focus chain (> 16 items) — trashing detached child moves focus to detached root.
+        let (s8, _, wl8, det_root8, det_child8, _) = csel_make_trash_session()
+        s8.focus = det_child8
+        let col8: Vec<u64> = []
+        for k in 0..20u64 { col8.push(wl8[k]) }
+        col8.push(det_child8)
+        col8.push(wl8[20])
+        s8.collector = col8
+        s8.rebuild_collector_index()
+        let exp8 = csel_ref_trash_focus(s8, [])
+        s8.trash_result(TrashReply {})
+        assert s8.focus == exp8 && s8.focus == det_root8
+
+        // Case J: out-of-bounds focus (> 16 items) stays unchanged.
+        let (s9, _, wl9, _, _, _) = csel_make_trash_session()
+        s9.focus = 999_999
+        let col9: Vec<u64> = []
+        for k in 0..20u64 { col9.push(wl9[k]) }
+        s9.collector = col9
+        s9.rebuild_collector_index()
+        let exp9 = csel_ref_trash_focus(s9, [])
+        s9.trash_result(TrashReply {})
+        assert s9.focus == exp9 && s9.focus == 999_999
+    }
 }

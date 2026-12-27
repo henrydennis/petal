@@ -64,6 +64,64 @@ test "absent and truncated sharing flags are distinct from a returned zero" {
     assert sharing_flags(record, 0, 40, 1, 0) == .Some(1)
 }
 
+test "bulk_sharing decodes 0x1300 clone fields in bit order and guards truncation" {
+    // Header (24) + ATTR_CMN_NAME ref (8) + CLONEID (8) + EXT_FLAGS (8) + REFCNT (4) = 52
+    let record: [u8; 52] = [0; 52]
+    record[21] = 0x13 // ret_ext = 0x1300
+    // clone_id = 0x0102030405060708 at offset 32 (LE)
+    record[32] = 0x08; record[33] = 0x07; record[34] = 0x06; record[35] = 0x05
+    record[36] = 0x04; record[37] = 0x03; record[38] = 0x02; record[39] = 0x01
+    // ext_flags = 0x41 at offset 40 (LE)
+    record[40] = 0x41
+    // clone_refcnt = 7 at offset 48 (LE)
+    record[48] = 7
+    let full = bulk_sharing(record, 0, 52, 1, 0)
+    assert full.has_flags && full.flags == 0x41
+    assert full.has_clone && full.clone_id == 0x0102030405060708 && full.refs == 7
+    let trunc_ref = bulk_sharing(record, 0, 51, 1, 0)
+    assert trunc_ref.has_flags && trunc_ref.flags == 0x41 && !trunc_ref.has_clone
+    let trunc_flags = bulk_sharing(record, 0, 47, 1, 0)
+    assert !trunc_flags.has_flags && !trunc_flags.has_clone
+    let trunc_id = bulk_sharing(record, 0, 39, 1, 0)
+    assert !trunc_id.has_flags && !trunc_id.has_clone
+    // Non-APFS reply with ext == 0 returns empty sharing info.
+    record[21] = 0
+    let absent = bulk_sharing(record, 0, 52, 1, 0)
+    assert !absent.has_flags && !absent.has_clone && absent.refs == 1
+}
+
+test "selected_entry matches metadata and selected_file across files, folders, symlinks and missing paths" {
+    provide { ScanSys, std.os.Libc, std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("petal-selentry")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = temp.path()
+        scan_file("$root/dir/file", 16384)?
+        std.os.link_bytes("$root/dir/file", "$root/hardlink")?
+        std.os.symlink("$root/dir/file", "$root/sym_file")?
+        std.os.symlink("$root/dir", "$root/sym_dir")?
+        std.os.symlink("$root/does-not-exist", "$root/sym_dangling")?
+        assert selected_entry("$root/missing").is_none()
+        let checks: Vec<str> = [
+            "$root/dir/file", "$root/hardlink", "$root/sym_file",
+            "$root/sym_dir", "$root/sym_dangling", "$root/dir",
+        ]
+        for path in checks {
+            let .Some(entry) = selected_entry(path) else { assert false; return }
+            let .Some(meta) = metadata(path) else { assert false; return }
+            assert entry.is_dir == meta.is_dir
+            assert entry.id == meta.id
+            assert entry.dataless == meta.dataless
+            if entry.is_dir {
+                assert entry.size == (allocation(path, false) ?? meta.size)
+            } else {
+                assert selected_file(path, mut meta)
+                assert entry.size == meta.size && entry.nlink == meta.nlink
+                assert entry.shared == meta.shared && entry.clone_id == meta.clone_id && entry.refs == meta.refs
+            }
+        }
+    }
+}
+
 test "plain retry after an optional sharing query starts from the beginning and cannot certify savings" {
     provide { ScanSys, std.os.Libc, std.sys.Host } {
         let temp = std.r#test.TempDir.with_prefix("petal-retry")?
@@ -82,5 +140,895 @@ test "plain retry after an optional sharing query starts from the beginning and 
         assert compact.uncertain && compact.entries.len() == 1 && compact.omitted == 1
         let .Some(file) = metadata("$root/file") else { assert false; return }
         assert compact.entries[0].is_dir && compact.direct == file.size
+    }
+}
+
+test "buffer pool reuses 32 KiB buffers and bounds cached entries" {
+    let pool = buffer_pool_new()
+    defer buffer_pool_release(move pool)
+    let a = buffer_pool_take(pool)
+    assert a.len() == BULK_BUF_SIZE
+    let head = a.slice_mut(0, 4)
+    head[0] = 0x5a
+    buffer_pool_give(pool, move a)
+    let b = buffer_pool_take(pool)
+    assert b.len() == BULK_BUF_SIZE && b.view_of()[0] == 0x5a
+    buffer_pool_give(pool, move b)
+    // Giving more than MAX_POOLED_BUFFERS stays bounded.
+    for _ in 0..(MAX_POOLED_BUFFERS + 8) {
+        buffer_pool_give(pool, std.bytes.Bytes.zeroed(BULK_BUF_SIZE))
+    }
+    let cached = pool.free.with { mut list => list.len() }
+    assert cached == MAX_POOLED_BUFFERS
+}
+
+test "stack NUL getattrlist helpers reject embedded NUL and handle paths over 256 bytes" {
+    provide { ScanSys, std.os.Libc, std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("petal-long-cstr")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = temp.path()
+        // Build a valid path longer than 256 bytes so the 1024-byte stack path is exercised.
+        let deep = "$root/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb/cccccccccccccccccccccccccccccccccccccccccccccccccccc/dddddddddddddddddddddddddddddddddddddddddddddddddddd/eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+        let file = "$deep/payload.bin"
+        assert file.len() > 256
+        scan_file(file, 16384)?
+        assert allocation(deep, false).is_some()
+        let .Some(meta) = metadata(file) else { assert false; return }
+        assert selected_file(file, mut meta)
+        assert meta.size >= 16384
+        // Embedded NUL bytes must be rejected without calling the syscall on a truncated path.
+        assert allocation("$file\u{0}ignored", false).is_none()
+        let bad = meta.clone()
+        assert !selected_file("$file\u{0}ignored", mut bad)
+    }
+}
+
+// Build one synthetic getattrlistbulk record matching walk.bulk_decode_rec.
+priv fn build_bulk_rec(name: str, objtype: u32, dev: u32, ino: u64,
+                       ret_dir: u32, mnt_status: u32, ret_file: u32, nlink: u32,
+                       alloc_size: u64) -> Vec<u8> {
+    let raw_name = std.bytes.of_str(name)
+    // Header (24) + name ref (8) + dev (4) + objtype (4) + flags (4) + fileid (8) = 52
+    let ret_cmn: u32 = 0x8204000b
+    let body: u64 = 52
+    if (ret_dir & 4) != 0 { body += 4 }
+    if (ret_dir & 8) != 0 { body += 8 }
+    if (ret_file & 1) != 0 { body += 4 }
+    if (ret_file & 4) != 0 { body += 8 }
+    let rec_len = body + raw_name.len() + 1
+    let buf = Vec.filled<u8>(rec_len, 0)
+    buf.put_u32_le(0, rec_len.to_u32())
+    buf.put_u32_le(4, ret_cmn)
+    buf.put_u32_le(12, ret_dir)
+    buf.put_u32_le(16, ret_file)
+    // Name attrreference at offset 24: offset is relative to byte 24.
+    buf.put_u32_le(24, (body - 24).to_u32())
+    buf.put_u32_le(28, (raw_name.len() + 1).to_u32())
+    let q: u64 = 32
+    buf.put_u32_le(q, dev); q += 4
+    buf.put_u32_le(q, objtype); q += 4
+    buf.put_u32_le(q, 0); q += 4 // flags
+    buf.put_u64_le(q, ino); q += 8
+    if (ret_dir & 4) != 0 { buf.put_u32_le(q, mnt_status); q += 4 }
+    if (ret_dir & 8) != 0 { buf.put_u64_le(q, alloc_size); q += 8 }
+    if (ret_file & 1) != 0 { buf.put_u32_le(q, nlink); q += 4 }
+    if (ret_file & 4) != 0 { buf.put_u64_le(q, alloc_size); q += 8 }
+    for i in 0..raw_name.len() { buf[q + i] = raw_name[i] }
+    buf[q + raw_name.len()] = 0
+    buf
+}
+
+test "missing ATTR_FILE_ALLOCSIZE falls back to fstatat for FAT32 regular files" {
+    provide { ScanSys, std.os.Libc, std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("petal-fat32-sim")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = temp.path()
+        scan_file("$root/payload.bin", 12288)?
+        scan_file("$root/empty.bin", 0)?
+        let .Some(meta) = metadata("$root/payload.bin") else { assert false; return }
+        assert meta.size >= 12288
+
+        let dir = std.os.DirFd.open_dir_nofollow(root)?
+        defer std.os.DirFd.close_quiet(move dir)
+
+        // Simulate msdosfs/FAT32: ret_file = 1 (LINKCOUNT only, ATTR_FILE_ALLOCSIZE bit 4 omitted).
+        let rec = build_bulk_rec("payload.bin", 1, 7, 101, 0, 0, 1, 1, 0)
+        let scan_out = Listing {}
+        decode_chunk(dir, rec, 1, .Scan, mut scan_out, Set.new(), root)?
+        assert scan_out.errors == 0 && scan_out.entries.len() == 1
+        assert scan_out.entries[0].name == "payload.bin" && scan_out.entries[0].size == meta.size
+
+        // Totals mode must also recover the size rather than folding 0 bytes.
+        let totals_out = Listing {}
+        decode_chunk(dir, rec, 1, .Totals, mut totals_out, Set.new(), root)?
+        assert totals_out.errors == 0 && totals_out.omitted == 1 && totals_out.direct == meta.size
+
+        // Empty 0-byte regular file reports 0 cleanly.
+        let empty_rec = build_bulk_rec("empty.bin", 1, 7, 102, 0, 0, 1, 1, 0)
+        let empty_out = Listing {}
+        decode_chunk(dir, empty_rec, 1, .Scan, mut empty_out, Set.new(), root)?
+        assert empty_out.errors == 0 && empty_out.entries.len() == 1 && empty_out.entries[0].size == 0
+
+        // Vanished file with omitted allocsize records an error instead of crashing.
+        let gone_rec = build_bulk_rec("vanished.bin", 1, 7, 103, 0, 0, 1, 1, 0)
+        let gone_out = Listing {}
+        decode_chunk(dir, gone_rec, 1, .Scan, mut gone_out, Set.new(), root)?
+        assert gone_out.errors == 1 && gone_out.entries.is_empty()
+    }
+}
+
+test "excluded mountpoints and autofs triggers skip fstatat before admits" {
+    assert skip_mount_stat("/", "Volumes", 1)
+    assert skip_mount_stat("/", "dev", 1)
+    assert skip_mount_stat("/", "net", 1)
+    assert skip_mount_stat("/", "home", 1)
+    assert skip_mount_stat("/System", "Volumes", 1)
+    assert skip_mount_stat("/System/Volumes/Data", "home", 1)
+    assert skip_mount_stat("/Volumes", "DroppedSMB", 1)
+    assert skip_mount_stat("/net", "nas.local", 1)
+    assert skip_mount_stat("/home", "alice", 1)
+    assert skip_mount_stat("/tmp/custom", "auto_trigger", 3) // DIR_MNTSTATUS_TRIGGER
+    assert !skip_mount_stat("/tmp/custom", "local_mnt", 1)
+    assert !is_excluded_mount_dir("/Volumes/MyExternalDrive", "Photos")
+
+    provide { ScanSys, std.os.Libc, std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("petal-mnt-skip")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = temp.path()
+        let dir = std.os.DirFd.open_dir_nofollow(root)?
+        defer std.os.DirFd.close_quiet(move dir)
+
+        // None of these directory names exist inside `temp`; if fstatat were called,
+        // it would fail with ENOENT and increment `out.errors`.
+        let cases: Vec<(str, str, u32)> = [
+            ("/Volumes", "DroppedSMB", 1),
+            ("/", "net", 1),
+            ("/", "home", 1),
+            ("/", "dev", 1),
+            ("/System/Volumes/Data", "home", 1),
+            ("/tmp/user", "autofs_trigger", 3),
+        ]
+        for c in cases {
+            let rec = build_bulk_rec(c.1, 2, 10, 200, 4, c.2, 0, 1, 0)
+            let out = Listing {}
+            decode_chunk(dir, rec, 1, .Scan, mut out, Set.new(), c.0)?
+            assert out.errors == 0 && out.entries.len() == 1
+            assert out.entries[0].is_dir && out.entries[0].id.dev == EXCLUDED_MOUNT_DEV
+            let rules = Rules { device: std.u64.MAX, data_device: std.u64.MAX,
+                spare: std.sync.Atomic.new(1u64), bulk_spare: std.sync.Atomic.new(1u64) }
+            assert !admits(rules, std.path.join(c.0, c.1), out.entries[0].id.dev)
+        }
+
+        // Non-excluded mountpoints still call fstatat (failing with ENOENT here).
+        let unexcluded = build_bulk_rec("missing_mnt", 2, 10, 201, 4, 1, 0, 1, 0)
+        let err_out = Listing {}
+        decode_chunk(dir, unexcluded, 1, .Scan, mut err_out, Set.new(), "/tmp/user")?
+        assert err_out.errors == 1 && err_out.entries.is_empty()
+    }
+}
+
+test "ENOTSUP, EOPNOTSUPP, and EINVAL getattrlistbulk fall back to accurate directory listing" {
+    provide { ScanSys, std.os.Libc, std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("petal-enotsup")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = temp.path()
+        scan_file("$root/alpha.bin", 8192)?
+        scan_file("$root/beta.bin", 16384)?
+        scan_file("$root/empty.txt", 0)?
+        scan_file("$root/sub/nested.bin", 4096)?
+        std.os.link_bytes("$root/alpha.bin", "$root/alpha-link.bin")?
+        std.os.symlink("$root/sub", "$root/sym-sub")?
+
+        let dir = std.os.DirFd.open_dir_nofollow(root)?
+        defer std.os.DirFd.close_quiet(move dir)
+        let data = std.bytes.Bytes.new()
+        let expected = list_directory(dir, .Scan, mut data, Set.new(), root)?
+        assert expected.errors == 0 && expected.entries.len() == 6
+
+        // Verify ENOTSUP, DARWIN_EOPNOTSUPP (102), and EINVAL all fall back accurately.
+        let codes: Vec<i32> = [std.os.ENOTSUP, DARWIN_EOPNOTSUPP, std.os.EINVAL]
+        for code in codes {
+            let fb = list_directory_impl(dir, .Scan, mut data, Set.new(), root, code)?
+            assert fb.errors == 0 && fb.entries.len() == expected.entries.len()
+            let by_name: Map<str, ScanEntry> = Map.new()
+            for e in move fb.entries { let k = e.name.clone(); by_name.insert(k, move e) }
+            for want in expected.entries {
+                let .Some(got) = by_name.lookup(want.name) else { assert false; return }
+                assert got.is_dir == want.is_dir
+                assert got.id == want.id
+                assert got.nlink == want.nlink
+                assert got.size == want.size
+                assert got.dataless == want.dataless
+            }
+            let .Some(linked) = by_name.lookup("alpha-link.bin") else { assert false; return }
+            assert linked.nlink == 2
+            let .Some(sym) = by_name.lookup("sym-sub") else { assert false; return }
+            assert !sym.is_dir && sym.size == 0
+        }
+
+        // Outline mode emits only subdirectories.
+        let outline = list_directory_impl(dir, .Outline, mut data, Set.new(), root, std.os.ENOTSUP)?
+        assert outline.errors == 0 && outline.entries.len() == 1 && outline.entries[0].name == "sub"
+
+        // Totals mode folds single-link files and keeps subdirs + hard links (nlink > 1).
+        let totals = list_directory_impl(dir, .Totals, mut data, Set.new(), root, std.os.ENOTSUP)?
+        let .Some(beta_meta) = metadata("$root/beta.bin") else { assert false; return }
+        assert totals.errors == 0 && totals.omitted == 3 && totals.direct == beta_meta.size
+        assert totals.entries.len() == 3 // sub + 2 hard links to alpha.bin
+
+        // Verify mode marks uncertain = true so exclusivity is never falsely certified.
+        let verify = list_directory_impl(dir, .Verify, mut data, Set.new(), root, std.os.ENOTSUP)?
+        assert verify.uncertain && verify.errors == 0 && verify.entries.len() == 6
+
+        // Reclaim mode folds single-link files into direct and keeps subdirs + hard links.
+        let reclaim = list_directory_impl(dir, .Reclaim, mut data, Set.new(), root, std.os.ENOTSUP)?
+        assert reclaim.errors == 0 && reclaim.direct == beta_meta.size && reclaim.entries.len() == 3
+
+        // Findings filter folds non-matching single-link files.
+        let findings = list_directory_impl(dir, .Scan, mut data, finding_filenames(), root, std.os.ENOTSUP)?
+        assert findings.errors == 0 && findings.omitted == 3 && findings.direct == beta_meta.size
+
+        // Non-fallback errors (like EACCES) still fail instead of silently falling back.
+        let denied = try { list_directory_impl(dir, .Scan, mut data, Set.new(), root, std.os.EACCES)? } catch {
+            std.os.Errno { code } => {
+                assert code == std.os.EACCES
+                Listing { errors: 99 }
+            },
+        }
+        assert denied.errors == 99
+
+        // Fallback skips fstatat on excluded mount directories too.
+        let excl = list_directory_fallback(dir, .Scan, Set.new(), "/Volumes")?
+        let saw_sub = false
+        for e in excl.entries {
+            if e.name == "sub" {
+                assert e.is_dir && e.id.dev == EXCLUDED_MOUNT_DEV
+                saw_sub = true
+            }
+        }
+        assert saw_sub
+
+        // The CLI must discover the same project and hard links without bulk support.
+        scan_file("$root/package.json", 4096)?
+        scan_file("$root/yarn.lock", 4096)?
+        let projects = list_directory_impl(dir, .ProjectScan, mut data, Set.new(), root, std.os.ENOTSUP)?
+        assert projects.has_package && projects.has_lock && projects.hardlink_inodes.len() == 2
+        let markers = list_directory_impl(dir, .ReclaimMarkers, mut data, Set.new(), root, std.os.ENOTSUP)?
+        assert markers.has_package && markers.has_lock && markers.direct == beta_meta.size + 8192
+        assert markers.entries.len() == 3
+    }
+}
+
+test "ReclaimMarkers adapts bulk_clones across directories, skips names on pure clones, and handles ext=0" {
+    provide { ScanSys, std.os.Libc, std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("petal-reclaim-markers")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = temp.path()
+        let plain_dir = "$root/plain"
+        let clones_a = "$root/clones_a"
+        let clones_b = "$root/clones_b"
+        std.sys.Fs.make_dir_all(plain_dir)?
+        std.sys.Fs.make_dir_all("$clones_a/sub")?
+        std.sys.Fs.make_dir_all(clones_b)?
+
+        // Plain + hardlink dir with JS markers: bulk_clones must stay false.
+        scan_file("$plain_dir/package.json", 4096)?
+        scan_file("$plain_dir/pnpm-lock.yaml", 4096)?
+        scan_file("$plain_dir/hl_a", 8192)?
+        std.os.link_bytes("$plain_dir/hl_a", "$plain_dir/hl_b")?
+
+        let buf = std.bytes.Bytes.new()
+        let tok = std.sync.Atomic.new(0u64)
+        let flag = std.sync.Atomic.new(false)
+        let d_plain = std.os.DirFd.open_dir_nofollow(plain_dir)?
+        defer std.os.DirFd.close_quiet(move d_plain)
+        let l_plain = list_directory_reclaim(d_plain, .ReclaimMarkers, mut buf, tok, 0, flag, plain_dir)?
+        assert !flag.load(.Relaxed)
+        assert l_plain.has_package && l_plain.has_lock && !l_plain.has_cargo
+        assert l_plain.direct == 8192 && l_plain.entries.len() == 2
+        for e in l_plain.entries {
+            assert !e.is_dir && e.nlink == 2 && e.name.is_empty()
+        }
+
+        // First cloned dir with Cargo.toml flips sticky bulk_clones = true.
+        scan_file("$clones_a/Cargo.toml", 4096)?
+        scan_file("$clones_a/orig", 1 << 20)?
+        let cp1 = std.sys.command("/bin/cp")
+        cp1.args = ["-c", "$clones_a/orig", "$clones_a/c1"]
+        let _ = std.sys.Process.run(cp1)?
+        let d_a = std.os.DirFd.open_dir_nofollow(clones_a)?
+        defer std.os.DirFd.close_quiet(move d_a)
+        let l_a = list_directory_reclaim(d_a, .ReclaimMarkers, mut buf, tok, 0, flag, clones_a)?
+        assert flag.load(.Relaxed)
+        assert l_a.has_cargo && !l_a.has_package && !l_a.has_lock
+
+        // Sibling dir starts directly on 0x1300 via sticky flag: pure clones skip name allocation,
+        // partial clone retains name for PRIVATESIZE lookup, and markers are still detected.
+        scan_file("$clones_b/package.json", 4096)?
+        scan_file("$clones_b/yarn.lock", 4096)?
+        let cp2 = std.sys.command("/bin/cp")
+        cp2.args = ["-c", "$clones_a/orig", "$clones_b/pure1"]
+        let _ = std.sys.Process.run(cp2)?
+        let cp3 = std.sys.command("/bin/cp")
+        cp3.args = ["-c", "$clones_a/orig", "$clones_b/pure2"]
+        let _ = std.sys.Process.run(cp3)?
+        let cp4 = std.sys.command("/bin/cp")
+        cp4.args = ["-c", "$clones_a/orig", "$clones_b/partial"]
+        let _ = std.sys.Process.run(cp4)?
+        {
+            let fd = std.sys.Fs.open("$clones_b/partial", .ReadWriteNoFollow)?
+            let _ = fd.pwrite(Vec.filled(1 << 18, 9u8), 0) catch {
+                std.os.Errno { .. } => { std.sys.Fs.close_quiet(move fd); assert false; return },
+            }
+            std.sys.Fs.close(move fd)?
+        }
+        let d_b = std.os.DirFd.open_dir_nofollow(clones_b)?
+        defer std.os.DirFd.close_quiet(move d_b)
+        let l_b = list_directory_reclaim(d_b, .ReclaimMarkers, mut buf, tok, 0, flag, clones_b)?
+        assert l_b.has_package && l_b.has_lock && !l_b.has_cargo
+        assert l_b.direct == 8192 && l_b.entries.len() == 3
+        let pure_seen: u64 = 0
+        let partial_seen: u64 = 0
+        for e in l_b.entries {
+            assert e.shared
+            if e.refs > 1 {
+                assert e.name.is_empty() && e.clone_id != 0
+                pure_seen += 1
+            } else {
+                assert e.name == "partial"
+                partial_seen += 1
+            }
+        }
+        assert pure_seen == 2 && partial_seen == 1
+
+        // Synthetic non-APFS (ret_ext == 0) record in ReclaimMarkers folds ordinary files,
+        // detects markers, records 0 errors, and leaves bulk_clones false.
+        let non_apfs_flag = std.sync.Atomic.new(false)
+        let rec = build_bulk_rec("package.json", 1, 7, 501, 0, 0, 5, 1, 4096)
+        let non_apfs = Listing {}
+        decode_reclaim_chunk(d_plain, rec, 1, .ReclaimMarkers, mut non_apfs, tok, 0, non_apfs_flag, plain_dir)?
+        assert non_apfs.errors == 0 && non_apfs.has_package && non_apfs.direct == 4096
+        assert non_apfs.entries.is_empty() && !non_apfs_flag.load(.Relaxed)
+    }
+}
+
+test "FreesFast adaptive selected_entry 0x1300 flips on clones and matches 0x200 across entry kinds" {
+    provide { ScanSys, std.os.Libc, std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("petal-ff-sel")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = temp.path()
+        scan_file("$root/sub/plain", 16384)?
+        std.os.link_bytes("$root/sub/plain", "$root/hardlink")?
+        std.os.symlink("$root/sub/plain", "$root/sym_file")?
+        std.os.symlink("$root/sub", "$root/sym_dir")?
+        scan_file("$root/clone_orig", 262144)?
+        let cp = std.sys.command("/bin/cp")
+        cp.args = ["-c", "$root/clone_orig", "$root/clone_copy"]
+        let _ = std.sys.Process.run(cp)?
+
+        // Plain files, hardlinks, symlinks, and dirs must keep bulk_clones == false.
+        let flag = std.sync.Atomic.new(false)
+        for path in ["$root/sub/plain", "$root/hardlink", "$root/sym_file", "$root/sym_dir", "$root/sub"] {
+            assert selected_entry(path, flag).is_some()
+        }
+        assert !flag.load(.Relaxed)
+
+        // First clone flips adaptive flag to true and resolves clone_id/refs.
+        let .Some(c1) = selected_entry("$root/clone_orig", flag) else { assert false; return }
+        assert flag.load(.Relaxed)
+        assert c1.shared && c1.refs == 2 && c1.clone_id != 0
+
+        // Subsequent queries use 0x1300 directly and match 0x200 across clones, plain files, symlinks, and dirs.
+        let .Some(c2) = selected_entry("$root/clone_copy", flag) else { assert false; return }
+        assert c2.shared && c2.refs == 2 && c2.clone_id == c1.clone_id && c2.size == c1.size
+
+        let cold = std.sync.Atomic.new(false)
+        for path in ["$root/sub/plain", "$root/hardlink", "$root/sym_file", "$root/sym_dir", "$root/sub"] {
+            let .Some(a) = selected_entry(path, cold) else { assert false; return }
+            let .Some(b) = selected_entry(path, flag) else { assert false; return }
+            assert a.is_dir == b.is_dir && a.id == b.id && a.nlink == b.nlink
+            assert a.size == b.size && a.dataless == b.dataless && a.shared == b.shared
+        }
+        assert selected_entry("$root/does-not-exist", flag).is_none()
+    }
+}
+
+test "FreesFast dir_entry_count reports child count and rejects non-directories and symlinks" {
+    provide { ScanSys, std.os.Libc, std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("petal-ff-cnt")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = temp.path()
+        std.sys.Fs.make_dir_all("$root/empty")?
+        std.sys.Fs.make_dir_all("$root/box/sub")?
+        scan_file("$root/box/f1", 4096)?
+        scan_file("$root/box/f2", 4096)?
+        std.os.symlink("$root/box/f1", "$root/box/sym")?
+        std.os.symlink("$root/box", "$root/link_to_box")?
+
+        assert dir_entry_count("$root/empty") == .Some(0)
+        assert dir_entry_count("$root/box") == .Some(4)
+        assert dir_entry_count("$root/box/f1").is_none()
+        assert dir_entry_count("$root/link_to_box").is_none()
+        assert dir_entry_count("$root/missing").is_none()
+    }
+}
+
+test "FreesFast Data volume mount exclusions align across admits, admits_bytes, and cli_admits" {
+    let rules = Rules {
+        device: 10, data_device: 20,
+        spare: std.sync.Atomic.new(1u64), bulk_spare: std.sync.Atomic.new(1u64),
+    }
+    let cli = CliRules { device: 10, data_device: 20, workers: 2, spare: std.sync.Atomic.new(1u64) }
+    let excluded: Vec<str> = [
+        "/dev", "/Volumes", "/System/Volumes", "/net", "/home",
+        "/System/Volumes/Data/dev", "/System/Volumes/Data/Volumes",
+        "/System/Volumes/Data/net", "/System/Volumes/Data/home",
+    ]
+    for p in excluded {
+        assert is_excluded_dir(p)
+        assert !admits(rules, p, 10) && !admits(rules, p, 20)
+        assert !admits_bytes(rules, std.bytes.of_str(p), 10) && !admits_bytes(rules, std.bytes.of_str(p), 20)
+        assert !cli_admits(cli, p, 10) && !cli_admits(cli, p, 20)
+    }
+    let allowed: Vec<str> = [
+        "/Users", "/System/Volumes/Data", "/System/Volumes/Data/Users",
+        "/System/Volumes/Data/Applications", "/System/Volumes/Data/VolumesExtra",
+        "/System/Volumes/Data/home2",
+    ]
+    for p in allowed {
+        assert !is_excluded_dir(p)
+        assert admits(rules, p, 10) && admits(rules, p, 20)
+        assert admits_bytes(rules, std.bytes.of_str(p), 10) && admits_bytes(rules, std.bytes.of_str(p), 20)
+        assert cli_admits(cli, p, 10) && cli_admits(cli, p, 20)
+        // Wrong device is still rejected.
+        assert !admits(rules, p, 99) && !admits_bytes(rules, std.bytes.of_str(p), 99) && !cli_admits(cli, p, 99)
+    }
+}
+
+priv fn adapt_tgt_build_attr_buf(name: str, ret_cmn: u32, ret_file: u32, objtype: u32,
+                                 dev: u32, ino: u64, nlink: u32, alloc_size: u64,
+                                 override_total: u32 = 0) -> Vec<u8> {
+    let raw_name = std.bytes.of_str(name)
+    let body: u64 = if objtype == 2 { 52 } else { 64 }
+    let rec_len = body + raw_name.len() + 1
+    let buf = Vec.filled<u8>(rec_len, 0)
+    buf.put_u32_le(0, if override_total > 0 { override_total } else { rec_len.to_u32() })
+    buf.put_u32_le(4, ret_cmn)
+    buf.put_u32_le(16, ret_file)
+    buf.put_u32_le(24, (body - 24).to_u32())
+    buf.put_u32_le(28, (raw_name.len() + 1).to_u32())
+    buf.put_u32_le(32, dev)
+    buf.put_u32_le(36, objtype)
+    buf.put_u32_le(40, 0)
+    buf.put_u64_le(44, ino)
+    if objtype != 2 && (ret_file & 1) != 0 { buf.put_u32_le(52, nlink) }
+    if objtype != 2 && (ret_file & 4) != 0 { buf.put_u64_le(56, alloc_size) }
+    for i in 0..raw_name.len() { buf[body + i] = raw_name[i] }
+    buf[body + raw_name.len()] = 0
+    buf
+}
+
+test "AdaptTgt targeted_entry_at covers regular, missing, symlink, dir, hardlink, case/Unicode mismatch, long names, and fallback" {
+    provide { ScanSys, std.os.Libc, std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("petal-pr-at-dirlist")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = temp.path()
+        scan_file("$root/empty.bin", 0)?
+        scan_file("$root/reg.bin", 16384)?
+        std.os.link_bytes("$root/reg.bin", "$root/hardlink.bin")?
+        std.sys.Fs.make_dir_all("$root/subdir")?
+        std.os.symlink("$root/reg.bin", "$root/sym_file")?
+        std.os.symlink("$root/subdir", "$root/sym_dir")?
+        std.os.symlink("$root/no_such_target", "$root/sym_dangling")?
+        scan_file("$root/MixedCase.txt", 4096)?
+        scan_file("$root/caf\u{00e9}.txt", 4096)?
+        let long_name = "long_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.bin"
+        assert long_name.len() > 200
+        scan_file("$root/$long_name", 8192)?
+
+        let dir = std.os.DirFd.open_dir_nofollow(root)?
+        defer std.os.DirFd.close_quiet(move dir)
+
+        // 1. Regular files, hardlinks, symlinks, dirs, and >200B names agree with entry_at.
+        let matching_names: Vec<str> = [
+            "empty.bin", "reg.bin", "hardlink.bin", "subdir",
+            "sym_file", "sym_dir", "sym_dangling", "MixedCase.txt",
+            "caf\u{00e9}.txt", long_name.clone(),
+        ]
+        for nm in matching_names {
+            let .Found(got) = targeted_entry_at(dir, nm) else { assert false; return }
+            let .Found(want) = entry_at(dir, nm) else { assert false; return }
+            assert got.is_dir == want.is_dir
+            assert got.id == want.id
+            assert got.dataless == want.dataless
+            if !got.is_dir {
+                assert got.nlink == want.nlink
+                assert got.size == want.size
+            }
+        }
+        let .Found(hl) = targeted_entry_at(dir, "hardlink.bin") else { assert false; return }
+        assert !hl.is_dir && hl.nlink == 2 && hl.size >= 16384
+        let .Found(sd) = targeted_entry_at(dir, "subdir") else { assert false; return }
+        assert sd.is_dir
+        let .Found(sf) = targeted_entry_at(dir, "sym_dir") else { assert false; return }
+        assert !sf.is_dir && sf.nlink == 1 && sf.size == 0
+
+        // 2. Missing file returns .Missing; empty or embedded-NUL names return .Error.
+        assert targeted_entry_at(dir, "does_not_exist.bin") is .Missing
+        assert targeted_entry_at(dir, "") is .Error
+        assert targeted_entry_at(dir, "reg.bin\u{0}bad") is .Error
+
+        // 3. Case-only mismatch and Unicode NFD vs NFC mismatch return .Mismatch.
+        assert targeted_entry_at(dir, "mixedcase.txt") is .Mismatch
+        assert targeted_entry_at(dir, "cafe\u{0301}.txt") is .Mismatch
+
+        // 4. Fallback path on ENOTSUP, DARWIN_EOPNOTSUPP, and EINVAL agrees with primary path.
+        for code in [std.os.ENOTSUP, DARWIN_EOPNOTSUPP, std.os.EINVAL] {
+            let .Found(fb_reg) = targeted_entry_at_impl(dir, "reg.bin", code) else { assert false; return }
+            let .Found(pr_reg) = targeted_entry_at(dir, "reg.bin") else { assert false; return }
+            assert fb_reg.id == pr_reg.id && fb_reg.nlink == pr_reg.nlink && fb_reg.size == pr_reg.size
+            assert targeted_entry_at_impl(dir, "does_not_exist.bin", code) is .Missing
+            assert targeted_entry_at_impl(dir, "mixedcase.txt", code) is .Mismatch
+            assert targeted_entry_at_impl(dir, "cafe\u{0301}.txt", code) is .Mismatch
+        }
+        // Non-fallback errno (EACCES) returns .Error without falling back.
+        assert targeted_entry_at_impl(dir, "reg.bin", std.os.EACCES) is .Error
+
+        // 5. decode_targeted_attr_buf returns .None (triggering fallback) when ATTR_CMN_NAME or
+        //    ATTR_FILE_ALLOCSIZE is omitted (e.g. FAT32) or when FSOPT_REPORT_FULLSIZE indicates truncation.
+        let ok_buf = adapt_tgt_build_attr_buf("reg.bin", 0x8204000b, 5, 1, 7, 99, 1, 4096)
+        assert decode_targeted_attr_buf(ok_buf, "reg.bin") is .Some(.Found(_))
+        assert decode_targeted_attr_buf(ok_buf, "REG.BIN") is .Some(.Mismatch)
+        let no_name = adapt_tgt_build_attr_buf("reg.bin", 0x8204000a, 5, 1, 7, 99, 1, 4096)
+        assert decode_targeted_attr_buf(no_name, "reg.bin").is_none()
+        let no_alloc = adapt_tgt_build_attr_buf("reg.bin", 0x8204000b, 1, 1, 7, 99, 1, 0)
+        assert decode_targeted_attr_buf(no_alloc, "reg.bin").is_none()
+        let trunc = adapt_tgt_build_attr_buf("reg.bin", 0x8204000b, 5, 1, 7, 99, 1, 4096, 2048)
+        assert decode_targeted_attr_buf(trunc, "reg.bin").is_none()
+    }
+}
+
+priv fn empty_dir_build_rec(name: str, objtype: u32, dev: u32, ino: u64, st_fl: u32,
+                            has_useraccess: bool, user_access: u32,
+                            ret_dir: u32, dir_entry_count: u32, mnt_status: u32,
+                            ret_file: u32, nlink: u32, alloc_size: u64,
+                            ret_ext: u32 = 0, clone_id: u64 = 0, ext_flags: u64 = 0, refs: u32 = 1) -> Vec<u8> {
+    let raw_name = std.bytes.of_str(name)
+    let ret_cmn: u32 = 0x8204000b | (if has_useraccess { 0x00200000u32 } else { 0u32 })
+    let body: u64 = 52
+    if has_useraccess { body += 4 }
+    if (ret_dir & 2) != 0 { body += 4 }
+    if (ret_dir & 4) != 0 { body += 4 }
+    if (ret_dir & 8) != 0 { body += 8 }
+    if (ret_file & 1) != 0 { body += 4 }
+    if (ret_file & 4) != 0 { body += 8 }
+    if (ret_ext & 0x100) != 0 { body += 8 }
+    if (ret_ext & 0x200) != 0 { body += 8 }
+    if (ret_ext & 0x1000) != 0 { body += 4 }
+    let rec_len = body + raw_name.len() + 1
+    let buf = Vec.filled<u8>(rec_len, 0)
+    buf.put_u32_le(0, rec_len.to_u32())
+    buf.put_u32_le(4, ret_cmn)
+    buf.put_u32_le(12, ret_dir)
+    buf.put_u32_le(16, ret_file)
+    buf.put_u32_le(20, ret_ext)
+    buf.put_u32_le(24, (body - 24).to_u32())
+    buf.put_u32_le(28, (raw_name.len() + 1).to_u32())
+    let q: u64 = 32
+    buf.put_u32_le(q, dev); q += 4
+    buf.put_u32_le(q, objtype); q += 4
+    buf.put_u32_le(q, st_fl); q += 4
+    if has_useraccess { buf.put_u32_le(q, user_access); q += 4 }
+    buf.put_u64_le(q, ino); q += 8
+    if (ret_dir & 2) != 0 { buf.put_u32_le(q, dir_entry_count); q += 4 }
+    if (ret_dir & 4) != 0 { buf.put_u32_le(q, mnt_status); q += 4 }
+    if (ret_dir & 8) != 0 { buf.put_u64_le(q, alloc_size); q += 8 }
+    if (ret_file & 1) != 0 { buf.put_u32_le(q, nlink); q += 4 }
+    if (ret_file & 4) != 0 { buf.put_u64_le(q, alloc_size); q += 8 }
+    if (ret_ext & 0x100) != 0 { buf.put_u64_le(q, clone_id); q += 8 }
+    if (ret_ext & 0x200) != 0 { buf.put_u64_le(q, ext_flags); q += 8 }
+    if (ret_ext & 0x1000) != 0 { buf.put_u32_le(q, refs); q += 4 }
+    for i in 0..raw_name.len() { buf[q + i] = raw_name[i] }
+    buf[q + raw_name.len()] = 0
+    buf
+}
+
+priv fn empty_dir_chmod(args: Vec<str>) -> bool needs { std.sys.Process } {
+    let cmd = std.sys.command("/bin/chmod")
+    cmd.args = args.clone()
+    let res = std.sys.Process.run_status(cmd) ?? return false
+    res.status == .Code(0)
+}
+
+priv fn empty_dir_current_user() -> Option<str> needs { std.sys.Process } {
+    let cmd = std.sys.command("/usr/bin/id")
+    cmd.args = ["-un"]
+    let res = std.sys.Process.run_status(cmd) ?? return .None
+    if res.status != .Code(0) { return .None }
+    let name = res.stdout.trim()
+    if name.is_empty() { .None } else { .Some(name.clone()) }
+}
+
+test "EmptyDir decode_bulk_rec decodes USERACCESS, ENTRYCOUNT, sharing offsets, and safety guards" {
+    // Readable empty dir with USERACCESS=7 (rwx) and ENTRYCOUNT=0.
+    let rec_dir = empty_dir_build_rec("empty", 2, 11, 202, 0, true, 7, 14, 0, 0, 0, 1, 0, 0x200, 0, 0, 1)
+    match decode_bulk_rec(rec_dir, 0) {
+        .Entry { ret_cmn, ret_dir, ret_ext, objtype, dev, ino, user_access, dir_entry_count, mnt_status, dsize, .. } => {
+            assert (ret_cmn & 0x200000) != 0 && ret_dir == 14 && ret_ext == 0x200
+            assert objtype == 2 && dev == 11 && ino == 202
+            assert user_access == 7 && dir_entry_count == 0 && mnt_status == 0 && dsize == 0
+            assert is_empty_readable_dir(ret_cmn, ret_dir, user_access, dir_entry_count, mnt_status, false)
+        },
+        _ => assert false,
+    }
+    // Cloned file WITH ATTR_CMN_USERACCESS (0x200000): bulk_sharing must account for +4 bytes.
+    let rec_file = empty_dir_build_rec("clone.bin", 1, 11, 303, 0, true, 6, 0, 0, 0, 5, 1, 8192, 0x1300, 0x1122334455667788, 0x41, 3)
+    match decode_bulk_rec(rec_file, 0) {
+        .Entry { noff, ret_cmn, ret_file, dev, ino, user_access, dsize, .. } => {
+            assert dev == 11 && ino == 303 && user_access == 6 && dsize == 8192
+            let s = bulk_sharing(rec_file, 0, noff, ret_cmn, ret_file)
+            assert s.has_flags && s.flags == 0x41 && s.has_clone && s.clone_id == 0x1122334455667788 && s.refs == 3
+        },
+        _ => assert false,
+    }
+    // DotSkip and truncated/malformed bounds checks.
+    let dot = empty_dir_build_rec(".", 2, 1, 1, 0, true, 7, 14, 0, 0, 0, 1, 0)
+    let dotdot = empty_dir_build_rec("..", 2, 1, 2, 0, true, 7, 14, 0, 0, 0, 1, 0)
+    assert decode_bulk_rec(dot, 0) is .DotSkip { .. }
+    assert decode_bulk_rec(dotdot, 0) is .DotSkip { .. }
+    let tiny: [u8; 16] = [0; 16]
+    assert decode_bulk_rec(tiny, 0) is .Truncated
+    assert decode_bulk_rec(rec_dir[0..rec_dir.len() - 1], 0) is .Truncated
+
+    // Permission & safety matrix for is_empty_readable_dir.
+    let full_cmn: u32 = 0x8224000b
+    assert is_empty_readable_dir(full_cmn, 14, 7, 0, 0, false)
+    assert is_empty_readable_dir(full_cmn, 14, 5, 0, 0, false)
+    assert is_empty_readable_dir(full_cmn, 6, 5, 0, 0, false)
+    assert !is_empty_readable_dir(full_cmn, 14, 4, 0, 0, false) // R_OK only (0444)
+    assert !is_empty_readable_dir(full_cmn, 14, 1, 0, 0, false) // X_OK only (0111)
+    assert !is_empty_readable_dir(full_cmn, 14, 0, 0, 0, false) // 0000
+    assert !is_empty_readable_dir(full_cmn, 14, 7, 1, 0, false) // non-empty
+    assert !is_empty_readable_dir(full_cmn, 14, 7, 0, 1, false) // mountpoint
+    assert !is_empty_readable_dir(full_cmn, 14, 7, 0, 2, false) // autofs trigger
+    assert !is_empty_readable_dir(full_cmn, 14, 7, 0, 0, true)  // dataless
+    assert !is_empty_readable_dir(0x8204000b, 14, 7, 0, 0, false) // missing USERACCESS
+    assert !is_empty_readable_dir(full_cmn, 12, 7, 0, 0, false) // missing ENTRYCOUNT
+    assert !is_empty_readable_dir(full_cmn, 2, 7, 0, 0, false)  // missing MOUNTSTATUS
+}
+
+test "EmptyDir real APFS permission matrix, deny-list ACL, non-empty dirs, and fallback" {
+    provide { ScanSys, std.os.Libc, std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("petal-ed-perm")?
+        let root = temp.path()
+        defer {
+            let _ = empty_dir_chmod(["-N", "$root/acl_deny"])
+            for d in ["p0755", "p0555", "p0444", "p0111", "p0000", "acl_deny"] {
+                let _ = empty_dir_chmod(["0755", "$root/$d"])
+            }
+            std.r#test.TempDir.close_quiet(move temp)
+        }
+        let dirs: Vec<str> = [
+            "p0755", "p0555", "p0444", "p0111", "p0000", "acl_deny",
+            "one_file", "one_hidden", "one_subdir",
+        ]
+        for d in dirs { std.sys.Fs.make_dir_all("$root/$d")? }
+        scan_file("$root/one_file/a.txt", 4096)?
+        scan_file("$root/one_hidden/.keep", 4096)?
+        std.sys.Fs.make_dir_all("$root/one_subdir/child")?
+
+        assert empty_dir_chmod(["0755", "$root/p0755"])
+        assert empty_dir_chmod(["0555", "$root/p0555"])
+        assert empty_dir_chmod(["0444", "$root/p0444"])
+        assert empty_dir_chmod(["0111", "$root/p0111"])
+        assert empty_dir_chmod(["0000", "$root/p0000"])
+        let has_acl = if empty_dir_current_user() is .Some(user) {
+            empty_dir_chmod(["+a", "$user deny list", "$root/acl_deny"])
+        } else { false }
+        assert has_acl
+
+        let buf = std.bytes.Bytes.new()
+
+        for mode in [ListingMode.Scan, ListingMode.Verify, ListingMode.Totals, ListingMode.ProjectScan, ListingMode.Reclaim] {
+            let dir = std.os.DirFd.open_dir_nofollow(root)?
+            defer std.os.DirFd.close_quiet(move dir)
+            let listing = list_directory(dir, mode, mut buf, Set.new(), root)?
+            assert listing.errors == 0
+            let by_name: Map<str, ScanEntry> = Map.new()
+            for e in move listing.entries { let k = e.name.clone(); by_name.insert(k, move e) }
+            for name in ["p0755", "p0555"] {
+                let .Some(e) = by_name.lookup(name) else { assert false; return }
+                assert e.is_dir && e.empty_readable
+                if mode == .Verify { assert e.exclusive }
+            }
+            for name in ["p0444", "p0111", "p0000", "acl_deny", "one_file", "one_hidden", "one_subdir"] {
+                let .Some(e) = by_name.lookup(name) else { assert false; return }
+                assert e.is_dir && !e.empty_readable
+            }
+        }
+
+        // Non-APFS fallback must always leave empty_readable = false.
+        let fb_dir = std.os.DirFd.open_dir_nofollow(root)?
+        defer std.os.DirFd.close_quiet(move fb_dir)
+        let fb = list_directory_fallback(fb_dir, .Scan, Set.new(), root)?
+        assert fb.errors == 0 && fb.entries.len() == dirs.len()
+        for e in fb.entries { assert !e.empty_readable }
+    }
+}
+
+priv fn bulk_fb_sorted_names(listing: Listing) -> Vec<str> {
+    let names: Vec<str> = []
+    for e in listing.entries { names.push(e.name.clone()) }
+    names.sort()
+    names
+}
+
+test "BulkFb sticky bulk_fallback skips repeat ScanSys.bulk calls and keeps caller DirFd valid" {
+    provide { ScanSys, std.os.Libc, std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("petal-bf-sticky")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = temp.path()
+        scan_file("$root/d1/a.bin", 4096)?
+        scan_file("$root/d1/sub1/x.bin", 8192)?
+        scan_file("$root/d2/b.bin", 12288)?
+        scan_file("$root/d2/inner/y.bin", 4096)?
+        std.os.link_bytes("$root/d2/b.bin", "$root/d2/b_link.bin")?
+        scan_file("$root/d3/c.bin", 16384)?
+
+        let ref_buf = std.bytes.Bytes.new()
+        let ref_d2_fd = std.os.DirFd.open_dir_nofollow("$root/d2")?
+        let ref_d2 = {
+            defer std.os.DirFd.close_quiet(move ref_d2_fd)
+            list_directory(ref_d2_fd, .Scan, mut ref_buf, Set.new(), "$root/d2")?
+        }
+
+        for code in [std.os.ENOTSUP, DARWIN_EOPNOTSUPP, std.os.EINVAL] {
+            let fault = BulkFault { err: code, track_calls: true }
+            let fallback = std.sync.Atomic.new(false)
+            let cancelled = std.sync.Atomic.new(false)
+            let buf = std.bytes.Bytes.new()
+            // First directory hits ScanSys.bulk once and flips sticky bulk_fallback.
+            let fd1 = std.os.DirFd.open_dir_nofollow("$root/d1")?
+            let r1 = try list_directory(fd1, .Scan, mut buf, Set.new(), "$root/d1", cancelled, fallback, fault)
+            let s1 = try fd1.fstatat("a.bin", std.os.AT_SYMLINK_NOFOLLOW)
+            let c1 = try std.os.DirFd.close(move fd1)
+            assert s1.is_ok() && c1.is_ok()
+            let l1 = r1?
+            assert fallback.load(.Relaxed)
+            assert fault.calls.load(.Relaxed) == 1
+            assert l1.errors == 0 && bulk_fb_sorted_names(l1) == ["a.bin", "sub1"]
+
+            // Second directory skips ScanSys.bulk and open(".") while keeping fd2 open and valid.
+            let fd2 = std.os.DirFd.open_dir_nofollow("$root/d2")?
+            let r2 = try list_directory(fd2, .Scan, mut buf, Set.new(), "$root/d2", cancelled, fallback, fault)
+            let s2 = try fd2.fstatat("b.bin", std.os.AT_SYMLINK_NOFOLLOW)
+            let inner_ok = if (try fd2.open_dir_at_nofollow("inner")).ok() is .Some(inner) {
+                (try std.os.DirFd.close(move inner)).is_ok()
+            } else { false }
+            let c2 = try std.os.DirFd.close(move fd2)
+            assert s2.is_ok() && inner_ok && c2.is_ok()
+            let l2 = r2?
+            assert fault.calls.load(.Relaxed) == 1
+            assert l2.errors == 0 && bulk_fb_sorted_names(l2) == bulk_fb_sorted_names(ref_d2)
+
+            // Reclaim path with sticky fallback also skips ScanSys.bulk and keeps fd3 valid.
+            let rfault = BulkFault { err: code, track_calls: true }
+            let rfallback = std.sync.Atomic.new(false)
+            let tok = std.sync.Atomic.new(0u64)
+            let clones = std.sync.Atomic.new(false)
+            let fd1r = std.os.DirFd.open_dir_nofollow("$root/d1")?
+            let rr1 = try list_directory_reclaim(fd1r, .Reclaim, mut buf, tok, 0, clones, "$root/d1", rfallback, rfault)
+            let sr1 = try fd1r.fstatat("a.bin", std.os.AT_SYMLINK_NOFOLLOW)
+            let cr1 = try std.os.DirFd.close(move fd1r)
+            assert sr1.is_ok() && cr1.is_ok()
+            let rl1 = rr1?
+            assert rfallback.load(.Relaxed) && rfault.calls.load(.Relaxed) == 1
+            assert rl1.errors == 0 && rl1.direct >= 4096 && rl1.entries.len() == 1
+
+            let fd3r = std.os.DirFd.open_dir_nofollow("$root/d3")?
+            let rr3 = try list_directory_reclaim(fd3r, .Reclaim, mut buf, tok, 0, clones, "$root/d3", rfallback, rfault)
+            let sr3 = try fd3r.fstatat("c.bin", std.os.AT_SYMLINK_NOFOLLOW)
+            let cr3 = try std.os.DirFd.close(move fd3r)
+            assert sr3.is_ok() && cr3.is_ok()
+            let rl3 = rr3?
+            assert rfault.calls.load(.Relaxed) == 1
+            assert rl3.errors == 0 && rl3.direct >= 16384 && rl3.entries.is_empty()
+        }
+    }
+}
+
+test "BulkFb ProjectScan d_type pre-filter skips fstatat on excluded dirs and preserves DT_UNKNOWN" {
+    provide { ScanSys, std.os.Libc, std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("petal-bf-dtype")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = temp.path()
+        std.sys.Fs.make_dir_all("$root/.git")?
+        std.sys.Fs.make_dir_all("$root/node_modules")?
+        std.sys.Fs.make_dir_all("$root/target")?
+        std.sys.Fs.make_dir_all("$root/src")?
+        std.sys.Fs.make_dir_all("$root/.hidden_dir")?
+        std.sys.Fs.make_dir_all("$root/Library")?
+        std.sys.Fs.make_dir_all("$root/Applications")?
+        std.sys.Fs.make_dir_all("$root/Editor.app")?
+        scan_file("$root/.hidden_file", 4096)?
+        scan_file("$root/package.json", 64)?
+        scan_file("$root/yarn.lock", 64)?
+        scan_file("$root/Cargo.toml", 64)?
+        scan_file("$root/hl_a", 8192)?
+        std.os.link_bytes("$root/hl_a", "$root/hl_b")?
+        std.os.symlink("$root/src", "$root/sym_dir")?
+
+        let dir = std.os.DirFd.open_dir_nofollow(root)?
+        defer std.os.DirFd.close_quiet(move dir)
+
+        // 1. Nonexistent excluded directories with kind == .Dir must be skipped BEFORE fstatat
+        //    (any fstatat call on a nonexistent name would fail with ENOENT and bump errors).
+        let synth_proj: Vec<std.sys.DirEntry> = [
+            std.sys.DirEntry { name: ".ghost_cache", kind: .Dir },
+            std.sys.DirEntry { name: ".Trash", kind: .Dir },
+            std.sys.DirEntry { name: "Ghost.app", kind: .Dir },
+            std.sys.DirEntry { name: "Ghost.framework", kind: .Dir },
+            std.sys.DirEntry { name: ".git", kind: .Dir },
+            std.sys.DirEntry { name: "node_modules", kind: .Dir },
+            std.sys.DirEntry { name: "target", kind: .Dir },
+            std.sys.DirEntry { name: "src", kind: .Dir },
+            std.sys.DirEntry { name: "package.json", kind: .File },
+            std.sys.DirEntry { name: "yarn.lock", kind: .File },
+            std.sys.DirEntry { name: "Cargo.toml", kind: .File },
+            std.sys.DirEntry { name: "hl_a", kind: .File },
+            std.sys.DirEntry { name: "hl_b", kind: .File },
+        ]
+        let prefiltered = list_directory_fallback_entries(dir, move synth_proj, .ProjectScan, Set.new(), root)
+        assert prefiltered.errors == 0
+        assert prefiltered.has_package && prefiltered.has_lock && prefiltered.has_cargo
+        assert prefiltered.hardlink_inodes.len() == 2
+        assert bulk_fb_sorted_names(prefiltered) == [".git", "node_modules", "src", "target"]
+
+        // 2. DT_UNKNOWN (FileKind.Other) in ProjectScan must still fstatat every entry and match APFS exactly.
+        let apfs_buf = std.bytes.Bytes.new()
+        let ref_dir = std.os.DirFd.open_dir_nofollow(root)?
+        defer std.os.DirFd.close_quiet(move ref_dir)
+        let ref_proj = list_directory(ref_dir, .ProjectScan, mut apfs_buf, Set.new(), root)?
+
+        let unknown_proj: Vec<std.sys.DirEntry> = []
+        for name in [
+            ".git", "node_modules", "target", "src", ".hidden_dir", "Library",
+            "Applications", "Editor.app", ".hidden_file", "package.json",
+            "yarn.lock", "Cargo.toml", "hl_a", "hl_b", "sym_dir",
+        ] {
+            unknown_proj.push(std.sys.DirEntry { name: name.clone(), kind: .Other })
+        }
+        let dt_unknown_proj = list_directory_fallback_entries(dir, move unknown_proj, .ProjectScan, Set.new(), root)
+        assert dt_unknown_proj.errors == 0
+        assert dt_unknown_proj.has_package == ref_proj.has_package
+        assert dt_unknown_proj.has_lock == ref_proj.has_lock
+        assert dt_unknown_proj.has_cargo == ref_proj.has_cargo
+        assert dt_unknown_proj.hardlink_inodes.len() == ref_proj.hardlink_inodes.len()
+        assert bulk_fb_sorted_names(dt_unknown_proj) == bulk_fb_sorted_names(ref_proj)
+
+        // 3. DT_UNKNOWN (FileKind.Other) in Outline must NOT drop subdirectories, while still
+        //    skipping known non-directories (.File / .Symlink) before fstatat.
+        let outline_entries: Vec<std.sys.DirEntry> = [
+            std.sys.DirEntry { name: "src", kind: .Other },
+            std.sys.DirEntry { name: ".git", kind: .Other },
+            std.sys.DirEntry { name: "package.json", kind: .Other },
+            std.sys.DirEntry { name: "sym_dir", kind: .Other },
+            std.sys.DirEntry { name: "nonexistent_file", kind: .File },
+            std.sys.DirEntry { name: "nonexistent_link", kind: .Symlink },
+        ]
+        let dt_unknown_outline = list_directory_fallback_entries(dir, move outline_entries, .Outline, Set.new(), root)
+        assert dt_unknown_outline.errors == 0
+        assert bulk_fb_sorted_names(dt_unknown_outline) == [".git", "src"]
+
+        // 4. Real regular file named like a bundle or excluded area must NOT be skipped in ProjectScan.
+        let file_tmp = std.r#test.TempDir.with_prefix("petal-bf-file-excl")?
+        defer std.r#test.TempDir.close_quiet(move file_tmp)
+        let froot = file_tmp.path()
+        scan_file("$froot/Fake.app", 4096)?
+        std.os.link_bytes("$froot/Fake.app", "$froot/Library")?
+        let fdir = std.os.DirFd.open_dir_nofollow(froot)?
+        defer std.os.DirFd.close_quiet(move fdir)
+        let fl = list_directory_fallback(fdir, .ProjectScan, Set.new(), froot, std.sync.Atomic.new(0u64), 0, std.sync.Atomic.new(false), false)?
+        assert fl.errors == 0 && fl.entries.is_empty() && fl.hardlink_inodes.len() == 2
     }
 }

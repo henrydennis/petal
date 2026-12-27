@@ -14,23 +14,85 @@ priv struct SuggestionCache {
     items: Suggestions = Suggestions {}
 }
 
-// A large grouped finding can cover thousands of paths. Refresh membership
-// and folder totals on a change, not on every mouse move or animation frame.
+// Only the Collector footer reuses a sum across frames. Session data is
+// mutable, so confirmations, estimates and public queries always sum the
+// current nodes. UI mutations go through revisioned Session operations.
+@derive(Copy)
+priv struct CollectorTotal {
+    valid: bool = false
+    generation: u64 = 0
+    revision: u64 = 0
+    version: u64 = 0
+    count: u64 = 0
+    bytes: u64 = 0
+}
+
+priv fn collector_total_matches(total: CollectorTotal, s: Session) -> bool {
+    total.valid && total.generation == s.generation && total.revision == s.revision &&
+        total.version == s.collector_version && total.count == s.collector.len()
+}
+
+priv fn collector_display_size(a: Petal) -> u64 {
+    if collector_total_matches(a.nav.collector_total, a.session) { return a.nav.collector_total.bytes }
+    a.session.collected_size()
+}
+
+priv struct FindingSelectionCache {
+    valid: bool = false
+    collector_version: u64 = 0
+    revision: u64 = 0
+    order: u64 = 0
+    selected: Vec<bool> = []
+}
+
+priv fn FindingSelectionCache.matches(cache: FindingSelectionCache, s: Session) -> bool {
+    cache.valid && cache.collector_version == s.collector_version && cache.revision == s.revision && cache.order == s.finding_order
+}
+
+// Refresh folder totals and finding selection state on a change, not on every
+// mouse move or animation frame.
 pub fn Petal.refresh_workspace(mut a: Petal) {
     if !a.results() { return }
     let s = a.session
-    if a.nav.member_version != s.collector_version {
-        a.nav.member_version = s.collector_version
-        a.nav.members.clear()
-        if s.collector.len() >= 32 {
-            for ix in s.collector { let _ = a.nav.members.insert(ix) }
+    if a.nav.page == .Collector && !collector_total_matches(a.nav.collector_total, s) {
+        a.nav.collector_total = CollectorTotal {
+            valid: true, generation: s.generation, revision: s.revision,
+            version: s.collector_version, count: s.collector.len(), bytes: s.collected_size()
         }
     }
-    if a.nav.page == .Collector { return }
-    let ix = if a.nav.page == .Findings { a.nav.scope } else { a.nav.selected }
-    let old = a.nav.summary
-    if old.matches(s, ix) { return }
-    a.nav.summary = SuggestionCache { for_node: .Some(ix), revision: s.revision, order: s.finding_order, items: suggestions(s, ix) }
+    if a.nav.page == .Findings && !a.nav.finding_selection.matches(s) {
+        let selected = Vec.with_capacity<bool>(s.findings.len())
+        if s.collector_set.is_empty() {
+            for _ in 0..s.findings.len() { selected.push(false) }
+        } else if !has_many_finding_nodes(s.findings, 16) {
+            for i in 0..s.findings.len() { selected.push(s.finding_collected(i)) }
+        } else {
+            let memo = CoveredMemo {}
+            for i in 0..s.findings.len() {
+                selected.push(finding_collected_cached(s, i, mut memo))
+            }
+        }
+        a.nav.finding_selection = FindingSelectionCache {
+            valid: true, collector_version: s.collector_version, revision: s.revision,
+            order: s.finding_order, selected
+        }
+    }
+    if a.nav.page != .Collector {
+        let ix = if a.nav.page == .Findings { a.nav.scope } else { a.nav.selected }
+        if !a.nav.summary.matches(s, ix) {
+            a.nav.summary = SuggestionCache { for_node: .Some(ix), revision: s.revision, order: s.finding_order, items: suggestions(s, ix) }
+        }
+    }
+    if a.nav.panel is .Details(ix) && s.valid(ix) && !a.nav.summary.matches(s, ix) && !a.nav.detail_summary.matches(s, ix) {
+        a.nav.detail_summary = SuggestionCache { for_node: .Some(ix), revision: s.revision, order: s.finding_order, items: suggestions(s, ix) }
+    }
+}
+
+pub fn Petal.finding_is_collected(a: Petal, i: u64) -> bool {
+    if a.nav.finding_selection.matches(a.session) && i < a.nav.finding_selection.selected.len() {
+        return a.nav.finding_selection.selected[i]
+    }
+    a.session.finding_collected(i)
 }
 
 priv fn SuggestionCache.matches(cache: SuggestionCache, s: Session, ix: u64) -> bool {
@@ -38,16 +100,51 @@ priv fn SuggestionCache.matches(cache: SuggestionCache, s: Session, ix: u64) -> 
 }
 
 pub fn Petal.summary_for(a: Petal, ix: u64) -> Suggestions {
-    let cache = a.nav.summary
-    if cache.matches(a.session, ix) {
-        return cache.items.clone()
+    if a.nav.summary.matches(a.session, ix) {
+        return a.nav.summary.items.clone()
+    }
+    if a.nav.detail_summary.matches(a.session, ix) {
+        return a.nav.detail_summary.items.clone()
     }
     suggestions(a.session, ix)
+}
+
+priv fn has_many_finding_nodes(findings: Vec<Finding>, limit: u64) -> bool {
+    let total: u64 = 0
+    for f in findings {
+        total += f.nodes.len()
+        if total > limit { return true }
+    }
+    false
+}
+
+priv fn suggestions_memo(s: Session, ix: u64) -> Suggestions {
+    let result = Suggestions {}
+    let memo = AncestorMemo {}
+    for i in 0..s.findings.len() {
+        let f = s.findings[i]
+        let within = !f.nodes.is_empty()
+        for node in f.nodes {
+            if !is_ancestor_or_self_cached(s.tree, ix, mut memo, node) {
+                within = false
+                break
+            }
+        }
+        if !within { continue }
+        result.indices.push(i)
+        if f.safety != .Safe { result.reviews += 1; continue }
+        if f.pending { result.pending = true }
+    }
+    if !result.pending { result.safe = safe_total(s.findings, result.indices) }
+    result
 }
 
 // A grouped action is available in a folder only when every affected path
 // belongs to that folder. This keeps a local review from acting elsewhere.
 priv fn suggestions(s: Session, ix: u64) -> Suggestions {
+    if ix != 0 && has_many_finding_nodes(s.findings, 16) {
+        return suggestions_memo(s, ix)
+    }
     let result = Suggestions {}
     for i in 0..s.findings.len() {
         let f = s.findings[i]
@@ -115,7 +212,7 @@ pub fn Petal.selection_detail(a: Petal, ix: u64, items: Suggestions) -> (str, u3
     (share_text(s, ix), p.dim)
 }
 
-pub fn Petal.selection_bar(a: Petal, mut v: ui.View<UiMsg>) {
+pub fn Petal.selection_bar(a: Petal, mut v: ui.View<UiMsg>) needs { TipQuery } {
     let p = a.ink()
     let s = a.session
     let ix = a.nav.selected
@@ -149,7 +246,7 @@ pub fn Petal.selection_bar(a: Petal, mut v: ui.View<UiMsg>) {
     }
 }
 
-priv fn Petal.inspector_notes(a: Petal, mut v: ui.View<UiMsg>, ix: u64, w: f32, h: f32) {
+priv fn Petal.inspector_notes(a: Petal, mut v: ui.View<UiMsg>, ix: u64, w: f32, h: f32) needs { TipQuery } {
     let p = a.ink()
     let s = a.session
     let items = a.summary_for(ix)
@@ -163,7 +260,7 @@ priv fn Petal.inspector_notes(a: Petal, mut v: ui.View<UiMsg>, ix: u64, w: f32, 
         if h >= 74.0 {
             let short = a.shorten(s.shown_path(ix))
             let path = fit_path(mut v, short, w)
-            caption(mut v, "path", 0.0, 39.0, w, 21.0, path, 12.0, false, p.dim, .Left)
+            draw_text(mut v, "path", 0.0, 39.0, w, 21.0, path, 12.0, false, ui_rgb(p.dim), .Left)
         }
         return
     }
@@ -180,7 +277,7 @@ priv fn Petal.inspector_notes(a: Petal, mut v: ui.View<UiMsg>, ix: u64, w: f32, 
         if y + 29.0 + tail > h || shown == 3 { break }
         hot_area(mut v, "open-$i", 0.0, y, w, 28.0, p.panel, p.hover, .Review(ix, .None, .Some(i)))
         caption(mut v, "label-$i", 1.0, y, w - 85.0, 28.0, f.title, 13.0, false, p.second, .Left)
-        caption(mut v, "bytes-$i", w - 82.0, y, 66.0, 28.0, if f.pending { "…" } else { format_size(f.size) }, 12.5, false, p.dim, .Right)
+        caption(mut v, "bytes-$i", w - 82.0, y, 66.0, 28.0, f.amount_text(), 12.5, false, p.dim, .Right)
         glyph(mut v, "arrow-$i", w - 12.0, y + 8.0, 12.0, "chevron.right", 9.0, p.dim)
         y += 29.0
         shown += 1
@@ -191,7 +288,7 @@ priv fn Petal.inspector_notes(a: Petal, mut v: ui.View<UiMsg>, ix: u64, w: f32, 
     }
 }
 
-pub fn Petal.inspector(a: Petal, mut v: ui.View<UiMsg>) {
+pub fn Petal.inspector(a: Petal, mut v: ui.View<UiMsg>) needs { TipQuery } {
     let p = a.ink()
     let s = a.session
     let ix = a.nav.selected

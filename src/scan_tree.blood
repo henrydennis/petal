@@ -5,8 +5,8 @@ pub enum Kind { Dir, File, Other }
 
 @derive(std.Json)
 pub struct Node {
-    name: str, size: u64, kind: Kind, parent: Option<u64> = .None,
-    children: Vec<u64> = [], items: u64 = 0,
+    name: str, size: u64, kind: Kind, exclusive: bool = false, has_exclusive: bool = false,
+    parent: Option<u64> = .None, children: Vec<u64> = [], items: u64 = 0,
 }
 
 @derive(std.Json, Eq)
@@ -17,6 +17,17 @@ pub struct Tree {
     cloud_only: u64 = 0, unreadable: Vec<Unreadable> = [],
     hardlinks: Vec<Inode> = [], snapshots: Vec<Snapshot> = [],
     purgeable: Option<u64> = .None,
+    sorted: bool = false,
+    live_visible: Vec<u64> = [],
+    dir_own: Map<u64, u64> = Map.new(),
+    free_list: Vec<u64> = [],
+    quarantine: Vec<u64> = [],
+    hardlink_dirs: Set<u64> = Set.new(),
+    wide_folders: bool = false,
+    has_exclusive_tracked: bool = false,
+    folded_folders: u64 = 0,
+    dir_count: u64 = 0,
+    dir_count_tracked: bool = false,
 }
 
 pub fn Tree.ancestry(tree: Tree, ix: u64) -> Vec<u64> {
@@ -32,54 +43,160 @@ pub fn Tree.ancestry(tree: Tree, ix: u64) -> Vec<u64> {
 }
 
 pub fn Tree.path_of(tree: Tree, ix: u64) -> str {
-    let path = tree.root_path.clone()
-    let chain = tree.ancestry(ix)
-    for i in 1..chain.len() {
-        if !path.ends_with("/") && !path.is_empty() { path.push("/") }
-        path.push(tree.nodes[chain[i]].name)
+    let stack: [u64; 64] = [0; 64]
+    let count: u64 = 0
+    let overflow: Vec<u64> = []
+    let total_len: u64 = 0
+    let at = ix
+    loop {
+        let .Some(parent) = tree.nodes[at].parent else { break }
+        total_len += tree.nodes[at].name.len() + 1
+        if count < 64 {
+            stack[count] = at
+            count += 1
+        } else {
+            overflow.push(at)
+        }
+        at = parent
     }
-    path
+    if count == 0 { return tree.root_path.clone() }
+    let out = std.bytes.Bytes.with_capacity(tree.root_path.len() + total_len)
+    out.push_str(tree.root_path)
+    let need_slash = !tree.root_path.is_empty() && !tree.root_path.ends_with("/")
+    let oi = overflow.len()
+    while oi > 0 {
+        oi -= 1
+        let name = tree.nodes[overflow[oi]].name
+        if need_slash { out.push_byte('/') }
+        out.push_str(name)
+        if !name.is_empty() { need_slash = name.byte(name.len() - 1) != '/' }
+        else if need_slash { need_slash = false }
+    }
+    let si = count
+    while si > 0 {
+        si -= 1
+        let name = tree.nodes[stack[si]].name
+        if need_slash { out.push_byte('/') }
+        out.push_str(name)
+        if !name.is_empty() { need_slash = name.byte(name.len() - 1) != '/' }
+        else if need_slash { need_slash = false }
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
 }
 
 priv fn within_scan(root: str, path: str) -> bool {
     path == root || (path.starts_with(root) && (root.ends_with("/") || path.byte(root.len()) == '/'))
 }
 
-// FSEvents can report thousands of siblings in one batch. Only index
-// folders that are both wide and visited repeatedly. File events resolve
-// to the parent, so the index never needs a copy of every file name.
+// FSEvents can report thousands of siblings in one batch. Index only
+// directories, on a repeat visit or immediately for very wide parents.
+// An exact leaf lookup can also match files and Other entries.
 pub struct FolderLookup {
     batch: bool = false
     visited: Set<u64> = Set.new()
     folders: Map<u64, Map<str, u64>> = Map.new()
 }
 
+priv fn FolderLookup.index_dirs(mut lookup: FolderLookup, tree: Tree, parent: u64, name: str) -> Option<u64> {
+    let index: Map<str, u64> = Map.new()
+    for ix in tree.nodes[parent].children {
+        if tree.nodes[ix].kind == .Dir { let _ = index.ensure_str(tree.nodes[ix].name, ix) }
+    }
+    let result = index.lookup_str(name)
+    lookup.folders.insert(parent, move index)
+    result
+}
+
+priv fn FolderLookup.child_dir(mut lookup: FolderLookup, tree: Tree, parent: u64, name: str) -> Option<u64> {
+    let children = tree.nodes[parent].children
+    if children.len() >= 64 && (lookup.batch || children.len() >= 1024) {
+        if lookup.folders.get_view(parent) is .Some(index) { return index.lookup_str(name) }
+        if children.len() >= 4096 || !lookup.visited.insert(parent) {
+            return lookup.index_dirs(tree, parent, name)
+        }
+    }
+    for child in children {
+        if tree.nodes[child].kind == .Dir && tree.nodes[child].name == name { return .Some(child) }
+    }
+    .None
+}
+
 priv fn FolderLookup.child(mut lookup: FolderLookup, tree: Tree, parent: u64, name: str) -> Option<u64> {
     let children = tree.nodes[parent].children
     if lookup.batch && children.len() >= 64 {
-        if lookup.folders.get_view(parent) is .Some(index) { return index.lookup_str(name) }
-        if !lookup.visited.insert(parent) {
-            let index: Map<str, u64> = Map.new()
-            for ix in children {
-                if tree.nodes[ix].kind == .Dir { let _ = index.ensure_str(tree.nodes[ix].name, ix) }
-            }
-            let result = index.lookup_str(name)
-            lookup.folders.insert(parent, move index)
-            return result
+        if lookup.folders.get_view(parent) is .Some(index) {
+            if index.lookup_str(name) is .Some(ix) { return .Some(ix) }
+        } else if children.len() >= 4096 || !lookup.visited.insert(parent) {
+            if lookup.index_dirs(tree, parent, name) is .Some(ix) { return .Some(ix) }
         }
     }
+    // The directory index can prove a hit, but cannot prove a leaf is absent.
     for child in children {
         if tree.nodes[child].name == name { return .Some(child) }
     }
     .None
 }
 
-priv fn FolderLookup.find(mut lookup: FolderLookup, tree: Tree, path: str) -> Option<u64> {
+pub fn FolderLookup.find(mut lookup: FolderLookup, tree: Tree, path: str) -> Option<u64> {
     if tree.nodes.is_empty() || !within_scan(tree.root_path, path) { return .None }
     let at: u64 = 0
-    for name in path[tree.root_path.len()..path.len()].clone().split("/") {
-        if name.is_empty() || name == "." { continue }
-        at = lookup.child(tree, at, name) ?? return .None
+    let i = tree.root_path.len()
+    let n = path.len()
+    while i < n {
+        while i < n && path.byte(i) == '/' { i += 1 }
+        let start = i
+        while i < n && path.byte(i) != '/' { i += 1 }
+        if start == i { break }
+        let name = path[start..i]
+        if name == "." { continue }
+        let next = i
+        while next < n && path.byte(next) == '/' { next += 1 }
+        if next < n {
+            at = lookup.child_dir(tree, at, name) ?? return .None
+        } else {
+            at = lookup.child(tree, at, name) ?? return .None
+        }
+    }
+    .Some(at)
+}
+
+priv fn folder_lookup_find_dir(mut lookup: FolderLookup, tree: Tree, path: str) -> Option<u64> {
+    if tree.nodes.is_empty() || tree.nodes[0].kind != Kind.Dir || !within_scan(tree.root_path, path) { return .None }
+    let at: u64 = 0
+    let i = tree.root_path.len()
+    let n = path.len()
+    while i < n {
+        while i < n && path.byte(i) == '/' { i += 1 }
+        let start = i
+        while i < n && path.byte(i) != '/' { i += 1 }
+        if start == i { break }
+        let name = path[start..i]
+        if name == "." { continue }
+        at = lookup.child_dir(tree, at, name) ?? return .None
+    }
+    .Some(at)
+}
+
+priv fn FolderLookup.find_nearest_dir(mut lookup: FolderLookup, tree: Tree, path: str) -> Option<u64> {
+    if tree.nodes.is_empty() || tree.nodes[0].kind != Kind.Dir { return .None }
+    let at: u64 = 0
+    let i = tree.root_path.len()
+    let n = path.len()
+    while i < n {
+        while i < n && path.byte(i) == '/' { i += 1 }
+        let start = i
+        while i < n && path.byte(i) != '/' { i += 1 }
+        if start == i { break }
+        let name = path[start..i]
+        if name == "." { continue }
+        if lookup.child_dir(tree, at, name) is .Some(next_dir) {
+            at = next_dir
+        } else {
+            let tail = i
+            while tail < n && path.byte(tail) == '/' { tail += 1 }
+            if tail == n { return .Some(at) }
+            return .None
+        }
     }
     .Some(at)
 }
@@ -99,43 +216,612 @@ pub fn Tree.is_ancestor_or_self(tree: Tree, ancestor: u64, ix: u64) -> bool {
     false
 }
 
+pub fn Tree.is_ancestor_within(tree: Tree, ancestor: u64, ix: u64, stop: u64) -> bool {
+    let at = ix
+    while at < tree.nodes.len() {
+        if at == ancestor { return true }
+        if at == stop { return false }
+        let .Some(parent) = tree.nodes[at].parent else { return false }
+        at = parent
+    }
+    false
+}
+
 pub fn Tree.is_attached(tree: Tree, ix: u64) -> bool { tree.is_ancestor_or_self(0, ix) }
 
-/// FSEvents reports /Users even when the tree lives on the Data volume.
-pub fn FolderLookup.changed_folder(mut lookup: FolderLookup, tree: Tree, path: str) -> Option<u64> {
-    let mapped = if within_scan(tree.root_path, path) { path.clone() }
-        else if tree.root_path == "/System/Volumes/Data" && path.starts_with("/") {
-            "${tree.root_path}$path"
-        } else { return .None }
-    if lookup.find(tree, mapped) is .Some(ix) {
-        if tree.nodes[ix].kind == Kind.Dir { return .Some(ix) }
-    }
-    let parent = std.path.parent(mapped) catch { NotFound { .. } => return .None }
-    if lookup.find(tree, parent) is .Some(ix) {
-        if tree.nodes[ix].kind == Kind.Dir { return .Some(ix) }
+pub fn FolderLookup.map_path(tree: Tree, path: str) -> Option<str> {
+    if within_scan(tree.root_path, path) { return .Some(path.clone()) }
+    if tree.root_path == "/System/Volumes/Data" && path.starts_with("/") {
+        return .Some("${tree.root_path}$path")
     }
     .None
 }
 
-priv fn child_order(nodes: Vec<Node>, a: u64, b: u64) -> Ordering {
-    let tail_a = nodes[a].kind == Kind.Other && is_remainder(nodes[a].name)
-    let tail_b = nodes[b].kind == Kind.Other && is_remainder(nodes[b].name)
-    if tail_a != tail_b { return if tail_a { .Greater } else { .Less } }
-    nodes[b].size.cmp(nodes[a].size)
+// Compare two strings in a single pass:
+// 0 = not equal, 1 = exact equal, 2 = differs only in ASCII letter case.
+priv fn ascii_case_match(a: str, b: str) -> u8 {
+    if a.len() != b.len() { return 0 }
+    let diff = false
+    for i in 0..a.len() {
+        let x = a.byte(i)
+        let y = b.byte(i)
+        if x == y { continue }
+        let lx = x | 32
+        let ly = y | 32
+        if lx == ly && lx >= 'a' && lx <= 'z' { diff = true; continue }
+        return 0
+    }
+    if diff { 2 } else { 1 }
+}
+
+priv fn is_ascii_str(s: str) -> bool {
+    for i in 0..s.len() {
+        if s.byte(i) >= 128 { return false }
+    }
+    true
+}
+
+// Branchless case-folding 64-bit FNV-1a hash: if two strings are equal or
+// differ only in ASCII letter case, `(byte | 32)` matches at every byte.
+priv fn fold32_hash(s: str) -> u64 {
+    let h: u64 = 14695981039346656037
+    for i in 0..s.len() {
+        h = (h ^ (s.byte(i) | 32).to_u64()).wrapping_mul(1099511628211)
+    }
+    h
+}
+
+// Fast 64-bit finalizer so 12-bit bloom probes and 10-bit table indices have
+// independent bit distribution even across sequentially numbered filenames.
+priv fn mix_hash64(h: u64) -> u64 {
+    let x = h ^ (h >> 33)
+    x = x.wrapping_mul(0xff51afd7ed558ccd)
+    x = x ^ (x >> 33)
+    x = x.wrapping_mul(0xc4ceb9fe1a85ec53)
+    x ^ (x >> 33)
+}
+
+priv fn folder_lookup_known_dirs(lookup: FolderLookup, tree: Tree, parent: u64) -> Vec<str> {
+    let known_dirs: Vec<str> = []
+    if lookup.folders.get_view(parent) is .Some(index) {
+        for name in index.keys_view() { known_dirs.push(name.clone()) }
+        return known_dirs
+    }
+    for child in tree.nodes[parent].children {
+        if tree.nodes[child].kind == Kind.Dir { known_dirs.push(tree.nodes[child].name.clone()) }
+    }
+    known_dirs
+}
+
+// Scalable 4096-bit stack bloom + 1024-slot open-addressed stack table for
+// K in (16..=512), keeping classification O(C + K) with zero heap allocations.
+priv fn folder_lookup_classify_targeted_wide(lookup: FolderLookup, tree: Tree, parent: u64,
+                                             names: Vec<str>, has_dir_index: bool) -> (bool, Vec<str>) {
+    let k = names.len()
+    let known_dirs: Vec<str> = []
+    let needs_full = false
+    let target_lens: [u64; 512] = [0; 512]
+    let target_hashes: [u64; 512] = [0; 512]
+    let target_ascii: [bool; 512] = [false; 512]
+    let exact_file: [bool; 512] = [false; 512]
+    let bloom: [u64; 64] = [0; 64]
+    let tab_idx: [u32; 1024] = [0; 1024]
+    let len_mask: u64 = 0
+    let has_long = false
+    let mask_mid: u64 = 0
+    let mask_prev: u64 = 0
+    let mask_first: u64 = 0
+    let mask_last: u64 = 0
+    for j in 0..k {
+        let nm = names[j]
+        let nl = nm.len()
+        let h = fold32_hash(nm)
+        let x = mix_hash64(h)
+        target_lens[j] = nl
+        target_hashes[j] = h
+        target_ascii[j] = is_ascii_str(nm)
+        if nl < 64 { len_mask = len_mask | (1u64 << nl) } else { has_long = true }
+        if nl > 0 {
+            let pm = nl >> 1
+            let pp = if pm > 0 { pm - 1 } else { 0 }
+            mask_mid = mask_mid | (1u64 << ((nm.byte(pm) | 32) & 63))
+            mask_prev = mask_prev | (1u64 << ((nm.byte(pp) | 32) & 63))
+            mask_first = mask_first | (1u64 << ((nm.byte(0) | 32) & 63))
+            mask_last = mask_last | (1u64 << ((nm.byte(nl - 1) | 32) & 63))
+        }
+        let b1 = x & 4095
+        let b2 = (x >> 12) & 4095
+        let b3 = (x >> 24) & 4095
+        let b4 = (x >> 36) & 4095
+        bloom[b1 >> 6] = bloom[b1 >> 6] | (1u64 << (b1 & 63))
+        bloom[b2 >> 6] = bloom[b2 >> 6] | (1u64 << (b2 & 63))
+        bloom[b3 >> 6] = bloom[b3 >> 6] | (1u64 << (b3 & 63))
+        bloom[b4 >> 6] = bloom[b4 >> 6] | (1u64 << (b4 & 63))
+        let slot = x & 1023
+        while tab_idx[slot] != 0 { slot = (slot + 1) & 1023 }
+        tab_idx[slot] = (j + 1).to_u32()
+    }
+    for c in tree.nodes[parent].children {
+        let child = tree.nodes[c]
+        if !has_dir_index && child.kind == Kind.Dir { known_dirs.push(child.name.clone()) }
+        if needs_full {
+            if has_dir_index { break }
+            continue
+        }
+        let cname = child.name
+        let clen = cname.len()
+        if clen < 64 {
+            if (len_mask & (1u64 << clen)) == 0 { continue }
+        } else if !has_long { continue }
+        if clen > 0 {
+            let pm = clen >> 1
+            if (mask_mid & (1u64 << ((cname.byte(pm) | 32) & 63))) == 0 { continue }
+            let pp = if pm > 0 { pm - 1 } else { 0 }
+            if (mask_prev & (1u64 << ((cname.byte(pp) | 32) & 63))) == 0 { continue }
+            if (mask_first & (1u64 << ((cname.byte(0) | 32) & 63))) == 0 { continue }
+            if (mask_last & (1u64 << ((cname.byte(clen - 1) | 32) & 63))) == 0 { continue }
+        }
+        let h = fold32_hash(cname)
+        let x = mix_hash64(h)
+        let b1 = x & 4095
+        if (bloom[b1 >> 6] & (1u64 << (b1 & 63))) == 0 { continue }
+        let b2 = (x >> 12) & 4095
+        if (bloom[b2 >> 6] & (1u64 << (b2 & 63))) == 0 { continue }
+        let b3 = (x >> 24) & 4095
+        if (bloom[b3 >> 6] & (1u64 << (b3 & 63))) == 0 { continue }
+        let b4 = (x >> 36) & 4095
+        if (bloom[b4 >> 6] & (1u64 << (b4 & 63))) == 0 { continue }
+        let slot = x & 1023
+        while tab_idx[slot] != 0 {
+            let j = (tab_idx[slot] - 1).to_u64()
+            if target_hashes[j] == h && target_lens[j] == clen {
+                let m = ascii_case_match(cname, names[j])
+                if m == 1 {
+                    if child.kind != .File { needs_full = true; break }
+                    exact_file[j] = true
+                } else if m == 2 {
+                    needs_full = true
+                    break
+                }
+            }
+            slot = (slot + 1) & 1023
+        }
+    }
+    if !needs_full {
+        for j in 0..k {
+            if !target_ascii[j] && !exact_file[j] {
+                needs_full = true
+                break
+            }
+        }
+    }
+    if has_dir_index { known_dirs = folder_lookup_known_dirs(lookup, tree, parent) }
+    (needs_full, known_dirs)
+}
+
+// Classify a batch of targeted file names (<= MAX_ADAPTIVE_TARGETED_FILES) in a
+// single pass over `parent`'s children while also collecting `known_dirs`.
+// Return `needs_full = true` if any name cannot safely use a targeted patch:
+// - matches an existing directory or Other slice
+// - differs only in ASCII case from an existing sibling (guards single-event
+//   case-only renames on case-insensitive APFS)
+// - is a newly-appearing non-ASCII name (guards Unicode case-fold / NFC-NFD renames)
+priv fn folder_lookup_classify_targeted(lookup: FolderLookup, tree: Tree, parent: u64, names: Vec<str>) -> (bool, Vec<str>) {
+    let k = names.len()
+    if k == 0 { return (false, folder_lookup_known_dirs(lookup, tree, parent)) }
+    if k > MAX_ADAPTIVE_TARGETED_FILES { return (true, folder_lookup_known_dirs(lookup, tree, parent)) }
+    let has_dir_index = false
+    if lookup.folders.get_view(parent) is .Some(index) {
+        has_dir_index = true
+        for name in names {
+            if index.lookup_str(name).is_some() {
+                return (true, folder_lookup_known_dirs(lookup, tree, parent))
+            }
+        }
+    }
+    if k > MAX_TARGETED_FILES {
+        return folder_lookup_classify_targeted_wide(lookup, tree, parent, names, has_dir_index)
+    }
+    let known_dirs: Vec<str> = []
+    let needs_full = false
+    if k == 1 {
+        let name = names[0]
+        let nlen = name.len()
+        let ascii = is_ascii_str(name)
+        let exact_file = false
+        let pm = nlen >> 1
+        let pp = if pm > 0 { pm - 1 } else { 0 }
+        let mid_fold: u8 = if nlen > 0 { name.byte(pm) | 32 } else { 0 }
+        let prev_fold: u8 = if nlen > 0 { name.byte(pp) | 32 } else { 0 }
+        let end_fold: u8 = if nlen > 0 { name.byte(nlen - 1) | 32 } else { 0 }
+        if has_dir_index {
+            for c in tree.nodes[parent].children {
+                let child = tree.nodes[c]
+                let cname = child.name
+                if cname.len() == nlen && (nlen == 0 ||
+                    ((cname.byte(pm) | 32) == mid_fold &&
+                     (cname.byte(pp) | 32) == prev_fold &&
+                     (cname.byte(nlen - 1) | 32) == end_fold)) {
+                    let m = ascii_case_match(cname, name)
+                    if m == 1 {
+                        if child.kind != .File { needs_full = true; break }
+                        exact_file = true
+                    } else if m == 2 {
+                        needs_full = true
+                        break
+                    }
+                }
+            }
+            if !needs_full && !ascii && !exact_file { needs_full = true }
+            return (needs_full, folder_lookup_known_dirs(lookup, tree, parent))
+        }
+        for c in tree.nodes[parent].children {
+            let child = tree.nodes[c]
+            if child.kind == Kind.Dir { known_dirs.push(child.name.clone()) }
+            if !needs_full {
+                let cname = child.name
+                if cname.len() == nlen && (nlen == 0 ||
+                    ((cname.byte(pm) | 32) == mid_fold &&
+                     (cname.byte(pp) | 32) == prev_fold &&
+                     (cname.byte(nlen - 1) | 32) == end_fold)) {
+                    let m = ascii_case_match(cname, name)
+                    if m == 1 {
+                        if child.kind != .File { needs_full = true }
+                        else { exact_file = true }
+                    } else if m == 2 {
+                        needs_full = true
+                    }
+                }
+            }
+        }
+        if !needs_full && !ascii && !exact_file { needs_full = true }
+        return (needs_full, known_dirs)
+    }
+    let target_lens: [u64; 16] = [0; 16]
+    let target_hashes: [u64; 16] = [0; 16]
+    let target_ascii: [bool; 16] = [false; 16]
+    let exact_file: [bool; 16] = [false; 16]
+    let len_mask: u64 = 0
+    let has_long = false
+    let mask_mid: u64 = 0
+    let mask_prev: u64 = 0
+    let mask_first: u64 = 0
+    let mask_last: u64 = 0
+    let bloom1: u64 = 0
+    let bloom2: u64 = 0
+    let bloom3: u64 = 0
+    for j in 0..k {
+        let nm = names[j]
+        let nl = nm.len()
+        let h = fold32_hash(nm)
+        target_lens[j] = nl
+        target_hashes[j] = h
+        target_ascii[j] = is_ascii_str(nm)
+        if nl < 64 { len_mask = len_mask | (1u64 << nl) } else { has_long = true }
+        if nl > 0 {
+            let pm = nl >> 1
+            let pp = if pm > 0 { pm - 1 } else { 0 }
+            mask_mid = mask_mid | (1u64 << ((nm.byte(pm) | 32) & 63))
+            mask_prev = mask_prev | (1u64 << ((nm.byte(pp) | 32) & 63))
+            mask_first = mask_first | (1u64 << ((nm.byte(0) | 32) & 63))
+            mask_last = mask_last | (1u64 << ((nm.byte(nl - 1) | 32) & 63))
+        }
+        bloom1 = bloom1 | (1u64 << (h & 63))
+        bloom2 = bloom2 | (1u64 << ((h >> 6) & 63))
+        bloom3 = bloom3 | (1u64 << ((h >> 12) & 63))
+    }
+    for c in tree.nodes[parent].children {
+        let child = tree.nodes[c]
+        if !has_dir_index && child.kind == Kind.Dir { known_dirs.push(child.name.clone()) }
+        if needs_full {
+            if has_dir_index { break }
+            continue
+        }
+        let cname = child.name
+        let clen = cname.len()
+        if clen < 64 {
+            if (len_mask & (1u64 << clen)) == 0 { continue }
+        } else if !has_long { continue }
+        if clen > 0 {
+            let pm = clen >> 1
+            if (mask_mid & (1u64 << ((cname.byte(pm) | 32) & 63))) == 0 { continue }
+            let pp = if pm > 0 { pm - 1 } else { 0 }
+            if (mask_prev & (1u64 << ((cname.byte(pp) | 32) & 63))) == 0 { continue }
+            if (mask_first & (1u64 << ((cname.byte(0) | 32) & 63))) == 0 { continue }
+            if (mask_last & (1u64 << ((cname.byte(clen - 1) | 32) & 63))) == 0 { continue }
+        }
+        let h = fold32_hash(cname)
+        if (bloom1 & (1u64 << (h & 63))) == 0 { continue }
+        if (bloom2 & (1u64 << ((h >> 6) & 63))) == 0 { continue }
+        if (bloom3 & (1u64 << ((h >> 12) & 63))) == 0 { continue }
+        for j in 0..k {
+            if target_hashes[j] == h && target_lens[j] == clen {
+                let m = ascii_case_match(cname, names[j])
+                if m == 1 {
+                    if child.kind != .File { needs_full = true; break }
+                    exact_file[j] = true
+                } else if m == 2 {
+                    needs_full = true
+                    break
+                }
+            }
+        }
+    }
+    if !needs_full {
+        for j in 0..k {
+            if !target_ascii[j] && !exact_file[j] {
+                needs_full = true
+                break
+            }
+        }
+    }
+    if has_dir_index { known_dirs = folder_lookup_known_dirs(lookup, tree, parent) }
+    (needs_full, known_dirs)
+}
+
+/// FSEvents reports /Users even when the tree lives on the Data volume.
+pub fn FolderLookup.changed_folder(mut lookup: FolderLookup, tree: Tree, path: str) -> Option<u64> {
+    if within_scan(tree.root_path, path) {
+        return lookup.find_nearest_dir(tree, path)
+    }
+    if tree.root_path == "/System/Volumes/Data" && path.starts_with("/") {
+        let mapped = "${tree.root_path}$path"
+        return lookup.find_nearest_dir(tree, mapped)
+    }
+    .None
+}
+
+@derive(Copy)
+priv struct SortItem { size: u64, ix: u64 }
+
+@derive(Copy)
+priv struct SortOutlier { size: u64, pos: u64, ix: u64 }
+
+priv fn sort_by_size_desc(nodes: Vec<Node>, mut list: Vec<u64>) {
+    let n = list.len()
+    if n < 2 { return }
+    // Fast path for already-sorted and near-sorted (<= 32 out-of-order) lists,
+    // preserving exact tie stability via original positions.
+    let outliers: [SortOutlier; 32] = [SortOutlier { size: 0, pos: 0, ix: 0 }; 32]
+    let k: u64 = 0
+    let prev_pos: u64 = 0
+    let prev_size = nodes[list[0]].size
+    let prev2_size = std.u64.MAX
+    let can_pop = true
+    let too_many = for i in 1..n {
+        let c = list[i]
+        let sz = nodes[c].size
+        if sz <= prev_size {
+            prev2_size = prev_size
+            prev_size = sz
+            prev_pos = i
+            can_pop = true
+        } else {
+            if k == 32 { break true }
+            if can_pop && sz <= prev2_size {
+                outliers[k] = SortOutlier { size: prev_size, pos: prev_pos, ix: list[prev_pos] }
+                k += 1
+                prev_size = sz
+                prev_pos = i
+                can_pop = false
+            } else {
+                outliers[k] = SortOutlier { size: sz, pos: i, ix: c }
+                k += 1
+            }
+        }
+    } else { false }
+    if !too_many {
+        if k == 0 { return }
+        let skip_pos: [u64; 32] = [0; 32]
+        for i in 0..k { skip_pos[i] = outliers[i].pos }
+        // Insertion-sort skip_pos ascending (<= 32 items).
+        for i in 1..k {
+            let p = skip_pos[i]
+            let j = i
+            while j > 0 && skip_pos[j - 1] > p {
+                skip_pos[j] = skip_pos[j - 1]
+                j -= 1
+            }
+            skip_pos[j] = p
+        }
+        // Insertion-sort outliers by (size DESC, pos ASC).
+        for i in 1..k {
+            let o = outliers[i]
+            let j = i
+            while j > 0 {
+                let prev = outliers[j - 1]
+                let after = if prev.size != o.size { prev.size < o.size } else { prev.pos > o.pos }
+                if !after { break }
+                outliers[j] = prev
+                j -= 1
+            }
+            outliers[j] = o
+        }
+        // Compact kept elements in-place from the first removed position.
+        let write = skip_pos[0]
+        let sp: u64 = 0
+        for i in skip_pos[0]..n {
+            if sp < k && i == skip_pos[sp] {
+                sp += 1
+            } else {
+                list[write] = list[i]
+                write += 1
+            }
+        }
+        // Backward stable merge of kept list[0..n-k] and outliers[0..k].
+        // Binary search locates each outlier's insertion point in O(log n)
+        // node reads and shifts intervening kept IDs without touching nodes.
+        let ki = n - k
+        let oi = k
+        while oi > 0 {
+            let o = outliers[oi - 1]
+            let lo: u64 = 0
+            let hi = ki
+            while lo < hi {
+                let mid = lo + (hi - lo) / 2
+                let ks = nodes[list[mid]].size
+                let after = if ks != o.size {
+                    ks < o.size
+                } else {
+                    let p = mid
+                    for j in 0..k {
+                        if skip_pos[j] <= p { p += 1 } else { break }
+                    }
+                    p > o.pos
+                }
+                if after { hi = mid } else { lo = mid + 1 }
+            }
+            let idx = ki
+            while idx > lo {
+                idx -= 1
+                list[idx + oi] = list[idx]
+            }
+            list[lo + oi - 1] = o.ix
+            ki = lo
+            oi -= 1
+        }
+        return
+    }
+    if n < 256 {
+        let items: Vec<SortItem> = Vec.with_capacity(n)
+        for c in list { items.push(SortItem { size: nodes[c].size, ix: c }) }
+        items.sort_by { a, b => b.size.cmp(a.size) }
+        for i in 0..n { list[i] = items[i].ix }
+        return
+    }
+    // Stable descending 8-bit LSD radix sort on packed (size, ix), skipping
+    // bytes that are uniform across all items (including high zero bytes and
+    // low zero bytes on 4KB-aligned APFS sizes).
+    let a: Vec<SortItem> = Vec.with_capacity(n)
+    let all_or: u64 = 0
+    let all_and: u64 = std.u64.MAX
+    for c in list {
+        let sz = nodes[c].size
+        all_or = all_or | sz
+        all_and = all_and & sz
+        a.push(SortItem { size: sz, ix: c })
+    }
+    let diff = all_or ^ all_and
+    let shifts: [u64; 8] = [0; 8]
+    let num_shifts: u64 = 0
+    for byte_i in 0..8 {
+        let sh = byte_i * 8
+        if ((diff >> sh) & 0xFF) != 0 {
+            shifts[num_shifts] = sh
+            num_shifts += 1
+        }
+    }
+    if num_shifts == 0 { return }
+    let hist: [u64; 2048] = [0; 2048]
+    for i in 0..n {
+        let sz = a[i].size
+        for s in 0..num_shifts {
+            let bucket = (sz >> shifts[s]) & 0xFF
+            hist[s * 256 + bucket] += 1
+        }
+    }
+    for s in 0..num_shifts {
+        let base = s * 256
+        let sum: u64 = 0
+        let b_ix: u64 = 256
+        while b_ix > 0 {
+            b_ix -= 1
+            let count = hist[base + b_ix]
+            hist[base + b_ix] = sum
+            sum += count
+        }
+    }
+    if num_shifts == 1 {
+        let sh = shifts[0]
+        for i in 0..n {
+            let item = a[i]
+            let bucket = (item.size >> sh) & 0xFF
+            let pos = hist[bucket]
+            hist[bucket] = pos + 1
+            list[pos] = item.ix
+        }
+        return
+    }
+    let b: Vec<SortItem> = a.clone()
+    let in_a = true
+    let last = num_shifts - 1
+    for s in 0..last {
+        let sh = shifts[s]
+        let base = s * 256
+        if in_a {
+            for i in 0..n {
+                let item = a[i]
+                let bucket = (item.size >> sh) & 0xFF
+                let pos = hist[base + bucket]
+                hist[base + bucket] = pos + 1
+                b[pos] = item
+            }
+        } else {
+            for i in 0..n {
+                let item = b[i]
+                let bucket = (item.size >> sh) & 0xFF
+                let pos = hist[base + bucket]
+                hist[base + bucket] = pos + 1
+                a[pos] = item
+            }
+        }
+        in_a = !in_a
+    }
+    let sh = shifts[last]
+    let base = last * 256
+    if in_a {
+        for i in 0..n {
+            let item = a[i]
+            let bucket = (item.size >> sh) & 0xFF
+            let pos = hist[base + bucket]
+            hist[base + bucket] = pos + 1
+            list[pos] = item.ix
+        }
+    } else {
+        for i in 0..n {
+            let item = b[i]
+            let bucket = (item.size >> sh) & 0xFF
+            let pos = hist[base + bucket]
+            hist[base + bucket] = pos + 1
+            list[pos] = item.ix
+        }
+    }
 }
 
 pub fn sort_children(mut nodes: Vec<Node>, ix: u64) {
     if nodes[ix].children.len() < 2 { return }
     let children = std.mem.take(mut nodes[ix].children)
-    children.sort_by { a, b => child_order(nodes, a, b) }
+    // Volume remainder slices (.Other with is_remainder) only live at root.
+    let tail: Vec<u64> = []
+    if ix == 0 {
+        let write: u64 = 0
+        for i in 0..children.len() {
+            let c = children[i]
+            if nodes[c].kind == Kind.Other && is_remainder(nodes[c].name) {
+                tail.push(c)
+            } else {
+                if write != i { children[write] = c }
+                write += 1
+            }
+        }
+        if write != children.len() { children.truncate(write) }
+    }
+    sort_by_size_desc(nodes, mut children)
+    if !tail.is_empty() {
+        sort_by_size_desc(nodes, mut tail)
+        children.append_move(move tail)
+    }
     nodes[ix].children = move children
 }
 
-// Apply size changes immediately, but restore sibling order only once per
-// parent at the end of a refresh or a multi-item Trash operation.
+// Apply size changes immediately. Defer sibling order until the batch
+// ends or an intervening targeted update needs sorted input.
 priv struct TreeEdits {
     reorder: Set<u64> = Set.new(), detached: Set<u64> = Set.new(),
 }
+
+@derive(Copy)
+priv struct ParentDelta { size: u64 = 0, items: u64 = 0 }
 
 priv fn adjust_parents(mut edits: TreeEdits, mut nodes: Vec<Node>, parent: Option<u64>,
                          old_size: u64, old_items: u64, size: u64, items: u64) {
@@ -149,21 +835,82 @@ priv fn adjust_parents(mut edits: TreeEdits, mut nodes: Vec<Node>, parent: Optio
     }
 }
 
-priv fn detach_node(mut edits: TreeEdits, mut nodes: Vec<Node>, ix: u64) {
-    let .Some(parent) = nodes[ix].parent else { return }
-    nodes[ix].parent = .None
-    let _ = edits.detached.insert(parent)
+priv fn clear_exclusive_ancestors(mut nodes: Vec<Node>, parent: Option<u64>) {
+    let at = parent
+    while at is .Some(p) {
+        nodes[p].exclusive = false
+        at = nodes[p].parent
+    }
+}
+
+priv fn mark_has_exclusive_ancestors(mut nodes: Vec<Node>, parent: Option<u64>) {
+    let at = parent
+    while at is .Some(p) {
+        if nodes[p].has_exclusive { break }
+        nodes[p].has_exclusive = true
+        at = nodes[p].parent
+    }
+}
+
+priv fn alloc_node(mut nodes: Vec<Node>, mut free_list: Vec<u64>, move node: Node) -> u64 {
+    if !free_list.is_empty() {
+        let ix = free_list.pop() ?? 0
+        nodes[ix] = move node
+        ix
+    } else {
+        let ix = nodes.len()
+        nodes.push(move node)
+        ix
+    }
+}
+
+priv fn reclaim_subtree(mut nodes: Vec<Node>, root: u64, mut freed: Vec<u64>,
+                        mut hardlink_dirs: Set<u64>, mut dir_own: Map<u64, u64>) -> u64 {
+    // Most removed entries are leaves. Allocate a stack only for descendants.
+    let stack: Vec<u64> = []
+    let removed_dirs: u64 = 0
+    let ix = root
+    while true {
+        if nodes[ix].kind == .Dir { removed_dirs += 1 }
+        let children = std.mem.take(mut nodes[ix].children)
+        for c in children {
+            if nodes[c].parent == .Some(ix) { stack.push(c) }
+        }
+        if !hardlink_dirs.is_empty() { let _ = hardlink_dirs.remove(ix) }
+        if !dir_own.is_empty() { let _ = dir_own.remove(ix) }
+        nodes[ix] = Node { name: "", size: 0, kind: .File, parent: .None, children: [], items: 0 }
+        if ix != 0 { freed.push(ix) }
+        ix = stack.pop() ?? break
+    }
+    removed_dirs
+}
+
+priv fn detach_node(mut edits: TreeEdits, mut nodes: Vec<Node>, ix: u64, mut freed: Vec<u64>,
+                        mut hardlink_dirs: Set<u64>, mut dir_own: Map<u64, u64>) -> u64 {
+    let .Some(parent) = nodes[ix].parent else { return 0 }
     let size = nodes[ix].size
     let items = nodes[ix].items
-    adjust_parents(mut edits, mut nodes, .Some(parent), size, items, 0, 0)
+    let removed_dirs = reclaim_subtree(mut nodes, ix, mut freed, mut hardlink_dirs, mut dir_own)
+    let _ = edits.detached.insert(parent)
+    clear_exclusive_ancestors(mut nodes, .Some(parent))
+    if size == 0 && items == 0 { return removed_dirs }
+    // Retaining remaining siblings in parent preserves their existing sort order;
+    // only parent's own ancestors need reordering because parent's size changed.
+    nodes[parent].size = nodes[parent].size.saturating_sub(size)
+    nodes[parent].items = nodes[parent].items.saturating_sub(items)
+    let grandparent = nodes[parent].parent
+    adjust_parents(mut edits, mut nodes, grandparent, size, items, 0, 0)
+    removed_dirs
+}
+
+priv fn discard_detached_children(mut nodes: Vec<Node>, ix: u64) {
+    let kept = std.mem.take(mut nodes[ix].children)
+    kept.retain { c => nodes[c].parent == .Some(ix) }
+    nodes[ix].children = move kept
 }
 
 priv fn finish_edits(edits: TreeEdits, mut nodes: Vec<Node>) {
-    for ix in edits.detached.items_view() {
-        let kept = std.mem.take(mut nodes[ix].children)
-        kept.retain { c => nodes[c].parent == .Some(ix) }
-        nodes[ix].children = move kept
-    }
+    for ix in edits.detached.items_view() { discard_detached_children(mut nodes, ix) }
     for ix in edits.reorder.items_view() { sort_children(mut nodes, ix) }
 }
 
@@ -172,11 +919,17 @@ pub fn Tree.remove(mut tree: Tree, ix: u64) {
     let kept = std.mem.take(mut tree.nodes[parent].children)
     kept.retain { c => c != ix }
     tree.nodes[parent].children = move kept
-    tree.nodes[ix].parent = .None
     let size = tree.nodes[ix].size
     let items = tree.nodes[ix].items
+    let removed_dirs = reclaim_subtree(mut tree.nodes, ix, mut tree.quarantine, mut tree.hardlink_dirs, mut tree.dir_own)
+    if tree.dir_count_tracked { tree.dir_count = tree.dir_count.saturating_sub(removed_dirs) }
+    clear_exclusive_ancestors(mut tree.nodes, .Some(parent))
+    if size == 0 && items == 0 { return }
+    tree.nodes[parent].size = tree.nodes[parent].size.saturating_sub(size)
+    tree.nodes[parent].items = tree.nodes[parent].items.saturating_sub(items)
+    let grandparent = tree.nodes[parent].parent
     let edits = TreeEdits {}
-    adjust_parents(mut edits, mut tree.nodes, .Some(parent), size, items, 0, 0)
+    adjust_parents(mut edits, mut tree.nodes, grandparent, size, items, 0, 0)
     finish_edits(edits, mut tree.nodes)
 }
 
@@ -186,23 +939,78 @@ pub fn Tree.remove_all(mut tree: Tree, indices: Vec<u64>) {
         return
     }
     let edits = TreeEdits {}
+    let deltas: Map<u64, ParentDelta> = Map.new()
+    let detached_dir = false
+    let cur_parent: Option<u64> = .None
+    let cur_size: u64 = 0
+    let cur_items: u64 = 0
     for ix in indices {
-        if ix != 0 && tree.is_attached(ix) { detach_node(mut edits, mut tree.nodes, ix) }
+        if ix == 0 || ix >= tree.nodes.len() { continue }
+        let .Some(parent) = tree.nodes[ix].parent else { continue }
+        let same_parent = cur_parent == .Some(parent)
+        let verified = !detached_dir && (same_parent || deltas.get_view(parent).is_some())
+        if !verified && !tree.is_attached(parent) { continue }
+        if tree.nodes[ix].kind == Kind.Dir { detached_dir = true }
+        let size = tree.nodes[ix].size
+        let items = tree.nodes[ix].items
+        let removed_dirs = reclaim_subtree(mut tree.nodes, ix, mut tree.quarantine, mut tree.hardlink_dirs, mut tree.dir_own)
+        if tree.dir_count_tracked { tree.dir_count = tree.dir_count.saturating_sub(removed_dirs) }
+        if same_parent {
+            cur_size += size
+            cur_items += items
+            continue
+        }
+        if cur_parent is .Some(prev_p) {
+            let prev = deltas.lookup(prev_p) ?? ParentDelta {}
+            deltas.insert(prev_p, ParentDelta { size: prev.size + cur_size, items: prev.items + cur_items })
+        }
+        let _ = edits.detached.insert(parent)
+        cur_parent = .Some(parent)
+        cur_size = size
+        cur_items = items
+    }
+    if cur_parent is .Some(prev_p) {
+        if deltas.is_empty() {
+            if !detached_dir || tree.is_attached(prev_p) {
+                clear_exclusive_ancestors(mut tree.nodes, .Some(prev_p))
+                tree.nodes[prev_p].size = tree.nodes[prev_p].size.saturating_sub(cur_size)
+                tree.nodes[prev_p].items = tree.nodes[prev_p].items.saturating_sub(cur_items)
+                let grandparent = tree.nodes[prev_p].parent
+                adjust_parents(mut edits, mut tree.nodes, grandparent, cur_size, cur_items, 0, 0)
+            }
+        } else {
+            let prev = deltas.lookup(prev_p) ?? ParentDelta {}
+            deltas.insert(prev_p, ParentDelta { size: prev.size + cur_size, items: prev.items + cur_items })
+        }
+    }
+    deltas.for_each { parent, delta =>
+        if detached_dir && !tree.is_attached(parent) { return }
+        clear_exclusive_ancestors(mut tree.nodes, .Some(parent))
+        if delta.size == 0 && delta.items == 0 { return }
+        tree.nodes[parent].size = tree.nodes[parent].size.saturating_sub(delta.size)
+        tree.nodes[parent].items = tree.nodes[parent].items.saturating_sub(delta.items)
+        let grandparent = tree.nodes[parent].parent
+        adjust_parents(mut edits, mut tree.nodes, grandparent, delta.size, delta.items, 0, 0)
     }
     finish_edits(edits, mut tree.nodes)
 }
 
-pub struct StartupVolumes { layout: DiskLayout, purgeable: Option<u64> }
+pub struct StartupVolumes { layout: DiskLayout, purgeable: Option<u64>, has_purgeable: bool = true }
 
 pub fn startup_volumes() -> Option<StartupVolumes> needs { Platform } {
     let .Some(layout) = startup_layout(startup_disk_name()) else { return .None }
-    .Some(StartupVolumes { layout, purgeable: purgeable("/") })
+    .Some(StartupVolumes { layout, purgeable: purgeable("/"), has_purgeable: true })
+}
+
+pub fn startup_volumes_fast() -> Option<StartupVolumes> needs { Platform } {
+    let .Some(layout) = startup_layout(startup_disk_name()) else { return .None }
+    .Some(StartupVolumes { layout, purgeable: .None, has_purgeable: false })
 }
 
 pub fn refresh_volume_slices(mut tree: Tree, volumes: StartupVolumes) {
     if tree.root_path != volumes.layout.data_root { return }
     add_volume_slices(mut tree, volumes.layout)
-    tree.purgeable = volumes.purgeable
+    if volumes.has_purgeable { tree.purgeable = volumes.purgeable }
 }
 
 /// Reuse existing slice IDs for chart selection. Drop vanished volumes and
@@ -231,12 +1039,21 @@ pub fn add_volume_slices(mut tree: Tree, layout: DiskLayout) {
             }
         }
         let node = Node { name: extra.name.clone(), size: extra.size, kind: .Other, parent: .Some(0) }
-        if ix == tree.nodes.len() { tree.nodes.push(move node) } else { tree.nodes[ix] = move node }
+        if ix == tree.nodes.len() {
+            ix = alloc_node(mut tree.nodes, mut tree.free_list, move node)
+        } else { tree.nodes[ix] = move node }
         tree.nodes[0].children.push(ix)
         total += extra.size
     }
+    for c in existing {
+        if tree.nodes[c].parent.is_none() {
+            let removed_dirs = reclaim_subtree(mut tree.nodes, c, mut tree.quarantine, mut tree.hardlink_dirs, mut tree.dir_own)
+            if tree.dir_count_tracked { tree.dir_count = tree.dir_count.saturating_sub(removed_dirs) }
+        }
+    }
     tree.nodes[0].name = layout.name.clone()
     tree.nodes[0].size = total
+    tree.nodes[0].exclusive = false
     tree.snapshots = layout.snapshots.clone()
     sort_children(mut tree.nodes, 0)
 }

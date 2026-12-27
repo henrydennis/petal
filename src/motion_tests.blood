@@ -176,3 +176,313 @@ test "changing window size, plot or scan invalidates old bounds" {
     assert advance_chart(mut c, s, 1500)
     assert c.marks.is_empty() && c.parts.is_empty() && !c.moving
 }
+
+priv fn baseline_camera(t: Tree, from: u64, to: u64) -> Option<Camera> {
+    if from >= t.nodes.len() || to >= t.nodes.len() || from == to { return .None }
+    let common = to
+    while !t.is_ancestor_or_self(common, from) {
+        let .Some(parent) = t.nodes[common].parent else { return .None }
+        common = parent
+    }
+    let .Some(old) = frame_of(t, common, from) else { return .None }
+    let .Some(next) = frame_of(t, common, to) else { return .None }
+    let span = next.x1 - next.x0
+    if span <= 0.0 || old.x1 <= old.x0 { return .None }
+    .Some(Camera { scale: (old.x1 - old.x0) / span, offset: (old.x0 - next.x0) / span, shift: old.y0 - next.y0 })
+}
+
+test "single-pass camera and frame_of match baseline bit-for-bit across tree shapes" {
+    let s = chart_example()
+    assert frame_of(s.tree, 4, 4) == .Some(Frame { x0: 0.0, x1: 1.0, y0: 0.0, y1: 1.0 })
+    assert frame_of(s.tree, 99, 99).is_none()
+    for from in 0..s.tree.nodes.len() {
+        for to in 0..s.tree.nodes.len() {
+            let a = camera(s.tree, from, to)
+            let b = baseline_camera(s.tree, from, to)
+            assert a.is_some() == b.is_some()
+            if a is .Some(ca) && b is .Some(cb) {
+                assert ca.scale == cb.scale && ca.offset == cb.offset && ca.shift == cb.shift
+            }
+        }
+    }
+    // Detached node returns None.
+    s.tree.nodes.push(Node { name: "orphan", size: 50, kind: .Dir })
+    assert camera(s.tree, 1, 10).is_none()
+    assert camera(s.tree, 10, 1).is_none()
+
+    // Wide sibling folder: lateral and ancestor zooms match bit-for-bit.
+    let nodes: Vec<Node> = [Node { name: "wide", size: 0, kind: .Dir, children: [] }]
+    for i in 0..500 {
+        let sz = 10 + (i % 7) * 3
+        let ix = nodes.len()
+        nodes.push(Node { name: "d$i", size: sz, kind: .Dir, parent: .Some(0) })
+        nodes[0].children.push(ix)
+        nodes[0].size += sz
+    }
+    let wide = Tree { root_path: "/wide", nodes }
+    let pairs: Vec<(u64, u64)> = [(1, 500), (500, 1), (498, 499), (499, 498), (0, 499), (499, 0), (123, 321)]
+    for pair in pairs {
+        let a = camera(wide, pair.0, pair.1)
+        let b = baseline_camera(wide, pair.0, pair.1)
+        assert a.is_some() && b.is_some()
+        if a is .Some(ca) && b is .Some(cb) {
+            assert ca.scale == cb.scale && ca.offset == cb.offset && ca.shift == cb.shift
+        }
+    }
+}
+
+priv fn cam_snap_reference_frame_of(t: Tree, ancestor: u64, ix: u64) -> Option<Frame> {
+    if ix >= t.nodes.len() { return .None }
+    if ix == ancestor { return .Some(Frame { x0: 0.0, x1: 1.0, y0: 0.0, y1: 1.0 }) }
+    let chain: Vec<u64> = []
+    let at = ix
+    loop {
+        chain.push(at)
+        if at == ancestor { break }
+        let .Some(parent) = t.nodes[at].parent else { return .None }
+        at = parent
+    }
+    chain.reverse()
+    let x = 0.0
+    let span = 1.0
+    for i in 0..(chain.len() - 1) {
+        let parent = t.nodes[chain[i]]
+        if parent.size == 0 { return .None }
+        let child = chain[i + 1]
+        let before: u64 = 0
+        for sibling in parent.children {
+            if sibling == child { break }
+            before += t.nodes[sibling].size
+        }
+        x += span * before.to_f64() / parent.size.to_f64()
+        span *= t.nodes[child].size.to_f64() / parent.size.to_f64()
+    }
+    let depth = (chain.len() - 1).to_f32()
+    .Some(Frame { x0: x.to_f32(), x1: (x + span).to_f32(), y0: depth, y1: depth + 1.0 })
+}
+
+priv fn cam_snap_reference_camera(t: Tree, from: u64, to: u64) -> Option<Camera> {
+    if from >= t.nodes.len() || to >= t.nodes.len() || from == to { return .None }
+    let common = to
+    while !t.is_ancestor_or_self(common, from) {
+        let .Some(parent) = t.nodes[common].parent else { return .None }
+        common = parent
+    }
+    let .Some(old) = cam_snap_reference_frame_of(t, common, from) else { return .None }
+    let .Some(next) = cam_snap_reference_frame_of(t, common, to) else { return .None }
+    let span = next.x1 - next.x0
+    if span <= 0.0 || old.x1 <= old.x0 { return .None }
+    .Some(Camera { scale: (old.x1 - old.x0) / span, offset: (old.x0 - next.x0) / span, shift: old.y0 - next.y0 })
+}
+
+priv fn cam_snap_assert_camera_map_parity(a: Option<Camera>, b: Option<Camera>) {
+    assert a.is_some() == b.is_some()
+    let .Some(ca) = a else { return }
+    let .Some(cb) = b else { return }
+    assert ca.shift == cb.shift
+    let ia = ca.inverse()
+    let ib = cb.inverse()
+    let xs: Vec<f32> = [0.0, 0.001, 0.25, 0.5, 0.75, 0.999, 1.0]
+    let ys: Vec<f32> = [0.0, 1.0, 2.0]
+    for y in ys {
+        for i in 0..xs.len() {
+            for j in i..xs.len() {
+                let f = Frame { x0: xs[i], x1: xs[j], y0: y, y1: y + 1.0 }
+                assert ca.map(f) == cb.map(f)
+                assert ia.map(f) == ib.map(f)
+            }
+        }
+    }
+}
+
+test "sorted lateral camera and fast frame_tail match reference across ties, remainders, dir_own, deep cousins, and ancestor zooms" {
+    // Build a sorted root with >64 children, dir_own > 0, unique sizes, equal-size
+    // tied runs (front, middle, tail), non-remainder .Other, two pinned remainders,
+    // a zero-size dir, and deep cousin subtrees.
+    let nodes: Vec<Node> = [Node { name: "root", kind: .Dir, size: 4096 }]
+    let dir_own: Map<u64, u64> = Map.new()
+    dir_own.insert(0, 4096)
+
+    // Branch A (large, depth 3): 1 -> a_sub -> a_leaf
+    let a_dir = nodes.len()
+    nodes.push(Node { name: "A", kind: .Dir, size: 100_000, parent: .Some(0) })
+    nodes[0].children.push(a_dir)
+    let a_sub = nodes.len()
+    nodes.push(Node { name: "A_sub", kind: .Dir, size: 60_000, parent: .Some(a_dir) })
+    let a_other = nodes.len()
+    nodes.push(Node { name: "A_other", kind: .File, size: 40_000, parent: .Some(a_dir) })
+    nodes[a_dir].children = [a_sub, a_other]
+    let a_leaf = nodes.len()
+    nodes.push(Node { name: "A_leaf", kind: .Dir, size: 60_000, parent: .Some(a_sub) })
+    nodes[a_sub].children = [a_leaf]
+
+    // Non-remainder .Other ("macOS") sorted normally by size
+    let macos = nodes.len()
+    nodes.push(Node { name: "macOS", kind: .Other, size: 80_000, parent: .Some(0) })
+    nodes[0].children.push(macos)
+
+    // Front tied run (5 dirs of size 50_000)
+    let front_tie_first = nodes.len()
+    for i in 0..5 {
+        let ix = nodes.len()
+        nodes.push(Node { name: "ft$i", kind: .Dir, size: 50_000, parent: .Some(0) })
+        nodes[0].children.push(ix)
+    }
+    let front_tie_last = nodes.len() - 1
+
+    // Descending unique middle dirs (100 dirs)
+    let mid_first = nodes.len()
+    for i in 0..100 {
+        let ix = nodes.len()
+        let sz = 40_000 - i * 200
+        nodes.push(Node { name: "m$i", kind: .Dir, size: sz, parent: .Some(0) })
+        nodes[0].children.push(ix)
+    }
+    let mid_last = nodes.len() - 1
+
+    // Branch B (depth 2 under middle tie): size 10_000
+    let mid_tie_first = nodes.len()
+    for i in 0..40 {
+        let ix = nodes.len()
+        nodes.push(Node { name: "mt$i", kind: .Dir, size: 10_000, parent: .Some(0) })
+        nodes[0].children.push(ix)
+    }
+    let b_dir = mid_tie_first + 20
+    let b_sub = nodes.len()
+    nodes.push(Node { name: "B_sub", kind: .Dir, size: 10_000, parent: .Some(b_dir) })
+    nodes[b_dir].children = [b_sub]
+    let mid_tie_last = mid_tie_first + 39
+
+    // Tail tied run (120 dirs of size 1_000)
+    let tail_tie_first = nodes.len()
+    for i in 0..120 {
+        let ix = nodes.len()
+        nodes.push(Node { name: "tt$i", kind: .Dir, size: 1_000, parent: .Some(0) })
+        nodes[0].children.push(ix)
+    }
+    let tail_tie_last = nodes.len() - 1
+
+    // Zero-size dir at the end of normal children
+    let zero_dir = nodes.len()
+    nodes.push(Node { name: "empty", kind: .Dir, size: 0, parent: .Some(0) })
+    nodes[0].children.push(zero_dir)
+
+    // Two pinned root remainders (sorted desc at tail, LARGER than tail_tie!)
+    let rem1 = nodes.len()
+    nodes.push(Node { name: NOT_READABLE.clone(), kind: .Other, size: 70_000, parent: .Some(0) })
+    nodes[0].children.push(rem1)
+    let rem2 = nodes.len()
+    nodes.push(Node { name: NOT_SCANNED.clone(), kind: .Other, size: 25_000, parent: .Some(0) })
+    nodes[0].children.push(rem2)
+
+    // Sum exact root size (dir_own + all root children)
+    let total = 4096u64
+    for c in nodes[0].children { total += nodes[c].size }
+    nodes[0].size = total
+
+    let t = Tree { root_path: "/sorted-test", nodes, sorted: true, dir_own }
+
+    let probes: Vec<u64> = [
+        0, a_dir, a_sub, a_leaf, macos, front_tie_first, front_tie_first + 2, front_tie_last,
+        mid_first, mid_first + 50, mid_last, mid_tie_first, b_dir, b_sub, mid_tie_last,
+        tail_tie_first, tail_tie_first + 60, tail_tie_last, zero_dir, rem1, rem2,
+    ]
+
+    // 1. Exact bit-for-bit frame_of parity for every probe from root 0.
+    for ix in probes {
+        assert frame_of(t, 0, ix) == cam_snap_reference_frame_of(t, 0, ix)
+    }
+
+    // 2. Exhaustive pairwise camera parity (lateral distinct, lateral ties,
+    //    remainder <-> normal, remainder <-> remainder, deep cousins, zero-size,
+    //    and ancestor <-> descendant).
+    for from in probes {
+        for to in probes {
+            let got = camera(t, from, to)
+            let want = cam_snap_reference_camera(t, from, to)
+            cam_snap_assert_camera_map_parity(got, want)
+            // Ancestor <-> descendant must also match scale/offset/shift bit-for-bit.
+            if t.is_ancestor_or_self(from, to) || t.is_ancestor_or_self(to, from) {
+                if got is .Some(cg) && want is .Some(cw) {
+                    assert cg.scale == cw.scale && cg.offset == cw.offset && cg.shift == cw.shift
+                }
+            }
+        }
+    }
+
+    // 3. Equal-size root remainders tie-order check.
+    t.nodes[0].size += 45_000
+    t.nodes[rem2].size = 70_000
+    cam_snap_assert_camera_map_parity(camera(t, rem1, rem2), cam_snap_reference_camera(t, rem1, rem2))
+    cam_snap_assert_camera_map_parity(camera(t, rem2, rem1), cam_snap_reference_camera(t, rem2, rem1))
+    assert frame_of(t, 0, rem1) == cam_snap_reference_frame_of(t, 0, rem1)
+    assert frame_of(t, 0, rem2) == cam_snap_reference_frame_of(t, 0, rem2)
+
+    // 4. Unsorted tree (t.sorted = false) retains exact scale/offset/shift parity.
+    t.sorted = false
+    for from in probes {
+        for to in probes {
+            let got = camera(t, from, to)
+            let want = cam_snap_reference_camera(t, from, to)
+            assert got.is_some() == want.is_some()
+            if got is .Some(cg) && want is .Some(cw) {
+                assert cg.scale == cw.scale && cg.offset == cw.offset && cg.shift == cw.shift
+            }
+        }
+    }
+
+    // 5. Large 10k-wide sorted folder (all-equal sizes AND distinct sizes).
+    for equal in [false, true] {
+        let big_nodes: Vec<Node> = [Node { name: "big", kind: .Dir, size: 0 }]
+        let sum: u64 = 0
+        for i in 0..10_000u64 {
+            let ix = big_nodes.len()
+            let sz: u64 = if equal { 4096 } else { (10_000 - i) + 10_000 }
+            big_nodes.push(Node { name: "d$i", kind: .Dir, size: sz, parent: .Some(0) })
+            big_nodes[0].children.push(ix)
+            sum += sz
+        }
+        big_nodes[0].size = sum
+        let big = Tree { root_path: "/big", nodes: move big_nodes, sorted: true }
+        let idx_list: Vec<u64> = [1, 2, 50, 5000, 5001, 9999, 10000]
+        for ix in idx_list {
+            assert frame_of(big, 0, ix) == cam_snap_reference_frame_of(big, 0, ix)
+            let d_got = camera(big, 0, ix)
+            let d_want = cam_snap_reference_camera(big, 0, ix)
+            assert d_got.is_some() && d_want.is_some()
+            if d_got is .Some(cg) && d_want is .Some(cw) {
+                assert cg.scale == cw.scale && cg.offset == cw.offset && cg.shift == cw.shift
+            }
+            let u_got = camera(big, ix, 0)
+            let u_want = cam_snap_reference_camera(big, ix, 0)
+            assert u_got.is_some() && u_want.is_some()
+            if u_got is .Some(cg) && u_want is .Some(cw) {
+                assert cg.scale == cw.scale && cg.offset == cw.offset && cg.shift == cw.shift
+            }
+        }
+        for i in 0..idx_list.len() {
+            for j in 0..idx_list.len() {
+                if i == j { continue }
+                cam_snap_assert_camera_map_parity(camera(big, idx_list[i], idx_list[j]), cam_snap_reference_camera(big, idx_list[i], idx_list[j]))
+            }
+        }
+    }
+}
+
+test "lateral camera preserves rounded-away siblings on a terabyte volume" {
+    let giant: u64 = 1 << 40
+    let t = Tree { sorted: true, nodes: [
+        Node { name: "volume", kind: .Dir, size: giant + 12288, children: [1, 2, 3] },
+        Node { name: "archive", kind: .Dir, size: giant, parent: .Some(0) },
+        Node { name: "first", kind: .Dir, size: 8192, parent: .Some(0) },
+        Node { name: "second", kind: .Dir, size: 4096, parent: .Some(0) },
+    ] }
+    for from in 1..4 {
+        for to in 1..4 {
+            if from == to { continue }
+            let expected = cam_snap_reference_camera(t, from, to)
+            assert expected.is_none()
+            cam_snap_assert_camera_map_parity(camera(t, from, to), expected)
+        }
+    }
+}
