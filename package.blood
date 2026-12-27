@@ -13,7 +13,7 @@ Package {
         symbols: [
             "getattrlist", "getattrlistat", "getattrlistbulk", "setiopolicy_np", "getrlimit", "setrlimit",
             "realpath", "getuid", "geteuid", "setuid", "getpid", "getppid", "confstr", "stat", "lstat",
-            "statfs", "getfsstat", "statvfs", "fs_snapshot_list", "open", "close", "localtime_r", "strftime",
+            "statfs", "getfsstat", "statvfs", "fs_snapshot_list", "open", "close", "pipe", "localtime_r", "strftime",
             "CFURLCreateFromFileSystemRepresentation", "CFURLCopyResourcePropertyForKey", "CFNumberGetValue",
             "calloc", "free", "memcpy", "memcmp", "strnlen", "CFRelease", "CFStringCreateWithCString", "CFArrayCreate",
             "kCFTypeArrayCallBacks",
