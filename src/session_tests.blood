@@ -2018,3 +2018,110 @@ test "HexPlan memoized collect_finding and undo_collector match can_collect exac
     a.undo_collector()
     assert a.session.collector.is_empty()
 }
+
+priv fn nav_opt_collector_session() -> Session {
+    let nodes: Vec<Node> = [
+        Node { name: "root", kind: .Dir, size: 1000, children: [1, 2, 3], items: 5 },
+        Node { name: "work", kind: .Dir, size: 500, parent: .Some(0), children: [4, 5], items: 2 },
+        Node { name: "other", kind: .Dir, size: 300, parent: .Some(0), children: [6], items: 1 },
+        Node { name: "solo.bin", kind: .File, size: 200, parent: .Some(0), exclusive: true },
+        Node { name: "a.bin", kind: .File, size: 350, parent: .Some(1), exclusive: true },
+        Node { name: "b.bin", kind: .File, size: 150, parent: .Some(1), exclusive: true },
+        Node { name: "c.bin", kind: .File, size: 300, parent: .Some(2), exclusive: true },
+    ]
+    Session { root: "/nav-col", tree: Tree { root_path: "/nav-col", nodes }, generation: 1, revision: 1 }
+}
+
+priv fn check_collector_total(mut a: Petal, expected: u64) {
+    assert a.session.collected_size() == expected
+    assert collector_display_size(a) == expected
+    a.refresh_workspace()
+    assert collector_total_matches(a.nav.collector_total, a.session)
+    assert collector_display_size(a) == expected
+}
+
+test "Collector parity: footer follows selection, refresh, partial Trash, and generation" {
+    provide { std.sys.Host, std.os.Libc, Darwin, RealTime, UserHome("/Users/navopt") } {
+        let a = Petal { session: nav_opt_collector_session() }
+        a.nav.page = .Collector
+        check_collector_total(mut a, 0)
+        a.session.collect(4)
+        check_collector_total(mut a, 350)
+        a.session.collect(5)
+        a.session.collect(3)
+        check_collector_total(mut a, 700)
+        a.session.collect(1)
+        assert a.session.collector == [3, 1]
+        check_collector_total(mut a, 700)
+        a.session.uncollect(3)
+        check_collector_total(mut a, 500)
+        a.session.empty_collector()
+        check_collector_total(mut a, 0)
+        a.session.collect(4)
+        a.session.collect(3)
+        check_collector_total(mut a, 550)
+        a.session.collector_frees = .Some(200)
+        assert a.shared_bytes(.Some(collector_display_size(a))) == 350
+        let fresh_unrelated = Fresh {
+            ix: 2,
+            nodes: [
+                Node { name: "other", kind: .Dir, size: 420, children: [1, 2], items: 2 },
+                Node { name: "c.bin", kind: .File, size: 300, parent: .Some(0) },
+                Node { name: "d.bin", kind: .File, size: 120, parent: .Some(0) },
+            ],
+        }
+        a.session.splice(FoldersRead { fresh: [fresh_unrelated] }, .None)
+        check_collector_total(mut a, 550)
+        let fresh_related = Fresh {
+            ix: 1,
+            nodes: [
+                Node { name: "work", kind: .Dir, size: 750, children: [1, 2], items: 2 },
+                Node { name: "a.bin", kind: .File, size: 600, parent: .Some(0) },
+                Node { name: "b.bin", kind: .File, size: 150, parent: .Some(0) },
+            ],
+        }
+        a.session.splice(FoldersRead { fresh: [fresh_related] }, .None)
+        check_collector_total(mut a, 800)
+        a.session.trash_result(TrashReply { failed: [3] })
+        check_collector_total(mut a, 200)
+        a.session.generation += 1
+        a.session.tree.nodes[3].size = 180
+        assert !collector_total_matches(a.nav.collector_total, a.session)
+        check_collector_total(mut a, 180)
+        a.session.collector_version += 1
+        assert !collector_total_matches(a.nav.collector_total, a.session)
+        check_collector_total(mut a, 180)
+        a.session.revision += 1
+        assert !collector_total_matches(a.nav.collector_total, a.session)
+        check_collector_total(mut a, 180)
+    }
+}
+
+test "Collector parity: equal and opposite size edits leave the root total unchanged" {
+    let s = nav_opt_collector_session()
+    s.collect(4)
+    assert s.collected_size() == 350
+    s.tree.nodes[4].size = 400
+    s.tree.nodes[5].size = 100
+    assert s.collected_size() == 400
+}
+
+test "Collector parity: replacing the middle item keeps both endpoints and length" {
+    let s = nav_opt_collector_session()
+    s.collect(4)
+    s.collect(5)
+    s.collect(3)
+    assert s.collected_size() == 700
+    s.collector[1] = 6
+    assert s.collected_size() == 850
+}
+
+test "Collector parity: changing the estimate epoch cannot revive stale totals" {
+    let s = nav_opt_collector_session()
+    s.collect(1)
+    assert s.collected_size() == 500
+    s.tree.remove(4)
+    assert s.collected_size() == 150
+    s.collector_version += 1
+    assert s.collected_size() == 150
+}
