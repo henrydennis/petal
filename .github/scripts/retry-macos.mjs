@@ -4,13 +4,37 @@ import { pathToFileURL } from "node:url";
 const maxAttempts = 4; // Fork approval can consume the first attempt.
 const noRunner = "The job was not acquired by Runner of type hosted even after multiple attempts";
 
-async function anyPage(request, path, matches) {
+async function hasCapacityFailure(request, check) {
   const size = 100;
   for (let page = 1; ; page++) {
-    const items = await request(`${path}?per_page=${size}&page=${page}`);
-    if (items.some(matches)) return true;
+    const items = await request(`check-runs/${check}/annotations?per_page=${size}&page=${page}`);
+    if (items.some(n => n.annotation_level === "failure" && n.message.includes(noRunner))) return true;
     if (items.length < size) return false;
   }
+}
+
+async function isCurrentPullRequest(source, run, request) {
+  const repo = run.head_repository;
+  const linked = source.pull_requests;
+  if (!repo?.id || !run.head_branch || !Array.isArray(linked) || linked.length > 1) return false;
+
+  let number = linked[0]?.number;
+  if (!linked.length) {
+    // GitHub omits fork PRs from workflow_run. Include closed PRs and stop at
+    // two results: a reused branch cannot identify the original PR uniquely.
+    if (!repo.owner?.login) return false;
+    const head = encodeURIComponent(`${repo.owner.login}:${run.head_branch}`);
+    const matches = await request(`pulls?state=all&head=${head}&per_page=2`);
+    if (matches.length !== 1) return false;
+    number = matches[0].number;
+  }
+
+  if (!Number.isSafeInteger(number) || number < 1) return false;
+  if (run.pull_requests?.some(pr => pr.number !== number)) return false;
+  const pr = await request(`pulls/${number}`);
+  return pr.number === number && pr.state === "open" &&
+    Date.parse(pr.created_at) <= Date.parse(run.created_at) &&
+    pr.head.sha === run.head_sha && pr.head.ref === run.head_branch && pr.head.repo?.id === repo.id;
 }
 
 // The check annotation is essential. A cancelled job with no steps could also
@@ -21,7 +45,9 @@ export async function retryMac(source, request) {
       attempt >= maxAttempts || source.conclusion !== "failure" ||
       source.path !== ".github/workflows/ci.yml") return "Not an eligible CI failure";
 
-  const { jobs } = await request(`actions/runs/${id}/attempts/${attempt}/jobs`);
+  const { jobs, total_count } = await request(`actions/runs/${id}/attempts/${attempt}/jobs?per_page=100`);
+  // The workflow has two jobs. Never infer success from a partial page.
+  if (!Array.isArray(jobs) || total_count !== jobs.length) return "Incomplete job list";
   const job = jobs.find(j => j.name === "test");
   if (!job || job.conclusion !== "cancelled" || !job.labels.includes("macos-15") ||
       job.runner_id !== 0 || job.runner_name || job.steps?.length !== 0 ||
@@ -29,25 +55,17 @@ export async function retryMac(source, request) {
     return "No unassigned Mac job to recover";
   }
 
-  // Only use numeric IDs with our own repository's API. Never follow a URL
-  // or interpolate a branch name supplied by the triggering workflow.
+  // Only use numeric IDs in API paths. Never follow a URL from the run.
   const check = job.check_run_url?.match(/\/check-runs\/(\d+)$/)?.[1];
   if (!check || !Number.isSafeInteger(job.id)) return "Missing job or check ID";
-  const unassigned = await anyPage(request, `check-runs/${check}/annotations`,
-    n => n.annotation_level === "failure" && n.message.includes(noRunner));
-  if (!unassigned) return "GitHub did not report a runner acquisition failure";
+  if (!await hasCapacityFailure(request, check)) return "GitHub did not report a runner acquisition failure";
 
   const run = await request(`actions/runs/${id}`);
   if (run.run_attempt !== attempt || run.conclusion !== "failure" || run.path !== source.path ||
       !/^[0-9a-f]{40}$/.test(run.head_sha)) return "Run already changed";
 
   if (run.event === "pull_request") {
-    // workflow_run.pull_requests can be empty on forks.
-    if (!run.head_repository?.id) return "Source repository unavailable";
-    const current = await anyPage(request, `commits/${run.head_sha}/pulls`,
-      pr => pr.state === "open" && pr.head.sha === run.head_sha &&
-        pr.head.ref === run.head_branch && pr.head.repo?.id === run.head_repository.id);
-    if (!current) return "Pull request closed or superseded";
+    if (!await isCurrentPullRequest(source, run, request)) return "Pull request ambiguous, closed or superseded";
   } else if (run.event === "push" && run.head_branch === "main") {
     if ((await request("commits/main")).sha !== run.head_sha) return "Main has moved on";
   } else {

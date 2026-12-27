@@ -436,13 +436,20 @@ displace a pending check for a newer revision.
    packaged app and CLI. A green Linux check alone does not verify the Mac build.
 
 If GitHub fails to assign a Mac, [recovery](.github/workflows/retry-macos.yml)
-can requeue just that job on the current PR or `main`. It stops at four total
-attempts, including any fork approval attempt. Failed tests, manual cancellations
-and superseded commits are never automatically retried. If capacity is still
-unavailable, use **Re-run jobs** on the existing run when a Mac is available.
+can requeue just that job. It stops at four total attempts, including any fork
+approval attempt. It skips failed tests, manual cancellations and incomplete
+job lists. When GitHub omits the PR number for a fork, recovery requires exactly
+one PR from that branch, including closed PRs in the count.
+
+Immediately before submitting a retry, recovery checks that the original PR
+is open at the same commit or that `main` still points to the failed commit.
+GitHub's [job rerun API](https://docs.github.com/en/rest/actions/workflow-runs#re-run-a-job-from-a-workflow-run)
+accepts no expected commit, so a push or PR closure during submission can
+still leave an older job in the Mac queue. If recovery skips a run or capacity
+remains unavailable, use **Re-run jobs** when a Mac is available.
 
 PR jobs have read-only repository access. Recovery runs trusted code from the
-default branch and reads GitHub job metadata only. To check the retry rules
+default branch and reads GitHub metadata only. To check the retry rules
 locally, run `node --test .github/scripts/retry-macos.test.mjs`. When updating
 Blood, update both pinned checksums in [the installer](.github/scripts/install-blood.sh).
 

@@ -7,14 +7,16 @@ function fixture() {
   const sha = "a".repeat(40);
   const run = {
     id: 42, run_attempt: 2, path: ".github/workflows/ci.yml", conclusion: "failure",
-    event: "pull_request", head_branch: "fix", head_sha: sha, head_repository: { id: 7 },
-    pull_requests: [],
+    event: "pull_request", head_branch: "fix", head_sha: sha,
+    head_repository: { id: 7, owner: { login: "contributor" } },
+    created_at: "2026-12-27T10:00:00Z", pull_requests: [],
   };
   const job = {
     id: 81, name: "test", conclusion: "cancelled", labels: ["macos-15"],
     runner_id: 0, runner_name: "", steps: [], check_run_url: "https://api.github.com/repos/a/b/check-runs/93",
   };
-  const pr = { state: "open", head: { sha, ref: "fix", repo: { id: 7 } } };
+  const pr = { number: 13, state: "open", created_at: "2026-12-27T09:00:00Z",
+    head: { sha, ref: "fix", repo: { id: 7 } } };
   const notes = [{
     annotation_level: "failure",
     message: "The job was not acquired by Runner of type hosted even after multiple attempts",
@@ -25,14 +27,14 @@ function fixture() {
 
 async function replay(f) {
   const writes = [];
-  const prs = f.prs ?? [f.pr];
   const responses = new Map([
-    [`actions/runs/42/attempts/${f.run.run_attempt}/jobs`, { jobs: f.jobs }],
+    [`actions/runs/42/attempts/${f.run.run_attempt}/jobs?per_page=100`,
+      { jobs: f.jobs, total_count: f.jobs.length, ...f.pagination }],
     ["check-runs/93/annotations?per_page=100&page=1", f.notes.slice(0, 100)],
     ["check-runs/93/annotations?per_page=100&page=2", f.notes.slice(100, 200)],
     ["actions/runs/42", f.current],
-    [`commits/${f.run.head_sha}/pulls?per_page=100&page=1`, prs.slice(0, 100)],
-    [`commits/${f.run.head_sha}/pulls?per_page=100&page=2`, prs.slice(100, 200)],
+    [f.lookup ?? "pulls?state=all&head=contributor%3Afix&per_page=2", f.prs ?? [f.pr]],
+    ["pulls/13", f.pr],
     ["commits/main", f.main],
   ]);
   await retryMac(f.run, async (path, method = "GET") => {
@@ -67,10 +69,27 @@ test("a capacity failure after a full page of notices still requeues the Mac", a
   assert.deepEqual(await replay(f), ["actions/jobs/81/rerun"]);
 });
 
-test("the current PR can appear after a page of closed PRs for the same commit", async () => {
+test("only the triggering PR can authorize a retry for a shared branch and commit", async () => {
   const f = fixture();
-  f.prs = Array(100).fill({ state: "closed" });
-  f.prs.push(f.pr);
+  f.run.pull_requests = f.current.pull_requests = [{ number: 13 }];
+  f.prs = [f.pr, { ...f.pr, number: 14 }];
+  assert.deepEqual(await replay(f), ["actions/jobs/81/rerun"]);
+  f.pr.state = "closed";
+  assert.deepEqual(await replay(f), []);
+  f.current.pull_requests = [{ number: 14 }];
+  assert.deepEqual(await replay(f), []);
+});
+
+test("a closed fork PR and an open PR from the same branch make recovery ambiguous", async () => {
+  const f = fixture();
+  f.prs = [f.pr, { ...f.pr, state: "closed", number: 12 }];
+  assert.deepEqual(await replay(f), []);
+});
+
+test("fork branch names remain a single query parameter", async () => {
+  const f = fixture();
+  f.current.head_branch = f.pr.head.ref = "feature/a&state=open#1";
+  f.lookup = "pulls?state=all&head=contributor%3Afeature%2Fa%26state%3Dopen%231&per_page=2";
   assert.deepEqual(await replay(f), ["actions/jobs/81/rerun"]);
 });
 
@@ -86,7 +105,15 @@ for (const [reason, change] of Object.entries({
   "unrelated cancellation": f => { f.notes[0].message = "The operation was canceled."; },
   "wrong platform": f => { f.job.labels = ["ubuntu-24.04-arm"]; },
   "failed Linux job": f => { f.jobs[0].conclusion = "failure"; },
+  "another job on an unseen page": f => { f.pagination = { total_count: 101 }; },
+  "missing job count": f => { f.pagination = { total_count: undefined }; },
   "rerun already requested": f => { f.current.run_attempt++; },
+  "multiple linked PRs": f => { f.run.pull_requests = [{ number: 13 }, { number: 14 }]; },
+  "changed PR association": f => { f.current.pull_requests = [{ number: 14 }]; },
+  "invalid PR number": f => { f.run.pull_requests = [{ number: "13/../14" }]; },
+  "no PR for the fork branch": f => { f.prs = []; },
+  "PR created after the run": f => { f.pr.created_at = "2026-12-27T10:01:00Z"; },
+  "different source branch": f => { f.pr.head.ref = "other"; },
   "closed PR": f => { f.pr.state = "closed"; },
   "updated PR": f => { f.pr.head.sha = "c".repeat(40); },
   "different fork": f => { f.pr.head.repo.id++; },
