@@ -14,19 +14,37 @@ priv fn scan_worker_cap_for(width: u64) -> u64 {
     std.num.min(desired, width)
 }
 
-priv fn scan_worker_cap() -> u64 needs { std.tasks.Tasks } {
-    scan_worker_cap_for(std.tasks.Tasks.width())
+// Each recursive walk keeps directory handles open for its ancestors.
+// Allow 64 levels per walk and leave room for other users of this process.
+// Apply the same ceiling to the dense-folder pool and extra bulk slots.
+@derive(Copy)
+priv struct ScanCapacity { workers: u64, bulk: u64, full_pool: bool }
+
+priv fn scan_capacity_for(width: u64, descriptors: u64) -> ScanCapacity {
+    let budget = std.num.max(1, descriptors.saturating_sub(32) / 64)
+    let workers = std.num.min(scan_worker_cap_for(width), budget)
+    let bulk = std.num.min(3, std.num.min(width, budget).saturating_sub(workers))
+    ScanCapacity { workers, bulk, full_pool: width <= budget }
 }
 
-priv fn scan_slots() -> std.sync.Atomic<u64> needs { std.tasks.Tasks } {
-    std.sync.Atomic.new(scan_worker_cap().saturating_sub(1))
+priv fn scan_capacity() -> ScanCapacity needs { ScanSys, std.tasks.Tasks } {
+    let limits = ScanLimits {}
+    if ScanSys.limits(8, mut limits) != 0 {
+        return ScanCapacity { workers: std.num.min(SCAN_WORKERS_MIN, std.tasks.Tasks.width()), bulk: 0, full_pool: false }
+    }
+    scan_capacity_for(std.tasks.Tasks.width(), limits.soft)
+}
+
+// Surveys and estimates retain their existing bound even on a wide pool.
+priv fn scan_slots(limit: u64 = SURVEY_BUDGET) -> std.sync.Atomic<u64> needs { std.tasks.Tasks } {
+    std.sync.Atomic.new(std.num.min(limit, std.tasks.Tasks.width()).saturating_sub(1))
 }
 
 priv fn survey_budget() -> u64 needs { std.tasks.Tasks } {
     std.num.min(SURVEY_BUDGET, std.num.max(2, std.tasks.Tasks.width()))
 }
 
-// When a directory only claims a subset of scan_worker_cap() because sibling
+// When a directory only claims a subset of its worker budget because sibling
 // branches currently hold the rest of the slots, process a bounded chunk and
 // re-evaluate so newly freed slots are reclaimed dynamically.
 priv fn dynamic_chunk(group: ScanGroup, remaining: u64, max_workers: u64, bulk: bool = false) -> u64 {
@@ -39,7 +57,7 @@ priv fn dynamic_chunk(group: ScanGroup, remaining: u64, max_workers: u64, bulk: 
 
 // Acquire one slot from a shared survey budget while this generation is still
 // current. Idle survey workers hold no slots so a solo large survey can use
-// all SCAN_WORKERS, while concurrent outer + nested walks stay <= budget.
+// the full survey budget, while concurrent outer + nested walks stay bounded.
 priv fn acquire_slot(spare: std.sync.Atomic<u64>, token: std.sync.Atomic<u64>, expected: u64) -> bool
     needs { std.sys.Clock } {
     loop {
@@ -101,7 +119,7 @@ priv fn finish_job(group: ScanGroup, spare: std.sync.Atomic<u64>) {
 // those branches and remember which counter must receive them back.
 priv fn walk_group(rules: Rules, count: u64, priority: bool = false) -> (ScanGroup, bool) needs { std.tasks.Tasks } {
     let density = rules.files_per_dir.load(.Relaxed)
-    if count > 1 && density >= 48 && density < 512 { return (pool_group(count), false) }
+    if rules.full_pool && count > 1 && density >= 48 && density < 512 { return (pool_group(count), false) }
     let reserve: u64 = if !priority && rules.active_hotspots.load(.Relaxed) > 0 { 1 } else { 0 }
     if count > 1 && density >= 512 && rules.spare.load(.Relaxed) <= reserve {
         return (scan_group(rules.bulk_spare, count), true)

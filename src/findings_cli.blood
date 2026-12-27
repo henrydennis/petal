@@ -4,10 +4,11 @@ priv struct CliRules {
     device: u64,
     data_device: u64,
     spare: std.sync.Atomic<u64>,
+    workers: u64,
     token: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64),
 }
 
-priv fn cli_scan_rules(root: str) -> CliRules needs { std.os.Libc, std.sys.Fs, std.tasks.Tasks } {
+priv fn cli_scan_rules(root: str) -> CliRules needs { ScanSys, std.os.Libc, std.sys.Fs, std.tasks.Tasks } {
     let device = try {
         let st = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(root))?
         st.dev
@@ -16,7 +17,8 @@ priv fn cli_scan_rules(root: str) -> CliRules needs { std.os.Libc, std.sys.Fs, s
     if root == "/" {
         if metadata("/System/Volumes/Data") is .Some(st) { data_device = st.id.dev }
     }
-    CliRules { device, data_device, spare: scan_slots() }
+    let cap = scan_capacity()
+    CliRules { device, data_device, workers: cap.workers, spare: scan_slots(cap.workers) }
 }
 
 priv fn cli_admits(rules: CliRules, path: str, dev: u64) -> bool {
@@ -474,7 +476,7 @@ priv fn walk_finding_dir(dir: std.os.DirFd, path: str, accs: ActiveSet, nested: 
             next += 1
             continue
         }
-        let count = dynamic_chunk(group, remaining, scan_worker_cap())
+        let count = dynamic_chunk(group, remaining, rules.workers)
         std.tasks.for_n_unordered(count, group.workers) { i =>
             defer finish_job(group, rules.spare)
             let data = take_buffer(pool)
@@ -518,7 +520,7 @@ priv fn walk_totals_dir(dir: std.os.DirFd, rules: CliRules,
             next += 1
             continue
         }
-        let count = dynamic_chunk(group, remaining, scan_worker_cap())
+        let count = dynamic_chunk(group, remaining, rules.workers)
         let totals = std.tasks.for_n_bounded<u64>(count, group.workers) { i =>
             defer finish_job(group, rules.spare)
             let data = take_buffer(pool)
@@ -570,7 +572,7 @@ priv fn walk_git_repo(parent: std.os.DirFd, name: str, git_path: str, rules: Cli
             next += 1
             continue
         }
-        let count = dynamic_chunk(group, remaining, scan_worker_cap())
+        let count = dynamic_chunk(group, remaining, rules.workers)
         let totals = std.tasks.for_n_bounded<u64>(count, group.workers) { i =>
             defer finish_job(group, rules.spare)
             let data = take_buffer(pool)
@@ -710,7 +712,7 @@ priv fn discover_projects_dir(dir: std.os.DirFd, path: str, depth: u64, bases: B
             next += 1
             continue
         }
-        let count = dynamic_chunk(group, remaining, scan_worker_cap())
+        let count = dynamic_chunk(group, remaining, rules.workers)
         std.tasks.for_n_unordered(count, group.workers) { i =>
             defer finish_job(group, rules.spare)
             let data = take_buffer(pool)

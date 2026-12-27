@@ -796,15 +796,15 @@ test "scan_worker_cap scales smoothly across core counts while keeping survey_bu
     assert scan_worker_cap_for(32) == 12
 
     provide { std.tasks.Tasks = std.tasks.Tasks.Deterministic } {
-        assert scan_worker_cap() == 1
+        assert scan_worker_cap_for(std.tasks.Tasks.width()) == 1
         let det_slots = scan_slots()
         assert det_slots.load(.Relaxed) == 0
         assert survey_budget() == 2
     }
     provide { std.tasks.PoolTasks } {
-        let cap = scan_worker_cap()
+        let cap = scan_worker_cap_for(std.tasks.Tasks.width())
         assert cap >= 1 && cap <= SCAN_WORKERS_MAX
-        let par_slots = scan_slots()
+        let par_slots = scan_slots(cap)
         assert par_slots.load(.Relaxed) == cap.saturating_sub(1)
         assert survey_budget() >= 2 && survey_budget() <= SURVEY_BUDGET
     }
@@ -859,5 +859,28 @@ test "dynamic_chunk bounds partial-slot claims and skewed scans match determinis
         let par_rep = provide { std.tasks.PoolTasks } { scan_tree(root, .Report(1)) }
         assert fingerprint(par_rep) == fingerprint(det_rep)
         assert par_rep.folded_folders == det_rep.folded_folders
+    }
+}
+
+test "limited file descriptors bound nested, dense and bulk scan workers" {
+    let common = scan_capacity_for(18, 10240)
+    assert common.workers == 12 && common.bulk == 3 && common.full_pool
+    let tight = scan_capacity_for(18, 256)
+    assert tight.workers == 3 && tight.bulk == 0 && !tight.full_pool
+    assert scan_capacity_for(18, 128).workers == 1
+    assert scan_capacity_for(18, 32).workers == 1
+    assert scan_capacity_for(1, 256).workers == 1
+    provide { std.tasks.PoolTasks } {
+        let rules = Rules { device: 0, data_device: 0, spare: scan_slots(tight.workers),
+                            workers: tight.workers, full_pool: tight.full_pool,
+                            bulk_spare: std.sync.Atomic.new(tight.bulk) }
+        for density in [0u64, 50, 900] {
+            rules.files_per_dir.store(density, .Relaxed)
+            let (group, bulk) = walk_group(rules, 30)
+            assert group.uses_slots && !bulk && group.workers <= tight.workers
+            for _ in 0..30 { finish_job(group, rules.spare) }
+        }
+        let defaults = scan_slots()
+        assert defaults.load(.Relaxed) < SURVEY_BUDGET
     }
 }

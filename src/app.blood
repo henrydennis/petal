@@ -87,7 +87,7 @@ pub fn Petal.reset_hover(mut a: Petal) {
 }
 
 pub fn Petal.refresh_disks(mut a: Petal) needs { Platform } {
-    let fresh = volumes_fast()
+    let fresh = volumes(false)
     for d in mut fresh {
         if !d.local { continue }
         for old in a.disks {

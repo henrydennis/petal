@@ -223,6 +223,13 @@ pub fn scan_with_bases(root: str, bases: Bases, progress: std.sync.Mutex<Progres
     tree
 }
 
+// A scan of a remote mount can still use its item count. Avoid a second
+// synchronous capacity request to a slow or disconnected file server.
+priv fn scan_mount_info(root: str, info: MountInfo) -> (Option<u64>, bool) {
+    if nul_text(info.mount) != root { return (.None, false) }
+    (.Some(info.files.saturating_sub(info.files_free)), mount_is_local(info))
+}
+
 priv fn scan_with_purgeable(scan_root: str, purge_root: str, progress: std.sync.Mutex<Progress>,
                             cancelled: std.sync.Atomic<bool>, mode: ScanMode,
                             want_purgeable: bool) -> (Tree, Option<u64>)
@@ -260,13 +267,12 @@ pub fn scan_progress(root: str, progress: std.sync.Mutex<Progress>, cancelled: s
             return tree
         }
     }
-    let whole = volume_used(root).is_some()
-    if whole {
-        let expected = volume_items(root)
-        progress.with { mut p => p.expected_items = expected }
-    }
-    let (tree, pur) = scan_with_purgeable(root, root, progress, cancelled, mode, whole && want_purgeable)
-    if whole && want_purgeable && !cancelled.load(.Relaxed) { tree.purgeable = pur }
+    let (expected, local_volume) = if mount_info(root) is .Some(info) {
+        scan_mount_info(root, info)
+    } else { (Option<u64>.None, false) }
+    if expected.is_some() { progress.with { mut p => p.expected_items = expected } }
+    let (tree, pur) = scan_with_purgeable(root, root, progress, cancelled, mode, local_volume && want_purgeable)
+    if local_volume && want_purgeable && !cancelled.load(.Relaxed) { tree.purgeable = pur }
     tree
 }
 
