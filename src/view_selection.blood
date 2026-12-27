@@ -189,7 +189,7 @@ priv fn Petal.inspector_notes(a: Petal, mut v: ui.View<UiMsg>, ix: u64, w: f32, 
         if h >= 74.0 {
             let short = a.shorten(s.shown_path(ix))
             let path = fit_path(mut v, short, w)
-            caption(mut v, "path", 0.0, 39.0, w, 21.0, path, 12.0, false, p.dim, .Left)
+            draw_text(mut v, "path", 0.0, 39.0, w, 21.0, path, 12.0, false, ui_rgb(p.dim), .Left)
         }
         return
     }

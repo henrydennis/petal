@@ -531,7 +531,7 @@ pub fn Petal.snapshots(mut a: Petal) needs { Platform } {
                 found = true
             }
         }
-        if !found {
+        if !found && !a.session.tree.sorted {
             for j in 0..i {
                 let child = a.session.tree.nodes[children[j]]
                 if child.kind == .Other && child.name == NOT_READABLE {

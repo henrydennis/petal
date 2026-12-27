@@ -29,6 +29,18 @@ priv const RADIX_THRESHOLD: u64 = 512
 priv const SORT_CACHE_MIN_CHILDREN: u64 = 1024
 priv const SORT_CACHE_MAX_ENTRIES: u64 = 8
 priv const SORT_CACHE_MAX_ITEMS: u64 = 2_000_000
+priv const MAX_HISTORY: u64 = 512
+priv const HISTORY_TRIM_LIMIT: u64 = 640
+
+priv fn push_history(mut stack: Vec<Location>, loc: Location) {
+    if stack.len() >= HISTORY_TRIM_LIMIT {
+        let drop = stack.len() - (MAX_HISTORY - 1)
+        let kept = Vec.with_capacity<Location>(HISTORY_TRIM_LIMIT)
+        for i in drop..stack.len() { kept.push(stack[i]) }
+        stack = move kept
+    }
+    stack.push(loc)
+}
 
 @derive(Eq)
 priv struct RowsKey {
@@ -145,7 +157,7 @@ pub fn Petal.history(mut a: Petal, forward: bool) {
         if !a.session.valid(loc.focus) || !a.session.valid(loc.scope) { continue }
         if loc.focus == a.session.focus && loc.page == a.nav.page && loc.scope == a.nav.scope { continue }
         let previous = a.location()
-        if forward { a.nav.back.push(previous) } else { a.nav.forward.push(previous) }
+        if forward { push_history(mut a.nav.back, previous) } else { push_history(mut a.nav.forward, previous) }
         a.restore(loc)
         return
     }
@@ -796,7 +808,7 @@ pub fn Petal.sync_selection(mut a: Petal) {
 
 pub fn Petal.remember(mut a: Petal) {
     let old = a.location()
-    a.nav.back.push(old)
+    push_history(mut a.nav.back, old)
     a.nav.forward.clear()
 }
 
@@ -1041,7 +1053,16 @@ pub fn Petal.save_undo(mut a: Petal, prior: Vec<u64>) {
 pub fn Petal.undo_collector(mut a: Petal) {
     let .Some(undo) = std.mem.replace(mut a.nav.undo, .None) else { return }
     if !a.results() || a.session.trashing || a.session.revision != undo.revision || a.now >= undo.until { return }
-    for ix in undo.prior { if !a.session.can_collect(ix) { return } }
+    if !undo.prior.is_empty() {
+        if !can_collect_root(a.session) { return }
+        let has_nc = !a.session.non_collectable.is_empty()
+        let ok_ancestors: Set<u64> = Set.new()
+        let bad_ancestors: Set<u64> = Set.new()
+        let trail: Vec<u64> = []
+        for ix in undo.prior {
+            if !can_collect_cached(a.session, ix, has_nc, mut ok_ancestors, mut bad_ancestors, mut trail) { return }
+        }
+    }
     a.session.collector = move undo.prior
     a.session.rebuild_collector_index()
     a.session.selection_changed()

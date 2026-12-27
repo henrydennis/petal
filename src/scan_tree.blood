@@ -5,8 +5,8 @@ pub enum Kind { Dir, File, Other }
 
 @derive(std.Json)
 pub struct Node {
-    name: str, size: u64, kind: Kind, exclusive: bool = false, parent: Option<u64> = .None,
-    children: Vec<u64> = [], items: u64 = 0,
+    name: str, size: u64, kind: Kind, exclusive: bool = false, has_exclusive: bool = false,
+    parent: Option<u64> = .None, children: Vec<u64> = [], items: u64 = 0,
 }
 
 @derive(std.Json, Eq)
@@ -18,11 +18,13 @@ pub struct Tree {
     hardlinks: Vec<Inode> = [], snapshots: Vec<Snapshot> = [],
     purgeable: Option<u64> = .None,
     sorted: bool = false,
+    live_visible: Vec<u64> = [],
     dir_own: Map<u64, u64> = Map.new(),
     free_list: Vec<u64> = [],
     quarantine: Vec<u64> = [],
     hardlink_dirs: Set<u64> = Set.new(),
     wide_folders: bool = false,
+    has_exclusive_tracked: bool = false,
     folded_folders: u64 = 0,
     dir_count: u64 = 0,
     dir_count_tracked: bool = false,
@@ -718,6 +720,15 @@ priv fn clear_exclusive_ancestors(mut nodes: Vec<Node>, parent: Option<u64>) {
     let at = parent
     while at is .Some(p) {
         nodes[p].exclusive = false
+        at = nodes[p].parent
+    }
+}
+
+priv fn mark_has_exclusive_ancestors(mut nodes: Vec<Node>, parent: Option<u64>) {
+    let at = parent
+    while at is .Some(p) {
+        if nodes[p].has_exclusive { break }
+        nodes[p].has_exclusive = true
         at = nodes[p].parent
     }
 }

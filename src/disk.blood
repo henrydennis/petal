@@ -269,6 +269,28 @@ priv fn mount_is_local(info: MountInfo) -> bool {
     (info.ids_and_flags[4] & MNT_LOCAL) != 0
 }
 
+priv const PURGEABLE_WORKERS_MAX: u64 = 8
+
+// Query purgeable capacity across local volume roots concurrently while
+// preserving caller order and honoring cancellation tokens.
+priv fn purgeable_batch(paths: Vec<str>, token: std.sync.Atomic<u64>, expected: u64) -> Vec<Option<u64>>
+    needs { Darwin, std.tasks.Tasks } {
+    let count = paths.len()
+    if count == 0 { return [] }
+    if count == 1 || std.tasks.Tasks.width() <= 1 {
+        let out = Vec.with_capacity<Option<u64>>(count)
+        for path in paths {
+            if token.load(.Acquire) != expected { out.push(.None) }
+            else { out.push(purgeable(path)) }
+        }
+        return out
+    }
+    let workers = std.num.min(count, std.num.min(PURGEABLE_WORKERS_MAX, std.tasks.Tasks.width()))
+    std.tasks.for_n_bounded<Option<u64>>(count, workers) { i =>
+        if token.load(.Acquire) != expected { .None } else { purgeable(paths[i]) }
+    }
+}
+
 priv fn volume_from_mount(name: str, path: str, info: MountInfo, include_purgeable: bool) -> Option<Volume> needs { Darwin } {
     if info.blocks == 0 || info.block_size == 0 { return .None }
     let block_size = info.block_size.to_u64()

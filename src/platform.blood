@@ -45,6 +45,7 @@ pub shareable extern service Darwin {
     fn snapshots(fd: i32, mut attrs: VolumeAttrs, mut buf: [u8], flags: u32) -> i32 = "fs_snapshot_list"
     fn directory(path: std.ffi.CStr, flags: i32, ...mode: u32) -> i32 = "open"
     fn close(fd: i32) -> i32 = "close"
+    fn pipe(@ptr mut fds: [i32]) -> i32 = "pipe"
     fn url(allocator: u64, path: [u8], directory: u8) -> u64 = "CFURLCreateFromFileSystemRepresentation"
     fn key(allocator: u64, text: std.ffi.CStr, encoding: u32) -> u64 = "CFStringCreateWithCString"
     fn property(url: u64, key: u64, mut result: u64, error: u64) -> u8 = "CFURLCopyResourcePropertyForKey"
