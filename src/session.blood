@@ -518,8 +518,16 @@ pub fn Session.refresh(mut s: Session, w: Worker, now: u64) {
             let _ = fallback_admin.insert(admin.clone())
         }
     }
+    // Resolve each warning once. A deep event can be the first sign that a
+    // previously unreadable directory is accessible again.
+    let incomplete: Map<u64, bool> = Map.new()
+    for issue in s.tree.unreadable {
+        if folder_lookup_find_dir(mut lookup, s.tree, issue.path) is .Some(ix) {
+            incomplete.insert(ix, issue.whole)
+        }
+    }
     for path in s.changes.items_view() {
-        let .Some(ix) = lookup.changed_folder(s.tree, path) else { continue }
+        let .Some(ix) = lookup.changed_folder(s.tree, path, incomplete) else { continue }
         let _ = full_folders.insert(ix)
     }
     // Group file events by parent folder first (caching the last resolved parent)
@@ -554,7 +562,7 @@ pub fn Session.refresh(mut s: Session, w: Worker, now: u64) {
             match resolved {
                 .Some(ix) => ix
                 .None => {
-                    if lookup.changed_folder(s.tree, parent_path) is .Some(ix) { let _ = full_folders.insert(ix) }
+                    if lookup.changed_folder(s.tree, parent_path, incomplete) is .Some(ix) { let _ = full_folders.insert(ix) }
                     continue
                 }
             }
@@ -600,19 +608,17 @@ pub fn Session.refresh(mut s: Session, w: Worker, now: u64) {
     // A permission change can report only the parent. Relist its protected
     // children by ID instead of treating them as new folders. A file event
     // inside an incomplete listing also needs the whole folder back.
-    let recovering = false
-    if !s.tree.unreadable.is_empty() {
+    if !incomplete.is_empty() {
         let retry: Vec<u64> = []
-        for issue in s.tree.unreadable {
-            let .Some(ix) = folder_lookup_find_dir(mut lookup, s.tree, issue.path) else { continue }
-            if full_folders.contains(ix) || targeted_slot.contains(ix) ||
+        for ix in incomplete.keys_view() {
+            if targeted_slot.contains(ix) ||
                (s.tree.nodes[ix].parent is .Some(parent) && full_folders.contains(parent)) {
-                if issue.whole { recovering = true }
                 retry.push(ix)
             }
         }
         for ix in retry { let _ = full_folders.insert(ix) }
     }
+    let recovering = false
     let invalidate = false
     let stale: Vec<Stale> = []
     for ix in full_folders.items_view() {
@@ -622,6 +628,7 @@ pub fn Session.refresh(mut s: Session, w: Worker, now: u64) {
             invalidate = true
             continue
         }
+        if incomplete.lookup(ix) ?? false { recovering = true }
         stale.push(Stale { ix, path: move dir, recursive: false, known_dirs: folder_lookup_known_dirs(lookup, s.tree, ix) })
     }
     for slot in 0..targeted.len() {
@@ -648,7 +655,12 @@ pub fn Session.refresh(mut s: Session, w: Worker, now: u64) {
     s.last_refresh = now
     if !stale.is_empty() {
         if recovering && !s.tree.link_owners.is_empty() {
-            stale[0].outside_links = outside_hardlinks(s.tree, full_folders)
+            // Privileged folders skipped above still own their files.
+            let submitted: Set<u64> = Set.with_capacity(stale.len())
+            for item in stale {
+                if item.files.is_empty() { let _ = submitted.insert(item.ix) }
+            }
+            stale[0].outside_links = outside_hardlinks(s.tree, submitted)
         }
         s.refreshing = true
         let refresh_purgeable = s.root == "/" && match s.purgeable_at {

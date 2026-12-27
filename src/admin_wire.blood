@@ -23,8 +23,12 @@ priv const MAX_PREALLOC_HARDLINKS: u64 = 2097152
 
 priv const NODE_FLAG_HAS_ITEMS: u8 = 4
 priv const NODE_FLAG_LONG_NAME: u8 = 8
+// A linked file carries its device and inode after the name. The position
+// of the file supplies the slot, so the reader never trusts a separate index.
+priv const NODE_FLAG_LINK: u8 = 16
 priv const FRESH_FLAG_GONE: u8 = 1
 priv const FRESH_FLAG_RECURSIVE: u8 = 2
+priv const FRESH_FLAG_PRESERVE_OWN: u8 = 4
 priv const REPLY_FLAG_CANCELLED: u8 = 1
 
 @derive(Copy)
@@ -282,7 +286,8 @@ priv fn estimate_reply_capacity(reply: AdminReply) -> u64 {
         let kd = std.num.min(f.known_dirs.len(), MAX_REPLY_BYTES / 24) * 24
         let lk = std.num.min(f.linked.len(), MAX_REPLY_BYTES / 24) * 24
         let nd = std.num.min(f.nodes.len(), MAX_REPLY_BYTES / 42) * 42
-        est = std.num.min(MAX_REPLY_BYTES, est + 48 + kd + lk + nd)
+        let ids = std.num.min(f.links.len(), MAX_REPLY_BYTES / 16) * 16
+        est = std.num.min(MAX_REPLY_BYTES, est + 48 + kd + lk + nd + ids)
         if est >= MAX_REPLY_BYTES { return MAX_REPLY_BYTES }
     }
     est
@@ -306,16 +311,27 @@ priv fn write_reply_payload(mut out: std.bytes.Bytes, reply: AdminReply) -> bool
         if f.nodes.len() > MAX_U32_U64 { return false }
         out.push_u64_le(f.ix)
         let flags: u8 = (if f.gone { FRESH_FLAG_GONE } else { 0 }) |
-            (if f.recursive { FRESH_FLAG_RECURSIVE } else { 0 })
+            (if f.recursive { FRESH_FLAG_RECURSIVE } else { 0 }) |
+            (if f.preserve_own { FRESH_FLAG_PRESERVE_OWN } else { 0 })
         out.push_byte(flags)
         out.push_u64_le(f.own)
         if !write_str_vec(mut out, f.known_dirs) || out.len() > max_out { return false }
         if !write_str_vec(mut out, f.linked) || out.len() > max_out { return false }
+        let links: Map<u64, Inode> = Map.new()
+        for link in f.links {
+            if link.ix == 0 || link.ix >= f.nodes.len() || f.nodes[link.ix].kind != .File || links.contains(link.ix) {
+                return false
+            }
+            links.insert(link.ix, link.id)
+        }
         out.push_u32_le(f.nodes.len().to_u32())
+        let slot: u64 = 0
         for node in f.nodes {
             let name_len = node.name.len()
             if name_len > MAX_U32_U64 { return false }
-            let need = 25 + name_len
+            let link: Option<Inode> = if links.is_empty() { .None } else { links.lookup(slot) }
+            slot += 1
+            let need = 25 + name_len + (if link.is_some() { 16 } else { 0 })
             if need > max_out || out.len() > max_out - need { return false }
             let parent_raw: u32 = if node.parent is .Some(p) {
                 if p >= NO_PARENT_U32.to_u64() { return false }
@@ -325,7 +341,8 @@ priv fn write_reply_payload(mut out: std.bytes.Bytes, reply: AdminReply) -> bool
             let long_name = name_len > 255
             let tag = node_kind_code(node.kind) |
                 (if has_items { NODE_FLAG_HAS_ITEMS } else { 0 }) |
-                (if long_name { NODE_FLAG_LONG_NAME } else { 0 })
+                (if long_name { NODE_FLAG_LONG_NAME } else { 0 }) |
+                (if link.is_some() { NODE_FLAG_LINK } else { 0 })
             out.reserve(need)
             out.push_byte(tag)
             out.push_u32_le(parent_raw)
@@ -337,6 +354,10 @@ priv fn write_reply_payload(mut out: std.bytes.Bytes, reply: AdminReply) -> bool
                 out.push_byte(name_len.to_u8())
             }
             out.push_str(node.name)
+            if link is .Some(id) {
+                out.push_u64_le(id.dev)
+                out.push_u64_le(id.ino)
+            }
         }
     }
     out.len() <= max_out
@@ -411,7 +432,8 @@ priv fn decode_admin_reply_payload(bytes: [u8]) -> Option<AdminReply> {
     for _ in 0..fcount {
         let ix = r.u64_le()?
         let fflags = r.u8()?
-        if (fflags & ~(FRESH_FLAG_GONE | FRESH_FLAG_RECURSIVE)) != 0 { return .None }
+        if (fflags & ~(FRESH_FLAG_GONE | FRESH_FLAG_RECURSIVE | FRESH_FLAG_PRESERVE_OWN)) != 0 { return .None }
+        let preserve_own = (fflags & FRESH_FLAG_PRESERVE_OWN) != 0
         let gone = (fflags & FRESH_FLAG_GONE) != 0
         let recursive = (fflags & FRESH_FLAG_RECURSIVE) != 0
         let own = r.u64_le()?
@@ -421,12 +443,13 @@ priv fn decode_admin_reply_payload(bytes: [u8]) -> Option<AdminReply> {
         let ncount = r.u32_le()?.to_u64()
         if ncount * 14 > r.remaining() { return .None }
         let nodes: Vec<Node> = Vec.with_capacity(std.num.min(ncount, MAX_PREALLOC_NODES))
+        let links: Vec<LinkSlot> = []
         let pos = r.pos()
         let end = bytes.len()
         for i in 0..ncount {
             if pos + 14 > end { return .None }
             let tag = bytes[pos]
-            if (tag & 0xF0) != 0 { return .None }
+            if (tag & 0xE0) != 0 { return .None }
             let kind = match tag & 0x03 {
                 0 => Kind.Dir
                 1 => Kind.File
@@ -469,10 +492,17 @@ priv fn decode_admin_reply_payload(bytes: [u8]) -> Option<AdminReply> {
             if name_len > end - pos { return .None }
             let .Some(name) = (try std.text.from_utf8_slice(bytes[pos..pos + name_len])).ok() else { return .None }
             pos += name_len
+            if (tag & NODE_FLAG_LINK) != 0 {
+                if i == 0 || kind != .File || end - pos < 16 { return .None }
+                let dev = std.bytes.load_u64_le(bytes, pos)
+                let ino = std.bytes.load_u64_le(bytes, pos + 8)
+                links.push(LinkSlot { ix: i, id: Inode { dev, ino } })
+                pos += 16
+            }
             nodes.push(Node { name, size, kind, parent, items })
         }
         let _ = r.seek(pos)?
-        fresh.push(Fresh { ix, gone, recursive, own, nodes, known_dirs, linked })
+        fresh.push(Fresh { ix, gone, recursive, own, nodes, known_dirs, linked, links, preserve_own })
     }
     if r.remaining() != 0 { return .None }
     .Some(AdminReply { read: FoldersRead { fresh, errors, unreadable }, cancelled, error })

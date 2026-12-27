@@ -1043,18 +1043,27 @@ priv fn walk_batch(job: ScanJob, rules: Rules, state: std.sync.Mutex<WalkState>,
                    buffers: BufferPool,
                    bases: Bases = Bases {}, started: u64 = 0) -> WalkResult
     needs { ScanSys, Platform, std.tasks.Tasks } {
+    try_walk_batch(job, rules, state, progress, cancelled, buffers, bases, started) catch {
+        std.os.Errno { .. } => {
+            record_failed_dir(rules, progress, job)
+            WalkResult { nodes: [Node { name: job.name.clone(), size: job.own, kind: .Dir }] }
+        },
+    }
+}
+
+// Only opening the starting folder can fail here. Refreshes recheck whether
+// it still exists before recording a warning. Child failures stay in the walk.
+priv fn try_walk_batch(job: ScanJob, rules: Rules, state: std.sync.Mutex<WalkState>,
+                       progress: std.sync.Mutex<Progress>, cancelled: std.sync.Atomic<bool>,
+                       buffers: BufferPool, bases: Bases = Bases {}, started: u64 = 0) -> WalkResult
+    needs { ScanSys, Platform, std.tasks.Tasks } fails { std.os.Errno } {
     let nodes: Vec<Node> = [Node { name: job.name.clone(), size: job.own, kind: .Dir }]
     if cancelled.load(.Relaxed) { return WalkResult { nodes } }
     if job.dataless {
         mark_cloud(progress, job)
         return WalkResult { nodes }
     }
-    let dir = open_job(job) catch {
-        std.os.Errno { .. } => {
-            record_failed_dir(rules, progress, job)
-            return WalkResult { nodes }
-        },
-    }
+    let dir = open_job(job)?
     defer std.os.DirFd.close_quiet(move dir)
     let buffer = buffer_pool_take(buffers)
     let listing = scan_listing(dir, job, rules, progress, mut buffer, cancelled)

@@ -179,8 +179,9 @@ priv fn folder_lookup_find_dir(mut lookup: FolderLookup, tree: Tree, path: str) 
     .Some(at)
 }
 
-priv fn FolderLookup.find_nearest_dir(mut lookup: FolderLookup, tree: Tree, path: str) -> Option<u64> {
+priv fn FolderLookup.find_nearest_dir(mut lookup: FolderLookup, tree: Tree, path: str, incomplete: Map<u64, bool>) -> Option<u64> {
     if tree.nodes.is_empty() || tree.nodes[0].kind != Kind.Dir { return .None }
+    let retry: Option<u64> = .None
     let at: u64 = 0
     let i = tree.root_path.len()
     let n = path.len()
@@ -191,13 +192,16 @@ priv fn FolderLookup.find_nearest_dir(mut lookup: FolderLookup, tree: Tree, path
         if start == i { break }
         let name = path[start..i]
         if name == "." { continue }
+        if !incomplete.is_empty() && incomplete.contains(at) { retry = .Some(at) }
         if lookup.child_dir(tree, at, name) is .Some(next_dir) {
             at = next_dir
         } else {
             let tail = i
             while tail < n && path.byte(tail) == '/' { tail += 1 }
             if tail == n { return .Some(at) }
-            return .None
+            // A failed listing can leave several missing path components.
+            // Keep ignoring unknown subtrees unless an ancestor needs a retry.
+            return retry
         }
     }
     .Some(at)
@@ -562,13 +566,14 @@ priv fn folder_lookup_classify_targeted(lookup: FolderLookup, tree: Tree, parent
 }
 
 /// FSEvents reports /Users even when the tree lives on the Data volume.
-pub fn FolderLookup.changed_folder(mut lookup: FolderLookup, tree: Tree, path: str) -> Option<u64> {
+pub fn FolderLookup.changed_folder(mut lookup: FolderLookup, tree: Tree, path: str,
+                                    incomplete: Map<u64, bool> = Map.new()) -> Option<u64> {
     if within_scan(tree.root_path, path) {
-        return lookup.find_nearest_dir(tree, path)
+        return lookup.find_nearest_dir(tree, path, incomplete)
     }
     if tree.root_path == "/System/Volumes/Data" && path.starts_with("/") {
         let mapped = "${tree.root_path}$path"
-        return lookup.find_nearest_dir(tree, mapped)
+        return lookup.find_nearest_dir(tree, mapped, incomplete)
     }
     .None
 }
