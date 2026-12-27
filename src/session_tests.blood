@@ -1667,3 +1667,134 @@ test "FiFast Session.trash_result incremental FindingsIndex has exact parity acr
         }
     }
 }
+
+priv fn hex_plan_deep_collect_tree() -> (Tree, Vec<u64>, Vec<u64>, u64, u64, u64, u64) {
+    let nodes: Vec<Node> = [Node { name: "root", kind: .Dir, size: 1_000_000 }]
+    // Build a depth-100 clean spine: 0 -> 1 -> ... -> 99
+    let cur: u64 = 0
+    for d in 1..100 {
+        let ix = nodes.len()
+        nodes.push(Node { name: "lvl_$d", kind: .Dir, size: 500_000, parent: .Some(cur) })
+        nodes[cur].children.push(ix)
+        cur = ix
+    }
+    let deep_dir = cur
+    let valid_leaves: Vec<u64> = []
+    for i in 0..120 {
+        let ix = nodes.len()
+        nodes.push(Node { name: "cache_$i.bin", kind: .File, size: 4096, parent: .Some(deep_dir), items: 1 })
+        nodes[deep_dir].children.push(ix)
+        valid_leaves.push(ix)
+    }
+    // Bundle at depth 100 (collectable itself) + items strictly inside bundle (NOT collectable).
+    let bundle_ix = nodes.len()
+    nodes.push(Node { name: "Tool.app", kind: .Dir, size: 8192, parent: .Some(deep_dir) })
+    nodes[deep_dir].children.push(bundle_ix)
+    let bundle_child = nodes.len()
+    nodes.push(Node { name: "Contents", kind: .Dir, size: 8192, parent: .Some(bundle_ix) })
+    nodes[bundle_ix].children.push(bundle_child)
+    let bundle_deep = nodes.len()
+    nodes.push(Node { name: "bin", kind: .File, size: 8192, parent: .Some(bundle_child), items: 1 })
+    nodes[bundle_child].children.push(bundle_deep)
+
+    // Non-collectable branch off level 80.
+    let nc_dir = nodes.len()
+    nodes.push(Node { name: "managed", kind: .Dir, size: 4096, parent: .Some(80) })
+    nodes[80].children.push(nc_dir)
+    let nc_child = nodes.len()
+    nodes.push(Node { name: "sub", kind: .Dir, size: 4096, parent: .Some(nc_dir) })
+    nodes[nc_dir].children.push(nc_child)
+    let nc_leaf = nodes.len()
+    nodes.push(Node { name: "blob", kind: .File, size: 4096, parent: .Some(nc_child), items: 1 })
+    nodes[nc_child].children.push(nc_leaf)
+
+    // Lossy/invalid name ancestor and invalid leaf names.
+    let bad_dir = nodes.len()
+    nodes.push(Node { name: "bad\u{fffd}dir", kind: .Dir, size: 4096, parent: .Some(90) })
+    nodes[90].children.push(bad_dir)
+    let bad_dir_leaf = nodes.len()
+    nodes.push(Node { name: "good.txt", kind: .File, size: 4096, parent: .Some(bad_dir), items: 1 })
+    nodes[bad_dir].children.push(bad_dir_leaf)
+    let bad_leaf = nodes.len()
+    nodes.push(Node { name: "a/b", kind: .File, size: 4096, parent: .Some(deep_dir), items: 1 })
+    nodes[deep_dir].children.push(bad_leaf)
+
+    // Detached node and .Other slice.
+    let detached = nodes.len()
+    nodes.push(Node { name: "orphan", kind: .File, size: 4096, parent: .None, items: 1 })
+    let other_ix = nodes.len()
+    nodes.push(Node { name: "Other", kind: .Other, size: 4096, parent: .Some(0) })
+    nodes[0].children.push(other_ix)
+
+    let mixed: Vec<u64> = [
+        0, other_ix, detached, bad_leaf, bad_dir_leaf, nc_leaf, nc_dir,
+        bundle_deep, bundle_child, bundle_ix, bundle_child, bundle_ix,
+    ]
+    for leaf in valid_leaves { mixed.push(leaf) }
+    let tree = Tree { root_path: "/tmp/hex-deep", nodes, sorted: true }
+    (move tree, move mixed, move valid_leaves, deep_dir, nc_dir, bundle_ix, bundle_deep)
+}
+
+test "HexPlan memoized collect_finding and undo_collector match can_collect exactly on deep-100 trees" {
+    let (tree, mixed, valid_leaves, deep_dir, nc_dir, bundle_ix, bundle_deep) = hex_plan_deep_collect_tree()
+
+    // Reference session using single-item collect().
+    let ref_s = Session {
+        root: "/tmp/hex-deep",
+        tree: Tree { root_path: tree.root_path.clone(), nodes: tree.nodes.clone(), sorted: true },
+    }
+    let _ = ref_s.non_collectable.insert(nc_dir)
+    for ix in mixed { ref_s.collect(ix) }
+
+    // Batch session using memoized collect_finding().
+    let batch_s = Session {
+        root: "/tmp/hex-deep",
+        tree: Tree { root_path: tree.root_path.clone(), nodes: tree.nodes.clone(), sorted: true },
+    }
+    let _ = batch_s.non_collectable.insert(nc_dir)
+    batch_s.findings.push(Finding {
+        title: "Mixed Deep", blurb: "", safety: .Safe, fix: .Trash, nodes: mixed.clone(),
+        allocated: 1_000_000, size: 1_000_000, pending: false,
+    })
+    batch_s.collect_finding(0)
+    assert batch_s.collector == ref_s.collector
+    assert batch_s.collector_set.contains(bundle_ix)
+    assert !batch_s.collector_set.contains(bundle_deep)
+    assert batch_s.collector.len() == valid_leaves.len() + 1
+
+    // Superseding parent added after descendants clears uncovered cache and collapses descendants.
+    let super_nodes = valid_leaves.clone()
+    super_nodes.push(deep_dir)
+    super_nodes.push(valid_leaves[0])
+    batch_s.empty_collector()
+    batch_s.findings.push(Finding {
+        title: "Supersede", blurb: "", safety: .Safe, fix: .Trash, nodes: super_nodes,
+        allocated: 500_000, size: 500_000, pending: false,
+    })
+    batch_s.collect_finding(1)
+    assert batch_s.collector == [deep_dir]
+
+    // undo_collector parity: valid deep batch succeeds; single invalid/bundle-child rejects whole undo; empty prior succeeds.
+    let a = Petal { session: Session { root: "/tmp/hex-deep", tree, revision: 3 }, now: 1000 }
+    let _ = a.session.non_collectable.insert(nc_dir)
+    let ok_prior = valid_leaves.clone()
+    ok_prior.push(bundle_ix)
+    a.save_undo(ok_prior.clone())
+    a.undo_collector()
+    assert a.session.collector == ok_prior
+
+    // Adding bundle_deep invalidates the undo and leaves collector unchanged.
+    let bad_prior = ok_prior.clone()
+    bad_prior.push(bundle_deep)
+    a.session.empty_collector()
+    a.save_undo(bad_prior)
+    a.undo_collector()
+    assert a.session.collector.is_empty()
+
+    // Empty prior restores empty collector cleanly even if root_in_bundle were true.
+    a.session.collect(bundle_ix)
+    assert a.session.collector == [bundle_ix]
+    a.save_undo([])
+    a.undo_collector()
+    assert a.session.collector.is_empty()
+}

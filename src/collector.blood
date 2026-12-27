@@ -1,8 +1,56 @@
 namespace petal
 
+priv fn can_collect_root(s: Session) -> bool {
+    if s.scanning || s.trashing || s.root_in_bundle || s.tree.nodes.is_empty() { return false }
+    if !s.non_collectable.is_empty() && s.non_collectable.contains(0) { return false }
+    if is_bundle(s.tree.nodes[0].name) { return false }
+    if s.root_bundle_path != s.tree.root_path && s.tree.root_path.contains(".") &&
+        path_in_bundle(std.path.parent(s.tree.root_path) ?? "") { return false }
+    true
+}
+
+// Verify `ix` after `can_collect_root(s)` has passed, caching strict ancestors
+// (never `ix` itself, since a bundle can be collected while its contents cannot).
+priv fn can_collect_cached(s: Session, ix: u64, has_nc: bool,
+                           mut ok_ancestors: Set<u64>, mut bad_ancestors: Set<u64>,
+                           mut trail: Vec<u64>) -> bool {
+    if ix == 0 || ix >= s.tree.nodes.len() || s.tree.nodes[ix].kind == .Other { return false }
+    if has_nc && s.non_collectable.contains(ix) { return false }
+    if !valid_trash_name(s.tree.nodes[ix].name) { return false }
+    let parent = s.tree.nodes[ix].parent ?? return false
+    if parent == 0 || ok_ancestors.contains(parent) { return true }
+    let has_bad = !bad_ancestors.is_empty()
+    if has_bad && bad_ancestors.contains(parent) { return false }
+    trail.clear()
+    let at = parent
+    while at != 0 {
+        if at >= s.tree.nodes.len() {
+            for n in trail { let _ = bad_ancestors.insert(n) }
+            return false
+        }
+        if ok_ancestors.contains(at) { break }
+        if (has_bad && bad_ancestors.contains(at)) ||
+            (has_nc && s.non_collectable.contains(at)) ||
+            !valid_trash_name(s.tree.nodes[at].name) ||
+            is_bundle(s.tree.nodes[at].name) {
+            let _ = bad_ancestors.insert(at)
+            for n in trail { let _ = bad_ancestors.insert(n) }
+            return false
+        }
+        trail.push(at)
+        let .Some(next) = s.tree.nodes[at].parent else {
+            for n in trail { let _ = bad_ancestors.insert(n) }
+            return false
+        }
+        at = next
+    }
+    for n in trail { let _ = ok_ancestors.insert(n) }
+    true
+}
+
 pub fn Session.can_collect(s: Session, ix: u64) -> bool {
-    if s.scanning || s.trashing || ix == 0 || ix >= s.tree.nodes.len() { return false }
-    if s.root_in_bundle || s.tree.nodes[ix].kind == .Other { return false }
+    if ix == 0 || ix >= s.tree.nodes.len() || s.tree.nodes[ix].kind == .Other { return false }
+    if !can_collect_root(s) { return false }
     let has_nc = !s.non_collectable.is_empty()
     // Walk ancestors once: confirm attachment, reject lossy names,
     // bundle internals, and findings managed by their own app or command.
@@ -15,10 +63,6 @@ pub fn Session.can_collect(s: Session, ix: u64) -> bool {
         if at != ix && is_bundle(name) { return false }
         at = s.tree.nodes[at].parent ?? return false
     }
-    if has_nc && s.non_collectable.contains(0) { return false }
-    if is_bundle(s.tree.nodes[0].name) { return false }
-    if s.root_bundle_path != s.tree.root_path && s.tree.root_path.contains(".") &&
-        path_in_bundle(std.path.parent(s.tree.root_path) ?? "") { return false }
     true
 }
 
@@ -79,11 +123,30 @@ pub fn Session.collect(mut s: Session, ix: u64) {
 // A grouped finding can contain thousands of disjoint projects. Look up
 // their ancestors in one index instead of rescanning the Collector per item.
 priv fn covered_by_member(tree: Tree, members: Set<u64>, ix: u64) -> bool {
+    if members.is_empty() { return false }
     let at = ix
     while at < tree.nodes.len() {
         if members.contains(at) { return true }
         at = tree.nodes[at].parent ?? return false
     }
+    false
+}
+
+priv fn covered_by_member_cached(tree: Tree, members: Set<u64>, mut uncovered: Set<u64>,
+                                 mut trail: Vec<u64>, ix: u64) -> bool {
+    if members.is_empty() { return false }
+    if members.contains(ix) { return true }
+    let .Some(parent) = tree.nodes[ix].parent else { return false }
+    if uncovered.contains(parent) { return false }
+    trail.clear()
+    let at = parent
+    while at < tree.nodes.len() {
+        if uncovered.contains(at) { break }
+        if members.contains(at) { return true }
+        trail.push(at)
+        at = tree.nodes[at].parent ?? break
+    }
+    for n in trail { let _ = uncovered.insert(n) }
     false
 }
 
@@ -104,11 +167,21 @@ pub fn Session.collect_finding(mut s: Session, ix: u64) {
         s.collect(node)
         return
     }
+    if !can_collect_root(s) { return }
+    let has_nc = !s.non_collectable.is_empty()
+    let ok_ancestors: Set<u64> = Set.new()
+    let bad_ancestors: Set<u64> = Set.new()
+    let uncovered: Set<u64> = Set.new()
+    let trail: Vec<u64> = []
     let additions: Vec<u64> = []
     let supersede = false
     for node in nodes {
-        if !s.can_collect(node) || covered_by_member(s.tree, s.collector_set, node) { continue }
-        if s.collected_ancestors.contains(node) { supersede = true }
+        if !can_collect_cached(s, node, has_nc, mut ok_ancestors, mut bad_ancestors, mut trail) ||
+            covered_by_member_cached(s.tree, s.collector_set, mut uncovered, mut trail, node) { continue }
+        if s.collected_ancestors.contains(node) {
+            supersede = true
+            uncovered.clear()
+        }
         let _ = s.collector_set.insert(node)
         s.mark_collected_ancestors(node)
         additions.push(node)
