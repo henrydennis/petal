@@ -108,14 +108,14 @@ priv fn Petal.file_row(a: Petal, mut v: ui.View<UiMsg>, row: TreeRow, w: f32, co
             mark(mut v, columns.share_x - 12.0, 17.0, 61.0, 4.0, if chosen { p.track } else { p.control }, 2.0)
             if n.size > 0 { mark(mut v, columns.share_x - 12.0, 17.0, std.num.max(2.0, 61.0 * share), 4.0, shade, 2.0) }
         }
-        glyph(mut v, "icon", dx + 18.0, 9.0, 20.0, item_symbol(n), 14.0, shade)
-        caption(mut v, "name", dx + 43.0, 0.0, columns.name_end - 56.0 - dx - pad, ROW_H, n.name, 14.0, chosen, ink, .Left)
-        if collected { glyph(mut v, "added", columns.name_end - 34.0, 11.0, 16.0, "checkmark.circle.fill", 12.0, p.accent) }
+        paint_caption(mut v, dx + 43.0, 0.0, columns.name_end - 56.0 - dx - pad, ROW_H, n.name, 14.0, chosen, ink, .Left)
         if columns.count {
             let count = if n.kind == .Other { "–" } else { format_count(listed_files(n)) }
-            caption(mut v, "count", columns.share_x - 90.0, 0.0, 66.0, ROW_H, count, 13.0, chosen, if chosen { ink } else { p.dim }, .Right)
+            paint_caption(mut v, columns.share_x - 90.0, 0.0, 66.0, ROW_H, count, 13.0, chosen, if chosen { ink } else { p.dim }, .Right)
         }
-        caption(mut v, "size", columns.size_x - 12.0, 0.0, 79.0, ROW_H, format_size(n.size), 13.5, chosen, if chosen { ink } else { p.dim }, .Right)
+        paint_caption(mut v, columns.size_x - 12.0, 0.0, 79.0, ROW_H, format_size(n.size), 13.5, chosen, if chosen { ink } else { p.dim }, .Right)
+        glyph(mut v, "icon", dx + 18.0, 9.0, 20.0, item_symbol(n), 14.0, shade)
+        if collected { glyph(mut v, "added", columns.name_end - 34.0, 11.0, 16.0, "checkmark.circle.fill", 12.0, p.accent) }
         v.spacer("hit", .Fill, .Fill)
         v.on_input() { move e => a.row_event(move e, ix) }
         let state = if chosen { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }

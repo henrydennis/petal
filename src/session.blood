@@ -842,6 +842,14 @@ pub fn Session.receive(mut s: Session, w: Worker, move result: Update, now: u64)
     }
 }
 
+// Polling and the native window timer must agree on when a paused estimate
+// can run. An in-flight job or an admin operation will wake us on completion.
+pub fn Session.deferred_estimate_at(s: Session) -> Option<u64> {
+    if s.estimate_due || !s.estimate_pace.dirty || s.estimating || s.collector.is_empty() ||
+        s.trashing || s.admin_reading || s.deleting_snapshots { return .None }
+    .Some(s.estimate_pace.wake_at())
+}
+
 pub fn Session.poll(mut s: Session, worker: Worker) -> bool needs { Platform, std.sys.Env } {
     let now = now_ms()
     let changed = false
@@ -910,8 +918,7 @@ pub fn Session.poll(mut s: Session, worker: Worker) -> bool needs { Platform, st
             changed = true
         }
     }
-    if !s.estimate_due && s.estimate_pace.dirty && !s.estimating && !s.collector.is_empty()
-        && !s.trashing && !s.admin_reading && !s.deleting_snapshots && now >= s.estimate_pace.wake_at() {
+    if s.deferred_estimate_at() is .Some(deadline) && now >= deadline {
         s.estimate_pace.dirty = false
         s.collector_version += 1
         s.estimate_due = true
