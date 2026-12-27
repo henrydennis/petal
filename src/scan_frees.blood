@@ -263,7 +263,6 @@ priv fn plan_has_present_ancestor(tree: Tree, ix: u64, present: Set<u64>, mut ca
 priv struct PlanPathCache {
     last_parent: Option<u64> = .None
     last_parent_path: str = ""
-    last_parent_in_map: bool = false
     prev_hit: Option<u64> = .None
     dir_paths: Map<u64, str> = Map.new()
     seen_anc: Set<u64> = Set.new()
@@ -339,7 +338,7 @@ priv fn plan_compute_dir_path(tree: Tree, dir_ix: u64, mut cache: PlanPathCache)
     }
 }
 
-priv fn plan_path_of_cached(tree: Tree, ix: u64, allow_hints: bool, mut cache: PlanPathCache) -> str {
+priv fn plan_path_of_cached(tree: Tree, ix: u64, mut cache: PlanPathCache) -> str {
     let .Some(parent) = tree.nodes[ix].parent else { return tree.root_path.clone() }
     let name = tree.nodes[ix].name
     if parent == 0 || tree.nodes[parent].parent.is_none() {
@@ -352,17 +351,8 @@ priv fn plan_path_of_cached(tree: Tree, ix: u64, allow_hints: bool, mut cache: P
         if cache.dir_paths.get_view(parent) is .Some(parent_path) {
             let result = plan_join_child_path(parent_path, name)
             if cache.prev_hit is .Some(ph) && ph == parent {
-                let promoted = parent_path.to_owned()
-                if cache.last_parent is .Some(old_p) && !cache.last_parent_in_map {
-                    if !allow_hints || tree.nodes[old_p].children.len() > 1 {
-                        let evicted = ""
-                        std.mem.swap(mut evicted, mut cache.last_parent_path)
-                        cache.dir_paths.insert(old_p, move evicted)
-                    }
-                }
+                cache.last_parent_path = parent_path.to_owned()
                 cache.last_parent = .Some(parent)
-                cache.last_parent_path = move promoted
-                cache.last_parent_in_map = true
                 cache.prev_hit = .None
             } else {
                 cache.prev_hit = .Some(parent)
@@ -371,19 +361,19 @@ priv fn plan_path_of_cached(tree: Tree, ix: u64, allow_hints: bool, mut cache: P
         }
     }
     cache.prev_hit = .None
-    let is_first = cache.last_parent.is_none()
-    if cache.last_parent is .Some(old_p) && !cache.last_parent_in_map {
-        if !allow_hints || tree.nodes[old_p].children.len() > 1 {
-            let evicted = ""
-            std.mem.swap(mut evicted, mut cache.last_parent_path)
-            cache.dir_paths.insert(old_p, move evicted)
-        }
+    let parent_path = if cache.last_parent.is_none() {
+        tree.path_of(parent)
+    } else {
+        plan_compute_dir_path(tree, parent, mut cache)
     }
-    let parent_path = if is_first { tree.path_of(parent) } else { plan_compute_dir_path(tree, parent, mut cache) }
+    // Contiguous siblings only need the last path. Keep a second copy
+    // in the map once this directory recurs in a different group.
+    if !cache.seen_anc.insert(parent) {
+        cache.dir_paths.insert(parent, parent_path.clone())
+    }
     let result = plan_join_child_path(parent_path, name)
     cache.last_parent = .Some(parent)
     cache.last_parent_path = move parent_path
-    cache.last_parent_in_map = false
     result
 }
 
@@ -405,7 +395,7 @@ priv fn build_reclaim_plan(tree: Tree, nodes: Vec<u64>, allow_hints: bool) -> Re
         }
         let path_cache = PlanPathCache {}
         for ix in nodes {
-            plan.paths.push(plan_path_of_cached(tree, ix, false, mut path_cache))
+            plan.paths.push(plan_path_of_cached(tree, ix, mut path_cache))
         }
         return plan
     }
@@ -482,7 +472,7 @@ priv fn build_reclaim_plan(tree: Tree, nodes: Vec<u64>, allow_hints: bool) -> Re
         if tree.nodes[ix].exclusive {
             plan.known_freed += tree.nodes[ix].size
         } else {
-            let path = plan_path_of_cached(tree, ix, true, mut path_cache)
+            let path = plan_path_of_cached(tree, ix, mut path_cache)
             plan_emit_root_with_path(mut plan, tree, ix, move path)
         }
     }
@@ -815,24 +805,255 @@ priv fn frees_plan_hooked(plan: ReclaimPlan, token: std.sync.Atomic<u64>, expect
     plan.known_freed + walked
 }
 
+@derive(Copy)
+priv struct SelRootKey { prefix: u64, idx: u64 }
+
+@derive(Copy)
+priv struct SelRootSpan { start: u64, end: u64, offset: u64 }
+
+priv const SELROOTS_SMALL_SPAN: u64 = 32
+
+// Bijection on 0..=255 placing '/' (0x2F) at rank 0 (unique minimum).
+// Ordering '/' before all other bytes keeps every strict descendant of a kept
+// root P immediately contiguous after P even when siblings use ASCII bytes
+// below '/' such as '-', '.', ' ', or '!'.
+priv fn selroots_byte_rank(b: u8) -> u8 {
+    if b == '/' { 0 } else if b < '/' { b + 1 } else { b }
+}
+
+priv fn selroots_prefix_key(s: str, offset: u64) -> u64 {
+    let len = s.len()
+    if offset >= len { return 0 }
+    let rem = len - offset
+    if rem >= 8 {
+        return (selroots_byte_rank(s.byte(offset)).to_u64() << 56)
+            | (selroots_byte_rank(s.byte(offset + 1)).to_u64() << 48)
+            | (selroots_byte_rank(s.byte(offset + 2)).to_u64() << 40)
+            | (selroots_byte_rank(s.byte(offset + 3)).to_u64() << 32)
+            | (selroots_byte_rank(s.byte(offset + 4)).to_u64() << 24)
+            | (selroots_byte_rank(s.byte(offset + 5)).to_u64() << 16)
+            | (selroots_byte_rank(s.byte(offset + 6)).to_u64() << 8)
+            | selroots_byte_rank(s.byte(offset + 7)).to_u64()
+    }
+    let key: u64 = 0
+    for i in 0..rem {
+        key |= selroots_byte_rank(s.byte(offset + i)).to_u64() << ((7 - i) * 8)
+    }
+    key
+}
+
+priv fn selroots_common_prefix_from(a: str, b: str, start: u64, limit: u64) -> u64 {
+    let max_l = std.num.min(limit, b.len())
+    let off = start
+    while off + 8 <= max_l && std.bytes.load_u64_le(a, off) == std.bytes.load_u64_le(b, off) {
+        off += 8
+    }
+    if off + 4 <= max_l && std.bytes.load_u32_le(a, off) == std.bytes.load_u32_le(b, off) {
+        off += 4
+    }
+    while off < max_l && a.byte(off) == b.byte(off) { off += 1 }
+    off
+}
+
+priv fn selroots_eq_range(a: str, b: str, start: u64, end: u64) -> bool {
+    let len = end - start
+    if len == 0 { return true }
+    if len >= 8 {
+        if std.bytes.load_u64_le(a, end - 8) != std.bytes.load_u64_le(b, end - 8) { return false }
+        let off = start
+        while off + 8 < end {
+            if std.bytes.load_u64_le(a, off) != std.bytes.load_u64_le(b, off) { return false }
+            off += 8
+        }
+        return true
+    }
+    if len >= 4 {
+        return std.bytes.load_u32_le(a, end - 4) == std.bytes.load_u32_le(b, end - 4)
+            && std.bytes.load_u32_le(a, start) == std.bytes.load_u32_le(b, start)
+    }
+    let off = start
+    while off < end {
+        if a.byte(off) != b.byte(off) { return false }
+        off += 1
+    }
+    true
+}
+
+priv fn selroots_cmp_from(a: str, b: str, start: u64) -> Ordering {
+    let min_len = std.num.min(a.len(), b.len())
+    let off = start
+    while off + 8 <= min_len && std.bytes.load_u64_le(a, off) == std.bytes.load_u64_le(b, off) {
+        off += 8
+    }
+    if off + 4 <= min_len && std.bytes.load_u32_le(a, off) == std.bytes.load_u32_le(b, off) {
+        off += 4
+    }
+    while off < min_len {
+        let ba = a.byte(off)
+        let bb = b.byte(off)
+        if ba != bb {
+            return selroots_byte_rank(ba).cmp(selroots_byte_rank(bb))
+        }
+        off += 1
+    }
+    a.len().cmp(b.len())
+}
+
 // Test only component boundaries, including selected roots with a trailing
 // slash. A lexical neighbour such as "proj-old" cannot cover "proj/file".
-priv fn selected_ancestor(selected: Set<str>, path: str) -> bool {
-    for i in 0..path.len() {
-        if path.byte(i) != '/' { continue }
-        if selected.contains_str(path[0..i]) { return true }
-        if i + 1 < path.len() && selected.contains_str(path[0..i + 1]) { return true }
+priv fn selroots_covers_or_eq(parent: str, child: str, lcp: u64) -> bool {
+    let plen = parent.len()
+    let clen = child.len()
+    if clen < plen { return false }
+    if clen > plen {
+        let at_boundary = child.byte(plen) == '/' || (plen > 0 && parent.byte(plen - 1) == '/')
+        if !at_boundary { return false }
     }
-    false
+    selroots_eq_range(parent, child, lcp, plen)
+}
+
+// Iterative LCP-skipping 8-byte key sort in '/'-smallest lexicographical order.
+// Computing each bucket's local LCP once avoids O(depth * log N) repeated scans
+// of shared ancestor prefixes on deep path sets.
+priv fn selroots_sort_keys(mut keys: Vec<SelRootKey>, paths: Vec<str>, global_lcp: u64) {
+    let n = keys.len()
+    if n < 2 { return }
+    let stack: Vec<SelRootSpan> = [SelRootSpan { start: 0, end: n, offset: global_lcp }]
+    while !stack.is_empty() {
+        let span = stack.pop() ?? break
+        let start = span.start
+        let end = span.end
+        let offset = span.offset
+        let count = end - start
+        if count < 2 { continue }
+        if count <= SELROOTS_SMALL_SPAN {
+            let slice = keys.items.slice_mut(start, end)
+            slice.sort_unstable_by { a, b =>
+                let cmp = selroots_cmp_from(paths[a.idx], paths[b.idx], offset)
+                if cmp != .Equal { cmp } else { a.idx.cmp(b.idx) }
+            }
+            continue
+        }
+        let lcp = if start == 0 && end == n {
+            offset
+        } else {
+            let first = paths[keys[start].idx]
+            let cur = first.len()
+            for k in (start + 1)..end {
+                cur = selroots_common_prefix_from(first, paths[keys[k].idx], offset, cur)
+                if cur == offset { break }
+            }
+            cur
+        }
+        // Compute 8-byte ranked prefix keys at `lcp` while checking whether any
+        // path in [start..end) has length == lcp (exact span prefix P).
+        let root_idx = n
+        let root_pos = start
+        for k in start..end {
+            let idx = keys[k].idx
+            let p = paths[idx]
+            if p.len() == lcp {
+                keys[k].prefix = 0
+                if idx < root_idx {
+                    root_idx = idx
+                    root_pos = k
+                }
+            } else {
+                keys[k].prefix = selroots_prefix_key(p, lcp)
+            }
+        }
+        if root_idx < n {
+            if root_pos != start {
+                let tmp = keys[start]
+                keys[start] = keys[root_pos]
+                keys[root_pos] = tmp
+            }
+            let trailing_slash = lcp > 0 && paths[root_idx].byte(lcp - 1) == '/'
+            let alive = start + 1
+            for k in (start + 1)..end {
+                let idx = keys[k].idx
+                let p = paths[idx]
+                if p.len() == lcp || trailing_slash || p.byte(lcp) == '/' { continue }
+                if alive != k { keys[alive] = keys[k] }
+                alive += 1
+            }
+            for k in alive..end { keys[k].idx = n }
+            if alive - (start + 1) >= 2 {
+                stack.push(SelRootSpan { start: start + 1, end: alive, offset: lcp })
+            }
+            continue
+        }
+        let key_end = lcp + 8
+        let slice = keys.items.slice_mut(start, end)
+        slice.sort_unstable_by { a, b => a.prefix.cmp(b.prefix) }
+        let run_start = start
+        while run_start < end {
+            let pfx = keys[run_start].prefix
+            let run_end = run_start + 1
+            while run_end < end && keys[run_end].prefix == pfx { run_end += 1 }
+            if run_end - run_start >= 2 {
+                // Within an equal-prefix run, any string with len < lcp + 8 is a
+                // prefix of any longer string in the run, and every longer string
+                // has '/' at byte `short.len()` (since its prefix byte there is 0).
+                // Thus the shortest string (lowest idx on tie) covers the entire run!
+                let best_len = key_end
+                let best_idx = n
+                for k in run_start..run_end {
+                    let idx = keys[k].idx
+                    let plen = paths[idx].len()
+                    if plen < best_len || (plen == best_len && plen < key_end && idx < best_idx) {
+                        best_len = plen
+                        best_idx = idx
+                    }
+                }
+                if best_idx < n {
+                    keys[run_start] = SelRootKey { prefix: pfx, idx: best_idx }
+                    for k in (run_start + 1)..run_end { keys[k].idx = n }
+                } else {
+                    stack.push(SelRootSpan { start: run_start, end: run_end, offset: key_end })
+                }
+            }
+            run_start = run_end
+        }
+    }
 }
 
 priv fn selection_roots(paths: Vec<str>) -> Vec<u64> {
-    let selected = Set.with_capacity<str>(paths.len())
-    let roots = Vec.with_capacity<u64>(paths.len())
-    for i in 0..paths.len() {
-        if selected.insert_str_view(paths[i]) { roots.push(i) }
+    let n = paths.len()
+    if n == 0 { return [] }
+    if n == 1 { return [0] }
+    if n == 2 {
+        if selroots_covers_or_eq(paths[0], paths[1], 0) { return [0] }
+        if selroots_covers_or_eq(paths[1], paths[0], 0) { return [1] }
+        return [0, 1]
     }
-    roots.retain { i => !selected_ancestor(selected, paths[i]) }
+    let lcp = paths[0].len()
+    for i in 1..n {
+        lcp = selroots_common_prefix_from(paths[0], paths[i], 0, lcp)
+        if lcp == 0 { break }
+    }
+    let keys = Vec.with_capacity<SelRootKey>(n)
+    for i in 0..n {
+        keys.push(SelRootKey { prefix: 0, idx: i })
+    }
+    selroots_sort_keys(mut keys, paths, lcp)
+    let keep = Vec.filled(n, false)
+    let last_idx = n
+    let kept: u64 = 0
+    for k in 0..n {
+        let idx = keys[k].idx
+        if idx == n { continue }
+        if last_idx == n || !selroots_covers_or_eq(paths[last_idx], paths[idx], lcp) {
+            keep[idx] = true
+            last_idx = idx
+            kept += 1
+        }
+    }
+    if kept == 1 { return [last_idx] }
+    let roots = Vec.with_capacity<u64>(kept)
+    for i in 0..n {
+        if keep[i] { roots.push(i) }
+    }
     roots
 }
 
