@@ -2,6 +2,8 @@ namespace petal
 
 priv struct CliCaptureState {
     out: std.bytes.Bytes = std.bytes.Bytes.new(),
+    errors: Vec<str> = [],
+    attempts: u64 = 0,
     chunks: u64 = 0,
     max_chunk: u64 = 0,
     fail_after: Option<u64> = .None,
@@ -17,6 +19,7 @@ priv layer CliCaptureStdio(move buf: std.sync.Shared<std.sync.Mutex<CliCaptureSt
     fn read_in(mut _into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } { 0 }
     fn write_out(bytes: [u8]) fails { std.sys.IoError } {
         let err: Option<std.sys.IoKind> = buf.with_mutex { mut c =>
+            c.attempts += 1
             if c.fail_after is .Some(limit) && c.chunks >= limit {
                 return .Some(c.fail_kind)
             }
@@ -28,7 +31,7 @@ priv layer CliCaptureStdio(move buf: std.sync.Shared<std.sync.Mutex<CliCaptureSt
         if err is .Some(kind) { fail std.sys.IoError { kind, path: "" } }
     }
     fn write_err_bytes(_bytes: [u8]) fails { std.sys.IoError } {}
-    fn eprintln(_s: str) {}
+    fn eprintln(s: str) { buf.with_mutex { mut c => c.errors.push(s.clone()) } }
     fn is_tty(_fd: i32) -> bool { false }
     fn read_in_max(mut _into: std.bytes.Bytes, _max_bytes: u64) -> u64 fails { std.sys.IoError } { 0 }
     fn write_err_bytes_no_sigpipe(_bytes: [u8]) fails { std.sys.IoError } {}
@@ -411,13 +414,14 @@ test "streaming JSON matches in-memory JSON byte-for-byte across escapes, multi-
     let pipe_cap = std.sync.Shared.new(std.sync.Mutex.new(CliCaptureState { fail_after: .Some(1), fail_kind: .BrokenPipe }))
     defer std.sync.Shared.release_mutex(move pipe_cap)
     let pipe_res = provide { CliCaptureStdio(std.sync.Shared.share(pipe_cap)) } { write_scan_json(wide, 2, 1000) }
-    let pipe_chunks = pipe_cap.with_mutex { mut c => c.chunks }
-    assert pipe_res.is_ok() && pipe_chunks == 1
+    assert pipe_res.is_ok()
+    pipe_cap.with_mutex { mut c => assert c.chunks == 1 && c.attempts == 2 }
 
-    let err_cap = std.sync.Shared.new(std.sync.Mutex.new(CliCaptureState { fail_after: .Some(1), fail_kind: .Other(28) }))
+    let err_cap = std.sync.Shared.new(std.sync.Mutex.new(CliCaptureState { fail_after: .Some(1), fail_kind: .Other(std.os.ENOSPC) }))
     defer std.sync.Shared.release_mutex(move err_cap)
     let err_res = provide { CliCaptureStdio(std.sync.Shared.share(err_cap)) } { write_scan_json(wide, 2, 1000) }
-    assert err_res.is_err()
+    assert err_res is .Err(message) && message.contains("stdout")
+    err_cap.with_mutex { mut c => assert c.chunks == 1 && c.attempts == 2 }
 }
 
 priv fn dir_cnt_assert_parity(tree: Tree, want_tracked: bool) {
@@ -535,6 +539,25 @@ test "tracked folder_count matches DFS across scan modes, edge roots and untrack
                 let json_depth: u64 = match mode { .Report(d) => d, _ => 2 }
                 let doc = std.json.Cursor.new(scan_json(t, json_depth, 20))
                 assert doc.field("folders")?.as_u64()? == expected
+            }
+        }
+    }
+}
+
+test "CLI output distinguishes a failed write from a closed pipe" {
+    provide { RealTime, Darwin, UserHome(""), std.sys.Host, std.os.Libc, ScanSys, std.tasks.PoolTasks } {
+        let cap = std.sync.Shared.new(std.sync.Mutex.new(CliCaptureState { fail_after: .Some(0) }))
+        defer std.sync.Shared.release_mutex(move cap)
+        provide { CliCaptureStdio(std.sync.Shared.share(cap)) } {
+            assert cli(["--help"]) == 0
+            cap.with_mutex { mut c =>
+                assert c.errors.is_empty()
+                c.fail_kind = .Other(std.os.ENOSPC)
+            }
+            assert cli(["--help"]) == 1
+            cap.with_mutex { mut c =>
+                assert c.errors.len() == 1 && c.errors[0].contains("stdout")
+                assert c.errors[0].contains("os error ${std.os.ENOSPC}")
             }
         }
     }

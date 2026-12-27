@@ -331,14 +331,9 @@ priv fn scan_json_plan(tree: Tree, depth: u64, top: u64,
 }
 
 priv fn flush_json_chunk(mut out: std.bytes.Bytes) -> Result<bool, str> needs { std.sys.Stdio } {
-    let ok = std.sys.Stdio.write_out_or_broken_pipe(out.view_of()) catch {
-        std.sys.IoError { kind, .. } => {
-            out.clear()
-            return .Err(folder_error(kind))
-        },
-    }
+    let result = write_cli_bytes(out.view_of())
     out.clear()
-    .Ok(ok)
+    result
 }
 
 priv fn write_scan_json(tree: Tree, depth: u64, top: u64) -> Result<(), str> needs { std.sys.Stdio } {
