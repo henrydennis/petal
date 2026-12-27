@@ -485,15 +485,22 @@ priv fn covered_by_fallback_admin(fallback: Set<str>, dir: str, has_root: bool,
     false
 }
 
+priv struct TargetedBucket {
+    ix: u64,
+    limit: u64,
+    files: Vec<str>,
+    seen: Set<str> = Set.new(),
+}
+
 // Coalesce file events by the nearest known folder. Keep small per-folder
-// file edits targeted, falling back to full directory listings on bursts,
-// directories, hardlink folders, or missing parents. The ordinary watcher
-// must never replace privileged results with an unprivileged, empty listing.
+// file edits targeted (scaling up on wide folders), falling back to full
+// directory listings on bursts, directories, hardlink folders, or missing
+// parents. The ordinary watcher must never replace privileged results with
+// an unprivileged, empty listing.
 pub fn Session.refresh(mut s: Session, w: Worker, now: u64) {
     let full_folders: Set<u64> = Set.with_capacity(s.changes.len())
     let targeted_slot: Map<u64, u64> = Map.new()
-    let targeted_dirs: Vec<u64> = []
-    let targeted_files: Vec<Vec<str>> = []
+    let targeted: Vec<TargetedBucket> = []
     let total = s.changes.len() + s.file_changes.len() + s.admin_paths.len()
     let lookup = FolderLookup { batch: total >= 8 }
     let admin_nodes: Set<u64> = Set.new()
@@ -516,7 +523,7 @@ pub fn Session.refresh(mut s: Session, w: Worker, now: u64) {
         let _ = full_folders.insert(ix)
     }
     // Group file events by parent folder first (caching the last resolved parent)
-    // so bursts > MAX_TARGETED_FILES promote to full_folders with 0 child scans.
+    // so bursts exceeding targeted_file_limit promote to full_folders with 0 child scans.
     let last_parent_path: str = ""
     let has_last_parent = false
     let last_parent_ix: Option<u64> = .None
@@ -558,19 +565,36 @@ pub fn Session.refresh(mut s: Session, w: Worker, now: u64) {
             continue
         }
         if targeted_slot.lookup(parent_ix) is .Some(slot) {
-            if !targeted_files[slot].contains(name) {
-                if targeted_files[slot].len() >= MAX_TARGETED_FILES {
+            if targeted[slot].seen.is_empty() {
+                if !targeted[slot].files.contains(name) {
+                    if targeted[slot].files.len() >= targeted[slot].limit {
+                        let _ = full_folders.insert(parent_ix)
+                        targeted[slot].files.clear()
+                    } else {
+                        if targeted[slot].files.len() == MAX_TARGETED_FILES {
+                            let seen: Set<str> = Set.with_capacity(std.num.min(targeted[slot].limit, 64))
+                            for existing in targeted[slot].files { let _ = seen.insert(existing.clone()) }
+                            let _ = seen.insert(name.clone())
+                            targeted[slot].seen = move seen
+                        }
+                        targeted[slot].files.push(move name)
+                    }
+                }
+            } else if !targeted[slot].seen.contains_str(name) {
+                if targeted[slot].files.len() >= targeted[slot].limit {
                     let _ = full_folders.insert(parent_ix)
-                    targeted_files[slot].clear()
+                    targeted[slot].files.clear()
+                    targeted[slot].seen.clear()
                 } else {
-                    targeted_files[slot].push(move name)
+                    let _ = targeted[slot].seen.insert(name.clone())
+                    targeted[slot].files.push(move name)
                 }
             }
         } else {
-            let slot = targeted_dirs.len()
+            let limit = targeted_file_limit(s.tree.nodes[parent_ix].children.len())
+            let slot = targeted.len()
             targeted_slot.insert(parent_ix, slot)
-            targeted_dirs.push(parent_ix)
-            targeted_files.push([move name])
+            targeted.push(TargetedBucket { ix: parent_ix, limit, files: [move name] })
         }
     }
     let invalidate = false
@@ -584,8 +608,8 @@ pub fn Session.refresh(mut s: Session, w: Worker, now: u64) {
         }
         stale.push(Stale { ix, path: move dir, recursive: false, known_dirs: folder_lookup_known_dirs(lookup, s.tree, ix) })
     }
-    for slot in 0..targeted_dirs.len() {
-        let ix = targeted_dirs[slot]
+    for slot in 0..targeted.len() {
+        let ix = targeted[slot].ix
         if full_folders.contains(ix) { continue }
         if !admin_nodes.is_empty() && covered_by_member(s.tree, admin_nodes, ix) { invalidate = true; continue }
         let dir = s.tree.path_of(ix)
@@ -593,7 +617,7 @@ pub fn Session.refresh(mut s: Session, w: Worker, now: u64) {
             invalidate = true
             continue
         }
-        let files = std.mem.take(mut targeted_files[slot])
+        let files = std.mem.take(mut targeted[slot].files)
         if files.is_empty() { continue }
         let (needs_full, known_dirs) = folder_lookup_classify_targeted(lookup, s.tree, ix, files)
         if needs_full {
