@@ -57,6 +57,7 @@ pub shareable extern service Darwin {
     fn copy_bytes(@ptr mut dst: [u8], src: u64, bytes: u64) -> u64 = "memcpy"
     fn cstr_len(src: u64, max_len: u64) -> u64 = "strnlen"
     fn mem_cmp(a: u64, @ptr b: [u8], len: u64) -> i32 = "memcmp"
+    fn mem_chr(s: u64, c: i32, len: u64) -> u64 = "memchr"
     @c_symbol("kCFTypeArrayCallBacks")
     fn array_callbacks() -> std.ffi.Ptr<u8>
     @c_symbol("petal_fsevents_cb")

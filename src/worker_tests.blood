@@ -1249,3 +1249,494 @@ test "wide live scans switch to file notifications and refresh only the changed 
         }
     }
 }
+
+// Verbatim reference copy of origin/main's dispatch_fsevents_batch for differential parity tests.
+priv fn fsev_ref_dispatch_batch(info: u64, num_events: u64, event_paths: u64, event_flags: u64) needs { Darwin } {
+    if info == 0 || num_events == 0 || event_paths == 0 || event_flags == 0 { return }
+    let repl = std.text.from_utf8_lossy([0xFFu8])
+    let _ = std.hot.try_with_box_mut<WatchTarget, ()>(info, |mut target: WatchTarget| -> () {
+        if target.ended { return }
+        let folders: Vec<str> = []
+        let files: Vec<str> = []
+        let small_batch = num_events <= 256
+        let use_set = false
+        let lost = false
+        let flag_chunk: [u32; 64] = [0; 64]
+        let ptr_chunk: [u64; 64] = [0; 64]
+        let prev_ptr: u64 = 0
+        let prev_len: u64 = 0
+        let prev_flag: u32 = 0
+        let base: u64 = 0
+        while base < num_events {
+            let count = std.num.min(64, num_events - base)
+            let _ = Darwin.copy_flags(mut flag_chunk, event_flags + base * 4, count * 4)
+            let _ = Darwin.copy_ptrs(mut ptr_chunk, event_paths + base * 8, count * 8)
+            for j in 0..count {
+                let flag = flag_chunk[j]
+                if (flag & FSEVENTS_FLAG_ROOT_CHANGED) != 0 {
+                    target.ended = true
+                    let _ = target.sink.send(Reply { id: target.id, result: .Events { folders: [], lost: true } })
+                    if target.wake_sink is .Some(ws) { let _ = ws.send(1u8) }
+                    return
+                }
+                if (flag & FSEVENTS_FLAG_LOST_MASK) != 0 {
+                    lost = true
+                    continue
+                }
+                if (flag & FSEVENTS_FLAG_HISTORY_DONE) != 0 { continue }
+                let cstr_ptr = ptr_chunk[j]
+                if cstr_ptr == 0 { lost = true; continue }
+                if cstr_ptr == prev_ptr && prev_flag == flag { continue }
+                let cap = target.scratch.len()
+                let len = Darwin.cstr_len(cstr_ptr, cap)
+                if len == 0 || len >= cap { lost = true; continue }
+                if len == prev_len && prev_flag == flag && Darwin.mem_cmp(cstr_ptr, target.scratch.view_of(), len) == 0 {
+                    prev_ptr = cstr_ptr
+                    continue
+                }
+                let _ = Darwin.copy_bytes(mut target.scratch.items.slice_mut(0, cap), cstr_ptr, len)
+                prev_ptr = cstr_ptr
+                prev_len = len
+                prev_flag = flag
+                let trimmed = len
+                while trimmed > 1 && target.scratch[trimmed - 1] == '/' { trimmed -= 1 }
+                let raw = std.text.from_utf8_lossy(target.scratch.view_of()[0..trimmed])
+                let mapped = map_watched_folder(raw, target.root, target.canonical)
+                let item = flag & (FSEVENTS_ITEM_FILE | FSEVENTS_ITEM_DIR | FSEVENTS_ITEM_SYMLINK)
+                if item != 0 && mapped != target.root {
+                    if small_batch && (item == FSEVENTS_ITEM_FILE || item == FSEVENTS_ITEM_SYMLINK) &&
+                        (flag & FSEVENTS_ITEM_HARDLINK) == 0 && !mapped.contains(repl) {
+                        files.push(move mapped)
+                        continue
+                    }
+                    let parent = std.path.parent(mapped) ?? target.root.clone()
+                    mapped = move parent
+                }
+                if folders.len() >= 32768 { lost = true; continue }
+                if use_set {
+                    if target.seen.insert(mapped.clone()) { folders.push(move mapped) }
+                } else {
+                    if folders.contains(mapped) { continue }
+                    if folders.len() >= 16 {
+                        target.seen.clear()
+                        for existing in folders { let _ = target.seen.insert(existing.clone()) }
+                        let _ = target.seen.insert(mapped.clone())
+                        use_set = true
+                    }
+                    folders.push(move mapped)
+                }
+            }
+            base += count
+        }
+        if use_set { target.seen.clear() }
+        if lost || !folders.is_empty() || !files.is_empty() {
+            let _ = target.sink.send(Reply { id: target.id, result: .Events { folders, files, lost } })
+            if target.wake_sink is .Some(ws) { let _ = ws.send(1u8) }
+        }
+    })
+}
+
+priv struct FsevBatchOut {
+    sent: bool = false
+    ended: bool = false
+    lost: bool = false
+    folders: Vec<str> = []
+    files: Vec<str> = []
+}
+
+priv fn fsev_alloc_raw_cstr(bytes: Vec<u8>) -> u64 needs { AdminSys } {
+    let total = bytes.len() + 1
+    let words_len = (total + 7) / 8
+    let words = Vec.filled(words_len, 0u64)
+    for i in 0..bytes.len() {
+        let w = i / 8
+        let shift = (i % 8) * 8
+        words[w] = words[w] | (bytes[i].to_u64() << shift)
+    }
+    let mem = AdminSys.alloc(words_len, 8)
+    assert mem != 0
+    let _ = AdminSys.copy(mem, words.view_of(), words_len * 8)
+    mem
+}
+
+priv fn fsev_alloc_str_cstr(s: str) -> u64 needs { AdminSys } {
+    let bytes: Vec<u8> = Vec.with_capacity(s.len())
+    for i in 0..s.len() { bytes.push(s.byte(i)) }
+    fsev_alloc_raw_cstr(bytes)
+}
+
+priv fn fsev_alloc_ptrs(ptrs: Vec<u64>) -> u64 needs { AdminSys } {
+    let n = std.num.max(1, ptrs.len())
+    let mem = AdminSys.alloc(n, 8)
+    assert mem != 0
+    if !ptrs.is_empty() {
+        let _ = AdminSys.copy(mem, ptrs.view_of(), ptrs.len() * 8)
+    }
+    mem
+}
+
+priv fn fsev_alloc_flags(flags: Vec<u32>) -> u64 needs { AdminSys } {
+    let words_len = std.num.max(1, (flags.len() + 1) / 2)
+    let words = Vec.filled(words_len, 0u64)
+    for i in 0..flags.len() {
+        let w = i / 2
+        if i % 2 == 0 {
+            words[w] = words[w] | flags[i].to_u64()
+        } else {
+            words[w] = words[w] | (flags[i].to_u64() << 32)
+        }
+    }
+    let mem = AdminSys.alloc(words_len, 8)
+    assert mem != 0
+    let _ = AdminSys.copy(mem, words.view_of(), words_len * 8)
+    mem
+}
+
+priv fn fsev_run_one(use_ref: bool, root: str, canonical: str, num_events: u64, ptrs_mem: u64, flags_mem: u64)
+    -> FsevBatchOut needs { Darwin } {
+    let w = Worker.new()
+    defer Worker.release(move w)
+    defer w.shutdown()
+    let base_sink = w.updates.sink()
+    defer std.sync.Sink.release(move base_sink)
+    let target = WatchTarget {
+        id: 42,
+        root: strip_trailing_slashes(root),
+        canonical: strip_trailing_slashes(canonical),
+        sink: base_sink.share(),
+        scratch: Vec.filled(4096, 0u8),
+        seen: Set.new(),
+    }
+    let box_id = match std.hot.try_box_new_shared_with_key<WatchTarget>(move target, WATCH_TARGET_KEY) {
+        .Ok(id) => id
+        .Err(dropped) => {
+            release_watch_target(move dropped)
+            0u64
+        }
+    }
+    let ended = false
+    if box_id != 0 {
+        if use_ref {
+            fsev_ref_dispatch_batch(box_id, num_events, ptrs_mem, flags_mem)
+        } else {
+            dispatch_fsevents_batch(box_id, num_events, ptrs_mem, flags_mem)
+        }
+        if std.hot.try_box_into_inner<WatchTarget>(box_id) is .Some(t) {
+            ended = t.ended
+            release_watch_target(move t)
+        }
+    }
+    let out = FsevBatchOut { ended }
+    if w.updates.try_recv() is .Ok(reply) {
+        if reply.id == 42 {
+            if reply.result is .Events { folders, files, lost } {
+                out.sent = true
+                out.lost = lost
+                out.folders = move folders
+                out.files = move files
+            }
+        }
+    }
+    if w.updates.try_recv().is_ok() { out.sent = false }
+    out
+}
+
+priv fn fsev_assert_parity(root: str, canonical: str, num_events: u64, ptrs_mem: u64, flags_mem: u64)
+    -> FsevBatchOut needs { Darwin } {
+    let want = fsev_run_one(true, root, canonical, num_events, ptrs_mem, flags_mem)
+    let got = fsev_run_one(false, root, canonical, num_events, ptrs_mem, flags_mem)
+    assert got.sent == want.sent
+    assert got.ended == want.ended
+    assert got.lost == want.lost
+    assert got.folders == want.folders
+    assert got.files == want.files
+    got
+}
+
+test "fsevents differential parity: 200k contiguous and interleaved file bursts match reference" {
+    provide { RealTime, Darwin, std.sys.Host, std.os.Libc, AdminSys } {
+        let dirs: u64 = 100
+        let per_dir: u64 = 2000
+        let total = dirs * per_dir
+        let flag_cycle: [u32; 5] = [
+            FSEVENTS_ITEM_FILE,
+            FSEVENTS_ITEM_FILE | 0x0000_0100,
+            FSEVENTS_ITEM_SYMLINK,
+            FSEVENTS_ITEM_DIR,
+            FSEVENTS_ITEM_FILE | FSEVENTS_ITEM_HARDLINK,
+        ]
+        provide { std.mem.Arena } {
+            // Contiguous 200k burst: 100 dirs x 2000 consecutive file events per dir.
+            let contig_ptrs: Vec<u64> = Vec.with_capacity(total)
+            let contig_flags: Vec<u32> = Vec.with_capacity(total)
+            let dir_files: Vec<Vec<u64>> = Vec.with_capacity(dirs)
+            for d in 0..dirs {
+                let files_in_dir: Vec<u64> = Vec.with_capacity(per_dir)
+                for f in 0..per_dir {
+                    let cstr = std.ffi.CStr.from_str("/private/tmp/scan/d$d/file_$f.js")?
+                    let p = cstr.as_ptr()
+                    contig_ptrs.push(p)
+                    contig_flags.push(flag_cycle[(d + f) % 5])
+                    files_in_dir.push(p)
+                }
+                dir_files.push(move files_in_dir)
+            }
+            let contig_pmem = fsev_alloc_ptrs(contig_ptrs)
+            defer AdminSys.release(contig_pmem)
+            let contig_fmem = fsev_alloc_flags(contig_flags)
+            defer AdminSys.release(contig_fmem)
+            let contig_out = fsev_assert_parity("/tmp/scan", "/private/tmp/scan", total, contig_pmem, contig_fmem)
+            assert contig_out.sent && !contig_out.lost && !contig_out.ended
+            assert contig_out.files.is_empty() && contig_out.folders.len() == dirs
+            assert contig_out.folders[0] == "/tmp/scan/d0" && contig_out.folders[99] == "/tmp/scan/d99"
+
+            // Interleaved 200k burst: 2000 rounds x 100 dirs.
+            let inter_ptrs: Vec<u64> = Vec.with_capacity(total)
+            let inter_flags: Vec<u32> = Vec.with_capacity(total)
+            for f in 0..per_dir {
+                for d in 0..dirs {
+                    inter_ptrs.push(dir_files[d][f])
+                    inter_flags.push(flag_cycle[(d + f) % 5])
+                }
+            }
+            let inter_pmem = fsev_alloc_ptrs(inter_ptrs)
+            defer AdminSys.release(inter_pmem)
+            let inter_fmem = fsev_alloc_flags(inter_flags)
+            defer AdminSys.release(inter_fmem)
+            let inter_out = fsev_assert_parity("/tmp/scan", "/private/tmp/scan", total, inter_pmem, inter_fmem)
+            assert inter_out.sent && !inter_out.lost && !inter_out.ended
+            assert inter_out.files.is_empty() && inter_out.folders.len() == dirs
+            assert inter_out.folders[0] == "/tmp/scan/d0" && inter_out.folders[99] == "/tmp/scan/d99"
+        }
+    }
+}
+
+test "fsevents differential parity: adversarial edge cases across root configs and batch sizes" {
+    provide { RealTime, Darwin, std.sys.Host, std.os.Libc, AdminSys } {
+        let owned_cstrs: Vec<u64> = []
+        defer { for p in owned_cstrs { AdminSys.release(p) } }
+
+        // Build non-UTF-8 raw C strings and an overlong (>= 4096 bytes) path sharing a valid parent prefix.
+        let bad_base: Vec<u8> = []
+        let bad_base_prefix = "/private/tmp/scan/d0/"
+        for i in 0..bad_base_prefix.len() { bad_base.push(bad_base_prefix.byte(i)) }
+        bad_base.push(0xFFu8); bad_base.push(0xFEu8); bad_base.push('a')
+        let p_bad_base = fsev_alloc_raw_cstr(bad_base)
+        owned_cstrs.push(p_bad_base)
+
+        let bad_dir1: Vec<u8> = []
+        let bad_dir_pre = "/private/tmp/scan/bad_"
+        for i in 0..bad_dir_pre.len() { bad_dir1.push(bad_dir_pre.byte(i)) }
+        bad_dir1.push(0xFFu8); bad_dir1.push('/'); bad_dir1.push('f'); bad_dir1.push('1')
+        let p_bad_dir1 = fsev_alloc_raw_cstr(bad_dir1)
+        owned_cstrs.push(p_bad_dir1)
+
+        let bad_dir2: Vec<u8> = []
+        for i in 0..bad_dir_pre.len() { bad_dir2.push(bad_dir_pre.byte(i)) }
+        bad_dir2.push(0xFFu8); bad_dir2.push('/'); bad_dir2.push('f'); bad_dir2.push('2')
+        let p_bad_dir2 = fsev_alloc_raw_cstr(bad_dir2)
+        owned_cstrs.push(p_bad_dir2)
+
+        let overlong: Vec<u8> = []
+        for i in 0..bad_base_prefix.len() { overlong.push(bad_base_prefix.byte(i)) }
+        for _ in 0..4100 { overlong.push('x') }
+        let p_overlong = fsev_alloc_raw_cstr(overlong)
+        owned_cstrs.push(p_overlong)
+
+        let p_empty = fsev_alloc_str_cstr("")
+        owned_cstrs.push(p_empty)
+
+        let raw_paths: Vec<str> = [
+            // Outside canonical followed immediately by canonical itself (must NOT drop canonical!).
+            "/private/tmp/other",
+            "/private/tmp/scan",
+            "/tmp/scan",
+            // Consecutive children in d0, then nested grandchild, then trailing/double slashes.
+            "/private/tmp/scan/d0/a.txt",
+            "/private/tmp/scan/d0/b.txt",
+            "/private/tmp/scan/d0/sub/c.txt",
+            "/private/tmp/scan/d0/sub/d.txt",
+            "/private/tmp/scan/d0/e.txt/",
+            "/private/tmp/scan/d0/f.txt///",
+            "/private/tmp/scan/d0//g.txt",
+            "/private/tmp/scan/d0/.",
+            "/private/tmp/scan/d0/..",
+            // Switch to d1 then revisit d0 consecutively (re-arming parent_prefix_len on seen dir).
+            "/private/tmp/scan/d1/x.txt",
+            "/private/tmp/scan/d0/h.txt",
+            "/private/tmp/scan/d0/i.txt",
+            // Root, single-component, dotfile, double-slash, relative paths.
+            "/",
+            "///",
+            "/a",
+            "/.foo",
+            "/b",
+            "//a",
+            "//a/b",
+            "/private/a",
+            "/private/b",
+            "/private",
+            "relfile",
+            "reldir/file",
+        ]
+        let str_ptrs: Vec<u64> = Vec.with_capacity(raw_paths.len())
+        for rp in raw_paths {
+            let ptr = fsev_alloc_str_cstr(rp)
+            owned_cstrs.push(ptr)
+            str_ptrs.push(ptr)
+        }
+
+        // Build base adversarial event sequence combining every flag type + non-UTF-8 + HistoryDone.
+        let base_ptrs: Vec<u64> = []
+        let base_flags: Vec<u32> = []
+        let mode_flags: [u32; 5] = [
+            FSEVENTS_ITEM_FILE,
+            FSEVENTS_ITEM_DIR,
+            FSEVENTS_ITEM_SYMLINK,
+            FSEVENTS_ITEM_FILE | FSEVENTS_ITEM_HARDLINK,
+            0u32,
+        ]
+        for idx in 0..str_ptrs.len() {
+            base_ptrs.push(str_ptrs[idx])
+            base_flags.push(mode_flags[idx % 5])
+            // Also test same paths with FSEVENTS_ITEM_FILE consecutively.
+            base_ptrs.push(str_ptrs[idx])
+            base_flags.push(FSEVENTS_ITEM_FILE)
+        }
+        // Non-UTF-8 basename right after valid d0 file, then consecutive non-UTF-8 parent dirs.
+        base_ptrs.push(str_ptrs[3]); base_flags.push(FSEVENTS_ITEM_FILE)
+        base_ptrs.push(p_bad_base);  base_flags.push(FSEVENTS_ITEM_FILE)
+        base_ptrs.push(p_bad_dir1);  base_flags.push(FSEVENTS_ITEM_FILE)
+        base_ptrs.push(p_bad_dir2);  base_flags.push(FSEVENTS_ITEM_FILE)
+        base_ptrs.push(p_bad_dir2);  base_flags.push(FSEVENTS_ITEM_DIR)
+        // HistoryDone must be ignored.
+        base_ptrs.push(str_ptrs[3]); base_flags.push(FSEVENTS_FLAG_HISTORY_DONE)
+
+        let configs: Vec<(str, str)> = [
+            ("/tmp/scan", "/private/tmp/scan"),
+            ("/tmp/scan", "/tmp/scan"),
+            ("/", "/"),
+            ("/link", "/"),
+            ("/", "/private"),
+        ]
+
+        // 1. Small batch (<= 256 events) parity across all 5 configs.
+        let small_pmem = fsev_alloc_ptrs(base_ptrs)
+        defer AdminSys.release(small_pmem)
+        let small_fmem = fsev_alloc_flags(base_flags)
+        defer AdminSys.release(small_fmem)
+        assert base_ptrs.len() <= 256
+        for cfg in configs {
+            let _ = fsev_assert_parity(cfg.0, cfg.1, base_ptrs.len(), small_pmem, small_fmem)
+        }
+
+        // 2. Large batch (> 256 events, exercises fast-path raw parent-prefix dedup) across all 5 configs.
+        let large_ptrs: Vec<u64> = []
+        let large_flags: Vec<u32> = []
+        for _ in 0..6 {
+            for k in 0..base_ptrs.len() {
+                large_ptrs.push(base_ptrs[k])
+                large_flags.push(base_flags[k])
+            }
+        }
+        assert large_ptrs.len() > 256
+        let large_pmem = fsev_alloc_ptrs(large_ptrs)
+        defer AdminSys.release(large_pmem)
+        let large_fmem = fsev_alloc_flags(large_flags)
+        defer AdminSys.release(large_fmem)
+        for cfg in configs {
+            let _ = fsev_assert_parity(cfg.0, cfg.1, large_ptrs.len(), large_pmem, large_fmem)
+        }
+
+        // 3. Large batch with overlong (>= 4096) path sharing parent prefix, NULL ptr, empty string, and LostMask.
+        let lossy_ptrs = large_ptrs.clone()
+        let lossy_flags = large_flags.clone()
+        // Pre-arm parent_prefix_len on d0, then immediately send overlong path in d0 (must set lost = true!).
+        lossy_ptrs.push(str_ptrs[3]); lossy_flags.push(FSEVENTS_ITEM_FILE)
+        lossy_ptrs.push(p_overlong);  lossy_flags.push(FSEVENTS_ITEM_FILE)
+        lossy_ptrs.push(0u64);        lossy_flags.push(FSEVENTS_ITEM_FILE)
+        lossy_ptrs.push(p_empty);     lossy_flags.push(FSEVENTS_ITEM_FILE)
+        lossy_ptrs.push(str_ptrs[4]); lossy_flags.push(0x0000_0001u32) // MustScanSubDirs (LostMask)
+        lossy_ptrs.push(str_ptrs[12]); lossy_flags.push(FSEVENTS_ITEM_FILE)
+        let lossy_pmem = fsev_alloc_ptrs(lossy_ptrs)
+        defer AdminSys.release(lossy_pmem)
+        let lossy_fmem = fsev_alloc_flags(lossy_flags)
+        defer AdminSys.release(lossy_fmem)
+        let lossy_out = fsev_assert_parity("/tmp/scan", "/private/tmp/scan", large_ptrs.len() + 6, lossy_pmem, lossy_fmem)
+        assert lossy_out.lost && !lossy_out.ended
+
+        // Verify overlong path alone right after valid same-parent file still triggers lost = true.
+        let ov_ptrs: Vec<u64> = Vec.with_capacity(300)
+        let ov_flags: Vec<u32> = Vec.with_capacity(300)
+        for _ in 0..299 {
+            ov_ptrs.push(str_ptrs[3])
+            ov_flags.push(FSEVENTS_ITEM_FILE)
+        }
+        ov_ptrs.push(p_overlong)
+        ov_flags.push(FSEVENTS_ITEM_FILE)
+        let ov_pmem = fsev_alloc_ptrs(ov_ptrs)
+        defer AdminSys.release(ov_pmem)
+        let ov_fmem = fsev_alloc_flags(ov_flags)
+        defer AdminSys.release(ov_fmem)
+        let ov_out = fsev_assert_parity("/tmp/scan", "/private/tmp/scan", 300, ov_pmem, ov_fmem)
+        assert ov_out.lost && !ov_out.ended && ov_out.folders == ["/tmp/scan/d0"]
+    }
+}
+
+test "fsevents differential parity: post-32k cap flag-only scan and post-cap RootChanged" {
+    provide { RealTime, Darwin, std.sys.Host, std.os.Libc, AdminSys } {
+        provide { std.mem.Arena } {
+            let cap_count: u64 = 32768
+            let total: u64 = 40000
+            let ptrs: Vec<u64> = Vec.with_capacity(total)
+            for i in 0..total {
+                let cstr = std.ffi.CStr.from_str("/private/tmp/scan/d$i/f.txt")?
+                ptrs.push(cstr.as_ptr())
+            }
+            let ptrs_mem = fsev_alloc_ptrs(ptrs)
+            defer AdminSys.release(ptrs_mem)
+
+            // Case A: 40,000 distinct dirs (> 32k cap), with HistoryDone after cap, no RootChanged.
+            let flags_a = Vec.filled(total, FSEVENTS_ITEM_FILE)
+            flags_a[35000] = FSEVENTS_FLAG_HISTORY_DONE
+            let fa_mem = fsev_alloc_flags(flags_a)
+            defer AdminSys.release(fa_mem)
+            let out_a = fsev_assert_parity("/tmp/scan", "/private/tmp/scan", total, ptrs_mem, fa_mem)
+            assert out_a.sent && out_a.lost && !out_a.ended && out_a.folders.len() == cap_count
+
+            // Case B: RootChanged occurring well AFTER the 32k cap is hit (index 39,999).
+            let flags_b = Vec.filled(total, FSEVENTS_ITEM_FILE)
+            flags_b[35000] = FSEVENTS_FLAG_HISTORY_DONE
+            flags_b[total - 1] = FSEVENTS_FLAG_ROOT_CHANGED
+            let fb_mem = fsev_alloc_flags(flags_b)
+            defer AdminSys.release(fb_mem)
+            let out_b = fsev_assert_parity("/tmp/scan", "/private/tmp/scan", total, ptrs_mem, fb_mem)
+            assert out_b.sent && out_b.lost && out_b.ended && out_b.folders.is_empty()
+
+            // Case C: RootChanged in the SAME 64-event chunk right after overflow (index 32,770).
+            let flags_c = Vec.filled(total, FSEVENTS_ITEM_FILE)
+            flags_c[cap_count + 2] = FSEVENTS_FLAG_ROOT_CHANGED
+            let fc_mem = fsev_alloc_flags(flags_c)
+            defer AdminSys.release(fc_mem)
+            let out_c = fsev_assert_parity("/tmp/scan", "/private/tmp/scan", total, ptrs_mem, fc_mem)
+            assert out_c.sent && out_c.lost && out_c.ended && out_c.folders.is_empty()
+
+            // Case D: Exactly 32,768 distinct dirs + trailing HistoryDone (must NOT mark lost!).
+            let flags_d = Vec.filled(cap_count + 1, FSEVENTS_ITEM_FILE)
+            flags_d[cap_count] = FSEVENTS_FLAG_HISTORY_DONE
+            let fd_mem = fsev_alloc_flags(flags_d)
+            defer AdminSys.release(fd_mem)
+            let out_d = fsev_assert_parity("/tmp/scan", "/private/tmp/scan", cap_count + 1, ptrs_mem, fd_mem)
+            assert out_d.sent && !out_d.lost && !out_d.ended && out_d.folders.len() == cap_count
+
+            // Case E: LostMask at event 0 + 35,000 distinct dirs + RootChanged at index 34,999.
+            let flags_e = Vec.filled(35000, FSEVENTS_ITEM_FILE)
+            flags_e[0] = 0x0000_0001u32 // MustScanSubDirs (LostMask)
+            flags_e[34999] = FSEVENTS_FLAG_ROOT_CHANGED
+            let fe_mem = fsev_alloc_flags(flags_e)
+            defer AdminSys.release(fe_mem)
+            let out_e = fsev_assert_parity("/tmp/scan", "/private/tmp/scan", 35000, ptrs_mem, fe_mem)
+            assert out_e.sent && out_e.lost && out_e.ended && out_e.folders.is_empty()
+        }
+    }
+}
