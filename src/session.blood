@@ -509,7 +509,7 @@ pub fn Session.refresh(mut s: Session, w: Worker, now: u64) {
     let fallback_trailing = false
     let fallback_empty = false
     for admin in s.admin_paths {
-        if (!admin.ends_with("/") || admin == "/") && lookup.find(s.tree, admin) is .Some(admin_ix) {
+        if (!admin.ends_with("/") || admin == "/") && folder_lookup_find_dir(mut lookup, s.tree, admin) is .Some(admin_ix) {
             let _ = admin_nodes.insert(admin_ix)
         } else {
             if admin == "/" { fallback_root = true }
@@ -750,7 +750,20 @@ pub fn Session.splice(mut s: Session, move read: FoldersRead, volumes: Option<St
         if s.tree.find(old_path) is .Some(ix) && s.tree.nodes[ix].kind == .Dir { s.focus = ix }
     }
     let before = s.collector.len()
-    s.collector.retain { ix => s.tree.is_attached(ix) }
+    if before > 16 {
+        let attached_dir: Map<u64, bool> = Map.new()
+        let write: u64 = 0
+        for i in 0..before {
+            let ix = s.collector[i]
+            if is_attached_cached(s.tree, ix, mut attached_dir) {
+                if write != i { s.collector[write] = ix }
+                write += 1
+            }
+        }
+        if write != before { s.collector.truncate(write) }
+    } else {
+        s.collector.retain { ix => s.tree.is_attached(ix) }
+    }
     if s.collector.len() != before { s.rebuild_collector_index() }
     if s.collector.len() != before || selection_changed {
         s.background_selection_changed(s.collector.len() != before, now)

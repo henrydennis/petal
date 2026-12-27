@@ -879,7 +879,7 @@ pub fn record_hardlink_dirs(mut tree: Tree, paths: Vec<str>) {
     if paths.is_empty() { return }
     let lookup = FolderLookup { batch: paths.len() >= 8 }
     for path in paths {
-        if lookup.find(tree, path) is .Some(ix) && tree.nodes[ix].kind == Kind.Dir {
+        if folder_lookup_find_dir(mut lookup, tree, path) is .Some(ix) {
             let _ = tree.hardlink_dirs.insert(ix)
         }
     }

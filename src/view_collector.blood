@@ -7,10 +7,10 @@ pub fn Session.collector_estimate_text(s: Session) -> str {
     "Calculating reclaimable space…"
 }
 
-pub fn Petal.shared_bytes(a: Petal) -> u64 {
+pub fn Petal.shared_bytes(a: Petal, selected: Option<u64> = .None) -> u64 {
     let .Some(frees) = a.session.collector_frees else { return 0 }
     if a.session.trashing { return 0 }
-    let size = a.session.collected_size()
+    let size = selected ?? a.session.collected_size()
     let shared = size.saturating_sub(frees)
     if shared > size / 100 { shared } else { 0 }
 }
@@ -76,8 +76,9 @@ pub fn Petal.collector(a: Petal, mut v: ui.View<UiMsg>) needs { TipQuery } {
             _ => .Pass
         }
     }
-    let total = format_size(s.collected_size())
-    let shared = a.shared_bytes()
+    let size = collector_display_size(a)
+    let total = format_size(size)
+    let shared = a.shared_bytes(.Some(size))
     let estimate = s.collector_estimate_text()
     let note = if shared > 0 { "$total selected   ·   ${format_size(shared)} shared with other files" }
         else { "$total selected   ·   Empty the Trash in Finder to free space." }
