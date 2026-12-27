@@ -384,16 +384,7 @@ priv fn same_finding_labels(a: Vec<Finding>, b: Vec<Finding>) -> bool {
     true
 }
 
-priv fn Session.update_findings(mut s: Session, structural: bool, reuse_cache: bool) needs { Platform } {
-    let home = home_path()
-    let index_valid = s.findings_index.valid && s.findings_index.root == s.tree.root_path && s.findings_index.home == home
-    if structural || !index_valid {
-        let bases = if index_valid { s.findings_index.bases.clone() } else { bases_with_home(s.tree.root_path, home) }
-        let cache: Map<u64, bool> = if reuse_cache && index_valid {
-            std.mem.take(mut s.findings_index.owner_cache)
-        } else { Map.new() }
-        s.findings_index = FindingsIndex.build(s.tree, bases, home, move cache)
-    }
+priv fn Session.finalize_findings(mut s: Session, index_valid: bool) {
     let found = s.findings_index.findings(s.tree, MIN_SIZE)
     for f in mut found {
         if !f.pending { continue }
@@ -433,6 +424,45 @@ priv fn Session.update_findings(mut s: Session, structural: bool, reuse_cache: b
     s.surveys_due = for f in s.findings {
         if f.pending && !f.nodes.is_empty() && s.surveying.lookup(f.nodes[0]).is_none() { break true }
     } else { false }
+}
+
+priv fn Session.update_findings(mut s: Session, structural: bool, reuse_cache: bool) needs { Platform } {
+    let home = home_path()
+    let index_valid = s.findings_index.valid && s.findings_index.root == s.tree.root_path && s.findings_index.home == home
+    if structural || !index_valid {
+        let bases = if index_valid { s.findings_index.bases.clone() } else { bases_with_home(s.tree.root_path, home) }
+        let cache: Map<u64, bool> = if reuse_cache && index_valid {
+            std.mem.take(mut s.findings_index.owner_cache)
+        } else { Map.new() }
+        s.findings_index = FindingsIndex.build(s.tree, bases, home, move cache)
+    }
+    s.finalize_findings(index_valid)
+}
+
+priv fn Session.update_findings_splice(mut s: Session, summary: ChangeSummary, delta: StructuralDelta) needs { Platform } {
+    let home = home_path()
+    let index_valid = s.findings_index.valid && s.findings_index.root == s.tree.root_path && s.findings_index.home == home
+    if !index_valid || (summary.structural && delta.full_rebuild) {
+        let bases = if index_valid { s.findings_index.bases.clone() } else { bases_with_home(s.tree.root_path, home) }
+        let cache: Map<u64, bool> = if index_valid {
+            std.mem.take(mut s.findings_index.owner_cache)
+        } else { Map.new() }
+        s.findings_index = FindingsIndex.build(s.tree, bases, home, move cache)
+    } else if summary.structural {
+        fi_apply_splice(mut s.findings_index, s.tree, delta)
+    }
+    s.finalize_findings(index_valid)
+}
+
+priv fn session_update_findings_trash(mut s: Session, marker_parents: Set<u64>) needs { Platform } {
+    let home = home_path()
+    let index_valid = s.findings_index.valid && s.findings_index.root == s.tree.root_path && s.findings_index.home == home
+    if !index_valid {
+        s.rebuild_findings()
+        return
+    }
+    fi_apply_trash(mut s.findings_index, s.tree, marker_parents)
+    s.finalize_findings(true)
 }
 
 pub fn Session.rebuild_findings(mut s: Session) needs { Platform } {
@@ -684,7 +714,7 @@ pub fn Session.splice(mut s: Session, move read: FoldersRead, volumes: Option<St
             }
         }
     }
-    let summary = apply_changes_detailed(mut s.tree, move read.fresh, s.findings_index.catalog_names)
+    let (summary, delta) = apply_changes_with_delta(mut s.tree, move read.fresh, s.findings_index.catalog_names)
     record_hardlink_dirs(mut s.tree, read.hardlink_dirs)
     if volumes is .Some(current) { refresh_volume_slices(mut s.tree, current) }
     if summary.changed == 0 && volumes.is_none() { return }
@@ -736,7 +766,7 @@ pub fn Session.splice(mut s: Session, move read: FoldersRead, volumes: Option<St
             for ix in dead_cached { let _ = s.findings_index.owner_cache.remove(ix) }
         }
     }
-    if summary.changed > 0 { s.update_findings(summary.structural, true) }
+    if summary.changed > 0 { s.update_findings_splice(summary, delta) }
     s.revision += 1
 }
 
@@ -855,6 +885,14 @@ pub fn Session.receive(mut s: Session, w: Worker, move result: Update, now: u64)
     }
 }
 
+// Polling and the native window timer must agree on when a paused estimate
+// can run. An in-flight job or an admin operation will wake us on completion.
+pub fn Session.deferred_estimate_at(s: Session) -> Option<u64> {
+    if s.estimate_due || !s.estimate_pace.dirty || s.estimating || s.collector.is_empty() ||
+        s.trashing || s.admin_reading || s.deleting_snapshots { return .None }
+    .Some(s.estimate_pace.wake_at())
+}
+
 pub fn Session.poll(mut s: Session, worker: Worker) -> bool needs { Platform, std.sys.Env } {
     let now = now_ms()
     let changed = false
@@ -923,8 +961,7 @@ pub fn Session.poll(mut s: Session, worker: Worker) -> bool needs { Platform, st
             changed = true
         }
     }
-    if !s.estimate_due && s.estimate_pace.dirty && !s.estimating && !s.collector.is_empty()
-        && !s.trashing && !s.admin_reading && !s.deleting_snapshots && now >= s.estimate_pace.wake_at() {
+    if s.deferred_estimate_at() is .Some(deadline) && now >= deadline {
         s.estimate_pace.dirty = false
         s.collector_version += 1
         s.estimate_due = true

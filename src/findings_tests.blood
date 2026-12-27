@@ -731,6 +731,357 @@ test "FastTree FindingsIndex catalog_nodes matches fresh from_tree on wide dirs,
     }
 }
 
+priv fn fi_fast_add_node(mut nodes: Vec<Node>, parent: u64, name: str, kind: Kind, size: u64) -> u64 {
+    let ix = nodes.len()
+    nodes[parent].children.push(ix)
+    nodes.push(Node { name: name.clone(), kind, size, parent: .Some(parent), items: if kind == .File { 1 } else { 0 } })
+    ix
+}
+
+priv fn fi_fast_propagate(mut nodes: Vec<Node>) {
+    let i = nodes.len()
+    while i > 1 {
+        i -= 1
+        if nodes[i].parent is .Some(p) {
+            nodes[p].size += nodes[i].size
+            nodes[p].items += nodes[i].items
+        }
+    }
+}
+
+priv fn fi_fast_assert_index_eq(tree: Tree, got: FindingsIndex, want: FindingsIndex) {
+    assert got.valid == want.valid
+    assert got.root_in_bundle == want.root_in_bundle
+    assert got.project_root_ok == want.project_root_ok
+    assert got.catalog_nodes.len() == want.catalog_nodes.len()
+    for i in 0..got.catalog_nodes.len() {
+        assert got.catalog_nodes[i] == want.catalog_nodes[i]
+    }
+    assert got.modules == want.modules
+    assert got.targets == want.targets
+    assert got.gits == want.gits
+    let gf = got.findings(tree, MIN_SIZE)
+    let wf = want.findings(tree, MIN_SIZE)
+    assert gf.len() == wf.len()
+    for i in 0..gf.len() {
+        assert gf[i].title == wf[i].title
+        assert gf[i].path == wf[i].path
+        assert gf[i].nodes == wf[i].nodes
+        assert gf[i].allocated == wf[i].allocated
+        assert gf[i].size == wf[i].size
+        assert gf[i].safety == wf[i].safety
+        assert gf[i].fix == wf[i].fix
+    }
+}
+
+test "FiFast tail-bounded is_bundle matches every extension boundary and long-name edge case" {
+    let exts: Vec<str> = [
+        "app", "xpc", "vst", "pkg", "kext", "dext", "vst3", "mpkg", "appex", "saver",
+        "bundle", "plugin", "driver", "prefpane", "framework", "fcpbundle", "component",
+        "aaxplugin", "xcarchive", "mdimporter", "qlgenerator", "musiclibrary",
+        "photoslibrary", "systemextension",
+    ]
+    let long_prefix = "very_long_component_name_without_any_dots_at_all_exceeding_sixteen_bytes_easily_1234567890"
+    for ext in exts {
+        assert is_bundle("a.$ext")
+        assert is_bundle("${long_prefix}.$ext")
+        assert is_bundle("multi.dot.prefix.$ext")
+        assert is_bundle("a..$ext")
+        assert !is_bundle(".$ext")
+        assert !is_bundle("$ext")
+        assert !is_bundle("a.${ext}s")
+        assert !is_bundle("a.${ext}n")
+        assert !is_bundle("a.$ext.e")
+        assert !is_bundle("a.$ext.me")
+        assert !is_bundle("a.$ext.")
+    }
+    assert is_bundle("X.SYSTEMEXTENSION")
+    assert is_bundle("Y.PhotosLibrary")
+    assert is_bundle("Z.MusicLibrary")
+    assert is_bundle("Q.QLGenerator")
+    assert !is_bundle(".systemextension")
+    assert !is_bundle("x.systemextensions")
+    assert !is_bundle("x.systemextensionn")
+    assert !is_bundle("${long_prefix}_ending_in_n")
+    assert !is_bundle("${long_prefix}_ending_in_e")
+    assert !is_bundle("${long_prefix}_ending_in_p")
+    assert !is_bundle("${long_prefix}.toolongextensionname")
+    assert !is_bundle("foo.app.e")
+    assert !is_bundle("foo.app.me")
+    assert !is_bundle("foo.app.")
+    assert !is_bundle("a.ap")
+    assert !is_bundle("")
+}
+
+test "FiFast dir-first FindingsIndex.build preserves exact project, non-Cargo target, git, and exclusion rules" {
+    provide { RealTime, Darwin, UserHome(""), std.sys.Host, std.os.Libc } {
+        let tmp = std.r#test.TempDir.with_prefix("petal-pr-fi-cold")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = project_fixture(tmp.path())?
+        defer close_fixture(root)
+        for rel in ["work/js_ok", "work/js_nolock", "work/rust_ok", "work/rust_ok/target/nested_js",
+                    "work/plain_target/target/inner_js", "work/plain_target/target/inner_rust",
+                    "work/dual", "work/App.app/Contents"] {
+            std.sys.Fs.make_dir_all("$root/$rel")?
+        }
+        let nodes: Vec<Node> = [Node { name: display_name(root), kind: .Dir, size: 0 }]
+        let work = fi_fast_add_node(mut nodes, 0, "work", .Dir, 0)
+
+        // Regular dir with many files and no node_modules/target -> markers ignored.
+        let plain = fi_fast_add_node(mut nodes, work, "plain_files", .Dir, 0)
+        let _ = fi_fast_add_node(mut nodes, plain, "package.json", .File, 100)
+        let _ = fi_fast_add_node(mut nodes, plain, "Cargo.toml", .File, 100)
+        let _ = fi_fast_add_node(mut nodes, plain, "yarn.lock", .File, 100)
+
+        // Valid JS project.
+        let js_ok = fi_fast_add_node(mut nodes, work, "js_ok", .Dir, 0)
+        let _ = fi_fast_add_node(mut nodes, js_ok, "package.json", .File, 100)
+        let _ = fi_fast_add_node(mut nodes, js_ok, "bun.lock", .File, 100)
+        let js_ok_nm = fi_fast_add_node(mut nodes, js_ok, "node_modules", .Dir, 0)
+        let _ = fi_fast_add_node(mut nodes, js_ok_nm, "a.js", .File, MIN_SIZE)
+        // Nested project inside node_modules must NOT be indexed.
+        let nm_nested = fi_fast_add_node(mut nodes, js_ok_nm, "nested", .Dir, 0)
+        let _ = fi_fast_add_node(mut nodes, nm_nested, ".git", .Dir, 0)
+
+        // JS project missing lockfile -> node_modules NOT indexed and NOT descended into.
+        let js_nl = fi_fast_add_node(mut nodes, work, "js_nolock", .Dir, 0)
+        let _ = fi_fast_add_node(mut nodes, js_nl, "package.json", .File, 100)
+        let js_nl_nm = fi_fast_add_node(mut nodes, js_nl, "node_modules", .Dir, 0)
+        let _ = fi_fast_add_node(mut nodes, js_nl_nm, ".git", .Dir, 0)
+
+        // Valid Cargo project -> target indexed, nested projects inside target NOT indexed.
+        let rust_ok = fi_fast_add_node(mut nodes, work, "rust_ok", .Dir, 0)
+        let _ = fi_fast_add_node(mut nodes, rust_ok, "Cargo.toml", .File, 100)
+        let rust_tgt = fi_fast_add_node(mut nodes, rust_ok, "target", .Dir, 0)
+        let _ = fi_fast_add_node(mut nodes, rust_tgt, "bin", .File, MIN_SIZE)
+        let hidden_nested = fi_fast_add_node(mut nodes, rust_tgt, "nested_js", .Dir, 0)
+        let _ = fi_fast_add_node(mut nodes, hidden_nested, "package.json", .File, 100)
+        let _ = fi_fast_add_node(mut nodes, hidden_nested, "yarn.lock", .File, 100)
+        let _ = fi_fast_add_node(mut nodes, hidden_nested, "node_modules", .Dir, MIN_SIZE)
+        let _ = fi_fast_add_node(mut nodes, hidden_nested, ".git", .Dir, 0)
+
+        // Non-Cargo "target" dir -> NOT added to targets, MUST descend and find inner JS + inner Rust + git!
+        let pt = fi_fast_add_node(mut nodes, work, "plain_target", .Dir, 0)
+        let pt_tgt = fi_fast_add_node(mut nodes, pt, "target", .Dir, 0)
+        let in_js = fi_fast_add_node(mut nodes, pt_tgt, "inner_js", .Dir, 0)
+        let _ = fi_fast_add_node(mut nodes, in_js, "package.json", .File, 100)
+        let _ = fi_fast_add_node(mut nodes, in_js, "pnpm-lock.yaml", .File, 100)
+        let in_js_nm = fi_fast_add_node(mut nodes, in_js, "node_modules", .Dir, MIN_SIZE)
+        let in_rust = fi_fast_add_node(mut nodes, pt_tgt, "inner_rust", .Dir, 0)
+        let _ = fi_fast_add_node(mut nodes, in_rust, "Cargo.toml", .File, 100)
+        let in_rust_tgt = fi_fast_add_node(mut nodes, in_rust, "target", .Dir, MIN_SIZE)
+        let in_git = fi_fast_add_node(mut nodes, in_rust, ".git", .Dir, 0)
+
+        // Dual JS + Rust dir.
+        let dual = fi_fast_add_node(mut nodes, work, "dual", .Dir, 0)
+        let _ = fi_fast_add_node(mut nodes, dual, "package.json", .File, 100)
+        let _ = fi_fast_add_node(mut nodes, dual, "package-lock.json", .File, 100)
+        let _ = fi_fast_add_node(mut nodes, dual, "Cargo.toml", .File, 100)
+        let dual_nm = fi_fast_add_node(mut nodes, dual, "node_modules", .Dir, MIN_SIZE)
+        let dual_tgt = fi_fast_add_node(mut nodes, dual, "target", .Dir, MIN_SIZE)
+
+        // Bundle exclusion.
+        let app = fi_fast_add_node(mut nodes, work, "App.app", .Dir, 0)
+        let contents = fi_fast_add_node(mut nodes, app, "Contents", .Dir, 0)
+        let _ = fi_fast_add_node(mut nodes, contents, ".git", .Dir, 0)
+
+        fi_fast_propagate(mut nodes)
+        let tree = Tree { root_path: root.clone(), nodes }
+        let idx = FindingsIndex.build(tree, Bases.for_root(root), "", Map.new())
+        assert idx.modules == [dual_nm, js_ok_nm, in_js_nm]
+        assert idx.targets == [dual_tgt, in_rust_tgt, rust_tgt]
+        assert idx.gits == [in_git]
+    }
+}
+
+priv fn cam_snap_baseline_safe_total(found: Vec<Finding>, included: Vec<u64>) -> u64 {
+    let total: u64 = 0
+    for i in included {
+        let f = found[i]
+        if f.safety != .Safe { continue }
+        let nested = false
+        if f.path is .Some(path) {
+            for j in included {
+                let other = found[j]
+                if other.safety == .Safe && other.path is .Some(base) && path != base && at_or_under(path, base) {
+                    nested = true
+                    break
+                }
+            }
+        }
+        if !nested { total += f.size }
+    }
+    total
+}
+
+priv fn cam_snap_mk_finding(path: Option<str>, safety: Safety, size: u64) -> Finding {
+    Finding { title: "t", blurb: "b", safety, size, allocated: size, path: path.clone(), nodes: [], fix: .Trash }
+}
+
+test "safe_total matches quadratic reference across ASCII boundaries, slashes, duplicates, empty paths, and root" {
+    // 1. Adversarial ASCII ordering around '/' (47): ' ' (32), '-' (45), '.' (46) < '/' < '0' (48), '_' (95), 'a' (97).
+    let tricky: Vec<Finding> = [
+        cam_snap_mk_finding(.Some("/a/b"), .Safe, 100),
+        cam_snap_mk_finding(.Some("/a/b-extra"), .Safe, 200),
+        cam_snap_mk_finding(.Some("/a/b-extra/sub"), .Safe, 25),
+        cam_snap_mk_finding(.Some("/a/b.d"), .Safe, 300),
+        cam_snap_mk_finding(.Some("/a/b.d/child"), .Safe, 35),
+        cam_snap_mk_finding(.Some("/a/b space"), .Safe, 400),
+        cam_snap_mk_finding(.Some("/a/b/c"), .Safe, 50),
+        cam_snap_mk_finding(.Some("/a/b/c/d"), .Safe, 10),
+        cam_snap_mk_finding(.Some("/a/bc"), .Safe, 500),
+        cam_snap_mk_finding(.Some("/a/b0"), .Safe, 600),
+        cam_snap_mk_finding(.Some("/a"), .Review, 9999),
+        cam_snap_mk_finding(.Some("/a/b"), .ManageInApp, 8888),
+        cam_snap_mk_finding(.None, .Safe, 77),
+    ]
+    let all_tricky: Vec<u64> = []
+    for i in 0..tricky.len() { all_tricky.push(i) }
+    assert safe_total(tricky, all_tricky) == cam_snap_baseline_safe_total(tricky, all_tricky)
+    assert safe_total(tricky, all_tricky) == 100 + 200 + 300 + 400 + 500 + 600 + 77
+
+    // 2. Trailing slashes, double slashes, duplicates, duplicate indices, empty paths, and root "/".
+    let slashes: Vec<Finding> = [
+        cam_snap_mk_finding(.Some("/t"), .Safe, 10),
+        cam_snap_mk_finding(.Some("/t/"), .Safe, 20),
+        cam_snap_mk_finding(.Some("/t/a"), .Safe, 30),
+        cam_snap_mk_finding(.Some("/t//"), .Safe, 40),
+        cam_snap_mk_finding(.Some("/u/"), .Safe, 50),
+        cam_snap_mk_finding(.Some("/u/x"), .Safe, 60),
+        cam_snap_mk_finding(.Some("/u/-y"), .Safe, 70),
+        cam_snap_mk_finding(.Some("/dup"), .Safe, 80),
+        cam_snap_mk_finding(.Some("/dup"), .Safe, 90),
+        cam_snap_mk_finding(.Some("/dup/child"), .Safe, 100),
+    ]
+    let all_slashes: Vec<u64> = []
+    for i in 0..slashes.len() { all_slashes.push(i) }
+    assert safe_total(slashes, all_slashes) == cam_snap_baseline_safe_total(slashes, all_slashes)
+    // Duplicate indices in included list:
+    let dup_inc: Vec<u64> = [7, 7, 8, 9]
+    assert safe_total(slashes, dup_inc) == cam_snap_baseline_safe_total(slashes, dup_inc)
+    assert safe_total(slashes, [0]) == 10
+    assert safe_total(slashes, []) == 0
+
+    let roots: Vec<Finding> = [
+        cam_snap_mk_finding(.Some(""), .Safe, 3),
+        cam_snap_mk_finding(.Some("/"), .Safe, 5),
+        cam_snap_mk_finding(.Some("/"), .Safe, 7),
+        cam_snap_mk_finding(.Some("/abs"), .Safe, 11),
+        cam_snap_mk_finding(.Some("rel"), .Safe, 13),
+        cam_snap_mk_finding(.Some("rel/sub"), .Safe, 17),
+        cam_snap_mk_finding(.Some("rel-sib"), .Safe, 19),
+    ]
+    // Empty path + root + relative paths in every combination of subsets.
+    let subsets: Vec<Vec<u64>> = [
+        [0, 1, 2, 3, 4, 5, 6],
+        [1, 2, 3, 4, 5, 6],
+        [0, 3, 4, 5, 6],
+        [0, 4, 5, 6],
+        [3, 4, 5, 6],
+    ]
+    for sub in subsets {
+        assert safe_total(roots, sub) == cam_snap_baseline_safe_total(roots, sub)
+    }
+
+    // 3. Deterministic randomized parity across 80 adversarial subsets.
+    let pool: Vec<Option<str>> = [
+        .None, .Some(""), .Some("/"), .Some("/a"), .Some("/a/"), .Some("/a-"),
+        .Some("/a-/x"), .Some("/a.d"), .Some("/a.d/y"), .Some("/a/b"), .Some("/a/b/"),
+        .Some("/a/b-1"), .Some("/a/b-1/z"), .Some("/a/b.2"), .Some("/a/b/c"),
+        .Some("/a/bc"), .Some("/a/b0"), .Some("/a/b_"), .Some("/a/b "),
+        .Some("rel"), .Some("rel/x"), .Some("rel-y"),
+    ]
+    let seed: u64 = 17
+    for _ in 0..80 {
+        let found: Vec<Finding> = []
+        let inc: Vec<u64> = []
+        seed = (seed * 48271) % 2147483647
+        let count = 1 + (seed % 30)
+        for k in 0..count {
+            seed = (seed * 48271) % 2147483647
+            let p_ix = seed % pool.len()
+            seed = (seed * 48271) % 2147483647
+            let s_ix = seed % 4
+            let safety: Safety = if s_ix == 0 { .Review } else if s_ix == 1 { .ManageInApp } else { .Safe }
+            found.push(cam_snap_mk_finding(pool[p_ix].clone(), safety, 17 + k * 13))
+            inc.push(k)
+        }
+        assert safe_total(found, inc) == cam_snap_baseline_safe_total(found, inc)
+    }
+}
+
+priv fn frees_fast_cli_partial(src: str, dst: str, patch_len: u64, fill: u8)
+    needs { std.sys.Fs, std.sys.Process, std.os.Libc } fails { std.sys.IoError, std.sys.Nonzero, std.os.Errno } {
+    cli_bulk_clone_cp(src, dst)?
+    let fd = std.sys.Fs.open(dst, .ReadWriteNoFollow)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let _ = fd.pwrite(Vec.filled(patch_len, fill), 0)?
+}
+
+test "FreesFast cli_findings shares bulk_clones across projects and batches git hardlinks and wide partials" {
+    provide { RealTime, Darwin, std.sys.Host, std.os.Libc, ScanSys, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("petal-ff-cli")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = project_fixture(tmp.path())?
+        defer close_fixture(root)
+
+        // External clone sources so clones stay partial/incomplete unless all members are inside one finding.
+        scan_file("$root/ext_pure.bin", 262144)?
+        scan_file("$root/ext_part.bin", 262144)?
+
+        // 8 JS projects with cloned node_modules (exercises shared bulk_clones across multiple project dirs).
+        for p in 0..8 {
+            fixture_file(root, "ws/app_$p/package.json")?
+            fixture_file(root, "ws/app_$p/pnpm-lock.yaml")?
+            std.sys.Fs.make_dir_all("$root/ws/app_$p/node_modules/pkg")?
+            cli_bulk_clone_cp("$root/ext_pure.bin", "$root/ws/app_$p/node_modules/pkg/ext.js")?
+            if p == 0 {
+                scan_file("$root/ws/app_0/node_modules/pkg/shared.js", 131072)?
+            } else {
+                cli_bulk_clone_cp("$root/ws/app_0/node_modules/pkg/shared.js", "$root/ws/app_$p/node_modules/pkg/shared.js")?
+            }
+        }
+
+        // Rust project with 72 partial clones in target/ (>= PARALLEL_PARTIALS_MIN = 64).
+        fixture_file(root, "ws/rust_app/Cargo.toml")?
+        std.sys.Fs.make_dir_all("$root/ws/rust_app/target/debug")?
+        for i in 0..72 {
+            frees_fast_cli_partial("$root/ext_part.bin", "$root/ws/rust_app/target/debug/obj_$i", 16384, ((i & 127) + 1).to_u8())?
+        }
+
+        // Two git repos with internal AND cross-repo hardlinked loose objects in .git/objects/aa and bb.
+        std.sys.Fs.make_dir_all("$root/ws/repo_a/.git/objects/aa")?
+        std.sys.Fs.make_dir_all("$root/ws/repo_a/.git/objects/bb")?
+        std.sys.Fs.make_dir_all("$root/ws/repo_b/.git/objects/aa")?
+        for i in 0..10 {
+            scan_file("$root/ws/repo_a/.git/objects/aa/obj_$i", 8192)?
+            std.os.link_bytes("$root/ws/repo_a/.git/objects/aa/obj_$i", "$root/ws/repo_a/.git/objects/aa/dup_$i")?
+            if i < 5 {
+                std.os.link_bytes("$root/ws/repo_a/.git/objects/aa/obj_$i", "$root/ws/repo_a/.git/objects/bb/cross_$i")?
+            }
+            scan_file("$root/ws/repo_b/.git/objects/aa/bobj_$i", 12288)?
+            std.os.link_bytes("$root/ws/repo_b/.git/objects/aa/bobj_$i", "$root/ws/repo_b/.git/objects/aa/bdup_$i")?
+        }
+        scan_file("$root/ws/repo_a/.git/objects/pack/p.pack", 131072)?
+
+        provide { UserHome(root.clone()) } {
+            let full = scan(root)
+            let ref_resolved = resolve_findings(full, from_tree_min(full, Bases.for_root(root), 1))
+            for r in mut ref_resolved {
+                if r.finding.title == "node_modules" || r.finding.title == "Cargo build files" {
+                    r.paths.sort()
+                }
+            }
+            let (effective, fast_resolved) = cli_findings(root, 1)
+            assert effective == root
+            assert fast_resolved.len() == ref_resolved.len()
+            assert fast_resolved.len() == 3
+            assert findings_summary(effective, fast_resolved) == findings_summary(full.root_path, ref_resolved)
+            assert findings_json(effective, fast_resolved) == findings_json(full.root_path, ref_resolved)
+        }
+    }
+}
+
 priv fn dir_lookup_findings_add(mut nodes: Vec<Node>, parent: u64, name: str, kind: Kind, size: u64) -> u64 {
     let ix = nodes.len()
     nodes[parent].children.push(ix)

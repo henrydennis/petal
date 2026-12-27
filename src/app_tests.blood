@@ -880,3 +880,80 @@ test "active scan poll skips redraws when stalled between updates and wakes on c
         check_scan_poll_redraws(w, clock)
     }
 }
+
+test "snapshots skips forward scan on sorted roots while preserving tail collision and unsorted parity" {
+    provide { std.sys.Host, std.os.Libc, Darwin, UserHome(""), RealTime } {
+        // 1. Wide sorted root without NOT_READABLE: O(1) tail check returns 0.
+        let nodes: Vec<Node> = [Node { name: "wide", size: 0, kind: .Dir }]
+        for i in 0..5000u64 {
+            let ix = nodes.len()
+            nodes.push(Node { name: "f$i", size: 10000 - i, kind: .File, parent: .Some(0) })
+            nodes[0].children.push(ix)
+            nodes[0].size += 10000 - i
+        }
+        let a = Petal { session: Session { root: "/wide", tree: Tree { root_path: "/wide", nodes, sorted: true } }, capture: true }
+        a.snapshots()
+        assert a.unreadable_size == 0
+
+        // 2. Sorted root with colliding NOT_READABLE slices and adjacent .Other slices in tail:
+        //    earliest (largest) NOT_READABLE wins.
+        let other_before = a.session.tree.nodes.len()
+        a.session.tree.nodes.push(Node { name: "macOS", size: 900, kind: .Other, parent: .Some(0) })
+        a.session.tree.nodes[0].children.push(other_before)
+        let nr_big = a.session.tree.nodes.len()
+        a.session.tree.nodes.push(Node { name: NOT_READABLE.clone(), size: 555, kind: .Other, parent: .Some(0) })
+        a.session.tree.nodes[0].children.push(nr_big)
+        let nr_small = a.session.tree.nodes.len()
+        a.session.tree.nodes.push(Node { name: NOT_READABLE.clone(), size: 111, kind: .Other, parent: .Some(0) })
+        a.session.tree.nodes[0].children.push(nr_small)
+        let other_after = a.session.tree.nodes.len()
+        a.session.tree.nodes.push(Node { name: SNAPSHOTS_AND_UNREADABLE.clone(), size: 50, kind: .Other, parent: .Some(0) })
+        a.session.tree.nodes[0].children.push(other_after)
+        a.snapshots()
+        assert a.unreadable_size == 555
+
+        // 3. Unsorted root with NOT_READABLE before normal children falls back to forward scan.
+        let u = ui_fixture()
+        u.session.tree.sorted = false
+        let nr_front = u.session.tree.nodes.len()
+        u.session.tree.nodes.push(Node { name: NOT_READABLE.clone(), size: 888, kind: .Other, parent: .Some(0) })
+        u.session.tree.nodes[0].children = [nr_front, 1, 2]
+        u.snapshots()
+        assert u.unreadable_size == 888
+    }
+}
+
+test "apply_window_resize gates findings_max clamping to the Findings page while clamping active views" {
+    let a = ui_fixture()
+    for i in 0..80u64 {
+        let ix = a.session.tree.nodes.len()
+        a.session.tree.nodes[0].children.push(ix)
+        a.session.tree.nodes.push(Node { name: "c$i", kind: .Dir, size: 1000, parent: .Some(0), items: 1 })
+        a.session.findings.push(Finding {
+            title: "Cache $i", blurb: "b", safety: .Safe, size: 1000 + i,
+            allocated: 1000 + i, path: .Some("/sample/c$i"), nodes: [ix], fix: .Trash
+        })
+    }
+    a.session.sync_findings()
+    a.show_layout(.Split)
+    a.scroll = 99999.0
+    a.nav.findings_scroll = 99999.0
+    a.nav.collector_scroll = 99999.0
+
+    // On Explore: resize clamps list scroll & collector scroll, skips findings_max().
+    apply_window_resize(mut a, 1020.0, 680.0)
+    assert a.width == 1020.0 && a.height == 680.0
+    assert a.scroll == a.scroll_max()
+    assert a.nav.collector_scroll == a.collector_max()
+    assert a.nav.findings_scroll == 99999.0
+
+    // On Collector: resize still skips findings_max().
+    a.nav.page = .Collector
+    apply_window_resize(mut a, 1060.0, 700.0)
+    assert a.nav.findings_scroll == 99999.0
+
+    // On Findings: resize clamps findings_scroll to findings_max().
+    a.nav.page = .Findings
+    apply_window_resize(mut a, 1100.0, 720.0)
+    assert a.nav.findings_scroll == a.findings_max() && a.nav.findings_scroll < 99999.0
+}

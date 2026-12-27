@@ -419,3 +419,123 @@ test "streaming JSON matches in-memory JSON byte-for-byte across escapes, multi-
     let err_res = provide { CliCaptureStdio(std.sync.Shared.share(err_cap)) } { write_scan_json(wide, 2, 1000) }
     assert err_res.is_err()
 }
+
+priv fn dir_cnt_assert_parity(tree: Tree, want_tracked: bool) {
+    assert tree.dir_count_tracked == want_tracked
+    let fast = folder_count(tree)
+    let dfs = folder_count_dfs(tree)
+    assert fast == dfs
+    if want_tracked { assert tree.dir_count + tree.folded_folders == dfs }
+}
+
+test "tracked folder_count matches DFS across scan modes, edge roots and untracked Tree literals" {
+    // 1. Hand-built untracked Tree literals always fall back cleanly to DFS.
+    let empty_literal = Tree {}
+    dir_cnt_assert_parity(empty_literal, false)
+    assert folder_count(empty_literal) == 0
+
+    let root_only_literal = Tree {
+        root_path: "/only",
+        nodes: [Node { name: "only", size: 0, kind: .Dir }],
+    }
+    dir_cnt_assert_parity(root_only_literal, false)
+    assert folder_count(root_only_literal) == 0
+
+    let manual = Tree {
+        root_path: "/manual",
+        nodes: [
+            Node { name: "manual", size: 100, items: 2, kind: .Dir, children: [1, 3, 4] },
+            Node { name: "sub", size: 60, items: 1, kind: .Dir, parent: .Some(0), children: [2] },
+            Node { name: "leaf_dir", size: 60, items: 1, kind: .Dir, parent: .Some(1), children: [5] },
+            Node { name: "top.txt", size: 20, items: 1, kind: .File, parent: .Some(0) },
+            Node { name: "slice", size: 20, items: 0, kind: .Other, parent: .Some(0) },
+            Node { name: "inner.txt", size: 60, items: 1, kind: .File, parent: .Some(2) },
+        ],
+        folded_folders: 5,
+    }
+    dir_cnt_assert_parity(manual, false)
+    assert folder_count(manual) == 7
+    let manual_doc = std.json.Cursor.new(scan_json(manual, 2, 20))
+    assert manual_doc.field("folders")?.as_u64()? == 7
+
+    provide { RealTime, Darwin, std.sys.Host, std.os.Libc, ScanSys, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("petal-pr-dc-cli")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let base = tmp.path()
+
+        // 2. Empty root across all ScanModes.
+        let empty_root = "$base/empty"
+        std.sys.Fs.make_dir_all(empty_root)?
+        provide { UserHome(empty_root.clone()) } {
+            let modes: Vec<ScanMode> = [.Full, .Live, .Report(0), .Report(1), .Report(2), .Report(100), .Findings]
+            for mode in modes {
+                let t = scan_tree(empty_root, mode)
+                dir_cnt_assert_parity(t, true)
+                assert folder_count(t) == 0 && t.dir_count == 0 && t.folded_folders == 0
+            }
+        }
+
+        // 3. File-only root across all ScanModes.
+        let files_root = "$base/files_only"
+        std.sys.Fs.make_dir_all(files_root)?
+        scan_file("$files_root/a.bin", 4096)?
+        scan_file("$files_root/b.bin", 8192)?
+        provide { UserHome(files_root.clone()) } {
+            let modes: Vec<ScanMode> = [.Full, .Live, .Report(0), .Report(1), .Report(2), .Report(100), .Findings]
+            for mode in modes {
+                let t = scan_tree(files_root, mode)
+                dir_cnt_assert_parity(t, true)
+                assert folder_count(t) == 0 && t.dir_count == 0 && t.folded_folders == 0
+            }
+        }
+
+        // 4. Unreadable root across ScanModes.
+        let locked_root = "$base/locked_root"
+        std.sys.Fs.make_dir_all(locked_root)?
+        let lfd = std.os.DirFd.open_dir_nofollow(locked_root)?
+        defer std.os.DirFd.close_quiet(move lfd)
+        std.os.fchmod(lfd.raw_fd(), 0)?
+        defer { let _ = try std.os.fchmod(lfd.raw_fd(), 448) }
+        provide { UserHome(base.clone()) } {
+            let modes: Vec<ScanMode> = [.Full, .Live, .Report(0), .Report(2), .Findings]
+            for mode in modes {
+                let t = scan_tree(locked_root, mode)
+                dir_cnt_assert_parity(t, true)
+                assert folder_count(t) == 0 && t.dir_count == 0 && t.folded_folders == 0
+            }
+        }
+
+        // 5. Rich multi-depth tree with hotspots, empty dirs, symlinks, hardlinks and an unreadable subdir.
+        let rich = "$base/rich"
+        scan_file("$rich/root.txt", 1024)?
+        scan_file("$rich/Downloads/a/b/c/d/deep.bin", 16384)?
+        scan_file("$rich/Library/Caches/App/sub/cache.bin", 8192)?
+        std.os.link_bytes("$rich/Downloads/a/b/c/d/deep.bin", "$rich/hardlink.bin")?
+        scan_file("$rich/project/src/mod/file.txt", 4096)?
+        std.sys.Fs.make_dir_all("$rich/project/empty_dir")?
+        std.os.symlink(rich, "$rich/project/loop_link")?
+        let locked_sub = "$rich/project/no_access"
+        std.sys.Fs.make_dir_all(locked_sub)?
+        let sfd = std.os.DirFd.open_dir_nofollow(locked_sub)?
+        defer std.os.DirFd.close_quiet(move sfd)
+        std.os.fchmod(sfd.raw_fd(), 0)?
+        defer { let _ = try std.os.fchmod(sfd.raw_fd(), 448) }
+
+        provide { UserHome(rich.clone()) } {
+            let full = scan_tree(rich, .Full)
+            dir_cnt_assert_parity(full, true)
+            let expected = folder_count_dfs(full)
+            assert expected == 14 && full.folded_folders == 0
+
+            let modes: Vec<ScanMode> = [.Live, .Report(0), .Report(1), .Report(2), .Report(6), .Report(100), .Findings]
+            for mode in modes {
+                let t = scan_tree(rich, mode)
+                dir_cnt_assert_parity(t, true)
+                assert folder_count(t) == expected
+                let json_depth: u64 = match mode { .Report(d) => d, _ => 2 }
+                let doc = std.json.Cursor.new(scan_json(t, json_depth, 20))
+                assert doc.field("folders")?.as_u64()? == expected
+            }
+        }
+    }
+}
