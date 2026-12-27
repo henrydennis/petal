@@ -4,6 +4,12 @@ namespace petal
 // annular wedges match analytical arcs from 250pt previews up to 4K displays.
 priv const RING_CHORD_TOL: f32 = 0.08
 priv const RING_MAX_SEGS: u64 = 512
+// Metal tri_vs rasterizes each TriInst as a +/-1.5pt padded AABB. Rings taller than
+// 60pt near 45-degree diagonals have large diagonal AABB overdraw; adaptively split
+// those spokes radially while leaving smaller windows (e.g. 1280x800, previews) at 1.
+priv const RING_RADIAL_SPLIT_MIN_DR: f32 = 60.0
+priv const RING_RADIAL_SPLIT_MAX: u64 = 4
+priv const RING_RADIAL_SPLIT_TRI_COST: f32 = 1400.0
 
 priv fn display_tint(m: ChartMark, tree: Tree, focus: u64, by: ColorBy, hover: Option<ChartHit>,
                      legend: Option<FileKind>, cover_all: bool) -> Tint {
@@ -37,48 +43,233 @@ priv fn ring_segment_count(r_out: f32, sweep: f32, full: bool) -> u64 {
     std.num.min(segs, RING_MAX_SEGS)
 }
 
+priv fn tri_padded_aabb_area(ax: f32, ay: f32, bx: f32, by: f32, cx: f32, cy: f32) -> f32 {
+    let min_x = std.num.min(ax, std.num.min(bx, cx))
+    let max_x = std.num.max(ax, std.num.max(bx, cx))
+    let min_y = std.num.min(ay, std.num.min(by, cy))
+    let max_y = std.num.max(ay, std.num.max(by, cy))
+    (max_x - min_x + 3.0) * (max_y - min_y + 3.0)
+}
+
+priv fn push_ring_quad(
+    mut out: Vec<ui.engine.TriInst>,
+    base: ui.engine.TriInst,
+    a: simd<f32, 2>, b: simd<f32, 2>, c: simd<f32, 2>, d: simd<f32, 2>,
+    sharp_start: bool, sharp_end: bool, sharp_inner: bool, sharp_outer: bool,
+) {
+    let pa = std.simd.f32x2.to_array(a)
+    let pb = std.simd.f32x2.to_array(b)
+    let pc = std.simd.f32x2.to_array(c)
+    let pd = std.simd.f32x2.to_array(d)
+    let area_ac = tri_padded_aabb_area(pa[0], pa[1], pb[0], pb[1], pc[0], pc[1])
+        + tri_padded_aabb_area(pa[0], pa[1], pc[0], pc[1], pd[0], pd[1])
+    let area_bd = tri_padded_aabb_area(pa[0], pa[1], pb[0], pb[1], pd[0], pd[1])
+        + tri_padded_aabb_area(pb[0], pb[1], pc[0], pc[1], pd[0], pd[1])
+    if area_bd < area_ac {
+        let f1: u32 = ui.engine.TRI_SHARP_BC
+            | (if sharp_start { ui.engine.TRI_SHARP_AB } else { 0u32 })
+            | (if sharp_inner { ui.engine.TRI_SHARP_CA } else { 0u32 })
+        let f2: u32 = ui.engine.TRI_SHARP_CA
+            | (if sharp_outer { ui.engine.TRI_SHARP_AB } else { 0u32 })
+            | (if sharp_end { ui.engine.TRI_SHARP_BC } else { 0u32 })
+        out.push(ui.engine.TriInst {
+            a, b, c: d,
+            meta: std.simd.u32x4.from_array([ui.engine.NO_CLIP, f1, 0u32, 0u32]),
+            ..base
+        })
+        out.push(ui.engine.TriInst {
+            a: b, b: c, c: d,
+            meta: std.simd.u32x4.from_array([ui.engine.NO_CLIP, f2, 0u32, 0u32]),
+            ..base
+        })
+    } else {
+        let f1: u32 = ui.engine.TRI_SHARP_CA
+            | (if sharp_start { ui.engine.TRI_SHARP_AB } else { 0u32 })
+            | (if sharp_outer { ui.engine.TRI_SHARP_BC } else { 0u32 })
+        let f2: u32 = ui.engine.TRI_SHARP_AB
+            | (if sharp_end { ui.engine.TRI_SHARP_BC } else { 0u32 })
+            | (if sharp_inner { ui.engine.TRI_SHARP_CA } else { 0u32 })
+        out.push(ui.engine.TriInst {
+            a, b, c,
+            meta: std.simd.u32x4.from_array([ui.engine.NO_CLIP, f1, 0u32, 0u32]),
+            ..base
+        })
+        out.push(ui.engine.TriInst {
+            a, b: c, c: d,
+            meta: std.simd.u32x4.from_array([ui.engine.NO_CLIP, f2, 0u32, 0u32]),
+            ..base
+        })
+    }
+}
+
+priv fn ring_spoke_splits(dr: f32, ds: f32, ca: f32, sa: f32) -> u64 {
+    if dr <= RING_RADIAL_SPLIT_MIN_DR { return 1 }
+    let ac = ca.abs()
+    let as_ = sa.abs()
+    // Splitting k -> k+1 saves dr^2*|sin(2a)|/(k*(k+1)) in diagonal AABB bloat
+    // at a cost of 2*(ds*|sin|+3)*(ds*|cos|+3) + TRI_COST per added sub-quad.
+    let gain_num = dr * dr * (2.0 * ac * as_)
+    let step_cost = 2.0 * (ds * as_ + 3.0) * (ds * ac + 3.0) + RING_RADIAL_SPLIT_TRI_COST
+    let k: u64 = 1
+    while k < RING_RADIAL_SPLIT_MAX && gain_num > (k * (k + 1)).to_f32() * step_cost {
+        k += 1
+    }
+    k
+}
+
+priv fn ring_wedge_tri_count(r_in: f32, r_out: f32, start: f32, end: f32, full: bool, segs: u64) -> u64 {
+    if r_in <= 0.0 { return segs }
+    let dr = r_out - r_in
+    if dr <= RING_RADIAL_SPLIT_MIN_DR { return segs * 2 }
+    let da = (end - start) / segs.to_f32()
+    let ds = (r_in + r_out) * 0.5 * da
+    let s0 = ring_spoke_splits(dr, ds, start.cos(), start.sin())
+    let total: u64 = if full { s0 * 2 } else { s0 }
+    for k in 1..segs {
+        let ang = start + k.to_f32() * da
+        total += ring_spoke_splits(dr, ds, ang.cos(), ang.sin()) * 2
+    }
+    if !full {
+        total += ring_spoke_splits(dr, ds, end.cos(), end.sin())
+    }
+    total
+}
+
+// The Metal shader tests both directions of a shared edge separately.
+// A binary grid keeps the two cross products consistent at pixel centers.
+// On the 1/32 pt grid each coordinate moves by at most 1/64 pt.
+priv fn ring_grid_point(x: f32, y: f32, snap: bool) -> simd<f32, 2> {
+    if !snap { return std.simd.f32x2.from_array([x, y]) }
+    std.simd.f32x2.from_array([(x * 32.0).round() / 32.0, (y * 32.0).round() / 32.0])
+}
+
 priv fn append_ring_wedge_segs(mut out: Vec<ui.engine.TriInst>, cx: f32, cy: f32,
                                r_in: f32, r_out: f32, start: f32, end: f32, full: bool, segs: u64, ink: ui.Color) {
     let base = ui.engine.tri_solid(0.0, 0.0, 0.0, 0.0, 0.0, 0.0, ink, 1.0, ui.engine.NO_CLIP, 0u32)
     let da = (end - start) / segs.to_f32()
+    let dr = r_out - r_in
     let c0 = start.cos()
     let s0 = start.sin()
-    let in_first = std.simd.f32x2.from_array([cx + r_in * c0, cy + r_in * s0])
-    let out_first = std.simd.f32x2.from_array([cx + r_out * c0, cy + r_out * s0])
-    let in_prev = in_first
-    let out_prev = out_first
+
+    // Fast path for center-touching fans and compact rings (dr <= 60pt, e.g. 1280x800 and previews):
+    // zero radial subdivision, AABB-minimal diagonal selection per quad.
+    if r_in <= 0.0 || dr <= RING_RADIAL_SPLIT_MIN_DR {
+        let in_first = std.simd.f32x2.from_array([cx + r_in * c0, cy + r_in * s0])
+        let out_first = std.simd.f32x2.from_array([cx + r_out * c0, cy + r_out * s0])
+        let in_prev = in_first
+        let out_prev = out_first
+        for k in 0..segs {
+            let last = k + 1 == segs
+            let (in_next, out_next) = if last && full {
+                (in_first, out_first)
+            } else {
+                let ang = if last { end } else { start + (k + 1).to_f32() * da }
+                let ca = ang.cos()
+                let sa = ang.sin()
+                (
+                    std.simd.f32x2.from_array([cx + r_in * ca, cy + r_in * sa]),
+                    std.simd.f32x2.from_array([cx + r_out * ca, cy + r_out * sa]),
+                )
+            }
+            let sharp_start = k > 0 || full
+            let sharp_end = !last || full
+            if r_in <= 0.0 {
+                let f1: u32 = (if sharp_end { ui.engine.TRI_SHARP_CA } else { 0u32 })
+                    | (if sharp_start { ui.engine.TRI_SHARP_AB } else { 0u32 })
+                out.push(ui.engine.TriInst {
+                    a: in_prev, b: out_prev, c: out_next,
+                    meta: std.simd.u32x4.from_array([ui.engine.NO_CLIP, f1, 0u32, 0u32]),
+                    ..base
+                })
+            } else {
+                // Keep internal quad diagonals and inter-segment seams sharp (exact top-left
+                // coverage) while inner, outer, and external radial edges stay analytically AA.
+                push_ring_quad(mut out, base, in_prev, out_prev, out_next, in_next, sharp_start, sharp_end, false, false)
+            }
+            in_prev = in_next
+            out_prev = out_next
+        }
+        return
+    }
+
+    // Adaptive watertight spoke-based radial splitting for tall diagonal rings (dr > 60pt).
+    // Adjacent segments always share bit-exact vertices along every spoke (zero T-junctions).
+    let ds = (r_in + r_out) * 0.5 * da
+    let prev_m = ring_spoke_splits(dr, ds, c0, s0)
+    let first_m = prev_m
+    // Leave very narrow wedges alone so nearby spokes stay distinct.
+    let snap = r_in * da > 0.125
+    let zero_pt = std.simd.f32x2.from_array([0.0, 0.0])
+    let l_pts: [simd<f32, 2>; 5] = [zero_pt; 5]
+    let r_pts: [simd<f32, 2>; 5] = [zero_pt; 5]
+    let first_pts: [simd<f32, 2>; 5] = [zero_pt; 5]
+    for s in 0..(prev_m + 1) {
+        let r = if s == 0 { r_in } else if s == prev_m { r_out } else { r_in + dr * (s.to_f32() / prev_m.to_f32()) }
+        let pt = ring_grid_point(cx + r * c0, cy + r * s0, snap)
+        l_pts[s] = pt
+        first_pts[s] = pt
+    }
+
     for k in 0..segs {
         let last = k + 1 == segs
-        let (in_next, out_next) = if last && full {
-            (in_first, out_first)
+        let next_m: u64 = 1
+        if last && full {
+            next_m = first_m
+            for s in 0..(next_m + 1) { r_pts[s] = first_pts[s] }
         } else {
             let ang = if last { end } else { start + (k + 1).to_f32() * da }
             let ca = ang.cos()
             let sa = ang.sin()
-            (
-                std.simd.f32x2.from_array([cx + r_in * ca, cy + r_in * sa]),
-                std.simd.f32x2.from_array([cx + r_out * ca, cy + r_out * sa]),
-            )
+            next_m = ring_spoke_splits(dr, ds, ca, sa)
+            for s in 0..(next_m + 1) {
+                let r = if s == 0 { r_in } else if s == next_m { r_out } else { r_in + dr * (s.to_f32() / next_m.to_f32()) }
+                r_pts[s] = ring_grid_point(cx + r * ca, cy + r * sa, snap)
+            }
         }
-        // Keep internal quad diagonals and inter-segment seams sharp (exact top-left
-        // coverage) while inner, outer, and external radial edges stay analytically AA.
-        let f1_ca: u32 = if r_in > 0.0 || !last || full { ui.engine.TRI_SHARP_CA } else { 0u32 }
-        let f1: u32 = f1_ca | (if k > 0 || full { ui.engine.TRI_SHARP_AB } else { 0u32 })
-        out.push(ui.engine.TriInst {
-            a: in_prev, b: out_prev, c: out_next,
-            meta: std.simd.u32x4.from_array([ui.engine.NO_CLIP, f1, 0u32, 0u32]),
-            ..base
-        })
-        if r_in > 0.0 {
-            let f2: u32 = ui.engine.TRI_SHARP_AB | (if !last || full { ui.engine.TRI_SHARP_BC } else { 0u32 })
-            out.push(ui.engine.TriInst {
-                a: in_prev, b: out_next, c: in_next,
-                meta: std.simd.u32x4.from_array([ui.engine.NO_CLIP, f2, 0u32, 0u32]),
-                ..base
-            })
+        let sharp_start = k > 0 || full
+        let sharp_end = !last || full
+        if prev_m == next_m {
+            for s in 0..prev_m {
+                push_ring_quad(
+                    mut out, base,
+                    l_pts[s], l_pts[s + 1], r_pts[s + 1], r_pts[s],
+                    sharp_start, sharp_end, s > 0, s + 1 < prev_m,
+                )
+            }
+        } else {
+            // Watertight spoke-transition strip: emits exact prev_m + next_m positive-winding triangles.
+            let i: u64 = 0
+            let j: u64 = 0
+            while i < prev_m || j < next_m {
+                if j == next_m || (i < prev_m && (i + 1) * next_m <= (j + 1) * prev_m) {
+                    let is_outer = i + 1 == prev_m && j == next_m
+                    let is_inner = i == 0 && j == 0
+                    let fl: u32 = (if sharp_start { ui.engine.TRI_SHARP_AB } else { 0u32 })
+                        | (if !is_outer { ui.engine.TRI_SHARP_BC } else { 0u32 })
+                        | (if !is_inner { ui.engine.TRI_SHARP_CA } else { 0u32 })
+                    out.push(ui.engine.TriInst {
+                        a: l_pts[i], b: l_pts[i + 1], c: r_pts[j],
+                        meta: std.simd.u32x4.from_array([ui.engine.NO_CLIP, fl, 0u32, 0u32]),
+                        ..base
+                    })
+                    i += 1
+                } else {
+                    let is_outer = i == prev_m && j + 1 == next_m
+                    let is_inner = i == 0 && j == 0
+                    let fl: u32 = (if !is_outer { ui.engine.TRI_SHARP_AB } else { 0u32 })
+                        | (if sharp_end { ui.engine.TRI_SHARP_BC } else { 0u32 })
+                        | (if !is_inner { ui.engine.TRI_SHARP_CA } else { 0u32 })
+                    out.push(ui.engine.TriInst {
+                        a: l_pts[i], b: r_pts[j + 1], c: r_pts[j],
+                        meta: std.simd.u32x4.from_array([ui.engine.NO_CLIP, fl, 0u32, 0u32]),
+                        ..base
+                    })
+                    j += 1
+                }
+            }
         }
-        in_prev = in_next
-        out_prev = out_next
+        prev_m = next_m
+        for s in 0..(next_m + 1) { l_pts[s] = r_pts[s] }
     }
 }
 
@@ -131,18 +322,17 @@ priv fn rebuild_ring_mesh(mut c: Chart) {
     for m in c.marks {
         let count: u64 = if ring_wedge_geom(m.at, gap_px, m.tint.alpha) is .Some(g) {
             let segs = ring_segment_count(g.r_out, g.end - g.start, g.full)
-            if g.r_in > 0.0 { segs * 2 } else { segs }
+            ring_wedge_tri_count(g.r_in, g.r_out, g.start, g.end, g.full, segs)
         } else { 0 }
         c.ring_mesh.counts.push(count)
         total_tris += count
     }
     c.ring_mesh.tris.reserve(total_tris)
     for i in 0..c.marks.len() {
-        let count = c.ring_mesh.counts[i]
-        if count == 0 { continue }
+        if c.ring_mesh.counts[i] == 0 { continue }
         let m = c.marks[i]
         if ring_wedge_geom(m.at, gap_px, m.tint.alpha) is .Some(g) {
-            let segs = if g.r_in > 0.0 { count / 2 } else { count }
+            let segs = ring_segment_count(g.r_out, g.end - g.start, g.full)
             let ink = ui.Color.from_rgb(m.tint.rgb(), m.tint.alpha)
             append_ring_wedge_segs(mut c.ring_mesh.tris, cx, cy, g.r_in, g.r_out, g.start, g.end, g.full, segs, ink)
         }
@@ -157,7 +347,7 @@ priv fn ring_mesh(c: Chart, colors: Vec<Tint>) -> Vec<ui.engine.TriInst> {
     for i in 0..c.marks.len() {
         if ring_wedge_geom(c.marks[i].at, gap_px, colors[i].alpha) is .Some(g) {
             let segs = ring_segment_count(g.r_out, g.end - g.start, g.full)
-            total_tris += if g.r_in > 0.0 { segs * 2 } else { segs }
+            total_tris += ring_wedge_tri_count(g.r_in, g.r_out, g.start, g.end, g.full, segs)
         }
     }
     let tris = Vec.with_capacity<ui.engine.TriInst>(total_tris)
