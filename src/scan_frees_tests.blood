@@ -981,3 +981,210 @@ test "BulkFb unavailable bulk on one selection root cannot hide sharing on the n
         assert fault.calls.load(.Relaxed) >= 2
     }
 }
+
+priv fn selroots_ref_selected_ancestor(selected: Set<str>, path: str) -> bool {
+    for i in 0..path.len() {
+        if path.byte(i) != '/' { continue }
+        if selected.contains_str(path[0..i]) { return true }
+        if i + 1 < path.len() && selected.contains_str(path[0..i + 1]) { return true }
+    }
+    false
+}
+
+priv fn selroots_ref(paths: Vec<str>) -> Vec<u64> {
+    let selected = Set.with_capacity<str>(paths.len())
+    let roots = Vec.with_capacity<u64>(paths.len())
+    for i in 0..paths.len() {
+        if selected.insert_str_view(paths[i]) { roots.push(i) }
+    }
+    roots.retain { i => !selroots_ref_selected_ancestor(selected, paths[i]) }
+    roots
+}
+
+priv fn selroots_next_perm(mut perm: Vec<u64>) -> bool {
+    let n = perm.len()
+    if n < 2 { return false }
+    let i = n - 2
+    while perm[i] >= perm[i + 1] {
+        if i == 0 { return false }
+        i -= 1
+    }
+    let j = n - 1
+    while perm[j] <= perm[i] { j -= 1 }
+    let tmp = perm[i]
+    perm[i] = perm[j]
+    perm[j] = tmp
+    let lo = i + 1
+    let hi = n - 1
+    while lo < hi {
+        let t = perm[lo]
+        perm[lo] = perm[hi]
+        perm[hi] = t
+        lo += 1
+        hi -= 1
+    }
+    true
+}
+
+priv fn selroots_rng_next(mut state: u64) -> u64 {
+    let x = state
+    x ^= x << 13
+    x ^= x >> 7
+    x ^= x << 17
+    state = x
+    x
+}
+
+test "selection roots ASCII slash ordering trap across all 5040 permutations" {
+    let base: Vec<str> = [
+        "/a/b", "/a/b-c", "/a/b.d", "/a/b c", "/a/b!e", "/a/b/child", "/a/b/sub/leaf"
+    ]
+    let perm: Vec<u64> = [0, 1, 2, 3, 4, 5, 6]
+    let count: u64 = 0
+    loop {
+        let input = Vec.with_capacity<str>(base.len())
+        for k in 0..perm.len() { input.push(base[perm[k]].clone()) }
+        let got = selection_roots(input)
+        let want = selroots_ref(input)
+        assert got == want
+        assert got.len() == 5
+        for idx in got {
+            assert input[idx] != "/a/b/child" && input[idx] != "/a/b/sub/leaf"
+        }
+        count += 1
+        if !selroots_next_perm(mut perm) { break }
+    }
+    assert count == 5040
+}
+
+test "selection roots edge cases match reference bit-for-bit" {
+    let cases: Vec<Vec<str>> = [
+        [],
+        [""],
+        ["/"],
+        ["/a/b"],
+        ["/a/b", "/a/b"],
+        ["/a/b", "/a/b/c"],
+        ["/a/b/c", "/a/b"],
+        ["/a/b", "/a/b-c"],
+        ["/a/b-c", "/a/b"],
+        ["/a/b/", "/a/b"],
+        ["/a/b", "/a/b/"],
+        ["", "/", "/a", "a/b", "a", ""],
+        ["/a", "", "b/c", "/b", "b"],
+        ["/", "//", "///", "/a", "/a/b"],
+        ["//", "/a", "//a", "///", "/"],
+        ["/a//b", "/a/", "/a", "/a//b/c", "/a//"],
+        ["/a//b", "/a//b/c", "/a//b-d", "/a//b.e", "/a//"],
+        ["/a/b/", "/a/b/c", "/a/b-c", "/a/b/d", "/a/b/"],
+        ["a/b", "a/b-c", "a/b.d", "a/b c", "a/b!e", "a/b/c", "a/b/"],
+        ["a/b/", "a/b/c", "a/b-c", "a/b", "ab", "a/", "a"],
+        ["/tmp/é/sub", "/tmp/é-other", "/tmp/é", "/tmp/é/"],
+        ["/x/0", "/x/!", "/x/-", "/x/.", "/x/", "/x", "/x/ /a", "/x/ "],
+        // Long shared prefix (> 8 bytes) with punctuation divergence right at boundary and past boundary.
+        [
+            "/very/long/shared/prefix/dir",
+            "/very/long/shared/prefix/dir-old",
+            "/very/long/shared/prefix/dir.bak",
+            "/very/long/shared/prefix/dir copy",
+            "/very/long/shared/prefix/dir!1",
+            "/very/long/shared/prefix/dir/sub/file",
+            "/very/long/shared/prefix/dir/a",
+            "/very/long/shared/prefix/dir/",
+        ],
+    ]
+    for c in cases {
+        assert selection_roots(c) == selroots_ref(c)
+    }
+
+    // Deep depth-40 trees: single root covering deep leaves, plus punctuation siblings at depth 40.
+    let deep_prefix = ""
+    for d in 0..39 { deep_prefix.push("/d$d") }
+    let deep: Vec<str> = [
+        "$deep_prefix/node-sib/leaf",
+        "$deep_prefix/node/child/grandchild",
+        "$deep_prefix/node.ext",
+        "$deep_prefix/node",
+        "$deep_prefix/node!bang/x",
+        "$deep_prefix/node/",
+        "$deep_prefix/node/a/b/c",
+        "$deep_prefix/node-sib",
+    ]
+    assert selection_roots(deep) == selroots_ref(deep)
+    assert selection_roots(deep) == [2, 3, 4, 7]
+
+    // Exhaustive check of every ASCII byte in 0x20..=0x35 right after "/a/b".
+    let punct: Vec<str> = [
+        "/a/b/child", "/a/b/sub/leaf", "/a/b", "/a/b/",
+        "/a/b x", "/a/b!x", "/a/b\"x", "/a/b#x", "/a/b$$x", "/a/b%x",
+        "/a/b&x", "/a/b'x", "/a/b(x", "/a/b)x", "/a/b*x", "/a/b+x",
+        "/a/b,x", "/a/b-x", "/a/b.x", "/a/b/x", "/a/b0x", "/a/b1x",
+        "/a/b2x", "/a/b3x", "/a/b4x", "/a/b5x",
+    ]
+    assert selection_roots(punct) == selroots_ref(punct)
+    // Reverse order as well.
+    let punct_rev = Vec.with_capacity<str>(punct.len())
+    for k in 0..punct.len() { punct_rev.push(punct[punct.len() - 1 - k].clone()) }
+    assert selection_roots(punct_rev) == selroots_ref(punct_rev)
+}
+
+test "selection roots randomized fuzz matches reference across 320 tricky path sets" {
+    let tokens: Vec<str> = [
+        "a", "b", "ab", "a-b", "a.b", "a b", "a!b", "a#b", "a0", "a1",
+        "dir", "dir-old", "dir.bak", "dir copy", "é", "longcomponentname", ""
+    ]
+    let rng: u64 = 0x9E37_79B9_7F4A_7C15
+    for trial in 0..320 {
+        let mode = trial % 4
+        let count = (selroots_rng_next(mut rng) % 85) + 1
+        let shared = if mode == 0 {
+            ""
+        } else if mode == 1 {
+            "/"
+        } else if mode == 2 {
+            "/shared/prefix/root"
+        } else {
+            "/deep/common/lcp/segment/01/02/03/04"
+        }
+        let paths = Vec.with_capacity<str>(count)
+        for _ in 0..count {
+            let r = selroots_rng_next(mut rng)
+            let kind = r % 20
+            if kind == 0 {
+                paths.push("")
+                continue
+            }
+            if kind == 1 {
+                paths.push("/")
+                continue
+            }
+            if kind == 2 && !paths.is_empty() {
+                let dup_ix = selroots_rng_next(mut rng) % paths.len()
+                paths.push(paths[dup_ix].clone())
+                continue
+            }
+            let p = shared.clone()
+            let depth = (selroots_rng_next(mut rng) % 6) + 1
+            for d in 0..depth {
+                let tok = tokens[selroots_rng_next(mut rng) % tokens.len()]
+                if d > 0 || !p.is_empty() {
+                    if !p.ends_with("/") { p.push("/") }
+                } else if (selroots_rng_next(mut rng) & 1) == 0 {
+                    p.push("/")
+                }
+                p.push(tok)
+            }
+            let tail = selroots_rng_next(mut rng) % 10
+            if tail == 0 { p.push("/") }
+            else if tail == 1 { p.push("//") }
+            else if tail == 2 { p.push("-x") }
+            else if tail == 3 { p.push(".y") }
+            else if tail == 4 { p.push(" z") }
+            else if tail == 5 { p.push("!w") }
+            paths.push(move p)
+        }
+        let got = selection_roots(paths)
+        let want = selroots_ref(paths)
+        assert got == want
+    }
+}
