@@ -419,8 +419,39 @@ the space released by removing test files, then detaches and removes the image.
 
 `bench/ab.sh` runs two builds alternately and compares their medians. It checks the file,
 node and byte counts before reporting a result. See [docs/PERFORMANCE.md](docs/PERFORMANCE.md)
-for the method and measurements. Node.js and npm are only used for
-[release notes and version management](.changeset/README.md).
+for the method and measurements. Node.js runs the CI checks and npm manages
+[release notes and versions](.changeset/README.md). The app uses neither at runtime.
+
+### Continuous integration
+
+[CI](.github/workflows/ci.yml) uses [standard GitHub-hosted runners](https://docs.github.com/en/actions/reference/runners/github-hosted-runners#standard-github-hosted-runners-for-public-repositories),
+which are free for public repositories. New pushes supersede earlier first attempts
+on the same PR or branch. Reruns use a separate queue so an old retry cannot
+displace a pending check for a newer revision.
+
+1. **checks** runs on Ubuntu ARM64. It verifies version metadata, tests CI recovery,
+   checks and lints the Blood sources, and tests and evaluates the trainer.
+2. **test** runs on Apple silicon with macOS 15 after the Linux checks pass.
+   It runs the full release suite, builds an ad hoc disk image, and verifies the
+   packaged app and CLI. A green Linux check alone does not verify the Mac build.
+
+If GitHub fails to assign a Mac, [recovery](.github/workflows/retry-macos.yml)
+can requeue just that job. It stops at four total attempts, including any fork
+approval attempt. It skips failed tests, manual cancellations and incomplete
+job lists. When GitHub omits the PR number for a fork, recovery requires exactly
+one PR from that branch, including closed PRs in the count.
+
+Immediately before submitting a retry, recovery checks that the original PR
+is open at the same commit or that `main` still points to the failed commit.
+GitHub's [job rerun API](https://docs.github.com/en/rest/actions/workflow-runs#re-run-a-job-from-a-workflow-run)
+accepts no expected commit, so a push or PR closure during submission can
+still leave an older job in the Mac queue. If recovery skips a run or capacity
+remains unavailable, use **Re-run jobs** when a Mac is available.
+
+PR jobs have read-only repository access. Recovery runs trusted code from the
+default branch and reads GitHub metadata only. To check the retry rules
+locally, run `node --test .github/scripts/retry-macos.test.mjs`. When updating
+Blood, update both pinned checksums in [the installer](.github/scripts/install-blood.sh).
 
 ### Screenshots and video without Screen Recording permission
 
