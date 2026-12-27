@@ -1,6 +1,11 @@
 namespace petal
 
 pub const MAX_TARGETED_FILES: u64 = 16
+priv const MAX_ADAPTIVE_TARGETED_FILES: u64 = 512
+
+priv fn targeted_file_limit(child_count: u64) -> u64 {
+    std.num.clamp(child_count / 32, MAX_TARGETED_FILES, MAX_ADAPTIVE_TARGETED_FILES)
+}
 
 // The same flat representation crosses the administrator boundary. A listed
 // folder contains just files and new directories. Existing folders retain IDs.
@@ -59,23 +64,21 @@ priv fn valid_entry_name(name: str) -> bool {
 // falls back cleanly to a full directory listing.
 priv fn read_targeted(listing_path: str, stale: Stale, rules: Rules,
                       cancelled: std.sync.Atomic<bool>) -> Option<Fresh> needs { ScanSys, std.os.Libc } {
-    if stale.files.is_empty() || stale.files.len() > MAX_TARGETED_FILES { return .None }
+    if stale.files.is_empty() || stale.files.len() > MAX_ADAPTIVE_TARGETED_FILES { return .None }
     let dir = std.os.DirFd.open_dir_nofollow(listing_path) catch { std.os.Errno { .. } => return .None }
     defer std.os.DirFd.close_quiet(move dir)
-    let seen: Set<Inode> = Set.new()
+    let seen: Set<Inode> = Set.with_capacity(stale.files.len())
     let patches: Vec<FilePatch> = Vec.with_capacity(stale.files.len())
     for name in stale.files {
         if cancelled.load(.Relaxed) { return .Some(Fresh { ix: stale.ix }) }
         if !valid_entry_name(name) { return .None }
-        match entry_at(dir, name) {
+        match targeted_entry_at(dir, name) {
             .Missing => patches.push(FilePatch { name: name.clone(), present: false, size: 0 })
-            .Error => return .None
+            .Mismatch | .Error => return .None
             .Found(entry) => {
                 if entry.is_dir || entry.nlink > 1 || entry.dataless { return .None }
                 if entry.id.dev != rules.device && entry.id.dev != rules.data_device { return .None }
                 if !seen.insert(entry.id) { return .None }
-                let .Some(exact) = exact_entry_name(dir.raw_fd(), name) else { return .None }
-                if exact != name { return .None }
                 patches.push(FilePatch { name: name.clone(), present: true, size: entry.size })
             }
         }
@@ -221,6 +224,203 @@ priv struct StructuralDelta {
     new_catalog_files: Vec<u64> = [],
 }
 
+priv fn exact_name_hash(s: str) -> u64 {
+    let h: u64 = 14695981039346656037
+    for i in 0..s.len() {
+        h = (h ^ s.byte(i).to_u64()).wrapping_mul(1099511628211)
+    }
+    h
+}
+
+priv fn patch_targeted_match_small(tree: Tree, children: Vec<u64>, deduped: Vec<FilePatch>,
+                                   mut matched: Vec<Option<u64>>, mut matched_pos: Vec<u64>) {
+    let n_dedup = deduped.len()
+    let target_lens: [u64; 16] = [0; 16]
+    let target_hashes: [u64; 16] = [0; 16]
+    let len_mask: u64 = 0
+    let has_long = false
+    let mask_mid: u64 = 0
+    let mask_prev: u64 = 0
+    let mask_first: u64 = 0
+    let mask_last: u64 = 0
+    let bloom1: u64 = 0
+    let bloom2: u64 = 0
+    let bloom3: u64 = 0
+    for j in 0..n_dedup {
+        let nm = deduped[j].name
+        let nl = nm.len()
+        let h = exact_name_hash(nm)
+        target_lens[j] = nl
+        target_hashes[j] = h
+        if nl < 64 { len_mask = len_mask | (1u64 << nl) } else { has_long = true }
+        if nl > 0 {
+            let pm = nl >> 1
+            let pp = if pm > 0 { pm - 1 } else { 0 }
+            mask_mid = mask_mid | (1u64 << (nm.byte(pm) & 63))
+            mask_prev = mask_prev | (1u64 << (nm.byte(pp) & 63))
+            mask_first = mask_first | (1u64 << (nm.byte(0) & 63))
+            mask_last = mask_last | (1u64 << (nm.byte(nl - 1) & 63))
+        }
+        bloom1 = bloom1 | (1u64 << (h & 63))
+        bloom2 = bloom2 | (1u64 << ((h >> 6) & 63))
+        bloom3 = bloom3 | (1u64 << ((h >> 12) & 63))
+    }
+    let remaining = n_dedup
+    for i in 0..children.len() {
+        let c = children[i]
+        let cname = tree.nodes[c].name
+        let clen = cname.len()
+        if clen < 64 {
+            if (len_mask & (1u64 << clen)) == 0 { continue }
+        } else if !has_long { continue }
+        if clen > 0 {
+            let pm = clen >> 1
+            if (mask_mid & (1u64 << (cname.byte(pm) & 63))) == 0 { continue }
+            let pp = if pm > 0 { pm - 1 } else { 0 }
+            if (mask_prev & (1u64 << (cname.byte(pp) & 63))) == 0 { continue }
+            if (mask_first & (1u64 << (cname.byte(0) & 63))) == 0 { continue }
+            if (mask_last & (1u64 << (cname.byte(clen - 1) & 63))) == 0 { continue }
+        }
+        let h = exact_name_hash(cname)
+        if (bloom1 & (1u64 << (h & 63))) == 0 { continue }
+        if (bloom2 & (1u64 << ((h >> 6) & 63))) == 0 { continue }
+        if (bloom3 & (1u64 << ((h >> 12) & 63))) == 0 { continue }
+        for j in 0..n_dedup {
+            if target_hashes[j] == h && target_lens[j] == clen && matched[j].is_none() && cname == deduped[j].name {
+                matched[j] = .Some(c)
+                matched_pos[j] = i
+                remaining -= 1
+                break
+            }
+        }
+        if remaining == 0 { break }
+    }
+}
+
+priv fn patch_targeted_match_wide(tree: Tree, children: Vec<u64>, deduped: Vec<FilePatch>,
+                                  mut matched: Vec<Option<u64>>, mut matched_pos: Vec<u64>) {
+    let n_dedup = deduped.len()
+    let target_lens: [u64; 512] = [0; 512]
+    let target_hashes: [u64; 512] = [0; 512]
+    let bloom: [u64; 64] = [0; 64]
+    let tab_idx: [u32; 1024] = [0; 1024]
+    let len_mask: u64 = 0
+    let has_long = false
+    let mask_mid: u64 = 0
+    let mask_prev: u64 = 0
+    let mask_first: u64 = 0
+    let mask_last: u64 = 0
+    for j in 0..n_dedup {
+        let nm = deduped[j].name
+        let nl = nm.len()
+        let h = exact_name_hash(nm)
+        let x = mix_hash64(h)
+        target_lens[j] = nl
+        target_hashes[j] = h
+        if nl < 64 { len_mask = len_mask | (1u64 << nl) } else { has_long = true }
+        if nl > 0 {
+            let pm = nl >> 1
+            let pp = if pm > 0 { pm - 1 } else { 0 }
+            mask_mid = mask_mid | (1u64 << (nm.byte(pm) & 63))
+            mask_prev = mask_prev | (1u64 << (nm.byte(pp) & 63))
+            mask_first = mask_first | (1u64 << (nm.byte(0) & 63))
+            mask_last = mask_last | (1u64 << (nm.byte(nl - 1) & 63))
+        }
+        let b1 = x & 4095
+        let b2 = (x >> 12) & 4095
+        let b3 = (x >> 24) & 4095
+        let b4 = (x >> 36) & 4095
+        bloom[b1 >> 6] = bloom[b1 >> 6] | (1u64 << (b1 & 63))
+        bloom[b2 >> 6] = bloom[b2 >> 6] | (1u64 << (b2 & 63))
+        bloom[b3 >> 6] = bloom[b3 >> 6] | (1u64 << (b3 & 63))
+        bloom[b4 >> 6] = bloom[b4 >> 6] | (1u64 << (b4 & 63))
+        let slot = x & 1023
+        while tab_idx[slot] != 0 { slot = (slot + 1) & 1023 }
+        tab_idx[slot] = (j + 1).to_u32()
+    }
+    let remaining = n_dedup
+    for i in 0..children.len() {
+        let c = children[i]
+        let cname = tree.nodes[c].name
+        let clen = cname.len()
+        if clen < 64 {
+            if (len_mask & (1u64 << clen)) == 0 { continue }
+        } else if !has_long { continue }
+        if clen > 0 {
+            let pm = clen >> 1
+            if (mask_mid & (1u64 << (cname.byte(pm) & 63))) == 0 { continue }
+            let pp = if pm > 0 { pm - 1 } else { 0 }
+            if (mask_prev & (1u64 << (cname.byte(pp) & 63))) == 0 { continue }
+            if (mask_first & (1u64 << (cname.byte(0) & 63))) == 0 { continue }
+            if (mask_last & (1u64 << (cname.byte(clen - 1) & 63))) == 0 { continue }
+        }
+        let h = exact_name_hash(cname)
+        let x = mix_hash64(h)
+        let b1 = x & 4095
+        if (bloom[b1 >> 6] & (1u64 << (b1 & 63))) == 0 { continue }
+        let b2 = (x >> 12) & 4095
+        if (bloom[b2 >> 6] & (1u64 << (b2 & 63))) == 0 { continue }
+        let b3 = (x >> 24) & 4095
+        if (bloom[b3 >> 6] & (1u64 << (b3 & 63))) == 0 { continue }
+        let b4 = (x >> 36) & 4095
+        if (bloom[b4 >> 6] & (1u64 << (b4 & 63))) == 0 { continue }
+        let slot = x & 1023
+        while tab_idx[slot] != 0 {
+            let k = (tab_idx[slot] - 1).to_u64()
+            if target_hashes[k] == h && target_lens[k] == clen && matched[k].is_none() && cname == deduped[k].name {
+                matched[k] = .Some(c)
+                matched_pos[k] = i
+                remaining -= 1
+                break
+            }
+            slot = (slot + 1) & 1023
+        }
+        if remaining == 0 { break }
+    }
+}
+
+priv fn patch_targeted_match_map(tree: Tree, children: Vec<u64>, deduped: Vec<FilePatch>,
+                                 mut matched: Vec<Option<u64>>, mut matched_pos: Vec<u64>) {
+    let n_dedup = deduped.len()
+    let want: Map<str, u64> = Map.with_capacity(n_dedup)
+    let bloom: [u64; 64] = [0; 64]
+    let len_mask: u64 = 0
+    let has_long = false
+    for i in 0..n_dedup {
+        let nm = deduped[i].name
+        let nl = nm.len()
+        if nl < 64 { len_mask = len_mask | (1u64 << nl) } else { has_long = true }
+        let x = mix_hash64(exact_name_hash(nm))
+        let b1 = x & 4095
+        let b2 = (x >> 12) & 4095
+        bloom[b1 >> 6] = bloom[b1 >> 6] | (1u64 << (b1 & 63))
+        bloom[b2 >> 6] = bloom[b2 >> 6] | (1u64 << (b2 & 63))
+        want.insert(nm.clone(), i)
+    }
+    let remaining = want.len()
+    for i in 0..children.len() {
+        let c = children[i]
+        let cname = tree.nodes[c].name
+        let clen = cname.len()
+        if clen < 64 {
+            if (len_mask & (1u64 << clen)) == 0 { continue }
+        } else if !has_long { continue }
+        let x = mix_hash64(exact_name_hash(cname))
+        let b1 = x & 4095
+        if (bloom[b1 >> 6] & (1u64 << (b1 & 63))) == 0 { continue }
+        let b2 = (x >> 12) & 4095
+        if (bloom[b2 >> 6] & (1u64 << (b2 & 63))) == 0 { continue }
+        if want.lookup_str(cname) is .Some(k) {
+            if matched[k].is_none() {
+                matched[k] = .Some(c)
+                matched_pos[k] = i
+                remaining -= 1
+                if remaining == 0 { break }
+            }
+        }
+    }
+}
+
 priv fn patch_targeted(mut tree: Tree, ix: u64, move files: Vec<FilePatch>, mut newly_freed: Vec<u64>,
                        catalog_names: Set<str>, mut delta: StructuralDelta) {
     if files.is_empty() { return }
@@ -228,8 +428,8 @@ priv fn patch_targeted(mut tree: Tree, ix: u64, move files: Vec<FilePatch>, mut 
     let need_shallow = false
     // Keep only the last patch per filename if a caller supplied duplicates.
     let deduped: Vec<FilePatch> = if files.len() <= 1 { move files } else {
-        let seen: Map<str, u64> = Map.new()
-        let out: Vec<FilePatch> = []
+        let seen: Map<str, u64> = Map.with_capacity(files.len())
+        let out: Vec<FilePatch> = Vec.with_capacity(files.len())
         for p in move files {
             if seen.lookup_str(p.name) is .Some(pos) {
                 out[pos] = move p
@@ -262,53 +462,12 @@ priv fn patch_targeted(mut tree: Tree, ix: u64, move files: Vec<FilePatch>, mut 
                 break
             }
         }
+    } else if n_dedup <= MAX_TARGETED_FILES {
+        patch_targeted_match_small(tree, children, deduped, mut matched, mut matched_pos)
+    } else if n_dedup <= MAX_ADAPTIVE_TARGETED_FILES {
+        patch_targeted_match_wide(tree, children, deduped, mut matched, mut matched_pos)
     } else {
-        let want: Map<str, u64> = Map.with_capacity(n_dedup)
-        let len_mask: u64 = 0
-        let has_long = false
-        let mask_mid: u64 = 0
-        let mask_prev: u64 = 0
-        let mask_first: u64 = 0
-        let mask_last: u64 = 0
-        for i in 0..n_dedup {
-            let nm = deduped[i].name
-            let nl = nm.len()
-            if nl < 64 { len_mask = len_mask | (1u64 << nl) } else { has_long = true }
-            if nl > 0 {
-                let pm = nl >> 1
-                let pp = if pm > 0 { pm - 1 } else { 0 }
-                mask_mid = mask_mid | (1u64 << (nm.byte(pm) & 63))
-                mask_prev = mask_prev | (1u64 << (nm.byte(pp) & 63))
-                mask_first = mask_first | (1u64 << (nm.byte(0) & 63))
-                mask_last = mask_last | (1u64 << (nm.byte(nl - 1) & 63))
-            }
-            want.insert(nm.clone(), i)
-        }
-        let remaining = want.len()
-        for i in 0..orig_len {
-            let c = children[i]
-            let cname = tree.nodes[c].name
-            let clen = cname.len()
-            if clen < 64 {
-                if (len_mask & (1u64 << clen)) == 0 { continue }
-            } else if !has_long { continue }
-            if clen > 0 {
-                let pm = clen >> 1
-                if (mask_mid & (1u64 << (cname.byte(pm) & 63))) == 0 { continue }
-                let pp = if pm > 0 { pm - 1 } else { 0 }
-                if (mask_prev & (1u64 << (cname.byte(pp) & 63))) == 0 { continue }
-                if (mask_first & (1u64 << (cname.byte(0) & 63))) == 0 { continue }
-                if (mask_last & (1u64 << (cname.byte(clen - 1) & 63))) == 0 { continue }
-            }
-            if want.lookup_str(cname) is .Some(k) {
-                if matched[k].is_none() {
-                    matched[k] = .Some(c)
-                    matched_pos[k] = i
-                    remaining -= 1
-                    if remaining == 0 { break }
-                }
-            }
-        }
+        patch_targeted_match_map(tree, children, deduped, mut matched, mut matched_pos)
     }
     let remove_pos: Vec<u64> = []
     let inserts: Vec<PatchInsert> = []

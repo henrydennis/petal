@@ -271,6 +271,16 @@ priv fn fold32_hash(s: str) -> u64 {
     h
 }
 
+// Fast 64-bit finalizer so 12-bit bloom probes and 10-bit table indices have
+// independent bit distribution even across sequentially numbered filenames.
+priv fn mix_hash64(h: u64) -> u64 {
+    let x = h ^ (h >> 33)
+    x = x.wrapping_mul(0xff51afd7ed558ccd)
+    x = x ^ (x >> 33)
+    x = x.wrapping_mul(0xc4ceb9fe1a85ec53)
+    x ^ (x >> 33)
+}
+
 priv fn folder_lookup_known_dirs(lookup: FolderLookup, tree: Tree, parent: u64) -> Vec<str> {
     let known_dirs: Vec<str> = []
     if lookup.folders.get_view(parent) is .Some(index) {
@@ -283,7 +293,113 @@ priv fn folder_lookup_known_dirs(lookup: FolderLookup, tree: Tree, parent: u64) 
     known_dirs
 }
 
-// Classify a small batch of targeted file names (<= MAX_TARGETED_FILES) in a
+// Scalable 4096-bit stack bloom + 1024-slot open-addressed stack table for
+// K in (16..=512), keeping classification O(C + K) with zero heap allocations.
+priv fn folder_lookup_classify_targeted_wide(lookup: FolderLookup, tree: Tree, parent: u64,
+                                             names: Vec<str>, has_dir_index: bool) -> (bool, Vec<str>) {
+    let k = names.len()
+    let known_dirs: Vec<str> = []
+    let needs_full = false
+    let target_lens: [u64; 512] = [0; 512]
+    let target_hashes: [u64; 512] = [0; 512]
+    let target_ascii: [bool; 512] = [false; 512]
+    let exact_file: [bool; 512] = [false; 512]
+    let bloom: [u64; 64] = [0; 64]
+    let tab_idx: [u32; 1024] = [0; 1024]
+    let len_mask: u64 = 0
+    let has_long = false
+    let mask_mid: u64 = 0
+    let mask_prev: u64 = 0
+    let mask_first: u64 = 0
+    let mask_last: u64 = 0
+    for j in 0..k {
+        let nm = names[j]
+        let nl = nm.len()
+        let h = fold32_hash(nm)
+        let x = mix_hash64(h)
+        target_lens[j] = nl
+        target_hashes[j] = h
+        target_ascii[j] = is_ascii_str(nm)
+        if nl < 64 { len_mask = len_mask | (1u64 << nl) } else { has_long = true }
+        if nl > 0 {
+            let pm = nl >> 1
+            let pp = if pm > 0 { pm - 1 } else { 0 }
+            mask_mid = mask_mid | (1u64 << ((nm.byte(pm) | 32) & 63))
+            mask_prev = mask_prev | (1u64 << ((nm.byte(pp) | 32) & 63))
+            mask_first = mask_first | (1u64 << ((nm.byte(0) | 32) & 63))
+            mask_last = mask_last | (1u64 << ((nm.byte(nl - 1) | 32) & 63))
+        }
+        let b1 = x & 4095
+        let b2 = (x >> 12) & 4095
+        let b3 = (x >> 24) & 4095
+        let b4 = (x >> 36) & 4095
+        bloom[b1 >> 6] = bloom[b1 >> 6] | (1u64 << (b1 & 63))
+        bloom[b2 >> 6] = bloom[b2 >> 6] | (1u64 << (b2 & 63))
+        bloom[b3 >> 6] = bloom[b3 >> 6] | (1u64 << (b3 & 63))
+        bloom[b4 >> 6] = bloom[b4 >> 6] | (1u64 << (b4 & 63))
+        let slot = x & 1023
+        while tab_idx[slot] != 0 { slot = (slot + 1) & 1023 }
+        tab_idx[slot] = (j + 1).to_u32()
+    }
+    for c in tree.nodes[parent].children {
+        let child = tree.nodes[c]
+        if !has_dir_index && child.kind == Kind.Dir { known_dirs.push(child.name.clone()) }
+        if needs_full {
+            if has_dir_index { break }
+            continue
+        }
+        let cname = child.name
+        let clen = cname.len()
+        if clen < 64 {
+            if (len_mask & (1u64 << clen)) == 0 { continue }
+        } else if !has_long { continue }
+        if clen > 0 {
+            let pm = clen >> 1
+            if (mask_mid & (1u64 << ((cname.byte(pm) | 32) & 63))) == 0 { continue }
+            let pp = if pm > 0 { pm - 1 } else { 0 }
+            if (mask_prev & (1u64 << ((cname.byte(pp) | 32) & 63))) == 0 { continue }
+            if (mask_first & (1u64 << ((cname.byte(0) | 32) & 63))) == 0 { continue }
+            if (mask_last & (1u64 << ((cname.byte(clen - 1) | 32) & 63))) == 0 { continue }
+        }
+        let h = fold32_hash(cname)
+        let x = mix_hash64(h)
+        let b1 = x & 4095
+        if (bloom[b1 >> 6] & (1u64 << (b1 & 63))) == 0 { continue }
+        let b2 = (x >> 12) & 4095
+        if (bloom[b2 >> 6] & (1u64 << (b2 & 63))) == 0 { continue }
+        let b3 = (x >> 24) & 4095
+        if (bloom[b3 >> 6] & (1u64 << (b3 & 63))) == 0 { continue }
+        let b4 = (x >> 36) & 4095
+        if (bloom[b4 >> 6] & (1u64 << (b4 & 63))) == 0 { continue }
+        let slot = x & 1023
+        while tab_idx[slot] != 0 {
+            let j = (tab_idx[slot] - 1).to_u64()
+            if target_hashes[j] == h && target_lens[j] == clen {
+                let m = ascii_case_match(cname, names[j])
+                if m == 1 {
+                    if child.kind != .File { needs_full = true; break }
+                    exact_file[j] = true
+                } else if m == 2 {
+                    needs_full = true
+                    break
+                }
+            }
+            slot = (slot + 1) & 1023
+        }
+    }
+    if !needs_full {
+        for j in 0..k {
+            if !target_ascii[j] && !exact_file[j] {
+                needs_full = true
+                break
+            }
+        }
+    }
+    if has_dir_index { known_dirs = folder_lookup_known_dirs(lookup, tree, parent) }
+    (needs_full, known_dirs)
+}
+
+// Classify a batch of targeted file names (<= MAX_ADAPTIVE_TARGETED_FILES) in a
 // single pass over `parent`'s children while also collecting `known_dirs`.
 // Return `needs_full = true` if any name cannot safely use a targeted patch:
 // - matches an existing directory or Other slice
@@ -293,7 +409,7 @@ priv fn folder_lookup_known_dirs(lookup: FolderLookup, tree: Tree, parent: u64) 
 priv fn folder_lookup_classify_targeted(lookup: FolderLookup, tree: Tree, parent: u64, names: Vec<str>) -> (bool, Vec<str>) {
     let k = names.len()
     if k == 0 { return (false, folder_lookup_known_dirs(lookup, tree, parent)) }
-    if k > MAX_TARGETED_FILES { return (true, folder_lookup_known_dirs(lookup, tree, parent)) }
+    if k > MAX_ADAPTIVE_TARGETED_FILES { return (true, folder_lookup_known_dirs(lookup, tree, parent)) }
     let has_dir_index = false
     if lookup.folders.get_view(parent) is .Some(index) {
         has_dir_index = true
@@ -302,6 +418,9 @@ priv fn folder_lookup_classify_targeted(lookup: FolderLookup, tree: Tree, parent
                 return (true, folder_lookup_known_dirs(lookup, tree, parent))
             }
         }
+    }
+    if k > MAX_TARGETED_FILES {
+        return folder_lookup_classify_targeted_wide(lookup, tree, parent, names, has_dir_index)
     }
     let known_dirs: Vec<str> = []
     let needs_full = false

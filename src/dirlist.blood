@@ -16,6 +16,7 @@ pub shareable extern service ScanSys {
     fn bulk(fd: i32, mut attrs: ScanAttrs, mut data: [u8], flags: u64) -> i32 fails { std.os.Errno } = "getattrlistbulk"
     fn attrs(@ptr path: [u8], mut attrs: ScanAttrs, mut data: [u8], flags: u64) -> i32 = "getattrlist"
     fn at(fd: i32, @ptr name: [u8], mut attrs: ScanAttrs, mut data: [u8], flags: u64) -> i32 = "getattrlistat"
+    fn at_checked(fd: i32, @ptr name: [u8], mut attrs: ScanAttrs, mut data: [u8], flags: u64) -> i32 fails { std.os.Errno } = "getattrlistat"
     fn policy(kind: i32, scope_id: i32, policy: i32) -> i32 = "setiopolicy_np"
     fn limits(resource: i32, mut limits: ScanLimits) -> i32 = "getrlimit"
     fn raise(resource: i32, mut limits: ScanLimits) -> i32 = "setrlimit"
@@ -105,6 +106,8 @@ priv struct Listing {
 
 priv enum EntryProbe { Missing, Found(ScanEntry), Error }
 
+priv enum TargetedProbe { Missing, Found(ScanEntry), Mismatch, Error }
+
 priv fn entry_at(fd: std.os.DirFd, name: str) -> EntryProbe needs { std.os.Libc } {
     let st = fd.fstatat(name, std.os.AT_SYMLINK_NOFOLLOW) catch {
         std.os.Errno { code } => return if code == std.os.ENOENT { .Missing } else { .Error },
@@ -132,6 +135,99 @@ priv fn exact_entry_name(fd: i32, name: str) -> Option<str> needs { ScanSys } {
     let end = start + len - 1
     let text = std.text.from_utf8(std.slice.to_vec(buf[start..end])) ?? return .None
     .Some(move text)
+}
+
+// Decode a single-syscall getattrlistat reply for:
+//   common = ATTR_CMN_RETURNED_ATTRS | ATTR_CMN_FILEID | ATTR_CMN_FLAGS |
+//            ATTR_CMN_OBJTYPE | ATTR_CMN_DEVID | ATTR_CMN_NAME (0x8204000b)
+//   file   = ATTR_FILE_LINKCOUNT | ATTR_FILE_ALLOCSIZE (0x5)
+// Returns .None if any required attribute was omitted or the reply was truncated,
+// signaling the caller to fall back cleanly to entry_at + exact_entry_name.
+priv fn decode_targeted_attr_buf(buf: [u8], name: str) -> Option<TargetedProbe> {
+    if buf.len < 52 { return .None }
+    let total = std.bytes.load_u32_le(buf, 0).to_u64()
+    if total < 52 || total > buf.len { return .None }
+    let ret_cmn = std.bytes.load_u32_le(buf, 4)
+    let ret_vol = std.bytes.load_u32_le(buf, 8)
+    let ret_dir = std.bytes.load_u32_le(buf, 12)
+    let ret_file = std.bytes.load_u32_le(buf, 16)
+    let ret_ext = std.bytes.load_u32_le(buf, 20)
+    if ret_cmn != 0x8204000b || ret_vol != 0 || ret_dir != 0 || ret_ext != 0 { return .None }
+    let rel = std.bytes.load_u32_le(buf, 24).to_u64()
+    let nlen = std.bytes.load_u32_le(buf, 28).to_u64()
+    let dev = std.bytes.load_u32_le(buf, 32).to_u64()
+    let objtype = std.bytes.load_u32_le(buf, 36)
+    let st_flags = std.bytes.load_u32_le(buf, 40)
+    let ino = std.bytes.load_u64_le(buf, 44)
+    let dataless = (st_flags & 0x40000000) != 0
+    if objtype == 2 {
+        if ret_file != 0 || nlen < 1 || rel < 28 || 24 + rel + nlen > total { return .None }
+        let start = 24 + rel
+        if buf[start + nlen - 1] != 0 { return .None }
+        if !raw_eq(buf, start, nlen - 1, name) { return .Some(.Mismatch) }
+        return .Some(.Found(ScanEntry {
+            name: "", is_dir: true, id: Inode { dev, ino }, nlink: 1, size: 0, dataless,
+        }))
+    }
+    if ret_file != 5 || total < 64 || nlen < 1 || rel < 40 || 24 + rel + nlen > total { return .None }
+    let start = 24 + rel
+    if buf[start + nlen - 1] != 0 { return .None }
+    if !raw_eq(buf, start, nlen - 1, name) { return .Some(.Mismatch) }
+    let nlink = std.bytes.load_u32_le(buf, 52).to_u64()
+    let size = std.bytes.load_u64_le(buf, 56)
+    .Some(.Found(ScanEntry {
+        name: "", is_dir: false, id: Inode { dev, ino }, nlink, size, dataless,
+    }))
+}
+
+priv fn targeted_entry_at_fallback(fd: std.os.DirFd, name: str) -> TargetedProbe
+    needs { ScanSys, std.os.Libc } {
+    match entry_at(fd, name) {
+        .Missing => .Missing
+        .Error => .Error
+        .Found(entry) => {
+            let .Some(exact) = exact_entry_name(fd.raw_fd(), name) else { return .Error }
+            if exact != name { return .Mismatch }
+            .Found(move entry)
+        }
+    }
+}
+
+priv fn targeted_entry_at_impl(fd: std.os.DirFd, name: str, simulated_err: i32) -> TargetedProbe
+    needs { ScanSys, std.os.Libc } {
+    let raw: [u8] = name
+    if raw.len == 0 || std.bytes.find_byte(raw, 0, raw.len, 0u8) < raw.len { return .Error }
+    if simulated_err != 0 {
+        if simulated_err == std.os.ENOENT { return .Missing }
+        if bulk_unsupported(simulated_err) { return targeted_entry_at_fallback(fd, name) }
+        return .Error
+    }
+    let attrs = ScanAttrs { common: 0x8204000b, file: 5 }
+    let buf: [u8; 1024] = [0; 1024]
+    // FSOPT_NOFOLLOW (1) | FSOPT_REPORT_FULLSIZE (4) = 5.
+    loop {
+        let _ = call_getattrlistat_checked(fd.raw_fd(), name, mut attrs, mut buf, 5) catch {
+            std.os.Errno { code } => {
+                if code == std.os.EINTR { continue }
+                if code == std.os.ENOENT { return .Missing }
+                if bulk_unsupported(code) { return targeted_entry_at_fallback(fd, name) }
+                return .Error
+            },
+        }
+        break
+    }
+    match decode_targeted_attr_buf(buf, name) {
+        .Some(probe) => move probe
+        .None => targeted_entry_at_fallback(fd, name)
+    }
+}
+
+// Single-syscall metadata + exact-name verification for read_targeted with
+// zero heap allocations on APFS, falling back to entry_at + exact_entry_name
+// on volumes that reject getattrlistat or omit required attributes.
+priv fn targeted_entry_at(fd: std.os.DirFd, name: str) -> TargetedProbe
+    needs { ScanSys, std.os.Libc } {
+    targeted_entry_at_impl(fd, name, 0)
 }
 
 priv fn metadata(path: str) -> Option<ScanEntry> needs { std.os.Libc } {
@@ -165,6 +261,26 @@ priv fn call_getattrlistat(fd: i32, path: str, mut attrs: ScanAttrs, mut buf: [u
     heap.push_bytes(raw)
     heap.push_byte(0)
     ScanSys.at(fd, heap, mut attrs, mut buf, flags)
+}
+
+priv fn call_getattrlistat_checked(fd: i32, path: str, mut attrs: ScanAttrs, mut buf: [u8], flags: u64) -> i32
+    needs { ScanSys } fails { std.os.Errno } {
+    let raw: [u8] = path
+    if std.bytes.find_byte(raw, 0, raw.len, 0u8) < raw.len { fail std.os.Errno { code: std.os.EINVAL } }
+    if raw.len < 256 {
+        let cbuf: [u8; 256] = [0; 256]
+        for i in 0..raw.len { cbuf[i] = raw[i] }
+        return ScanSys.at_checked(fd, cbuf, mut attrs, mut buf, flags)?
+    }
+    if raw.len < 1024 {
+        let cbuf: [u8; 1024] = [0; 1024]
+        for i in 0..raw.len { cbuf[i] = raw[i] }
+        return ScanSys.at_checked(fd, cbuf, mut attrs, mut buf, flags)?
+    }
+    let heap = std.bytes.Bytes.with_capacity(raw.len + 1)
+    heap.push_bytes(raw)
+    heap.push_byte(0)
+    ScanSys.at_checked(fd, heap, mut attrs, mut buf, flags)?
 }
 
 priv fn call_getattrlist(path: str, mut attrs: ScanAttrs, mut buf: [u8], flags: u64) -> i32 needs { ScanSys } {
