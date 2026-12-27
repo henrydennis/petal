@@ -715,6 +715,10 @@ pub fn apply_changes_detailed(mut tree: Tree, move fresh: Vec<Fresh>,
         let old_items = tree.nodes[ix].items
         let parent = tree.nodes[ix].parent
         if change.targeted {
+            // An earlier entry may have shrunk or detached a child directory.
+            // Restore this parent's sorted input before any binary searches.
+            if edits.detached.remove(ix) { discard_detached_children(mut tree.nodes, ix) }
+            if edits.reorder.remove(ix) { sort_children(mut tree.nodes, ix) }
             for file in change.files {
                 if structural_file(file.name, catalog_names) { summary.structural = true; break }
             }

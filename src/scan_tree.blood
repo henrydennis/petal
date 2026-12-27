@@ -691,8 +691,8 @@ pub fn sort_children(mut nodes: Vec<Node>, ix: u64) {
     nodes[ix].children = move children
 }
 
-// Apply size changes immediately, but restore sibling order only once per
-// parent at the end of a refresh or a multi-item Trash operation.
+// Apply size changes immediately. Defer sibling order until the batch
+// ends or an intervening targeted update needs sorted input.
 priv struct TreeEdits {
     reorder: Set<u64> = Set.new(), detached: Set<u64> = Set.new(),
 }
@@ -767,12 +767,14 @@ priv fn detach_node(mut edits: TreeEdits, mut nodes: Vec<Node>, ix: u64, mut fre
     adjust_parents(mut edits, mut nodes, grandparent, size, items, 0, 0)
 }
 
+priv fn discard_detached_children(mut nodes: Vec<Node>, ix: u64) {
+    let kept = std.mem.take(mut nodes[ix].children)
+    kept.retain { c => nodes[c].parent == .Some(ix) }
+    nodes[ix].children = move kept
+}
+
 priv fn finish_edits(edits: TreeEdits, mut nodes: Vec<Node>) {
-    for ix in edits.detached.items_view() {
-        let kept = std.mem.take(mut nodes[ix].children)
-        kept.retain { c => nodes[c].parent == .Some(ix) }
-        nodes[ix].children = move kept
-    }
+    for ix in edits.detached.items_view() { discard_detached_children(mut nodes, ix) }
     for ix in edits.reorder.items_view() { sort_children(mut nodes, ix) }
 }
 

@@ -1341,6 +1341,39 @@ test "wide targeted patch matches sequential reference bit-exact across ties, re
     }
 }
 
+test "wide targeted parent patches respect earlier child edits in the same batch" {
+    let base = Tree { root_path: "/mixed", nodes: [
+        Node { name: "mixed", kind: .Dir, children: [1, 2, 3, 4], size: 330, items: 4 },
+        Node { name: "a", kind: .File, parent: .Some(0), size: 100, items: 1 },
+        Node { name: "b", kind: .Dir, parent: .Some(0), children: [5], size: 90, items: 1 },
+        Node { name: "c", kind: .File, parent: .Some(0), size: 80, items: 1 },
+        Node { name: "d", kind: .File, parent: .Some(0), size: 60, items: 1 },
+        Node { name: "inside", kind: .File, parent: .Some(2), size: 90, items: 1 },
+    ] }
+    let child = Fresh { ix: 2, targeted: true, files: [
+        FilePatch { name: "inside", present: true, size: 10 },
+    ] }
+    let grow = FilePatch { name: "d", present: true, size: 80 }
+    let shrink = FilePatch { name: "a", present: true, size: 80 }
+    let add = FilePatch { name: "e", present: true, size: 80 }
+    let batches: Vec<Vec<FilePatch>> = [
+        [grow.clone()], [shrink.clone()], [add.clone()], [grow.clone(), add.clone()], [shrink, grow, add],
+    ]
+    for earlier in [child, Fresh { ix: 2, gone: true }] {
+        for batch in batches {
+            let parent = Fresh { ix: 0, targeted: true, files: batch.clone() }
+            let together = base.clone()
+            let split = base.clone()
+            let _ = apply_changes_detailed(mut together, [earlier.clone(), parent.clone()])
+            let _ = apply_changes_detailed(mut split, [earlier.clone()])
+            let _ = apply_changes_detailed(mut split, [parent.clone()])
+            assert together.nodes[0].children == split.nodes[0].children
+            assert together.nodes[0].size == split.nodes[0].size
+            assert together.nodes[0].items == split.nodes[0].items
+        }
+    }
+}
+
 priv fn wide_ref_make_session(n_files: u64) -> Session {
     let nodes: Vec<Node> = Vec.with_capacity(n_files + 8)
     nodes.push(Node { name: "root", kind: .Dir, size: 0, children: [1], items: n_files })
