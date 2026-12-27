@@ -1548,7 +1548,7 @@ test "SearchNeon: full Search parity across ASCII, mixed UTF-8, Unicode folds, 1
         // Common English queries containing i/k/s
         "sqlite", "SQLITE", "images", "desktop", "disk", "swift", "caches", "library", "documents",
         "aib", "300k", "abckdef", "abscd", "long_s", "akz", "abxcd",
-        // Non-i/k/s ASCII queries (ascii_direct == true)
+        // Non-i/k/s ASCII queries (fold_mask == 0)
         "readme", "plain", "caf", "nomatch", "code", "app", "log",
         // Non-ASCII queries
         "İ", "K", "ſ", "🚀", "日本語", "café", "中",
@@ -1625,7 +1625,7 @@ priv fn search_utf_expected(s: Session, query: str) -> Vec<Match> {
     hits
 }
 
-test "SearchUtf: exhaustive scan of all Unicode scalars verifies exact UTF-8 fold guard" {
+test "SearchUtf: exhaustive scan of non-ASCII Unicode scalars verifies exact UTF-8 fold guard" {
     let ascii_lowering_scalars: Vec<u32> = []
     let cp: u32 = 0x80
     while cp <= 0x10_FFFF {
@@ -1763,4 +1763,158 @@ test "SearchUtf: fold guard handles macOS screenshots, CJK, accents, emoji and r
     assert !qn.searching(s)
     assert qn.hits == search_utf_expected(s, "tail_invoice")
     assert qn.hits == [.Item(11)]
+}
+
+priv fn nav_opt_assert_rows_exact(mut a: Petal) {
+    let got_rows = a.nav.rows.clone()
+    let got_pos = a.nav.position
+    let got_scroll = a.scroll
+    let got_key = a.nav.rows_key
+    a.rebuild_rows()
+    assert got_rows.len() == a.nav.rows.len()
+    for i in 0..got_rows.len() {
+        assert got_rows[i].ix == a.nav.rows[i].ix
+        assert got_rows[i].depth == a.nav.rows[i].depth
+        assert got_rows[i].group == a.nav.rows[i].group
+    }
+    assert got_pos == a.nav.position
+    assert got_scroll == a.scroll
+    assert got_key == a.nav.rows_key
+}
+
+priv fn nav_opt_outline_session(n_wide: u64, n_small: u64) -> Session {
+    let nodes: Vec<Node> = Vec.with_capacity(n_wide + n_small + 16)
+    nodes.push(Node { name: "root", size: 0, kind: .Dir, children: [], items: 0 })
+    // 1: small_head dir (for tail > n when wide_dir is expanded below it)
+    nodes.push(Node { name: "alpha_head", size: 5000, kind: .Dir, parent: .Some(0), children: [], items: n_small })
+    nodes[0].children.push(1)
+    // 2: wide dir (>= SORT_CACHE_MIN_CHILDREN when n_wide >= 1024)
+    nodes.push(Node { name: "mid_wide", size: 0, kind: .Dir, parent: .Some(0), children: Vec.with_capacity(n_wide), items: n_wide })
+    nodes[0].children.push(2)
+    // 3: single-child dir
+    nodes.push(Node { name: "one_child", size: 400, kind: .Dir, parent: .Some(0), children: [], items: 1 })
+    nodes[0].children.push(3)
+    // 4: empty dir
+    nodes.push(Node { name: "empty_dir", size: 0, kind: .Dir, parent: .Some(0), children: [], items: 0 })
+    nodes[0].children.push(4)
+    // 5: tail dir (at the end -> tail == 0 under .Size / .Name)
+    nodes.push(Node { name: "zzz_tail_dir", size: 300, kind: .Dir, parent: .Some(0), children: [], items: 6 })
+    nodes[0].children.push(5)
+
+    for i in 0..n_small {
+        let ix = nodes.len()
+        nodes[1].children.push(ix)
+        nodes.push(Node {
+            name: "head_${(n_small - i)}_f.txt",
+            size: (n_small - i) * 10,
+            kind: if i == 0 { .Dir } else { .File },
+            parent: .Some(1),
+            items: if i == 0 { 2 } else { 0 },
+        })
+    }
+    // Nested children inside head[0] so we can test nested expanded descendants too
+    let head_nested = nodes[1].children[0]
+    for i in 0..2 {
+        let ix = nodes.len()
+        nodes[head_nested].children.push(ix)
+        nodes.push(Node { name: "hn_$i.bin", size: 20 - i, kind: .File, parent: .Some(head_nested) })
+    }
+
+    let wide_sz: u64 = 0
+    for i in 0..n_wide {
+        let ix = nodes.len()
+        let sz = (n_wide - i) * 32 + 16
+        wide_sz += sz
+        let is_dir = (i % 5) == 0
+        let k = (i * 2654435761) % 9973
+        nodes[2].children.push(ix)
+        nodes.push(Node {
+            name: "w_${k}_$i.dat",
+            size: sz,
+            kind: if is_dir { .Dir } else { .File },
+            parent: .Some(2),
+            items: if is_dir { (i * 13) % 200 + 1 } else { 0 },
+        })
+    }
+    nodes[2].size = wide_sz
+
+    let one_leaf = nodes.len()
+    nodes[3].children.push(one_leaf)
+    nodes.push(Node { name: "solo.txt", size: 400, kind: .File, parent: .Some(3) })
+
+    for i in 0..6 {
+        let ix = nodes.len()
+        nodes[5].children.push(ix)
+        nodes.push(Node { name: "tail_${5 - i}.log", size: (6 - i) * 50, kind: .File, parent: .Some(5) })
+    }
+    nodes[0].size = wide_sz + 5700
+    nodes[0].items = n_wide + n_small + 9
+    Session { root: "/nav-opt", tree: Tree { root_path: "/nav-opt", nodes: move nodes, sorted: true }, generation: 1, revision: 1 }
+}
+
+test "NavOpt: flat toggle_branch matches rebuild_rows across all sorts, tail regimes, sort_cache, and nested descendants" {
+    let orders = [Sort.Size, .Smallest, .Name, .ReverseName, .Files, .Fewest]
+    for order in orders {
+        let a = Petal { session: nav_opt_outline_session(1100, 5), width: 900.0, height: 400.0 }
+        a.show_layout(.Outline)
+        a.nav.order = order
+        a.rebuild_rows()
+
+        // 1. Empty dir is a no-op.
+        a.toggle_branch(4)
+        assert !a.nav.expanded.contains(4)
+        nav_opt_assert_rows_exact(mut a)
+
+        // 2. Expand wide dir (n=1100 >= SORT_CACHE_MIN_CHILDREN, tail <= n, cold sort_cache).
+        a.select_item(5)
+        a.toggle_branch(2)
+        assert a.nav.rows.len() == 1105 && a.nav.rows[a.nav.position].ix == 5
+        nav_opt_assert_rows_exact(mut a)
+
+        // 3. Collapse and re-expand wide dir (warm sort_cache hit!).
+        a.toggle_branch(2)
+        assert a.nav.rows.len() == 5
+        nav_opt_assert_rows_exact(mut a)
+        // Hidden selection inside collapsed wide dir gets revealed at exact position.
+        let hidden_child = a.session.tree.nodes[2].children[777]
+        a.nav.selected = hidden_child
+        a.rebuild_rows()
+        a.toggle_branch(2)
+        assert a.nav.rows[a.nav.position].ix == hidden_child
+        nav_opt_assert_rows_exact(mut a)
+
+        // 4. Expand small dir while wide dir is expanded (tail > n -> emit_branch_at + copy_within, expanded.len() > 1).
+        a.select_item(hidden_child)
+        a.toggle_branch(1)
+        assert a.nav.rows[a.nav.position].ix == hidden_child
+        nav_opt_assert_rows_exact(mut a)
+
+        // 5. Expand single-child dir (n == 1) and tail dir (tail == 0 in .Size/.Name).
+        a.toggle_branch(3)
+        nav_opt_assert_rows_exact(mut a)
+        a.toggle_branch(5)
+        nav_opt_assert_rows_exact(mut a)
+
+        // 6. Nested expanded descendant inside dir 1: expand child dir, collapse 1, re-expand 1 -> DFS fallback.
+        let head_nested = a.session.tree.nodes[1].children[0]
+        a.toggle_branch(head_nested)
+        nav_opt_assert_rows_exact(mut a)
+        a.toggle_branch(1)
+        nav_opt_assert_rows_exact(mut a)
+        a.toggle_branch(1)
+        nav_opt_assert_rows_exact(mut a)
+
+        // 7. Focus into wide dir (depth == 0) to verify packed sort_cache group values remained intact.
+        a.session.focus = 2
+        a.nav.expanded.clear()
+        a.nav.expanded_ver += 1
+        a.rebuild_rows()
+        let expected = naive_sorted_children(a.session.tree, 2, order)
+        assert a.nav.rows.len() == expected.len()
+        for i in 0..expected.len() {
+            assert a.nav.rows[i].ix == expected[i].0
+            assert a.nav.rows[i].depth == 0
+            assert a.nav.rows[i].group == expected[i].1
+        }
+    }
 }

@@ -247,9 +247,85 @@ pub fn Session.collected_size(s: Session) -> u64 {
     total
 }
 
+priv fn is_attached_cached(tree: Tree, ix: u64, mut attached_dir: Map<u64, bool>) -> bool {
+    let len = tree.nodes.len()
+    if ix >= len { return false }
+    if ix == 0 { return true }
+    let .Some(parent) = tree.nodes[ix].parent else { return false }
+    if parent == 0 { return true }
+    if parent >= len { return false }
+    if attached_dir.lookup(parent) is .Some(ok) { return ok }
+    let .Some(gp) = tree.nodes[parent].parent else {
+        attached_dir.insert(parent, false)
+        return false
+    }
+    if gp == 0 {
+        attached_dir.insert(parent, true)
+        return true
+    }
+    if gp >= len {
+        attached_dir.insert(parent, false)
+        return false
+    }
+    if attached_dir.lookup(gp) is .Some(ok) {
+        attached_dir.insert(parent, ok)
+        return ok
+    }
+    let chain: Vec<u64> = [parent, gp]
+    let at = gp
+    let result = false
+    loop {
+        let .Some(next) = tree.nodes[at].parent else { break }
+        if next == 0 { result = true; break }
+        if next >= len { break }
+        if attached_dir.lookup(next) is .Some(ok) { result = ok; break }
+        chain.push(next)
+        at = next
+    }
+    for dir in chain { attached_dir.insert(dir, result) }
+    result
+}
+
+priv fn join_child_path(parent_path: str, name: str) -> str {
+    let need_slash = !parent_path.is_empty() && !parent_path.ends_with("/")
+    let extra: u64 = if need_slash { 1 } else { 0 }
+    let out = std.bytes.Bytes.with_capacity(parent_path.len() + extra + name.len())
+    out.push_str(parent_path)
+    if need_slash { out.push_byte('/') }
+    out.push_str(name)
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
 pub fn Session.selection_paths(s: Session) -> Vec<str> {
-    let paths: Vec<str> = []
-    for ix in s.collector { paths.push(s.tree.path_of(ix)) }
+    let n = s.collector.len()
+    let paths: Vec<str> = Vec.with_capacity(n)
+    if n <= 16 {
+        for ix in s.collector { paths.push(s.tree.path_of(ix)) }
+        return paths
+    }
+    let dir_paths: Map<u64, str> = Map.new()
+    for ix in s.collector {
+        let .Some(parent) = s.tree.nodes[ix].parent else {
+            paths.push(s.tree.root_path.clone())
+            continue
+        }
+        let name = s.tree.nodes[ix].name
+        if parent == 0 || s.tree.nodes[parent].parent.is_none() {
+            paths.push(join_child_path(s.tree.root_path, name))
+            continue
+        }
+        // Only cache direct parents of selected siblings. Saving every
+        // intermediate prefix costs quadratic space on a long single branch.
+        if s.tree.nodes[parent].children.len() == 1 {
+            paths.push(s.tree.path_of(ix))
+        } else if dir_paths.get_view(parent) is .Some(parent_path) {
+            paths.push(join_child_path(parent_path, name))
+        } else {
+            let parent_path = s.tree.path_of(parent)
+            paths.push(join_child_path(parent_path, name))
+            dir_paths.insert(parent, move parent_path)
+        }
+    }
     paths
 }
 
@@ -264,6 +340,20 @@ priv fn exact_node_set(tree: Tree, collector: Vec<u64>, collector_set: Set<u64>,
         if nodes[i] != collector[i] { break false }
     } else { true }
     if ordered {
+        if n > 16 {
+            let attached_dir: Map<u64, bool> = Map.new()
+            if collector_set.len() == n {
+                for ix in nodes {
+                    if !is_attached_cached(tree, ix, mut attached_dir) { return false }
+                }
+                return true
+            }
+            let seen = Set.with_capacity<u64>(n)
+            for ix in nodes {
+                if !seen.insert(ix) || !is_attached_cached(tree, ix, mut attached_dir) { return false }
+            }
+            return true
+        }
         if collector_set.len() == n {
             for ix in nodes {
                 if !tree.is_attached(ix) { return false }
@@ -277,6 +367,16 @@ priv fn exact_node_set(tree: Tree, collector: Vec<u64>, collector_set: Set<u64>,
         return true
     }
     if collector_set.len() == n {
+        if n > 16 {
+            let attached_dir: Map<u64, bool> = Map.new()
+            let seen = Set.with_capacity<u64>(n)
+            for ix in nodes {
+                if !collector_set.contains(ix) || !seen.insert(ix) || !is_attached_cached(tree, ix, mut attached_dir) {
+                    return false
+                }
+            }
+            return true
+        }
         for ix in nodes {
             if !collector_set.contains(ix) || !tree.is_attached(ix) { return false }
         }
@@ -299,6 +399,15 @@ priv fn exact_node_set(tree: Tree, collector: Vec<u64>, collector_set: Set<u64>,
         if !target.insert(ix) { return false }
     }
     let seen = Set.with_capacity<u64>(n)
+    if n > 16 {
+        let attached_dir: Map<u64, bool> = Map.new()
+        for ix in nodes {
+            if !target.contains(ix) || !seen.insert(ix) || !is_attached_cached(tree, ix, mut attached_dir) {
+                return false
+            }
+        }
+        return true
+    }
     for ix in nodes {
         if !target.contains(ix) || !seen.insert(ix) || !tree.is_attached(ix) { return false }
     }

@@ -40,10 +40,10 @@ priv fn has_non_ascii(bytes: [u8]) -> bool {
 
 priv fn is_ascii(s: str) -> bool { !has_non_ascii(s) }
 
-// Only U+0130 ('İ' = 0xC4 0xB0 -> 'i'), U+212A ('K' = 0xE2 0x84 0xAA -> 'k'),
-// and (defensively for full Unicode case folding) U+017F ('ſ' = 0xC5 0xBF -> 's')
-// can map a non-ASCII scalar to an ASCII byte. Track which of those three ASCII
-// letters appear in the lowercased ASCII needle:
+// Blood's std.text.lower maps two non-ASCII scalars to ASCII, İ and K.
+// Keep the conservative check for ſ as well. The exhaustive
+// scalar test verifies the shortcut against the pinned standard library.
+// Track which of those ASCII letters appear in the lowercased needle:
 //   bit 0: 'i' -> guard 0xC4 0xB0 (U+0130)
 //   bit 1: 'k' -> guard 0xE2 0x84 0xAA (U+212A)
 //   bit 2: 's' -> guard 0xC5 0xBF (U+017F)
