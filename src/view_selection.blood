@@ -206,7 +206,7 @@ priv fn Petal.inspector_notes(a: Petal, mut v: ui.View<UiMsg>, ix: u64, w: f32, 
         if y + 29.0 + tail > h || shown == 3 { break }
         hot_area(mut v, "open-$i", 0.0, y, w, 28.0, p.panel, p.hover, .Review(ix, .None, .Some(i)))
         caption(mut v, "label-$i", 1.0, y, w - 85.0, 28.0, f.title, 13.0, false, p.second, .Left)
-        caption(mut v, "bytes-$i", w - 82.0, y, 66.0, 28.0, if f.pending { "…" } else { format_size(f.size) }, 12.5, false, p.dim, .Right)
+        caption(mut v, "bytes-$i", w - 82.0, y, 66.0, 28.0, f.amount_text(), 12.5, false, p.dim, .Right)
         glyph(mut v, "arrow-$i", w - 12.0, y + 8.0, 12.0, "chevron.right", 9.0, p.dim)
         y += 29.0
         shown += 1

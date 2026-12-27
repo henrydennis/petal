@@ -1,5 +1,11 @@
 namespace petal
 
+pub fn Finding.amount_text(f: Finding, placeholder: str = "…") -> str {
+    if !f.pending { return format_size(f.size) }
+    if f.last_measured is .Some(bytes) { return "≈${format_size(bytes)}" }
+    placeholder.clone()
+}
+
 priv fn finding_symbol(f: Finding) -> str {
     if f.title.contains("Xcode") { return "hammer" }
     if f.title.contains("Docker") { return "shippingbox" }
@@ -59,7 +65,7 @@ priv fn Petal.finding_row(a: Petal, mut v: ui.View<UiMsg>, i: u64, chosen: bool,
         glyph(mut v, "symbol", 15.0, 17.0, 24.0, finding_symbol(f), 16.0, color)
         caption(mut v, "name", 55.0, 8.0, width - 142.0, 24.0, f.title, 14.0, true, ink, .Left)
         caption(mut v, "safety", 55.0, 31.0, width - 142.0, 20.0, detail, 12.0, false, if added { p.accent } else { p.dim }, .Left)
-        caption(mut v, "amount", width - 85.0, 0.0, 76.0, 58.0, if f.pending { "…" } else { format_size(f.size) }, 13.0, true, p.second, .Right)
+        caption(mut v, "amount", width - 85.0, 0.0, 76.0, 58.0, f.amount_text(), 13.0, true, p.second, .Right)
     }
 }
 
@@ -122,8 +128,8 @@ priv fn Petal.finding_detail(a: Petal, mut v: ui.View<UiMsg>, i: u64, w: f32, h:
         caption(mut v, "safety", inset + 21.0, y, inner - 21.0, 19.0, safety_label(f.safety), 12.5, true, color, .Left)
         caption(mut v, "name", inset, y + 21.0, inner, 31.0, f.title, 20.0, true, p.text, .Left)
         paragraph(mut v, f.blurb, inset, y + 55.0, inner, 3, p)
-        caption(mut v, "estimate", inset, h - 125.0, inner * 0.53, 20.0, if command || f.pending { "Estimated size" } else { "Reclaimable" }, 12.0, false, p.dim, .Left)
-        caption(mut v, "bytes", inset, h - 105.0, inner * 0.53, 26.0, if f.pending { "Calculating…" } else { format_size(f.size) }, 16.0, true, p.text, .Left)
+        caption(mut v, "estimate", inset, h - 125.0, inner * 0.53, 20.0, if f.pending && f.last_measured.is_some() { "Last estimate" } else if command || f.pending { "Estimated size" } else { "Reclaimable" }, 12.0, false, p.dim, .Left)
+        caption(mut v, "bytes", inset, h - 105.0, inner * 0.53, 26.0, f.amount_text("Calculating…"), 16.0, true, p.text, .Left)
         let value = if plural { format_count(f.nodes.len()) } else { format_count(finding_file_count(s, f)) }
         caption(mut v, "scope", inset + inner * 0.55, h - 125.0, inner * 0.45, 20.0, if plural { "Locations" } else { "Files" }, 12.0, false, p.dim, .Left)
         caption(mut v, "count", inset + inner * 0.55, h - 105.0, inner * 0.45, 26.0, value, 16.0, true, p.text, .Left)

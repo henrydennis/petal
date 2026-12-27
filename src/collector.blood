@@ -46,6 +46,9 @@ pub fn Session.is_collected(s: Session, ix: u64) -> bool {
 pub fn Session.selection_changed(mut s: Session) {
     s.collector_version += 1
     s.pending_trash = .None
+    s.collector_preview = .None
+    s.estimate_pace = SurveyPace {}
+    s.estimating = false
     if !s.collector.is_empty() && s.reclaim_hints_current() && nodes_exclusive(s.tree, s.collector) {
         s.collector_frees = .Some(s.collected_size())
         s.estimate_due = false
@@ -420,6 +423,8 @@ pub fn Session.trash_result(mut s: Session, reply: TrashReply) needs { Platform 
     s.rebuild_collector_index()
     s.trashing = false
     s.selection_changed()
+    s.survey_pace.clear()
+    s.survey_wake_at = 0
     s.rebuild_findings()
     s.revision += 1
     s.notice = if !reply.reason.is_empty() { "Couldn’t move to Trash: ${reply.reason}" }
