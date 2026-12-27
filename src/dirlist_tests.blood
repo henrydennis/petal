@@ -584,3 +584,171 @@ test "FreesFast Data volume mount exclusions align across admits, admits_bytes, 
         assert !admits(rules, p, 99) && !admits_bytes(rules, std.bytes.of_str(p), 99) && !cli_admits(cli, p, 99)
     }
 }
+
+priv fn empty_dir_build_rec(name: str, objtype: u32, dev: u32, ino: u64, st_fl: u32,
+                            has_useraccess: bool, user_access: u32,
+                            ret_dir: u32, dir_entry_count: u32, mnt_status: u32,
+                            ret_file: u32, nlink: u32, alloc_size: u64,
+                            ret_ext: u32 = 0, clone_id: u64 = 0, ext_flags: u64 = 0, refs: u32 = 1) -> Vec<u8> {
+    let raw_name = std.bytes.of_str(name)
+    let ret_cmn: u32 = 0x8204000b | (if has_useraccess { 0x00200000u32 } else { 0u32 })
+    let body: u64 = 52
+    if has_useraccess { body += 4 }
+    if (ret_dir & 2) != 0 { body += 4 }
+    if (ret_dir & 4) != 0 { body += 4 }
+    if (ret_dir & 8) != 0 { body += 8 }
+    if (ret_file & 1) != 0 { body += 4 }
+    if (ret_file & 4) != 0 { body += 8 }
+    if (ret_ext & 0x100) != 0 { body += 8 }
+    if (ret_ext & 0x200) != 0 { body += 8 }
+    if (ret_ext & 0x1000) != 0 { body += 4 }
+    let rec_len = body + raw_name.len() + 1
+    let buf = Vec.filled<u8>(rec_len, 0)
+    buf.put_u32_le(0, rec_len.to_u32())
+    buf.put_u32_le(4, ret_cmn)
+    buf.put_u32_le(12, ret_dir)
+    buf.put_u32_le(16, ret_file)
+    buf.put_u32_le(20, ret_ext)
+    buf.put_u32_le(24, (body - 24).to_u32())
+    buf.put_u32_le(28, (raw_name.len() + 1).to_u32())
+    let q: u64 = 32
+    buf.put_u32_le(q, dev); q += 4
+    buf.put_u32_le(q, objtype); q += 4
+    buf.put_u32_le(q, st_fl); q += 4
+    if has_useraccess { buf.put_u32_le(q, user_access); q += 4 }
+    buf.put_u64_le(q, ino); q += 8
+    if (ret_dir & 2) != 0 { buf.put_u32_le(q, dir_entry_count); q += 4 }
+    if (ret_dir & 4) != 0 { buf.put_u32_le(q, mnt_status); q += 4 }
+    if (ret_dir & 8) != 0 { buf.put_u64_le(q, alloc_size); q += 8 }
+    if (ret_file & 1) != 0 { buf.put_u32_le(q, nlink); q += 4 }
+    if (ret_file & 4) != 0 { buf.put_u64_le(q, alloc_size); q += 8 }
+    if (ret_ext & 0x100) != 0 { buf.put_u64_le(q, clone_id); q += 8 }
+    if (ret_ext & 0x200) != 0 { buf.put_u64_le(q, ext_flags); q += 8 }
+    if (ret_ext & 0x1000) != 0 { buf.put_u32_le(q, refs); q += 4 }
+    for i in 0..raw_name.len() { buf[q + i] = raw_name[i] }
+    buf[q + raw_name.len()] = 0
+    buf
+}
+
+priv fn empty_dir_chmod(args: Vec<str>) -> bool needs { std.sys.Process } {
+    let cmd = std.sys.command("/bin/chmod")
+    cmd.args = args.clone()
+    let res = std.sys.Process.run_status(cmd) ?? return false
+    res.status == .Code(0)
+}
+
+priv fn empty_dir_current_user() -> Option<str> needs { std.sys.Process } {
+    let cmd = std.sys.command("/usr/bin/id")
+    cmd.args = ["-un"]
+    let res = std.sys.Process.run_status(cmd) ?? return .None
+    if res.status != .Code(0) { return .None }
+    let name = res.stdout.trim()
+    if name.is_empty() { .None } else { .Some(name.clone()) }
+}
+
+test "EmptyDir decode_bulk_rec decodes USERACCESS, ENTRYCOUNT, sharing offsets, and safety guards" {
+    // Readable empty dir with USERACCESS=7 (rwx) and ENTRYCOUNT=0.
+    let rec_dir = empty_dir_build_rec("empty", 2, 11, 202, 0, true, 7, 14, 0, 0, 0, 1, 0, 0x200, 0, 0, 1)
+    match decode_bulk_rec(rec_dir, 0) {
+        .Entry { ret_cmn, ret_dir, ret_ext, objtype, dev, ino, user_access, dir_entry_count, mnt_status, dsize, .. } => {
+            assert (ret_cmn & 0x200000) != 0 && ret_dir == 14 && ret_ext == 0x200
+            assert objtype == 2 && dev == 11 && ino == 202
+            assert user_access == 7 && dir_entry_count == 0 && mnt_status == 0 && dsize == 0
+            assert is_empty_readable_dir(ret_cmn, ret_dir, user_access, dir_entry_count, mnt_status, false)
+        },
+        _ => assert false,
+    }
+    // Cloned file WITH ATTR_CMN_USERACCESS (0x200000): bulk_sharing must account for +4 bytes.
+    let rec_file = empty_dir_build_rec("clone.bin", 1, 11, 303, 0, true, 6, 0, 0, 0, 5, 1, 8192, 0x1300, 0x1122334455667788, 0x41, 3)
+    match decode_bulk_rec(rec_file, 0) {
+        .Entry { noff, ret_cmn, ret_file, dev, ino, user_access, dsize, .. } => {
+            assert dev == 11 && ino == 303 && user_access == 6 && dsize == 8192
+            let s = bulk_sharing(rec_file, 0, noff, ret_cmn, ret_file)
+            assert s.has_flags && s.flags == 0x41 && s.has_clone && s.clone_id == 0x1122334455667788 && s.refs == 3
+        },
+        _ => assert false,
+    }
+    // DotSkip and truncated/malformed bounds checks.
+    let dot = empty_dir_build_rec(".", 2, 1, 1, 0, true, 7, 14, 0, 0, 0, 1, 0)
+    let dotdot = empty_dir_build_rec("..", 2, 1, 2, 0, true, 7, 14, 0, 0, 0, 1, 0)
+    assert decode_bulk_rec(dot, 0) is .DotSkip { .. }
+    assert decode_bulk_rec(dotdot, 0) is .DotSkip { .. }
+    let tiny: [u8; 16] = [0; 16]
+    assert decode_bulk_rec(tiny, 0) is .Truncated
+    assert decode_bulk_rec(rec_dir[0..rec_dir.len() - 1], 0) is .Truncated
+
+    // Permission & safety matrix for is_empty_readable_dir.
+    let full_cmn: u32 = 0x8224000b
+    assert is_empty_readable_dir(full_cmn, 14, 7, 0, 0, false)
+    assert is_empty_readable_dir(full_cmn, 14, 5, 0, 0, false)
+    assert is_empty_readable_dir(full_cmn, 6, 5, 0, 0, false)
+    assert !is_empty_readable_dir(full_cmn, 14, 4, 0, 0, false) // R_OK only (0444)
+    assert !is_empty_readable_dir(full_cmn, 14, 1, 0, 0, false) // X_OK only (0111)
+    assert !is_empty_readable_dir(full_cmn, 14, 0, 0, 0, false) // 0000
+    assert !is_empty_readable_dir(full_cmn, 14, 7, 1, 0, false) // non-empty
+    assert !is_empty_readable_dir(full_cmn, 14, 7, 0, 1, false) // mountpoint
+    assert !is_empty_readable_dir(full_cmn, 14, 7, 0, 2, false) // autofs trigger
+    assert !is_empty_readable_dir(full_cmn, 14, 7, 0, 0, true)  // dataless
+    assert !is_empty_readable_dir(0x8204000b, 14, 7, 0, 0, false) // missing USERACCESS
+    assert !is_empty_readable_dir(full_cmn, 12, 7, 0, 0, false) // missing ENTRYCOUNT
+    assert !is_empty_readable_dir(full_cmn, 2, 7, 0, 0, false)  // missing MOUNTSTATUS
+}
+
+test "EmptyDir real APFS permission matrix, deny-list ACL, non-empty dirs, and fallback" {
+    provide { ScanSys, std.os.Libc, std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("petal-ed-perm")?
+        let root = temp.path()
+        defer {
+            let _ = empty_dir_chmod(["-N", "$root/acl_deny"])
+            for d in ["p0755", "p0555", "p0444", "p0111", "p0000", "acl_deny"] {
+                let _ = empty_dir_chmod(["0755", "$root/$d"])
+            }
+            std.r#test.TempDir.close_quiet(move temp)
+        }
+        let dirs: Vec<str> = [
+            "p0755", "p0555", "p0444", "p0111", "p0000", "acl_deny",
+            "one_file", "one_hidden", "one_subdir",
+        ]
+        for d in dirs { std.sys.Fs.make_dir_all("$root/$d")? }
+        scan_file("$root/one_file/a.txt", 4096)?
+        scan_file("$root/one_hidden/.keep", 4096)?
+        std.sys.Fs.make_dir_all("$root/one_subdir/child")?
+
+        assert empty_dir_chmod(["0755", "$root/p0755"])
+        assert empty_dir_chmod(["0555", "$root/p0555"])
+        assert empty_dir_chmod(["0444", "$root/p0444"])
+        assert empty_dir_chmod(["0111", "$root/p0111"])
+        assert empty_dir_chmod(["0000", "$root/p0000"])
+        let has_acl = if empty_dir_current_user() is .Some(user) {
+            empty_dir_chmod(["+a", "$user deny list", "$root/acl_deny"])
+        } else { false }
+        assert has_acl
+
+        let buf = std.bytes.Bytes.new()
+
+        for mode in [ListingMode.Scan, ListingMode.Verify, ListingMode.Totals, ListingMode.ProjectScan, ListingMode.Reclaim] {
+            let dir = std.os.DirFd.open_dir_nofollow(root)?
+            defer std.os.DirFd.close_quiet(move dir)
+            let listing = list_directory(dir, mode, mut buf, Set.new(), root)?
+            assert listing.errors == 0
+            let by_name: Map<str, ScanEntry> = Map.new()
+            for e in move listing.entries { let k = e.name.clone(); by_name.insert(k, move e) }
+            for name in ["p0755", "p0555"] {
+                let .Some(e) = by_name.lookup(name) else { assert false; return }
+                assert e.is_dir && e.empty_readable
+                if mode == .Verify { assert e.exclusive }
+            }
+            for name in ["p0444", "p0111", "p0000", "acl_deny", "one_file", "one_hidden", "one_subdir"] {
+                let .Some(e) = by_name.lookup(name) else { assert false; return }
+                assert e.is_dir && !e.empty_readable
+            }
+        }
+
+        // Non-APFS fallback must always leave empty_readable = false.
+        let fb_dir = std.os.DirFd.open_dir_nofollow(root)?
+        defer std.os.DirFd.close_quiet(move fb_dir)
+        let fb = list_directory_fallback(fb_dir, .Scan, Set.new(), root)?
+        assert fb.errors == 0 && fb.entries.len() == dirs.len()
+        for e in fb.entries { assert !e.empty_readable }
+    }
+}

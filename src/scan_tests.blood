@@ -1173,3 +1173,195 @@ test "tracked dir_count stays exact through remove, remove_all, volume slices an
         }
     }
 }
+
+priv fn empty_dir_assert_node_eq(a: Tree, a_ix: u64, b: Tree, b_ix: u64) {
+    let na = a.nodes[a_ix]
+    let nb = b.nodes[b_ix]
+    assert na.name == nb.name
+    assert na.kind == nb.kind
+    assert na.size == nb.size
+    assert na.items == nb.items
+    assert na.exclusive == nb.exclusive
+    assert na.has_exclusive == nb.has_exclusive
+    assert (a.dir_own.lookup(a_ix) ?? 0) == (b.dir_own.lookup(b_ix) ?? 0)
+    assert na.children.len() == nb.children.len()
+    for i in 0..na.children.len() {
+        empty_dir_assert_node_eq(a, na.children[i], b, nb.children[i])
+    }
+}
+
+priv fn empty_dir_assert_trees_eq(a: Tree, b: Tree) {
+    assert a.nodes.len() == b.nodes.len()
+    assert a.dir_count == b.dir_count
+    assert a.folded_folders == b.folded_folders
+    assert a.errors == b.errors
+    assert a.cloud_only == b.cloud_only
+    assert a.unreadable.len() == b.unreadable.len()
+    let ua: Vec<str> = []
+    for u in a.unreadable { ua.push("${u.path}|${u.whole}|${u.errors}") }
+    let ub: Vec<str> = []
+    for u in b.unreadable { ub.push("${u.path}|${u.whole}|${u.errors}") }
+    ua.sort()
+    ub.sort()
+    assert ua == ub
+    empty_dir_assert_node_eq(a, 0, b, 0)
+}
+
+priv fn empty_dir_scan_with_progress(root: str, mode: ScanMode, skip_empty: bool) -> (Tree, Progress, u64)
+    needs { ScanSys, Platform, std.tasks.Tasks } {
+    let p = std.sync.Mutex.new(Progress {})
+    let cancelled = std.sync.Atomic.new(false)
+    let (tree, skipped) = scan_with_options(root, Bases.for_root(root), p, cancelled, mode, skip_empty)
+    let final_p = std.sync.Mutex.into_inner(move p)
+    (move tree, move final_p, skipped)
+}
+
+priv layer EmptyDirReclaimCounter(dirs_walked: std.sync.Atomic<u64>): SurveyHook {
+    fn before(_title: str) {}
+    fn on_dir() { let _ = dirs_walked.fetch_add(1, .Relaxed) }
+    fn after(_title: str) {}
+}
+
+priv fn empty_dir_reclaim_counted(path: str, walked: std.sync.Atomic<u64>) -> u64
+    needs { ScanSys, std.os.Libc, std.tasks.Tasks } {
+    let tok = std.sync.Atomic.new(0u64)
+    let spare = scan_slots(2)
+    provide { EmptyDirReclaimCounter(walked) } {
+        frees_while_current_with([path.clone()], tok, 0, spare)
+    }
+}
+
+test "EmptyDir skips readable empty dirs, enforces TCC guard, and matches non-skip across all modes" {
+    provide { RealTime, Darwin, std.sys.Host, std.os.Libc, ScanSys, std.tasks.PoolTasks } {
+        // 1. Verify exact skip count & TCC safety guard: 24 ordinary empty dirs skipped,
+        // Desktop & Documents at depth 1 NOT skipped.
+        let tcc_tmp = std.r#test.TempDir.with_prefix("petal-ed-tcc")?
+        defer std.r#test.TempDir.close_quiet(move tcc_tmp)
+        let tcc_root = tcc_tmp.path()
+        for i in 0..24 { std.sys.Fs.make_dir_all("$tcc_root/empty_$i")? }
+        std.sys.Fs.make_dir_all("$tcc_root/Desktop")?
+        std.sys.Fs.make_dir_all("$tcc_root/Documents")?
+
+        provide { UserHome("") } {
+            let (tree_skip, p_skip, skipped) = empty_dir_scan_with_progress(tcc_root, .Full, true)
+            let (tree_ref, p_ref, ref_skipped) = empty_dir_scan_with_progress(tcc_root, .Full, false)
+            assert skipped == 24 && ref_skipped == 0
+            assert p_skip.dirs == p_ref.dirs && tree_skip.dir_count == 26
+            empty_dir_assert_trees_eq(tree_skip, tree_ref)
+
+            // Reclaim walk must also skip the 24 ordinary empty dirs (root + Desktop + Documents = 3 dirs walked).
+            let walked = std.sync.Atomic.new(0u64)
+            let freed_skip = empty_dir_reclaim_counted(tcc_root, walked)
+            assert walked.load(.Relaxed) == 3
+            assert freed_skip == tree_ref.nodes[0].size
+        }
+
+        // 2. Full parity matrix: permissions, ACL, non-empty, deep (> LIVE_DEPTH), projects, clones, hardlinks.
+        let temp = std.r#test.TempDir.with_prefix("petal-ed-parity")?
+        let root = temp.path()
+        defer {
+            let _ = empty_dir_chmod(["-N", "$root/unreadable/acl_deny"])
+            for p in [
+                "$root/unreadable/p0444", "$root/unreadable/p0111",
+                "$root/unreadable/p0000", "$root/unreadable/acl_deny",
+                "$root/ro_empty",
+            ] {
+                let _ = empty_dir_chmod(["0755", p.clone()])
+            }
+            std.r#test.TempDir.close_quiet(move temp)
+        }
+
+        // Readable empty dirs at depth 1, 2, 3, and 6 (> LIVE_DEPTH).
+        for i in 0..20 { std.sys.Fs.make_dir_all("$root/d1_empty_$i")? }
+        std.sys.Fs.make_dir_all("$root/ro_empty")?
+        for i in 0..10 { std.sys.Fs.make_dir_all("$root/nested/lvl2/e_$i")? }
+        std.sys.Fs.make_dir_all("$root/deep/a/b/c/d/e/leaf_empty_1")?
+        std.sys.Fs.make_dir_all("$root/deep/a/b/c/d/e/leaf_empty_2")?
+        // TCC-named empty dirs at depth 1 and depth 3.
+        std.sys.Fs.make_dir_all("$root/Desktop")?
+        std.sys.Fs.make_dir_all("$root/a/b/Downloads")?
+        // Non-empty edge cases (must never skip).
+        scan_file("$root/has_file/f.bin", 8192)?
+        scan_file("$root/has_hidden/.keep", 4096)?
+        std.sys.Fs.make_dir_all("$root/has_subdir/inner")?
+        // Unreadable empty dirs (must all record EACCES errors).
+        for d in ["p0444", "p0111", "p0000", "acl_deny"] {
+            std.sys.Fs.make_dir_all("$root/unreadable/$d")?
+        }
+        // Project + git fixtures with empty subdirs (branches, refs/tags, empty node_modules/target/.git).
+        scan_file("$root/proj/package.json", 64)?
+        scan_file("$root/proj/package-lock.json", 64)?
+        scan_file("$root/proj/node_modules/pkg/index.js", 16384)?
+        std.sys.Fs.make_dir_all("$root/proj/node_modules/empty_pkg")?
+        scan_file("$root/proj_empty/package.json", 64)?
+        scan_file("$root/proj_empty/yarn.lock", 64)?
+        std.sys.Fs.make_dir_all("$root/proj_empty/node_modules")?
+        scan_file("$root/rust_proj/Cargo.toml", 64)?
+        std.sys.Fs.make_dir_all("$root/rust_proj/target")?
+        std.sys.Fs.make_dir_all("$root/proj/.git/branches")?
+        std.sys.Fs.make_dir_all("$root/proj/.git/refs/tags")?
+        scan_file("$root/proj/.git/objects/ab/1234567890", 32768)?
+        std.sys.Fs.make_dir_all("$root/proj/.git/objects/cd")?
+        std.sys.Fs.make_dir_all("$root/empty_repo/.git")?
+        // Hardlink and APFS clone.
+        scan_file("$root/shares/hl_a", 12288)?
+        std.os.link_bytes("$root/shares/hl_a", "$root/shares/hl_b")?
+        scan_file("$root/shares/cl_a", 65536)?
+        let cp = std.sys.command("/bin/cp")
+        cp.args = ["-c", "$root/shares/cl_a", "$root/shares/cl_b"]
+        let _ = std.sys.Process.run(cp)?
+
+        assert empty_dir_chmod(["0555", "$root/ro_empty"])
+        assert empty_dir_chmod(["0444", "$root/unreadable/p0444"])
+        assert empty_dir_chmod(["0111", "$root/unreadable/p0111"])
+        assert empty_dir_chmod(["0000", "$root/unreadable/p0000"])
+        let user = empty_dir_current_user() ?? ""
+        assert !user.is_empty() && empty_dir_chmod(["+a", "$user deny list", "$root/unreadable/acl_deny"])
+
+        provide { UserHome(root.clone()) } {
+            let modes: Vec<ScanMode> = [
+                .Full, .Live, .Report(0), .Report(1), .Report(2), .Report(6), .Findings,
+            ]
+            for mode in modes {
+                let (got, got_p, got_skipped) = empty_dir_scan_with_progress(root, mode, true)
+                let (want, want_p, want_skipped) = empty_dir_scan_with_progress(root, mode, false)
+                assert got_skipped >= 35 && want_skipped == 0
+                empty_dir_assert_trees_eq(got, want)
+                assert got_p.dirs == want_p.dirs
+                assert got_p.files == want_p.files
+                assert got_p.bytes == want_p.bytes
+                assert got.errors == 4 && got.unreadable.len() == 4
+                if mode == .Live {
+                    let view = LiveView {}
+                    live_view_sync(mut view, mut got_p, root)
+                    assert view.tree.nodes[0].size == got.nodes[0].size
+                    assert view.done[0]
+                }
+                if mode is .Report(d) {
+                    got.unreadable.sort_by { a, b => a.path.cmp(b.path) }
+                    want.unreadable.sort_by { a, b => a.path.cmp(b.path) }
+                    let (r1, j1, _, _) = cli_stream_scan_json(got, d, 20)
+                    let (r2, j2, _, _) = cli_stream_scan_json(want, d, 20)
+                    assert r1.is_ok() && r2.is_ok() && j1 == j2
+                }
+            }
+
+            // frees_of parity across root and nested subtrees.
+            let f_got = frees_of([root.clone()])
+            let f_ref = frees_of(["$root/shares", "$root/proj", "$root/has_file", "$root/has_hidden"])
+            assert f_got >= f_ref && f_ref > 0
+
+            // cli_findings parity (with low min_size to exercise modules, targets, and git).
+            let (r_got, find_got) = cli_findings(root, 1, true)
+            let (r_want, find_want) = cli_findings(root, 1, false)
+            assert r_got == r_want && find_got.len() == find_want.len()
+            for i in 0..find_got.len() {
+                assert find_got[i].finding.title == find_want[i].finding.title
+                assert find_got[i].finding.size == find_want[i].finding.size
+                assert find_got[i].finding.allocated == find_want[i].finding.allocated
+                assert find_got[i].frees == find_want[i].frees
+                assert find_got[i].paths == find_want[i].paths
+            }
+        }
+    }
+}

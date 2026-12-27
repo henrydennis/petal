@@ -5,6 +5,7 @@ priv struct CliRules {
     data_device: u64,
     spare: std.sync.Atomic<u64>,
     workers: u64,
+    skip_empty: bool = true,
     token: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64),
 }
 
@@ -342,7 +343,7 @@ priv fn walk_finding_dir(dir: std.os.DirFd, path: str, accs: ActiveSet, nested: 
                     } else { child_discover = true }
                 },
                 ".git" => {
-                    if !entry.dataless {
+                    if !entry.dataless && !(rules.skip_empty && entry.empty_readable) {
                         let id = lists.with { mut l =>
                             let ix = l.git_loose.len()
                             l.git_loose.push(0)
@@ -373,7 +374,7 @@ priv fn walk_finding_dir(dir: std.os.DirFd, path: str, accs: ActiveSet, nested: 
             },
             .None => (),
         }
-        if !entry.dataless {
+        if !entry.dataless && !(rules.skip_empty && entry.empty_readable && !is_tcc_candidate(entry.name)) {
             subdirs.push(FindingChild {
                 name: move entry.name, path: move child_path, accs: child_accs,
                 discover: child_discover, git_track: child_git, git_repo_path
@@ -550,7 +551,9 @@ priv fn walk_totals_dir(dir: std.os.DirFd, rules: CliRules,
             }
         } else if listing.entries[i].id.dev == rules.device || listing.entries[i].id.dev == rules.data_device {
             total += listing.entries[i].size
-            if !listing.entries[i].dataless { folders.push(std.mem.take(mut listing.entries[i].name)) }
+            if !listing.entries[i].dataless && !(rules.skip_empty && listing.entries[i].empty_readable && !is_tcc_candidate(listing.entries[i].name)) {
+                folders.push(std.mem.take(mut listing.entries[i].name))
+            }
         }
     }
     if linked_count > 0 {
@@ -617,7 +620,7 @@ priv fn walk_git_repo(parent: std.os.DirFd, name: str, git_path: str, rules: Cli
             loose += cli_counted_bytes(entry, hardlinks)
         } else if entry.id.dev == rules.device || entry.id.dev == rules.data_device {
             loose += entry.size
-            if !entry.dataless { buckets.push(move entry.name) }
+            if !entry.dataless && !(rules.skip_empty && entry.empty_readable) { buckets.push(move entry.name) }
         }
     }
     let next: u64 = 0
@@ -722,7 +725,7 @@ priv fn discover_projects_dir(dir: std.os.DirFd, path: str, depth: u64, bases: B
                     lists.with { mut l => l.modules.push(child_path.clone()) }
                     let own = allocation_at(dir.raw_fd(), entry.name, false) ?? (if metadata(child_path) is .Some(st) { st.size } else { 0 })
                     add_own(buckets, ctx.modules_id, own)
-                    if !entry.dataless {
+                    if !entry.dataless && !(rules.skip_empty && entry.empty_readable) {
                         children.push(ProjectChild {
                             name: move entry.name, path: move child_path,
                             kind: .Module { device: entry.id.dev }
@@ -735,23 +738,24 @@ priv fn discover_projects_dir(dir: std.os.DirFd, path: str, depth: u64, bases: B
                     lists.with { mut l => l.targets.push(child_path.clone()) }
                     let own = allocation_at(dir.raw_fd(), entry.name, false) ?? (if metadata(child_path) is .Some(st) { st.size } else { 0 })
                     add_own(buckets, ctx.targets_id, own)
-                    if !entry.dataless {
+                    if !entry.dataless && !(rules.skip_empty && entry.empty_readable) {
                         children.push(ProjectChild {
                             name: move entry.name, path: move child_path,
                             kind: .Target { device: entry.id.dev }
                         })
                     }
-                } else if !entry.dataless {
+                } else if !entry.dataless && !(rules.skip_empty && entry.empty_readable) {
                     children.push(ProjectChild { name: move entry.name, path: move child_path, kind: .Recurse })
                 }
             },
             ".git" => {
-                if !entry.dataless {
+                if !entry.dataless && !(rules.skip_empty && entry.empty_readable) {
                     children.push(ProjectChild { name: move entry.name, path: move child_path, kind: .Git })
                 }
             },
             name => {
-                if !(name == "System" && off_limits(bases, child_path)) && !entry.dataless {
+                if !(name == "System" && off_limits(bases, child_path)) && !entry.dataless &&
+                    !(rules.skip_empty && entry.empty_readable && !(depth < 4 && is_tcc_candidate(name))) {
                     children.push(ProjectChild { name: move entry.name, path: move child_path, kind: .Recurse })
                 }
             },
@@ -893,7 +897,7 @@ priv fn walk_catalog_target(target: CatalogTarget, nested: Map<str, u64>, bases:
                      ctx, bulk_clones, mut buffer)
 }
 
-priv fn cli_findings(root: str, min_size: u64 = MIN_SIZE) -> (str, Vec<Resolved>)
+priv fn cli_findings(root: str, min_size: u64 = MIN_SIZE, skip_empty: bool = true) -> (str, Vec<Resolved>)
     needs { Platform, ScanSys, std.tasks.Tasks } {
     disable_cloud_downloads()
     let effective = findings_root(root)
@@ -905,6 +909,7 @@ priv fn cli_findings(root: str, min_size: u64 = MIN_SIZE) -> (str, Vec<Resolved>
     }
     if metadata(effective) is .Some(st) && st.dataless { return (effective, []) }
     let rules = cli_scan_rules(effective)
+    rules.skip_empty = skip_empty
     let hardlinks = std.sync.Mutex.new(Set.new<Inode>())
     defer { let _ = std.sync.Mutex.into_inner(move hardlinks) }
     let pool = std.sync.Mutex.new(Vec.new<std.bytes.Bytes>())

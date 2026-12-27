@@ -1,7 +1,8 @@
 namespace petal
 
-// Use walk's Darwin record decoder directly. Every entry counts here, including
-// hidden and ignored files. Only reclaim estimates need extended clone flags.
+// Decode Darwin getattrlistbulk(2) records directly, including directory entry
+// counts and user access bits. Every entry counts here, including hidden and
+// ignored files. Only reclaim estimates need extended clone flags.
 @repr(C) @derive(Copy)
 priv struct ScanAttrs {
     count: u16 = 5, reserved: u16 = 0,
@@ -94,6 +95,7 @@ pub struct Inode { dev: u64, ino: u64 }
 priv struct ScanEntry {
     name: str, is_dir: bool, id: Inode, nlink: u64, size: u64,
     dataless: bool, exclusive: bool = false, shared: bool = false, clone_id: u64 = 0, refs: u64 = 1,
+    empty_readable: bool = false,
 }
 
 priv struct Listing {
@@ -375,6 +377,7 @@ priv fn bulk_sharing(raw: [u8], start: u64, end: u64, common: u32, file: u32) ->
     if (common & 2) != 0 { at += 4 }
     if (common & 8) != 0 { at += 4 }
     if (common & 0x40000) != 0 { at += 4 }
+    if (common & 0x200000) != 0 { at += 4 }
     if (common & 0x2000000) != 0 { at += 8 }
     if (file & 1) != 0 { at += 4 }
     if (file & 4) != 0 { at += 8 }
@@ -476,18 +479,172 @@ priv fn bulk_unsupported(code: i32) -> bool {
     code == std.os.ENOTSUP || code == DARWIN_EOPNOTSUPP || code == std.os.EINVAL
 }
 
+@derive(Copy)
+priv enum BulkRec {
+    DotSkip { rec_end: u64 },
+    Malformed { rec_end: u64 },
+    Truncated,
+    Entry {
+        rec_end: u64,
+        noff: u64,
+        raw_len: u64,
+        entry_err: i32,
+        ret_cmn: u32,
+        ret_dir: u32,
+        ret_file: u32,
+        ret_ext: u32,
+        objtype: u32,
+        dev: u64,
+        ino: u64,
+        nlink: u32,
+        st_fl: u32,
+        user_access: u32,
+        dir_entry_count: u32,
+        mnt_status: u32,
+        dsize: u64,
+    },
+}
+
+// Decode one macOS getattrlistbulk(2) record in ascending attribute-bit order:
+// header (24), ATTR_CMN_ERROR (0x20000000), NAME (0x1), DEVID (0x2),
+// OBJTYPE (0x8), FLAGS (0x40000), USERACCESS (0x200000), FILEID (0x2000000),
+// DIR_ENTRYCOUNT (0x2), DIR_MOUNTSTATUS (0x4), DIR_ALLOCSIZE (0x8),
+// FILE_LINKCOUNT (0x1), FILE_ALLOCSIZE (0x4).
+priv fn decode_bulk_rec(raw: [u8], rec_at: u64) -> BulkRec {
+    if rec_at + 24 > raw.len { return .Truncated }
+    let rec_len = std.bytes.load_u32_le(raw, rec_at).to_u64()
+    if rec_len < 24 || rec_len > raw.len - rec_at { return .Truncated }
+    let r_end = rec_at + rec_len
+    let ret_cmn = std.bytes.load_u32_le(raw, rec_at + 4)
+    let ret_dir = std.bytes.load_u32_le(raw, rec_at + 12)
+    let ret_file = std.bytes.load_u32_le(raw, rec_at + 16)
+    let ret_ext = std.bytes.load_u32_le(raw, rec_at + 20)
+    let q = rec_at + 24
+    let entry_err: i32 = 0
+    if (ret_cmn & 0x20000000) != 0 {
+        if q + 4 > r_end { return .Malformed { rec_end: r_end } }
+        entry_err = std.bytes.load_u32_le(raw, q).to_i32()
+        q += 4
+    }
+    if (ret_cmn & 1) == 0 { return .Malformed { rec_end: r_end } }
+    if q + 8 > r_end { return .Malformed { rec_end: r_end } }
+    let off_i32 = std.bytes.load_u32_le(raw, q).to_i32()
+    let attr_len = std.bytes.load_u32_le(raw, q + 4).to_u64()
+    if off_i32 < 0 || attr_len == 0 { return .Malformed { rec_end: r_end } }
+    let off_u64 = off_i32.to_u64()
+    if off_u64 > r_end - q { return .Malformed { rec_end: r_end } }
+    let noff = q + off_u64
+    if noff < rec_at || attr_len > r_end - noff { return .Malformed { rec_end: r_end } }
+    let nul_at = std.bytes.find_byte(raw, noff, noff + attr_len, 0u8)
+    if nul_at >= noff + attr_len || nul_at == noff { return .Malformed { rec_end: r_end } }
+    let raw_len = nul_at - noff
+    q += 8
+    if raw[noff] == '.' && (raw_len == 1 || (raw_len == 2 && raw[noff + 1] == '.')) {
+        return .DotSkip { rec_end: r_end }
+    }
+    let dev: u64 = 0
+    if (ret_cmn & 2) != 0 {
+        if q + 4 > r_end { return .Malformed { rec_end: r_end } }
+        dev = std.bytes.load_u32_le(raw, q).to_u64()
+        q += 4
+    }
+    let objtype: u32 = 0
+    if (ret_cmn & 8) != 0 {
+        if q + 4 > r_end { return .Malformed { rec_end: r_end } }
+        objtype = std.bytes.load_u32_le(raw, q)
+        q += 4
+    }
+    let st_fl: u32 = 0
+    if (ret_cmn & 0x40000) != 0 {
+        if q + 4 > r_end { return .Malformed { rec_end: r_end } }
+        st_fl = std.bytes.load_u32_le(raw, q)
+        q += 4
+    }
+    let user_access: u32 = 0
+    if (ret_cmn & 0x200000) != 0 {
+        if q + 4 > r_end { return .Malformed { rec_end: r_end } }
+        user_access = std.bytes.load_u32_le(raw, q)
+        q += 4
+    }
+    let ino: u64 = 0
+    if (ret_cmn & 0x2000000) != 0 {
+        if q + 8 > r_end { return .Malformed { rec_end: r_end } }
+        ino = std.bytes.load_u64_le(raw, q)
+        q += 8
+    }
+    let dir_entry_count: u32 = 0
+    if (ret_dir & 2) != 0 {
+        if q + 4 > r_end { return .Malformed { rec_end: r_end } }
+        dir_entry_count = std.bytes.load_u32_le(raw, q)
+        q += 4
+    }
+    let mnt_status: u32 = 0
+    if (ret_dir & 4) != 0 {
+        if q + 4 > r_end { return .Malformed { rec_end: r_end } }
+        mnt_status = std.bytes.load_u32_le(raw, q)
+        q += 4
+    }
+    let dsize: u64 = 0
+    if (ret_dir & 8) != 0 {
+        if q + 8 > r_end { return .Malformed { rec_end: r_end } }
+        let da = std.bytes.load_u64_le(raw, q).to_i64()
+        if da > 0 { dsize = da.to_u64() }
+        q += 8
+    }
+    let nlink: u32 = 1
+    if (ret_file & 1) != 0 {
+        if q + 4 > r_end { return .Malformed { rec_end: r_end } }
+        nlink = std.bytes.load_u32_le(raw, q)
+        if nlink == 0 { nlink = 1 }
+        q += 4
+    }
+    if (ret_file & 4) != 0 {
+        if q + 8 > r_end { return .Malformed { rec_end: r_end } }
+        let fa = std.bytes.load_u64_le(raw, q).to_i64()
+        if fa > 0 { dsize = fa.to_u64() }
+    }
+    .Entry {
+        rec_end: r_end, noff, raw_len, entry_err, ret_cmn, ret_dir, ret_file, ret_ext,
+        objtype, dev, ino, nlink, st_fl, user_access, dir_entry_count, mnt_status, dsize,
+    }
+}
+
+// Only skip a directory inline when getattrlistbulk confirmed it is a
+// non-dataless, non-mountpoint directory with zero child entries and both
+// read and search access (R_OK | X_OK = 5).
+priv fn is_empty_readable_dir(ret_cmn: u32, ret_dir: u32, user_access: u32,
+                              dir_entry_count: u32, mnt_status: u32, dataless: bool) -> bool {
+    !dataless &&
+        (ret_cmn & 0x00240002) == 0x00240002 &&
+        (user_access & 5) == 5 &&
+        (ret_dir & 6) == 6 &&
+        dir_entry_count == 0 &&
+        (mnt_status & 3) == 0
+}
+
+// macOS TCC-protected folders near the root can report R_OK | X_OK in
+// getattrlistbulk while openat returns EPERM without Full Disk Access.
+priv fn is_tcc_candidate(name: str) -> bool {
+    match name {
+        "Desktop" | "Documents" | "Downloads" | "Library" | "Movies" | "Music" |
+        "Pictures" | ".Trash" | "Trash" | "Mail" | "Messages" | "Safari" |
+        "Calendars" | "Reminders" | "Contacts" | "Photos Library.photoslibrary" => true,
+        _ => false,
+    }
+}
+
 priv fn decode_chunk(fd: std.os.DirFd, raw: [u8], count: u64, mode: ListingMode, mut out: Listing,
                      finding_names: Set<str>, dir_path: str = "")
     needs { std.os.Libc, ScanSys } fails { std.os.Errno } {
     if (mode == .Scan || mode == .Verify || mode == .Sharing) && out.entries.is_empty() { out.entries.reserve(count) }
     let pos: u64 = 0
     for _ in 0..count {
-        match walk.bulk_decode_rec(raw, pos, 0) {
+        match decode_bulk_rec(raw, pos) {
             .Truncated => fail std.os.Errno { code: std.os.EINVAL },
             .DotSkip { rec_end } => { pos = rec_end },
             .Malformed { rec_end } => { pos = rec_end; out.errors += 1 },
-            .Entry { rec_end, noff, raw_len, entry_err, ret_cmn, ret_file, objtype,
-                     dev, ino, nlink, st_fl, mnt_status, dsize, .. } => {
+            .Entry { rec_end, noff, raw_len, entry_err, ret_cmn, ret_dir, ret_file, ret_ext, objtype,
+                     dev, ino, nlink, st_fl, user_access, dir_entry_count, mnt_status, dsize } => {
                 let start = pos
                 pos = rec_end
                 if entry_err != 0 { out.errors += 1; continue }
@@ -527,13 +684,13 @@ priv fn decode_chunk(fd: std.os.DirFd, raw: [u8], count: u64, mode: ListingMode,
                 let dataless = (st_fl & 0x40000000) != 0
                 let entry_exclusive = false
                 if mode == .Verify {
-                    // The walk decoder defaults an absent link count to one.
+                    // The bulk decoder defaults an absent link count to one.
                     // Require the actual attributes before trusting that value.
                     let known = (ret_cmn & 0x204000b) == 0x204000b && !dataless
                     if dir {
                         entry_exclusive = known && (mnt_status & 3) == 0 &&
-                            std.bytes.load_u32_le(raw, start + 12) == 12 &&
-                            (std.bytes.load_u32_le(raw, start + 20) & 0x200) != 0
+                            (ret_dir & 12) == 12 &&
+                            (ret_ext & 0x200) != 0
                         if !entry_exclusive { out.uncertain = true }
                     } else {
                         entry_exclusive = known && ret_file == 5 && nlink == 1 &&
@@ -563,8 +720,9 @@ priv fn decode_chunk(fd: std.os.DirFd, raw: [u8], count: u64, mode: ListingMode,
                         device = std.sys.stat_dev(st)
                     }
                 }
+                let empty_readable = dir && is_empty_readable_dir(ret_cmn, ret_dir, user_access, dir_entry_count, mnt_status, dataless)
                 let entry = ScanEntry { name: "", is_dir: dir, id: Inode { dev: device, ino },
-                    nlink: nlink.to_u64(), size, dataless, exclusive: entry_exclusive }
+                    nlink: nlink.to_u64(), size, dataless, exclusive: entry_exclusive, empty_readable }
                 if mode == .Sharing && !dir {
                     let flags = sharing_flags(raw, start, noff, ret_cmn, ret_file) ?? 0
                     set_sharing(fd.raw_fd(), name, flags, mut entry)
@@ -583,12 +741,12 @@ priv fn decode_reclaim_chunk(fd: std.os.DirFd, raw: [u8], count: u64, mode: List
     let pos: u64 = 0
     for i in 0..count {
         if (i & 63) == 0 && token.load(.Relaxed) != expected { return }
-        match walk.bulk_decode_rec(raw, pos, 0) {
+        match decode_bulk_rec(raw, pos) {
             .Truncated => fail std.os.Errno { code: std.os.EINVAL },
             .DotSkip { rec_end } => { pos = rec_end },
             .Malformed { rec_end } => { pos = rec_end; out.errors += 1 },
-            .Entry { rec_end, noff, raw_len, entry_err, ret_cmn, ret_file, objtype,
-                     dev, ino, nlink, st_fl, mnt_status, dsize, .. } => {
+            .Entry { rec_end, noff, raw_len, entry_err, ret_cmn, ret_dir, ret_file, objtype,
+                     dev, ino, nlink, st_fl, user_access, dir_entry_count, mnt_status, dsize, .. } => {
                 let start = pos
                 pos = rec_end
                 if entry_err != 0 { out.errors += 1; continue }
@@ -605,8 +763,9 @@ priv fn decode_reclaim_chunk(fd: std.os.DirFd, raw: [u8], count: u64, mode: List
                         }
                         device = std.sys.stat_dev(st)
                     }
+                    let empty_readable = is_empty_readable_dir(ret_cmn, ret_dir, user_access, dir_entry_count, mnt_status, dataless)
                     out.entries.push(ScanEntry { name, is_dir: true, id: Inode { dev: device, ino },
-                        nlink: nlink.to_u64(), size: dsize, dataless })
+                        nlink: nlink.to_u64(), size: dsize, dataless, empty_readable })
                     continue
                 }
                 if mode == .ReclaimMarkers {
@@ -686,7 +845,7 @@ priv fn decode_selected_reclaim_chunk(fd: std.os.DirFd, raw: [u8], count: u64,
     for i in 0..count {
         if (i & 63) == 0 && token.load(.Relaxed) != expected { return false }
         if out.matched_count >= target_count { return false }
-        match walk.bulk_decode_rec(raw, pos, 0) {
+        match decode_bulk_rec(raw, pos) {
             .Truncated => return false,
             .DotSkip { rec_end } => { pos = rec_end },
             .Malformed { rec_end } => { pos = rec_end },
@@ -783,7 +942,7 @@ priv fn list_directory_reclaim(fd: std.os.DirFd, mode: ListingMode, mut data: st
     let reclaim = mode == .Reclaim || mode == .ReclaimMarkers
     // Request bulk clone IDs/refcounts only after a clone is encountered.
     let ext: u32 = if reclaim && bulk_clones.load(.Relaxed) { 0x1300 } else { 0x200 }
-    let attrs = ScanAttrs { common: 0xa204000b, directory: 12, file: 5, extended: ext }
+    let attrs = ScanAttrs { common: 0xa224000b, directory: 14, file: 5, extended: ext }
     if data.len() < BULK_BUF_SIZE { data = std.bytes.Bytes.zeroed(BULK_BUF_SIZE) }
     let got_chunk = false
     loop {
@@ -913,9 +1072,9 @@ priv fn list_directory_impl(fd: std.os.DirFd, mode: ListingMode, mut data: std.b
     // dataless flags. Do not fetch allocation or inode data for this pass.
     let attrs = match mode {
         .Outline => ScanAttrs { common: 0xa004000b, directory: 4 },
-        .ProjectScan => ScanAttrs { common: 0xa204000b, directory: 4, file: 1 },
-        .Scan | .Totals => ScanAttrs { common: 0xa204000b, directory: 12, file: 5 },
-        .Sharing | .Verify | .Reclaim | .ReclaimMarkers => ScanAttrs { common: 0xa204000b, directory: 12, file: 5, extended: 0x200 },
+        .ProjectScan => ScanAttrs { common: 0xa224000b, directory: 6, file: 1 },
+        .Scan | .Totals => ScanAttrs { common: 0xa224000b, directory: 14, file: 5 },
+        .Sharing | .Verify | .Reclaim | .ReclaimMarkers => ScanAttrs { common: 0xa224000b, directory: 14, file: 5, extended: 0x200 },
     }
     let flags: u64 = if attrs.extended != 0 { 0x20 } else { 0 }
     if data.len() < BULK_BUF_SIZE { data = std.bytes.Bytes.zeroed(BULK_BUF_SIZE) }
