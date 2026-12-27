@@ -2125,3 +2125,121 @@ test "Collector parity: changing the estimate epoch cannot revive stale totals" 
     s.collector_version += 1
     assert s.collected_size() == 150
 }
+
+priv fn fi_batch_session_parity(s: Session, owner_cache: Map<u64, bool>) needs { Platform } {
+    let home = home_path()
+    let fresh = FindingsIndex.build(s.tree, bases_with_home(s.tree.root_path, home), home, owner_cache.clone())
+    fi_fast_assert_index_eq(s.tree, s.findings_index, fresh)
+    let expected = fresh.findings(s.tree, MIN_SIZE)
+    assert s.findings.len() == expected.len()
+    for i in 0..expected.len() {
+        assert s.findings[i].title == expected[i].title
+        assert s.findings[i].path == expected[i].path
+        assert s.findings[i].nodes == expected[i].nodes
+        assert s.findings[i].allocated == expected[i].allocated
+        assert s.findings[i].safety == expected[i].safety
+        assert s.findings[i].fix == expected[i].fix
+    }
+}
+
+test "FiBatch Session.splice and Session.trash_result stay bit-exact across K = 1, 4, 5, 50, 200 batches" {
+    provide { RealTime, Darwin, std.sys.Host, std.os.Libc } {
+        let tmp = std.r#test.TempDir.with_prefix("petal-fi-batch-session")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = project_fixture(tmp.path())?
+        defer close_fixture(root)
+        std.sys.Fs.make_dir_all("$root/work")?
+
+        provide { UserHome("") } {
+            let nodes: Vec<Node> = [Node { name: display_name(root), kind: .Dir, size: 0 }]
+            let work = fi_batch_add_node(mut nodes, 0, "work", .Dir, 0)
+            let owner_cache: Map<u64, bool> = Map.new()
+
+            // 120 pre-existing active projects (with nested JS inside every 10th Rust target/)
+            // so trashing Cargo.toml in batch exercises both batched rem_targets AND scan_subtrees!
+            let active_pkgs: Vec<u64> = []
+            let active_cargos: Vec<u64> = []
+            for p in 0..120 {
+                let d = fi_batch_add_node(mut nodes, work, "proj_${p}", .Dir, 0)
+                owner_cache.insert(d, true)
+                let pkg = fi_batch_add_node(mut nodes, d, "package.json", .File, 512)
+                let _ = fi_batch_add_node(mut nodes, d, "yarn.lock", .File, 512)
+                let nm = fi_batch_add_node(mut nodes, d, "node_modules", .Dir, 0)
+                let _ = fi_batch_add_node(mut nodes, nm, "lib.js", .File, 600_000)
+                let cargo = fi_batch_add_node(mut nodes, d, "Cargo.toml", .File, 512)
+                let tgt = fi_batch_add_node(mut nodes, d, "target", .Dir, 0)
+                let _ = fi_batch_add_node(mut nodes, tgt, "bin", .File, 600_000)
+                if p % 10 == 0 {
+                    let inner = fi_batch_add_node(mut nodes, tgt, "inner_js", .Dir, 0)
+                    owner_cache.insert(inner, true)
+                    let _ = fi_batch_add_node(mut nodes, inner, "package.json", .File, 512)
+                    let _ = fi_batch_add_node(mut nodes, inner, "bun.lock", .File, 512)
+                    let _ = fi_batch_add_node(mut nodes, inner, "node_modules", .Dir, 600_000)
+                }
+                active_pkgs.push(pkg)
+                active_cargos.push(cargo)
+            }
+
+            // 260 candidate projects without lockfile/Cargo.toml, activated via Session.splice in K = 1, 4, 5, 50, 200.
+            let cand_dirs: Vec<u64> = []
+            for c in 0..260 {
+                let d = fi_batch_add_node(mut nodes, work, "proj_${c}_new", .Dir, 0)
+                owner_cache.insert(d, true)
+                let _ = fi_batch_add_node(mut nodes, d, "package.json", .File, 512)
+                let nm = fi_batch_add_node(mut nodes, d, "node_modules", .Dir, 0)
+                let _ = fi_batch_add_node(mut nodes, nm, "dep.js", .File, 600_000)
+                let _ = fi_batch_add_node(mut nodes, d, "target", .Dir, 600_000)
+                cand_dirs.push(d)
+            }
+
+            fi_fast_propagate(mut nodes)
+            let tree = Tree { root_path: root.clone(), nodes }
+            let bases = Bases.for_root(root)
+            let idx = FindingsIndex.build(tree, bases, "", owner_cache.clone())
+            let s = Session { root: root.clone(), tree, findings_index: idx }
+            s.findings = s.findings_index.findings(s.tree, MIN_SIZE)
+            s.sync_findings()
+            fi_batch_session_parity(s, owner_cache)
+
+            // 1. E2E Session.splice activating K = 1, 4, 5, 50, 200 projects.
+            let cursor: u64 = 0
+            for k in [1u64, 4, 5, 50, 200] {
+                let fresh: Vec<Fresh> = []
+                for j in 0..k {
+                    fresh.push(Fresh {
+                        ix: cand_dirs[cursor + j],
+                        targeted: true,
+                        files: [
+                            FilePatch { name: "yarn.lock", present: true, size: 512 },
+                            FilePatch { name: "Cargo.toml", present: true, size: 512 },
+                        ],
+                    })
+                }
+                cursor += k
+                s.splice(FoldersRead { fresh }, .None)
+                fi_batch_session_parity(s, owner_cache)
+            }
+
+            // 2. E2E Session.trash_result removing markers across K = 1, 4, 5, 50, 60 marker parents.
+            // Create real directories on disk for the trashed marker parents because fi_apply_trash
+            // evicts owner_cache[p] and calls owned_by_user(tree.path_of(p)) via lstat!
+            for p in 0..120 {
+                std.sys.Fs.make_dir_all("$root/work/proj_${p}")?
+                if p % 10 == 0 {
+                    std.sys.Fs.make_dir_all("$root/work/proj_${p}/target/inner_js")?
+                }
+            }
+            let tcur: u64 = 0
+            for k in [1u64, 4, 5, 50, 60] {
+                let col: Vec<u64> = []
+                for j in 0..k {
+                    col.push(active_pkgs[tcur + j])
+                    col.push(active_cargos[tcur + j])
+                }
+                tcur += k
+                fi_fast_trash_nodes(mut s, col)
+                fi_batch_session_parity(s, owner_cache)
+            }
+        }
+    }
+}

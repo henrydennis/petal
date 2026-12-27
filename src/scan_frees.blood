@@ -363,13 +363,16 @@ priv struct FallbackGroup {
 priv fn reclaim_dir_entry(path: str, own: u64, dev: u64, dataless: bool, pruned: PrunedTree, node: Option<u64>,
                           shares: std.sync.Mutex<Shares>,
                           token: std.sync.Atomic<u64>, expected: u64, bulk_clones: std.sync.Atomic<bool>,
-                          bulk_fallback: std.sync.Atomic<bool>, bulk_fault: BulkFault,
+                          bulk_fault: BulkFault,
                           spare: std.sync.Atomic<u64>, buffers: BufferPool) -> u64
     needs { ScanSys, std.os.Libc, std.tasks.Tasks, SurveyHook } {
     if dataless { return own }
     let dir = std.os.DirFd.open_dir_nofollow(path) ?? return own
     defer std.os.DirFd.close_quiet(move dir)
     let data = buffer_pool_take(buffers)
+    // Selected roots can live on different volumes. A fallback listing has
+    // no clone metadata, so reuse that decision only below this root.
+    let bulk_fallback = std.sync.Atomic.new(false)
     let sub = reclaim_dir(dir, path, dev, pruned, node, shares, token, expected, bulk_clones, bulk_fallback, bulk_fault, spare, buffers, mut data)
     buffer_pool_give(buffers, move data)
     own + sub
@@ -377,14 +380,14 @@ priv fn reclaim_dir_entry(path: str, own: u64, dev: u64, dataless: bool, pruned:
 
 priv fn reclaim_root(path: str, pruned: PrunedTree, node: Option<u64>, shares: std.sync.Mutex<Shares>, spare: std.sync.Atomic<u64>,
                      token: std.sync.Atomic<u64>, expected: u64, bulk_clones: std.sync.Atomic<bool>,
-                     bulk_fallback: std.sync.Atomic<bool>, bulk_fault: BulkFault,
+                     bulk_fault: BulkFault,
                      buffers: BufferPool, direct_attrs: bool) -> (u64, Option<FallbackFile>)
     needs { ScanSys, std.os.Libc, std.tasks.Tasks, SurveyHook } {
     if token.load(.Relaxed) != expected { return (0, .None) }
     if direct_attrs {
         if selected_entry(path, bulk_clones) is .Some(entry) {
             if entry.is_dir {
-                return (reclaim_dir_entry(path, entry.size, entry.id.dev, entry.dataless, pruned, node, shares, token, expected, bulk_clones, bulk_fallback, bulk_fault, spare, buffers), .None)
+                return (reclaim_dir_entry(path, entry.size, entry.id.dev, entry.dataless, pruned, node, shares, token, expected, bulk_clones, bulk_fault, spare, buffers), .None)
             }
             return (reclaim_file(entry, std.os.AT_FDCWD, path, shares), .None)
         }
@@ -392,7 +395,7 @@ priv fn reclaim_root(path: str, pruned: PrunedTree, node: Option<u64>, shares: s
     let .Some(meta) = metadata(path) else { return (0, .None) }
     if meta.is_dir {
         let own = allocation(path, false) ?? meta.size
-        return (reclaim_dir_entry(path, own, meta.id.dev, meta.dataless, pruned, node, shares, token, expected, bulk_clones, bulk_fallback, bulk_fault, spare, buffers), .None)
+        return (reclaim_dir_entry(path, own, meta.id.dev, meta.dataless, pruned, node, shares, token, expected, bulk_clones, bulk_fault, spare, buffers), .None)
     }
     if direct_attrs && selected_file(path, mut meta) {
         return (reclaim_file(meta, std.os.AT_FDCWD, path, shares), .None)
@@ -403,11 +406,11 @@ priv fn reclaim_root(path: str, pruned: PrunedTree, node: Option<u64>, shares: s
 
 priv fn reclaim_fallback_group(group: FallbackGroup, shares: std.sync.Mutex<Shares>,
                                token: std.sync.Atomic<u64>, expected: u64, bulk_clones: std.sync.Atomic<bool>,
-                               bulk_fallback: std.sync.Atomic<bool>, bulk_fault: BulkFault, buffers: BufferPool) -> u64
+                               bulk_fault: BulkFault, buffers: BufferPool) -> u64
     needs { ScanSys, std.os.Libc } {
     if token.load(.Relaxed) != expected { return 0 }
     let freed: u64 = 0
-    if read_listing_reclaim(group.parent, .Sharing, token, expected, bulk_clones, buffers, bulk_fallback, bulk_fault) is .Some(listing) {
+    if read_listing_reclaim(group.parent, .Sharing, token, expected, bulk_clones, buffers, bulk_fault) is .Some(listing) {
         if token.load(.Relaxed) != expected { return 0 }
         let wanted = Map.with_capacity<str, u64>(group.files.len())
         let matched = Vec.filled(group.files.len(), false)
@@ -439,7 +442,7 @@ priv fn reclaim_fallback_group(group: FallbackGroup, shares: std.sync.Mutex<Shar
 
 priv fn reclaim_fallbacks(move fallbacks: Vec<FallbackFile>, shares: std.sync.Mutex<Shares>,
                           spare: std.sync.Atomic<u64>, token: std.sync.Atomic<u64>, expected: u64,
-                          bulk_clones: std.sync.Atomic<bool>, bulk_fallback: std.sync.Atomic<bool>,
+                          bulk_clones: std.sync.Atomic<bool>,
                           bulk_fault: BulkFault, buffers: BufferPool) -> u64
     needs { ScanSys, std.os.Libc, std.tasks.Tasks } {
     if fallbacks.is_empty() || token.load(.Relaxed) != expected { return 0 }
@@ -457,12 +460,12 @@ priv fn reclaim_fallbacks(move fallbacks: Vec<FallbackFile>, shares: std.sync.Mu
         }
     }
     if groups.len() == 1 {
-        return reclaim_fallback_group(groups[0], shares, token, expected, bulk_clones, bulk_fallback, bulk_fault, buffers)
+        return reclaim_fallback_group(groups[0], shares, token, expected, bulk_clones, bulk_fault, buffers)
     }
     let work = scan_group(spare, groups.len())
     let totals = std.tasks.for_n_bounded<u64>(groups.len(), work.workers) { i =>
         defer finish_job(work, spare)
-        reclaim_fallback_group(groups[i], shares, token, expected, bulk_clones, bulk_fallback, bulk_fault, buffers)
+        reclaim_fallback_group(groups[i], shares, token, expected, bulk_clones, bulk_fault, buffers)
     }
     let freed: u64 = 0
     for size in totals { freed += size }
@@ -571,14 +574,14 @@ priv fn parent_split(path: str) -> Option<u64> {
 priv fn reclaim_batch_inline(batch: ParentBatch, paths: Vec<str>, pruned: PrunedTree,
                              shares: std.sync.Mutex<Shares>, spare: std.sync.Atomic<u64>,
                              token: std.sync.Atomic<u64>, expected: u64,
-                             bulk_clones: std.sync.Atomic<bool>, bulk_fallback: std.sync.Atomic<bool>,
+                             bulk_clones: std.sync.Atomic<bool>,
                              bulk_fault: BulkFault, buffers: BufferPool) -> BulkGroupResult
     needs { ScanSys, std.os.Libc, std.tasks.Tasks, SurveyHook } {
     let freed: u64 = 0
     let fallbacks: Vec<FallbackFile> = []
     for root_ix in batch.indices {
         if token.load(.Relaxed) != expected { return BulkGroupResult {} }
-        let (size, fb) = reclaim_root(paths[root_ix], pruned, pruned_root(pruned, root_ix), shares, spare, token, expected, bulk_clones, bulk_fallback, bulk_fault, buffers, true)
+        let (size, fb) = reclaim_root(paths[root_ix], pruned, pruned_root(pruned, root_ix), shares, spare, token, expected, bulk_clones, bulk_fault, buffers, true)
         freed += size
         if fb is .Some(f) { fallbacks.push(move f) }
     }
@@ -588,32 +591,26 @@ priv fn reclaim_batch_inline(batch: ParentBatch, paths: Vec<str>, pruned: Pruned
 priv fn reclaim_selected_parent(batch: ParentBatch, paths: Vec<str>, pruned: PrunedTree,
                                 shares: std.sync.Mutex<Shares>, spare: std.sync.Atomic<u64>,
                                 token: std.sync.Atomic<u64>, expected: u64,
-                                bulk_clones: std.sync.Atomic<bool>, bulk_fallback: std.sync.Atomic<bool>,
+                                bulk_clones: std.sync.Atomic<bool>,
                                 bulk_fault: BulkFault, buffers: BufferPool, inline_sparse: bool) -> BulkGroupResult
     needs { ScanSys, std.os.Libc, std.tasks.Tasks, SurveyHook } {
     if token.load(.Relaxed) != expected { return BulkGroupResult {} }
-    if bulk_fallback.load(.Relaxed) {
-        if inline_sparse {
-            return reclaim_batch_inline(batch, paths, pruned, shares, spare, token, expected, bulk_clones, bulk_fallback, bulk_fault, buffers)
-        }
-        return BulkGroupResult { deferred: batch.indices.clone() }
-    }
     let .Some(entry_count) = dir_entry_count(batch.parent) else {
         if inline_sparse {
-            return reclaim_batch_inline(batch, paths, pruned, shares, spare, token, expected, bulk_clones, bulk_fallback, bulk_fault, buffers)
+            return reclaim_batch_inline(batch, paths, pruned, shares, spare, token, expected, bulk_clones, bulk_fault, buffers)
         }
         return BulkGroupResult { deferred: batch.indices.clone() }
     }
     if entry_count > batch.indices.len() * BULK_SELECT_DENSITY_MULT {
         if inline_sparse {
-            return reclaim_batch_inline(batch, paths, pruned, shares, spare, token, expected, bulk_clones, bulk_fallback, bulk_fault, buffers)
+            return reclaim_batch_inline(batch, paths, pruned, shares, spare, token, expected, bulk_clones, bulk_fault, buffers)
         }
         return BulkGroupResult { deferred: batch.indices.clone() }
     }
     let dir = std.os.DirFd.open_dir_nofollow(batch.parent) catch {
         std.os.Errno { .. } => {
             if inline_sparse {
-                return reclaim_batch_inline(batch, paths, pruned, shares, spare, token, expected, bulk_clones, bulk_fallback, bulk_fault, buffers)
+                return reclaim_batch_inline(batch, paths, pruned, shares, spare, token, expected, bulk_clones, bulk_fault, buffers)
             }
             return BulkGroupResult { deferred: batch.indices.clone() }
         },
@@ -625,7 +622,7 @@ priv fn reclaim_selected_parent(batch: ParentBatch, paths: Vec<str>, pruned: Pru
         wanted.insert(p[batch.name_start..p.len()].clone(), k)
     }
     let data = buffer_pool_take(buffers)
-    let bulk = list_selected_reclaim(dir, wanted, batch.indices.len(), mut data, token, expected, bulk_clones, bulk_fallback, bulk_fault)
+    let bulk = list_selected_reclaim(dir, wanted, batch.indices.len(), mut data, token, expected, bulk_clones, bulk_fault)
     buffer_pool_give(buffers, move data)
     if token.load(.Relaxed) != expected { return BulkGroupResult {} }
     let freed = bulk.direct
@@ -680,19 +677,19 @@ priv fn reclaim_selected_parent(batch: ParentBatch, paths: Vec<str>, pruned: Pru
 priv fn reclaim_roots_parallel(paths: Vec<str>, roots: Vec<u64>, pruned: PrunedTree,
                                shares: std.sync.Mutex<Shares>, spare: std.sync.Atomic<u64>,
                                token: std.sync.Atomic<u64>, expected: u64, bulk_clones: std.sync.Atomic<bool>,
-                               bulk_fallback: std.sync.Atomic<bool>, bulk_fault: BulkFault,
+                               bulk_fault: BulkFault,
                                buffers: BufferPool, direct_attrs: bool) -> u64
     needs { ScanSys, std.os.Libc, std.tasks.Tasks, SurveyHook } {
     if roots.is_empty() || token.load(.Relaxed) != expected { return 0 }
     if roots.len() == 1 {
-        let (freed, fb) = reclaim_root(paths[roots[0]], pruned, pruned_root(pruned, roots[0]), shares, spare, token, expected, bulk_clones, bulk_fallback, bulk_fault, buffers, direct_attrs)
-        if fb is .Some(f) { return freed + reclaim_fallbacks([move f], shares, spare, token, expected, bulk_clones, bulk_fallback, bulk_fault, buffers) }
+        let (freed, fb) = reclaim_root(paths[roots[0]], pruned, pruned_root(pruned, roots[0]), shares, spare, token, expected, bulk_clones, bulk_fault, buffers, direct_attrs)
+        if fb is .Some(f) { return freed + reclaim_fallbacks([move f], shares, spare, token, expected, bulk_clones, bulk_fault, buffers) }
         return freed
     }
     let group = scan_group(spare, roots.len())
     let results = std.tasks.for_n_bounded<(u64, Option<FallbackFile>)>(roots.len(), group.workers) { i =>
         defer finish_job(group, spare)
-        reclaim_root(paths[roots[i]], pruned, pruned_root(pruned, roots[i]), shares, spare, token, expected, bulk_clones, bulk_fallback, bulk_fault, buffers, direct_attrs)
+        reclaim_root(paths[roots[i]], pruned, pruned_root(pruned, roots[i]), shares, spare, token, expected, bulk_clones, bulk_fault, buffers, direct_attrs)
     }
     let freed: u64 = 0
     let pending: Vec<FallbackFile> = []
@@ -701,7 +698,7 @@ priv fn reclaim_roots_parallel(paths: Vec<str>, roots: Vec<u64>, pruned: PrunedT
         freed += size
         if fb is .Some(f) { pending.push(move f) }
     }
-    freed + reclaim_fallbacks(move pending, shares, spare, token, expected, bulk_clones, bulk_fallback, bulk_fault, buffers)
+    freed + reclaim_fallbacks(move pending, shares, spare, token, expected, bulk_clones, bulk_fault, buffers)
 }
 
 priv fn estimate_paths_hooked(paths: Vec<str>, token: std.sync.Atomic<u64>, expected: u64,
@@ -712,18 +709,17 @@ priv fn estimate_paths_hooked(paths: Vec<str>, token: std.sync.Atomic<u64>, expe
     let buffers = buffer_pool_new()
     defer buffer_pool_release(move buffers)
     let bulk_clones = std.sync.Atomic.new(false)
-    let bulk_fallback = std.sync.Atomic.new(false)
     let shares = std.sync.Mutex.new(Shares {})
     defer { let _ = std.sync.Mutex.into_inner(move shares) }
     if paths.len() == 1 {
-        let (freed, fb) = reclaim_root(paths[0], pruned, pruned_root(pruned, 0), shares, spare, token, expected, bulk_clones, bulk_fallback, bulk_fault, buffers, direct_attrs)
-        if fb is .Some(f) { return freed + reclaim_fallbacks([move f], shares, spare, token, expected, bulk_clones, bulk_fallback, bulk_fault, buffers) }
+        let (freed, fb) = reclaim_root(paths[0], pruned, pruned_root(pruned, 0), shares, spare, token, expected, bulk_clones, bulk_fault, buffers, direct_attrs)
+        if fb is .Some(f) { return freed + reclaim_fallbacks([move f], shares, spare, token, expected, bulk_clones, bulk_fault, buffers) }
         return freed
     }
     let roots = selection_roots(paths)
     if roots.len() == 1 {
-        let (freed, fb) = reclaim_root(paths[roots[0]], pruned, pruned_root(pruned, roots[0]), shares, spare, token, expected, bulk_clones, bulk_fallback, bulk_fault, buffers, direct_attrs)
-        if fb is .Some(f) { return freed + reclaim_fallbacks([move f], shares, spare, token, expected, bulk_clones, bulk_fallback, bulk_fault, buffers) }
+        let (freed, fb) = reclaim_root(paths[roots[0]], pruned, pruned_root(pruned, roots[0]), shares, spare, token, expected, bulk_clones, bulk_fault, buffers, direct_attrs)
+        if fb is .Some(f) { return freed + reclaim_fallbacks([move f], shares, spare, token, expected, bulk_clones, bulk_fault, buffers) }
         return freed
     }
     if direct_attrs && roots.len() >= BULK_SELECT_MIN_GROUP * 2 {
@@ -774,7 +770,7 @@ priv fn estimate_paths_hooked(paths: Vec<str>, token: std.sync.Atomic<u64>, expe
                 let inline_sparse = bulk_groups.len() >= group.workers
                 let results = std.tasks.for_n_bounded<BulkGroupResult>(bulk_groups.len(), group.workers) { i =>
                     defer finish_job(group, spare)
-                    reclaim_selected_parent(bulk_groups[i], paths, pruned, shares, spare, token, expected, bulk_clones, bulk_fallback, bulk_fault, buffers, inline_sparse)
+                    reclaim_selected_parent(bulk_groups[i], paths, pruned, shares, spare, token, expected, bulk_clones, bulk_fault, buffers, inline_sparse)
                 }
                 if token.load(.Relaxed) != expected { return 0 }
                 let freed: u64 = 0
@@ -784,10 +780,10 @@ priv fn estimate_paths_hooked(paths: Vec<str>, token: std.sync.Atomic<u64>, expe
                     for ix in res.deferred { individual.push(ix) }
                     for fb in move res.fallbacks { pending.push(move fb) }
                 }
-                freed += reclaim_roots_parallel(paths, individual, pruned, shares, spare, token, expected, bulk_clones, bulk_fallback, bulk_fault, buffers, direct_attrs)
-                return freed + reclaim_fallbacks(move pending, shares, spare, token, expected, bulk_clones, bulk_fallback, bulk_fault, buffers)
+                freed += reclaim_roots_parallel(paths, individual, pruned, shares, spare, token, expected, bulk_clones, bulk_fault, buffers, direct_attrs)
+                return freed + reclaim_fallbacks(move pending, shares, spare, token, expected, bulk_clones, bulk_fault, buffers)
             }
         }
     }
-    reclaim_roots_parallel(paths, roots, pruned, shares, spare, token, expected, bulk_clones, bulk_fallback, bulk_fault, buffers, direct_attrs)
+    reclaim_roots_parallel(paths, roots, pruned, shares, spare, token, expected, bulk_clones, bulk_fault, buffers, direct_attrs)
 }

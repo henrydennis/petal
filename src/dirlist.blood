@@ -1021,13 +1021,14 @@ priv fn decode_selected_reclaim_chunk(fd: std.os.DirFd, raw: [u8], count: u64,
 priv struct BulkFault {
     err: i32 = 0,
     track_calls: bool = false,
+    first_only: bool = false,
     calls: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64),
 }
 
 priv fn call_scan_bulk(fd: i32, mut attrs: ScanAttrs, mut buf: [u8], flags: u64, fault: BulkFault) -> i32
     needs { ScanSys } fails { std.os.Errno } {
-    if fault.track_calls { let _ = fault.calls.fetch_add(1, .Relaxed) }
-    if fault.err != 0 { fail std.os.Errno { code: fault.err } }
+    let prior = if fault.track_calls || fault.first_only { fault.calls.fetch_add(1, .Relaxed) } else { 0 }
+    if fault.err != 0 && (!fault.first_only || prior == 0) { fail std.os.Errno { code: fault.err } }
     ScanSys.bulk(fd, mut attrs, mut buf, flags)?
 }
 
@@ -1037,15 +1038,12 @@ priv fn call_scan_bulk(fd: i32, mut attrs: ScanAttrs, mut buf: [u8], flags: u64,
 priv fn list_selected_reclaim(fd: std.os.DirFd, wanted: Map<str, u64>, target_count: u64,
                               mut data: std.bytes.Bytes, token: std.sync.Atomic<u64>, expected: u64,
                               bulk_clones: std.sync.Atomic<bool>,
-                              bulk_fallback: std.sync.Atomic<bool> = std.sync.Atomic.new(false),
                               bulk_fault: BulkFault = BulkFault {}) -> SelectedBulk
     needs { std.os.Libc, ScanSys } {
     let out = SelectedBulk { matched: Vec.filled(target_count, false) }
-    if bulk_fallback.load(.Relaxed) { return out }
     let ext: u32 = if bulk_clones.load(.Relaxed) { 0x1300 } else { 0x200 }
     let attrs = ScanAttrs { common: 0xa204000b, directory: 12, file: 5, extended: ext }
     if data.len() < BULK_BUF_SIZE { data = std.bytes.Bytes.zeroed(BULK_BUF_SIZE) }
-    let got_chunk = false
     loop {
         if token.load(.Relaxed) != expected || out.matched_count >= target_count { break }
         if attrs.extended == 0x200 && bulk_clones.load(.Relaxed) {
@@ -1055,12 +1053,10 @@ priv fn list_selected_reclaim(fd: std.os.DirFd, wanted: Map<str, u64>, target_co
         let n = call_scan_bulk(fd.raw_fd(), mut attrs, mut buf, 0x20, bulk_fault) catch {
             std.os.Errno { code } => {
                 if code == std.os.EINTR { continue }
-                if !got_chunk && bulk_unsupported(code) { bulk_fallback.store(true, .Relaxed) }
                 break
             },
         }
         if n == 0 { break }
-        got_chunk = true
         if !decode_selected_reclaim_chunk(fd, buf, n.to_u64(), wanted, target_count, mut out, token, expected, bulk_clones) {
             break
         }
@@ -1280,14 +1276,13 @@ priv fn list_directory(fd: std.os.DirFd, mode: ListingMode, mut data: std.bytes.
 
 priv fn read_listing_reclaim(path: str, mode: ListingMode, token: std.sync.Atomic<u64>, expected: u64,
                              bulk_clones: std.sync.Atomic<bool>, buffers: BufferPool,
-                             bulk_fallback: std.sync.Atomic<bool> = std.sync.Atomic.new(false),
                              bulk_fault: BulkFault = BulkFault {}) -> Option<Listing>
     needs { std.os.Libc, ScanSys } {
     if token.load(.Relaxed) != expected { return .None }
     let dir = std.os.DirFd.open_dir_nofollow(path) catch { std.os.Errno { .. } => return .None }
     defer std.os.DirFd.close_quiet(move dir)
     let data = buffer_pool_take(buffers)
-    let result = try list_directory_reclaim(dir, mode, mut data, token, expected, bulk_clones, path, bulk_fallback, bulk_fault)
+    let result = try list_directory_reclaim(dir, mode, mut data, token, expected, bulk_clones, path, std.sync.Atomic.new(false), bulk_fault)
     buffer_pool_give(buffers, move data)
     result.ok()
 }
