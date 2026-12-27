@@ -1918,3 +1918,247 @@ test "NavOpt: flat toggle_branch matches rebuild_rows across all sorts, tail reg
         }
     }
 }
+
+priv fn name_sort_rng(mut s: u64) -> u64 {
+    s ^= s << 13
+    s ^= s >> 7
+    s ^= s << 17
+    s
+}
+
+priv fn name_sort_pad6(v: u64) -> str {
+    let buf: Vec<u8> = Vec.with_capacity(6)
+    buf.push(((v / 100000) % 10).to_u8() + 48)
+    buf.push(((v / 10000) % 10).to_u8() + 48)
+    buf.push(((v / 1000) % 10).to_u8() + 48)
+    buf.push(((v / 100) % 10).to_u8() + 48)
+    buf.push(((v / 10) % 10).to_u8() + 48)
+    buf.push((v % 10).to_u8() + 48)
+    std.text.from_utf8_lossy(buf)
+}
+
+priv fn name_sort_assert_parity(names: Vec<str>, include_other: bool) {
+    let n = names.len()
+    let nodes: Vec<Node> = Vec.with_capacity(n + 1)
+    let children: Vec<u64> = Vec.with_capacity(n)
+    nodes.push(Node { name: "root", size: n * 10 + 1, kind: .Dir, children: [], items: n })
+    for i in 0..n {
+        let ix = i + 1
+        children.push(ix)
+        let kind: Kind = if include_other && i == n - 1 { .Other }
+            else if i % 7 == 0 { .Dir }
+            else { .File }
+        nodes.push(Node {
+            name: names[i].clone(),
+            size: (n - i) * 10,
+            kind,
+            parent: .Some(0),
+            items: if kind == .Dir { i % 5 } else { 0 },
+        })
+    }
+    nodes[0].children = move children
+    let tree = Tree { root_path: "/name-sort", nodes: move nodes, sorted: true }
+    for order in [Sort.Name, .ReverseName] {
+        let exp = naive_sorted_children(tree, 0, order)
+        let got = compute_sorted_positions(tree.nodes[0].children, tree.nodes, order)
+        assert got.len() == exp.len()
+        for i in 0..exp.len() {
+            assert tree.nodes[0].children[got[i]] == exp[i].0
+            assert got[i] == exp[i].1
+        }
+        // Also verify full E2E rebuild_rows (both cold and warm sort_cache).
+        let a = Petal { session: Session { root: "/name-sort", tree: Tree { root_path: "/name-sort", nodes: tree.nodes.clone(), sorted: true }, generation: 1, revision: 1 } }
+        a.show_layout(.Outline)
+        a.nav.order = order
+        a.rebuild_rows()
+        assert a.nav.rows.len() == exp.len()
+        for i in 0..exp.len() {
+            assert a.nav.rows[i].ix == exp[i].0
+            assert a.nav.rows[i].group == exp[i].1
+            assert a.nav.rows[i].depth == 0
+        }
+        // The layout round-trip reuses stashed rows without looking up the sort cache.
+        a.show_layout(.Orbit)
+        a.show_layout(.Outline)
+        assert a.nav.rows.len() == exp.len()
+        for i in 0..exp.len() {
+            assert a.nav.rows[i].ix == exp[i].0
+            assert a.nav.rows[i].group == exp[i].1
+        }
+
+        // Discard both row buffers so a rebuild must use the packed entry.
+        if n >= SORT_CACHE_MIN_CHILDREN && n <= SORT_CACHE_MAX_ITEMS {
+            let clock = a.nav.sort_cache.clock
+            assert a.nav.sort_cache.entries.len() == 1
+            assert a.nav.sort_cache.entries[0].order == order
+            a.nav.rows.clear()
+            a.nav.rows_stash.clear()
+            a.nav.rows_key = .None
+            a.rebuild_rows()
+            assert a.nav.sort_cache.entries[0].used == clock + 1
+            assert a.nav.rows.len() == exp.len()
+            for i in 0..exp.len() {
+                assert a.nav.rows[i].ix == exp[i].0
+                assert a.nav.rows[i].group == exp[i].1
+                assert a.nav.rows[i].depth == 0
+            }
+        }
+    }
+}
+
+test "NameSort: exact parity across empty, tiny, radix threshold boundaries (511/512/513), and identical runs" {
+    // Empty and single-child directories.
+    name_sort_assert_parity([], false)
+    name_sort_assert_parity(["only.txt"], false)
+    name_sort_assert_parity(["other_only"], true)
+
+    // Exact boundary counts around RADIX_THRESHOLD (512): 16, 511, 512, 513.
+    let counts = [16u64, 511, 512, 513]
+    for n in counts {
+        let names: Vec<str> = Vec.with_capacity(n)
+        let rng: u64 = 0xA5A5_1234_5678_9ABCu64 ^ n
+        for i in 0..n {
+            let v = name_sort_rng(mut rng) % (n * 2)
+            let p = name_sort_pad6(v)
+            names.push(if i % 5 == 0 { "A_${p}.dat" } else if i % 5 == 1 { "a_${p}.dat" } else { "x_${p}_$i" })
+        }
+        name_sort_assert_parity(names, true)
+    }
+
+    // All-identical directory above RADIX_THRESHOLD exercises O(N) identical-name fast path + ascending pos stability.
+    let same_short: Vec<str> = Vec.with_capacity(600)
+    for _ in 0..600 { same_short.push("same") }
+    name_sort_assert_parity(same_short, true)
+
+    let same_long: Vec<str> = Vec.with_capacity(600)
+    for _ in 0..600 { same_long.push("identical_forty_byte_filename_0123456789") }
+    name_sort_assert_parity(same_long, false)
+}
+
+test "NameSort: exact parity on 8B/24B/30B/32B/64B shared prefixes, LCP fallback outliers, and sub-span LCP" {
+    let prefixes: Vec<str> = [
+        "photo26_",
+        "img_2026_12_26_vacation_",
+        "img_2026_12_26_vacation_album_",
+        "img_2026_12_26_vacation_album_ab",
+        "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+    ]
+    for pfx in prefixes {
+        let n: u64 = 700
+        let names: Vec<str> = Vec.with_capacity(n)
+        for i in 0..n {
+            let num = (i.wrapping_mul(2654435761) + 7) % n
+            let p6 = name_sort_pad6(num)
+            // Include a string ending exactly at LCP (i == 13) and duplicate keys to test tie resolution.
+            let nm = if i == 13 { pfx.clone() }
+                else if i % 11 == 0 { "${pfx}${p6}" }
+                else if i % 3 == 0 { "${pfx}${p6}.JPG" }
+                else { "${pfx}${p6}.jpg" }
+            names.push(move nm)
+        }
+        name_sort_assert_parity(names, true)
+    }
+
+    // Optimistic LCP fallback: all sampled positions (0, 1, n/4, n/2, 3n/4, n-1) share a 36B prefix,
+    // while unsampled mid-array elements diverge at byte 0 and byte 12.
+    let n_fb: u64 = 640
+    let fb_pfx = "shared_optimistic_lcp_prefix_0123456"
+    let fb_names: Vec<str> = Vec.with_capacity(n_fb)
+    for i in 0..n_fb {
+        let p6 = name_sort_pad6((i.wrapping_mul(2654435761)) % n_fb)
+        let nm = if i == 7 { "shared_optim_diverge_at_12_$p6" }
+            else if i == 19 { "ZZ_diverge_at_0_$p6" }
+            else { "${fb_pfx}${p6}.bin" }
+        fb_names.push(move nm)
+    }
+    name_sort_assert_parity(fb_names, false)
+
+    // Outliers at ends + large shared-40B sub-span (exercises sub-span LCP jump from offset 8 to offset 40).
+    let n_sub: u64 = 800
+    let sub_pfx = "subspan_lcp_0123456789_0123456789_abcdef"
+    let sub_names: Vec<str> = Vec.with_capacity(n_sub)
+    for i in 0..n_sub {
+        let p6 = name_sort_pad6((i.wrapping_mul(2654435761) + 3) % n_sub)
+        let nm = if i == 0 { "!head.txt" }
+            else if i == n_sub - 1 { "zzz_tail.txt" }
+            else if i == 300 { "subspan_mid_outlier_$p6" }
+            else { "${sub_pfx}${p6}.jpg" }
+        sub_names.push(move nm)
+    }
+    name_sort_assert_parity(sub_names, true)
+}
+
+test "NameSort: exact parity on mixed-case ties, prefix ties, NUL/control bytes, UTF-8/CJK/emoji, and multi-level radix" {
+    let nul = std.text.from_scalar(0)
+    let ctrl = std.text.from_scalar(1)
+    let base: Vec<str> = [
+        "", "${nul}", "${nul}${nul}", "${ctrl}", "a", "aa", "aaa", "A", "AA", "Aa", "aA",
+        "Abc", "abc", "ABC", "aBc",
+        "foo", "foo${nul}", "foo${nul}a", "foo0", "fooA", "fooa",
+        "abcdefgh", "abcdefgh${nul}", "abcdefgh${nul}x", "abcdefgh${nul}${nul}${nul}${nul}${nul}${nul}${nul}${nul}",
+        "abcdefgh${nul}${nul}${nul}${nul}${nul}${nul}${nul}${nul}x",
+        "abc${nul}${nul}${nul}${nul}${nul}X",
+        "café", "cafe", "Café", "CAFÉ", "Über", "über",
+        "Screenshot 2026-12-26 at 10.15.30\u{202f}AM.png",
+        "Screenshot 2026-12-26 at 10.15.30 AM.png",
+        "日本語", "日本語1", "日本語a", "한국어", "😀", "😀a", "🚀", "🚀_notes",
+    ]
+    // Replicate and interleave to exceed RADIX_THRESHOLD (512) and trigger >32 NUL-collision runs.
+    let names: Vec<str> = Vec.with_capacity(base.len() * 20)
+    for rep in 0..20 {
+        for j in 0..base.len() {
+            let idx = (j + rep * 7) % base.len()
+            names.push(base[idx].clone())
+        }
+    }
+    name_sort_assert_parity(names, true)
+
+    // Multi-level radix recursion stress (8 varying bytes -> top 3 -> remaining 5 -> top 3 -> remaining 2):
+    // 700 items share top 3 bytes "AAA" with all 5 lower bytes varying, plus 700 fully random 16B names.
+    let alpha = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-"
+    let skew: Vec<str> = Vec.with_capacity(1400)
+    let rng: u64 = 0xDEADBEEF_CAFEBABEu64
+    for i in 0..1400 {
+        let buf: Vec<u8> = Vec.with_capacity(16)
+        if i < 700 {
+            buf.push(65); buf.push(65); buf.push(65)
+            for _ in 0..13 {
+                let r = name_sort_rng(mut rng)
+                buf.push(alpha.byte((r >> 48) & 63))
+            }
+        } else {
+            let rlen = 4 + ((name_sort_rng(mut rng) >> 56) % 24)
+            for _ in 0..rlen {
+                let r = name_sort_rng(mut rng)
+                buf.push(alpha.byte((r >> 48) & 63))
+            }
+        }
+        skew.push(std.text.from_utf8_lossy(buf))
+    }
+    name_sort_assert_parity(skew, true)
+}
+
+test "NameSort: exact parity on 10k mixed shared-prefix and random-prefix directories" {
+    let n: u64 = 10_000
+    let shared: Vec<str> = Vec.with_capacity(n)
+    for i in 0..n {
+        let num = (i.wrapping_mul(2654435761) + 13) % n
+        let p6 = name_sort_pad6(num)
+        shared.push("img_2026_12_26_vacation_album_${p6}.jpg")
+    }
+    name_sort_assert_parity(shared, true)
+
+    let alpha = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-"
+    let rand_names: Vec<str> = Vec.with_capacity(n)
+    let rng: u64 = 0x1357_9BDF_2468_ACE1u64
+    for _ in 0..n {
+        let rlen = 6 + ((name_sort_rng(mut rng) >> 58) % 26)
+        let buf: Vec<u8> = Vec.with_capacity(rlen)
+        for _ in 0..rlen {
+            let r = name_sort_rng(mut rng)
+            buf.push(alpha.byte((r >> 48) & 63))
+        }
+        rand_names.push(std.text.from_utf8_lossy(buf))
+    }
+    name_sort_assert_parity(rand_names, false)
+}
