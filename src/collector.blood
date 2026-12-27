@@ -818,6 +818,9 @@ pub fn Session.trash_result(mut s: Session, reply: TrashReply) needs { Platform 
             removed.push(ix)
         }
     }
+    if !s.findings_index.git_loose.is_empty() && !removed.is_empty() {
+        fi_evict_git_loose_ancestors(mut s.findings_index, s.tree, removed)
+    }
     s.tree.remove_all(removed)
     let moved = removed.len()
     s.collector = move failed
