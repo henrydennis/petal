@@ -131,8 +131,14 @@ priv fn Petal.legend_view(a: Petal, mut v: ui.View<UiMsg>, w: f32) {
                     v.describe(0u8, kind_label(k))
                     v.on_input() { move e =>
                         match e.kind {
-                            .Move => .Send(.Legend(kind))
-                            .Leave => .Send(.Legend(.None))
+                            .Move => {
+                                if a.messages.is_empty() && a.tip.is_none() && a.legend == kind { .Take }
+                                else { .Send(.Legend(kind)) }
+                            }
+                            .Leave => {
+                                if a.messages.is_empty() && a.tip.is_none() && a.legend.is_none() { .Take }
+                                else { .Send(.Legend(.None)) }
+                            }
                             _ => .Pass
                         }
                     }
@@ -142,7 +148,7 @@ priv fn Petal.legend_view(a: Petal, mut v: ui.View<UiMsg>, w: f32) {
     }
 }
 
-priv fn chart_choice(mut v: ui.View<UiMsg>, key: str, mode: ChartType, current: ChartType, x: f32, p: Palette) {
+priv fn chart_choice(mut v: ui.View<UiMsg>, key: str, mode: ChartType, current: ChartType, x: f32, p: Palette) needs { TipQuery } {
     let on = mode == current
     hot_area(mut v, key, x, 3.0, 34.0, 28.0, if on { p.base } else { p.control }, p.hover, .Chart(mode))
     v.stack("$key-glyph", point_box(x + 10.0, 10.0, 14.0, 14.0)) { mut v =>
@@ -150,7 +156,7 @@ priv fn chart_choice(mut v: ui.View<UiMsg>, key: str, mode: ChartType, current: 
     }
 }
 
-priv fn Petal.map_options(a: Petal, mut v: ui.View<UiMsg>, w: f32) {
+priv fn Petal.map_options(a: Petal, mut v: ui.View<UiMsg>, w: f32) needs { TipQuery } {
     let p = a.ink()
     let name = match a.by { .Folder => "Folder", .Kind => "Kind", .Safety => "Safety" }
     v.stack("options", ui.Box.fixed(w, OPTIONS)) { mut v =>
@@ -197,8 +203,14 @@ priv fn Petal.hub(a: Petal, mut v: ui.View<UiMsg>, w: f32, h: f32) {
     let r = if a.chart.edges.is_empty() { 80.0 } else { a.chart.center_radius() }
     let width = r * 1.76
     let left = (w - width) * 0.5
-    let pt = std.num.min(std.num.clamp(r * 0.325, 12.0, 27.0), 25.0 * width / std.num.max(1.0, v.measure_text(value, font(25.0, true))))
-    let sub = std.num.clamp(r * 0.185, 10.0, 14.0)
+    let base_pt = std.num.clamp(r * 0.325, 12.0, 27.0)
+    let raw_pt = if max_text_width(value, 25.0, true) is .Some(ub) && ub * base_pt <= 25.0 * width {
+        base_pt
+    } else {
+        std.num.min(base_pt, 25.0 * width / std.num.max(1.0, v.measure_text(value, font(25.0, true))))
+    }
+    let pt = std.num.max(6.0, (raw_pt * 2.0).floor() * 0.5)
+    let sub = (std.num.clamp(r * 0.185, 10.0, 14.0) * 2.0).round() * 0.5
     let top = (h - pt - sub - 10.0) / 2.0
     caption(mut v, "value", left, top, width, pt + 5.0, value, pt, true, p.text, .Center)
     caption(mut v, "name", left + 2.0, top + pt + 5.0, width - 4.0, sub + 5.0, name, sub, false, p.dim, .Center)
@@ -234,13 +246,33 @@ priv fn Petal.map_labels(a: Petal, mut v: ui.View<UiMsg>, w: f32, h: f32) {
             lines = [format_size(n.size)]
             if n.kind == .Dir { lines.push(file_count(n.items)) }
         }
-        let left = std.num.min(w * 0.44, v.measure_text(name, font(14.0, true)) + 4.0)
-        caption(mut v, "name", 18.0, 0.0, left, 52.0, name, 14.0, true, p.text, .Left)
-        caption(mut v, "parts", left + 26.0, 0.0, w - left - 42.0, 52.0, std.text.join(lines, " · "), 12.0, false, p.dim, .Left)
+        if name.is_empty() && lines.is_empty() { return }
+        let max_name = w * 0.44
+        let fitted_name = fit_text(mut v, name, font(14.0, true), max_name)
+        let parts = std.text.join(lines, " · ")
+        let name_style = v.style(ui.Style {
+            font: font(14.0, true), text_align: .Some(.Left), color: .Some(ui_rgb(p.text)),
+            text_trim: .Cap
+        })
+        let parts_style = v.style(ui.Style {
+            font: font(12.0, false), text_align: .Some(.Left), color: .Some(ui_rgb(p.dim)),
+            skip_text_measure: true, text_trim: .Cap
+        })
+        let row_w = std.num.max(0.0, w - 34.0)
+        v.stack("map-labels-at", point_box(18.0, 0.0, row_w, 52.0)) { mut v =>
+            v.row("map-labels", ui.Box { w: .Fixed(row_w), h: .Fixed(52.0), gap: 12.0 }) { mut v =>
+                if !fitted_name.is_empty() {
+                    v.text_box("name", fitted_name, .Hug, .Fixed(52.0), name_style)
+                }
+                if !parts.is_empty() {
+                    v.text_box("parts", parts, .Fill, .Fixed(52.0), parts_style)
+                }
+            }
+        }
     }
 }
 
-priv fn Petal.empty_map(a: Petal, mut v: ui.View<UiMsg>, w: f32, h: f32) {
+priv fn Petal.empty_map(a: Petal, mut v: ui.View<UiMsg>, w: f32, h: f32) needs { TipQuery } {
     let p = a.ink()
     let empty = a.session.tree.nodes[a.session.focus].children.is_empty()
     let can_go_up = a.up().is_some()
@@ -256,7 +288,7 @@ priv fn Petal.empty_map(a: Petal, mut v: ui.View<UiMsg>, w: f32, h: f32) {
     }
 }
 
-pub fn Petal.chart_view(a: Petal, mut v: ui.View<UiMsg>) {
+pub fn Petal.chart_view(a: Petal, mut v: ui.View<UiMsg>) needs { TipQuery } {
     let p = a.ink()
     let w = a.map_width()
     let h = a.chart_height()
@@ -278,11 +310,20 @@ pub fn Petal.chart_view(a: Petal, mut v: ui.View<UiMsg>) {
                     a.map_labels(mut v, width, h)
                 }
                 if a.results() {
+                    let hint_shown = a.map_hint_shown(mut v)
+                    let skip_leave = a.messages.is_empty() && a.pointer.is_none() && a.hover.is_none() && a.tip.is_none()
                     v.on_input() { move e =>
                         match e.kind {
-                            .Move => .Send(.Hover(e.x, e.y))
+                            .Move => {
+                                if a.messages.is_empty() && a.pointer.is_some() && a.tip.is_none()
+                                    && !hint_shown && a.chart.hit(e.x, e.y) == a.hover {
+                                    .Take
+                                } else {
+                                    .Send(.Hover(e.x, e.y))
+                                }
+                            }
                             .Down { .. } => .Send(.Pick(e.x, e.y))
-                            .Leave => .Send(.LeaveChart)
+                            .Leave => if skip_leave { .Take } else { .Send(.LeaveChart) }
                             _ => .Pass
                         }
                     }

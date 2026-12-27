@@ -84,14 +84,13 @@ priv fn folder_color(sector: Sector, group: u64) -> Tint {
     branch_tint(group, sector.depth)
 }
 
-priv fn color_for(s: Session, sector: Sector, by: ColorBy, kind: Option<FileKind>, group: u64) -> Tint {
+priv fn color_for(s: Session, sector: Sector, by: ColorBy, kind: Option<FileKind>, safety: Option<Safety>, group: u64) -> Tint {
     if s.scanning || by == .Folder { return folder_color(sector, group) }
     let base = if by == .Kind {
         let .Some(k) = kind else { return folder_color(sector, group) }
         kind_color(k)
     } else {
-        let label = s.labels.of(s.tree, sector.owner())
-        safety_color(if label is .Some(l) { .Some(l.safety) } else { .None })
+        safety_color(safety)
     }
     let tint = tint_from_rgb(base)
     tint.lightness = std.num.min(0.9, tint.lightness + 0.015 * sector.depth.to_f32())

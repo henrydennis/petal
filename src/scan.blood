@@ -4,15 +4,15 @@ pub fn display_name(path: str) -> str { std.path.file_name(path) ?? path.clone()
 
 pub fn format_size(bytes: u64) -> str {
     if bytes < 1000 { return "$bytes bytes" }
-    let units: Vec<str> = ["KB", "MB", "GB", "TB", "PB"]
     let value = bytes.to_f64() / 1000.0
     let unit: u64 = 0
-    while value >= 1000.0 && unit + 1 < units.len() {
+    while value >= 1000.0 && unit < 4 {
         value /= 1000.0
         unit += 1
     }
     let digits: u64 = if value >= 100.0 { 0 } else if value >= 10.0 { 1 } else { 2 }
-    "${std.text.fmt_f64_fixed_ties_even(value, digits)} ${units[unit]}"
+    let suffix = match unit { 0 => "KB", 1 => "MB", 2 => "GB", 3 => "TB", _ => "PB" }
+    "${std.text.fmt_f64_fixed_ties_even(value, digits)} $suffix"
 }
 
 pub fn format_count(n: u64) -> str {
@@ -26,8 +26,14 @@ pub fn format_count(n: u64) -> str {
 }
 
 test "formats sizes and counts" {
+    assert format_size(0) == "0 bytes"
     assert format_size(512) == "512 bytes"
+    assert format_size(999) == "999 bytes"
+    assert format_size(1_000) == "1.00 KB"
+    assert format_size(12_345) == "12.3 KB"
     assert format_size(1_500_000) == "1.50 MB"
     assert format_size(13_400_000_000) == "13.4 GB"
+    assert format_size(2_750_000_000_000) == "2.75 TB"
+    assert format_size(9_100_000_000_000_000) == "9.10 PB"
     assert format_count(1345677) == "1,345,677"
 }

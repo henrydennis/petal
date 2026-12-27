@@ -2,6 +2,27 @@
 
 A useful scan reports the same files and allocated bytes each time on a stable tree. The live chart should reach that total without changing a folder after it has been marked complete. Petal has separate benchmarks for the finished scan and for the chart during a scan.
 
+## Petal 0.7.1
+
+The largest scan speedup was in a tree of 10,000 empty folders. Median scan time fell from 112.5 to 19.5 ms. We also measured shorter scans for a collection of albums and a set of mixed projects. A single folder containing 50,000 files showed no reliable improvement.
+
+| Workload | 0.7.0 median (ms) | 0.7.1 candidate median (ms) | Pairs faster on candidate | Median peak RSS (MiB), old / new |
+| --- | ---: | ---: | ---: | ---: |
+| 10,000 empty folders | 112.5 | 19.5 | 48 of 48 | 20.1 / 19.4 |
+| 100,000 files in 400 albums | 61 | 43 | 45 of 48 | 22.9 / 24.3 |
+| 32,420 files in 200 projects | 26 | 19 | 47 of 48 | 17.0 / 18.8 |
+| 50,000 files in one folder | 238.5 | 248 | 21 of 48 | 19.7 / 19.6 |
+
+For the single large folder, an initial 20-pair run showed a slowdown from 163 to 195 ms. In the 48 pairs above, individual scans ranged from 100 to 494 ms on 0.7.0 and from 100 to 486 ms on the candidate. The candidate took 1 ms longer at the median of the paired differences. Peak memory also rose slightly on albums and projects.
+
+We compared the executable from the published 0.7.0 disk image with a Blood 0.0.19 release build containing changes #40 through #94, before updating its version number. We used an Apple M5 Pro with 18 logical CPUs, 48 GiB of memory, macOS 26.5.1 and internal APFS storage. These warm-cache measurements cover tree construction on one Mac. They exclude launching the app and drawing the chart.
+
+Each of two sessions ran one warm-up per build and 24 pairs per workload. We reversed the workload order in the second session and alternated which build ran first in each pair. Each run started a new process with `/usr/bin/time -l petal --bench-scan PATH 1`. The table uses Petal’s scan timer and the peak resident size reported by `time`.
+
+Each album held 250 files. Each project had two manifests, 10 source files, 100 dependency files and 50 build files. Every tenth project also had a 3 MiB dependency file. In each set of numbered files, the first file and every hundredth after it held 4 KiB. The rest were empty.
+
+Both builds reported the same file, byte and node counts in every pair, with no errors or cloud-only files. Parsed JSON matched across all four trees for default scans, two limited listings (`--depth 1 --top 20` and `--depth 2 --top 15`), complete listings (`--depth 10 --top 50010`) and `findings`.
+
 ## Second Blood tuning pass
 
 On the demo home, computing findings and cleanup estimates took 46% less time than Petal 0.5.1 and 38% less than the first Blood tuning pass. Avoiding a second listing helped most in shallow trees. The smallest differences on deep, file-heavy trees were within the variation between runs.

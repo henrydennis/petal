@@ -39,8 +39,9 @@ pub fn Session.send_admin(mut s: Session, w: Worker) needs { Platform } {
         return
     }
     s.asked.clear()
+    let lookup = FolderLookup { batch: s.tree.unreadable.len() >= 8 }
     for folder in s.tree.unreadable {
-        if s.tree.find(folder.path) is .Some(ix) && s.tree.nodes[ix].kind == .Dir {
+        if folder_lookup_find_dir(mut lookup, s.tree, folder.path) is .Some(ix) {
             s.asked.push(s.tree.stale(ix, folder.whole))
         }
     }
@@ -49,7 +50,11 @@ pub fn Session.send_admin(mut s: Session, w: Worker) needs { Platform } {
         s.notice = "No protected folders remain in this scan."
         return
     }
-    let job = AdminJob { root: s.tree.root_path.clone(), stale: s.asked.clone(), hardlinks: s.tree.hardlinks.clone() }
+    // A live refresh can make a folder unreadable after a clean initial scan.
+    // Seed the existing wire field from the links the tree still counts.
+    let hardlinks = if s.tree.link_owners.is_empty() { s.tree.hardlinks.clone() }
+        else { outside_hardlinks(s.tree, Set.new()) }
+    let job = AdminJob { root: s.tree.root_path.clone(), stale: s.asked.clone(), hardlinks }
     w.submit(s.generation, .Admin { job, startup: s.root == "/" })
 }
 
@@ -66,10 +71,12 @@ pub fn Session.admin_result(mut s: Session, move reply: AdminReply, current: Opt
     let deleting = s.deleting_snapshots
     s.admin_reading = false
     s.deleting_snapshots = false
+    if !s.collector.is_empty() && s.collector_frees.is_none() { s.estimate_due = true }
     if reply.cancelled { return }
     if deleting {
         let before = s.tree.nodes[0].size
         if current is .Some(volumes) {
+            if volumes.has_purgeable { s.purgeable_at = .Some(now) }
             refresh_volume_slices(mut s.tree, volumes)
             s.revision += 1
         }
@@ -82,10 +89,14 @@ pub fn Session.admin_result(mut s: Session, move reply: AdminReply, current: Opt
     }
     if !reply.error.is_empty() { s.notice = "Couldn’t read as administrator: ${reply.error}"; return }
     let before = counted_space(s.tree)
-    let sent: Set<str> = Set.new()
+    let existing_admin: Set<str> = Set.with_capacity(s.admin_paths.len() + s.asked.len())
+    for p in s.admin_paths { let _ = existing_admin.insert(p.clone()) }
+    let sent: Set<str> = Set.with_capacity(s.asked.len())
     for request in s.asked {
         let _ = sent.insert(request.path.clone())
-        s.admin_paths.push(request.path.clone())
+        if existing_admin.insert(request.path.clone()) {
+            s.admin_paths.push(request.path.clone())
+        }
     }
     let remaining: Vec<Unreadable> = []
     let unreadable = std.mem.take(mut s.tree.unreadable)
@@ -96,6 +107,7 @@ pub fn Session.admin_result(mut s: Session, move reply: AdminReply, current: Opt
     s.tree.unreadable = move remaining
     s.asked.clear()
     s.admin_done = true
+    if current is .Some(volumes) && volumes.has_purgeable { s.purgeable_at = .Some(now) }
     s.splice(move reply.read, current)
     if s.tree.unreadable.is_empty() { s.tree.hardlinks.clear() }
     let extra = format_size(counted_space(s.tree).saturating_sub(before))

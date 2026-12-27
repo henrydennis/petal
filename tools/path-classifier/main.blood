@@ -78,8 +78,7 @@ priv fn evaluate_paths(weights: Vec<f32>, training: Vec<PathExample>) needs { st
 pub fn path_classifier(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Clock, std.sys.Fs } fails { std.sys.IoError } {
     let command = args.get_cloned(0) ?? ""
     if command == "classify" {
-        let bytes = std.enc.base64_decode_vec(PATH_MODEL, .Standard) ?? []
-        let .Some(weights) = read_weights(bytes) else {
+        let .Some(weights) = read_weights(PATH_MODEL) else {
             std.sys.Stdio.eprintln("Incompatible model. Retrain it with tools/path-classifier.")
             return 1
         }

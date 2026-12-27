@@ -159,8 +159,10 @@ test "findings scroll to the last card without moving the folder listing" {
     let shell = ui.FakeShell {}
     let _ = scene.step(a, mut shell, ui.OutlineText {})
     scene.input(mut a, .Wheel { x: 380.0, y: 377.0, dy: 1000.0, precise: true })
+    assert a.messages.contains(.FindingsScroll(1000.0)) && !a.messages.contains(.Scroll(1000.0))
+    a.scroll_findings(1000.0)
+    scene.invalidate()
     let _ = scene.step(a, mut shell, ui.OutlineText {})
-    assert !a.messages.contains(.Scroll(1000.0))
     scene.input(mut a, .Down { x: 385.0, y: 745.0 })
     scene.input(mut a, .Up { x: 385.0, y: 745.0 })
     assert a.messages.contains(.Review(0, .None, .Some(11)))
@@ -391,10 +393,706 @@ test "the membership index tracks inherited collection and resets on a new scan"
     }
     a.session.collect(1)
     a.refresh_workspace()
-    assert covered_by_member(a.session.tree, a.nav.members, 3)
+    assert a.session.is_collected(3) && covered_by_member(a.session.tree, a.session.collector_set, 3)
     a.session.uncollect(1)
     a.refresh_workspace()
-    assert !covered_by_member(a.session.tree, a.nav.members, 3)
+    assert !a.session.is_collected(3) && !covered_by_member(a.session.tree, a.session.collector_set, 3)
+    a.session.stop()
     a.nav.reset()
-    assert a.nav.members.is_empty() && a.nav.summary.for_node.is_none()
+    assert a.session.collector_set.is_empty() && a.session.non_collectable.is_empty()
+    assert a.nav.summary.for_node.is_none() && a.nav.detail_summary.for_node.is_none()
+}
+
+test "virtualized findings page stays bounded for hundreds of findings and preserves scroll on click" {
+    let a = ui_fixture()
+    for i in 0..260 {
+        let ix = a.session.tree.nodes.len()
+        a.session.tree.nodes[0].children.push(ix)
+        a.session.tree.nodes.push(Node { name: "item-$i", kind: .Dir, size: 1000, parent: .Some(0), items: 1 })
+        a.session.findings.push(Finding {
+            title: "Cache $i", blurb: "Temporary files",
+            safety: if i % 4 == 0 { .Review } else { .Safe },
+            size: 100_000_000 + i, allocated: 100_000_000 + i, nodes: [ix], fix: .Trash
+        })
+    }
+    a.session.sync_findings()
+    a.show_page(.Findings)
+    a.refresh_workspace()
+    let scene = ui.Scene.open<UiMsg>(512, a.width, a.height)
+    let shell = ui.FakeShell {}
+    let _ = scene.step(a, mut shell, ui.OutlineText {})
+    assert scene.slab.v.node_count() < 512
+
+    // Scroll to the bottom and verify the last row is clickable without overflowing the slab.
+    let bottom = a.findings_max()
+    assert bottom > 0.0
+    a.scroll_findings(bottom)
+    scene.invalidate()
+    let _ = scene.step(a, mut shell, ui.OutlineText {})
+    assert scene.slab.v.node_count() < 512
+    a.messages.clear()
+    scene.input(mut a, .Down { x: 385.0, y: 745.0 })
+    scene.input(mut a, .Up { x: 385.0, y: 745.0 })
+    assert a.messages.contains(.Review(0, .None, .Some(259)))
+
+    // Selecting a visible row on the same Findings page preserves scroll position.
+    a.show_finding(0, .None, .Some(259))
+    assert a.nav.findings_scroll == bottom
+    a.show_finding(0, .None, .Some(255))
+    assert a.nav.findings_scroll == bottom
+
+    // Selecting an offscreen finding via Search on the same Findings page reveals it into view.
+    a.nav.search.start(a.session, "Cache 10")
+    assert !a.nav.search.hits.is_empty() && a.nav.search.hits[0] == .Finding(10)
+    a.choose_hit(0)
+    let top_10 = 10.0 * FINDING_ROW
+    assert a.nav.findings_scroll <= top_10 && top_10 + FINDING_ROW <= a.nav.findings_scroll + a.findings_list_height()
+    let after_search = a.nav.findings_scroll
+    a.show_finding(0, .None, .Some(12))
+    assert a.nav.findings_scroll == after_search
+
+    // Switching back from Explore to a deep finding reveals it inside the visible scroll window.
+    a.show_page(.Explore)
+    a.show_finding(0, .None, .Some(200))
+    let top_200 = 200.0 * FINDING_ROW
+    assert a.nav.findings_scroll <= top_200 && top_200 + FINDING_ROW <= a.nav.findings_scroll + a.findings_list_height()
+
+    // Collecting updates cached finding selection immediately.
+    a.session.collect_finding(200)
+    a.refresh_workspace()
+    assert a.finding_is_collected(200) && !a.finding_is_collected(199)
+    a.session.uncollect_finding(200)
+    a.refresh_workspace()
+    assert !a.finding_is_collected(200)
+}
+
+test "outline preview skips files and empty folders without phantom animation" {
+    let a = ui_fixture()
+    a.session.tree.nodes.push(Node { name: "Empty", size: 0, kind: .Dir, parent: .Some(0) })
+    a.session.tree.nodes[0].children.push(4)
+    a.show_layout(.Outline)
+    a.select_item(1)
+    a.now = 100
+    assert a.sync_preview() && a.preview.moving && a.needs_frame()
+    a.now = 1200
+    assert a.sync_preview() && !a.preview.moving && !a.needs_frame()
+    assert !a.preview.parts.is_empty()
+
+    // Selecting a file clears the hidden preview immediately with zero wasted frames.
+    a.select_item(2)
+    a.now = 1300
+    assert !a.sync_preview()
+    assert !a.preview.moving && a.preview.retiring.is_empty() && a.preview.parts.is_empty()
+    assert !a.needs_frame()
+    for step in 1..61 {
+        a.now = 1300 + step * 12
+        assert !a.sync_preview() && !a.preview.moving && !a.needs_frame()
+    }
+
+    // Selecting a non-empty folder again reveals normally, then selecting an empty dir resets cleanly.
+    a.select_item(1)
+    a.now = 2100
+    assert a.sync_preview() && a.preview.moving && a.needs_frame()
+    a.select_item(4)
+    a.now = 2116
+    assert !a.sync_preview() && !a.preview.moving && a.preview.retiring.is_empty() && !a.needs_frame()
+}
+
+test "needs_frame tracks visible chart animations and disarms at idle or off-explore" {
+    let a = Petal { session: chart_example() }
+    a.sync_selection()
+    assert !a.needs_frame()
+    // Reveal
+    assert a.chart.update(a.session, a.mode, a.by, a.chart_width(), a.chart_height(), 100)
+    assert a.chart.moving && a.needs_frame()
+    // Switching away from Explore or into Outline hides the main chart from needs_frame.
+    a.show_page(.Findings)
+    assert !a.needs_frame()
+    a.show_page(.Explore)
+    assert a.needs_frame()
+    a.show_layout(.Outline)
+    assert !a.preview.moving && !a.needs_frame()
+    // Settle main chart back in Orbit -> needs_frame returns false immediately.
+    a.show_layout(.Orbit)
+    assert a.chart.update(a.session, a.mode, a.by, a.chart_width(), a.chart_height(), 1200)
+    assert !a.chart.moving && !a.needs_frame()
+    // Zoom arms needs_frame and disarms when settled.
+    a.navigate(1, false)
+    assert a.chart.update(a.session, a.mode, a.by, a.chart_width(), a.chart_height(), 1300)
+    assert a.chart.moving && a.needs_frame()
+    assert a.chart.update(a.session, a.mode, a.by, a.chart_width(), a.chart_height(), 3000)
+    assert !a.chart.moving && !a.needs_frame()
+    // Fold arms needs_frame and disarms when settled.
+    a.session.scanning = true
+    assert a.chart.update(a.session, a.mode, a.by, a.chart_width(), a.chart_height(), 3100)
+    a.session.scanning = false
+    a.session.revision += 1
+    assert a.chart.update(a.session, a.mode, a.by, a.chart_width(), a.chart_height(), 3200)
+    assert a.chart.phase == .Fold && a.chart.moving && a.needs_frame()
+    assert a.chart.update(a.session, a.mode, a.by, a.chart_width(), a.chart_height(), 4500)
+    assert !a.chart.moving && !a.needs_frame()
+}
+
+test "snapshots finds NOT_READABLE at tail, arbitrary index, or absent" {
+    provide { std.sys.Host, std.os.Libc, Darwin, UserHome(""), RealTime } {
+        let a = ui_fixture()
+        a.snapshots()
+        assert a.unreadable_size == 0
+
+        // Tail position (normal sorted order).
+        a.session.tree.nodes.push(Node { name: NOT_READABLE.clone(), size: 420, kind: .Other, parent: .Some(0) })
+        a.session.tree.nodes[0].children.push(4)
+        a.snapshots()
+        assert a.unreadable_size == 420
+
+        // Colliding `.Other` NOT_READABLE slices at tail: forward-first (largest) wins.
+        a.session.tree.nodes.push(Node { name: NOT_READABLE.clone(), size: 100, kind: .Other, parent: .Some(0) })
+        a.session.tree.nodes[0].children.push(5)
+        a.snapshots()
+        assert a.unreadable_size == 420
+
+        // Arbitrary earlier position (unsorted fallback).
+        a.session.tree.nodes[0].children = [4, 1, 2]
+        a.session.tree.nodes[4].size = 777
+        a.snapshots()
+        assert a.unreadable_size == 777
+    }
+}
+
+priv layer ManualClock(state: std.sync.Atomic<u64>): TimeControl {
+    fn time(_real_ms: u64) -> u64 { state.load(.Acquire) }
+    fn pause(_real_ms: u64) {}
+    fn resume(_real_ms: u64) {}
+    fn stopped() -> bool { false }
+}
+
+priv fn check_hover_redraws(w: Worker, clock: std.sync.Atomic<u64>) needs { UiServices } {
+    provide { ManualClock(clock) } {
+        let a = ui_fixture()
+        let sh = ui.Window.headless(.Light)
+        let scene = ui.Scene.open<UiMsg>(512, a.width, a.height)
+        let shell = ui.FakeShell {}
+        let _ = scene.step(a, mut shell, ui.OutlineText {})
+
+        let cx = a.sidebar_width() + a.map_width() * 0.5
+        let cy = TOOLBAR + HEADER + a.chart_height() * 0.5
+        // First move into wedge 1 ("Downloads") triggers 1 redraw.
+        scene.input(mut a, .Move { x: cx + 110.0, y: cy })
+        assert a.tick(w, sh)
+        assert a.hover == .Some(.Node(1))
+        scene.invalidate()
+        let _ = scene.step(a, mut shell, ui.OutlineText {})
+
+        // Repeated moves inside the same short-named wedge produce 0 redraws (both Scene and tick).
+        for i in 1..15 {
+            scene.input(mut a, .Move { x: cx + 110.0 + i.to_f32() * 0.5, y: cy + 1.0 })
+            assert !a.tick(w, sh)
+            assert scene.step(a, mut shell, ui.OutlineText {}) is .Idle
+        }
+        // Direct .Hover inside the same wedge also returns false from tick.
+        a.messages.push(.Hover(a.chart_width() * 0.5 + 112.0, a.chart_height() * 0.5 + 2.0))
+        assert !a.tick(w, sh)
+
+        // Moving to a different wedge (center hub) triggers 1 redraw.
+        scene.input(mut a, .Move { x: cx, y: cy })
+        assert a.tick(w, sh)
+        assert a.hover == .Some(.Center)
+        scene.invalidate()
+        let _ = scene.step(a, mut shell, ui.OutlineText {})
+
+        // Moving back onto a long-named wedge where map_hint is shown redraws as pointer moves.
+        a.session.tree.nodes[1].name = "VeryLongFolderNameThatDoesNotFitInsideTheCenterHub"
+        a.session.revision += 1
+        let _ = a.chart.update(a.session, a.mode, a.by, a.chart_width(), a.chart_height(), 10000)
+        scene.invalidate()
+        let _ = scene.step(a, mut shell, ui.OutlineText {})
+        scene.input(mut a, .Move { x: cx + 110.0, y: cy })
+        assert a.tick(w, sh)
+        scene.invalidate()
+        let _ = scene.step(a, mut shell, ui.OutlineText {})
+        scene.input(mut a, .Move { x: cx + 112.0, y: cy + 2.0 })
+        assert a.tick(w, sh)
+    }
+}
+
+test "hovering inside the same sunburst wedge skips redundant redraws while new wedges and map hints redraw" {
+    provide {
+        RealTime, std.sys.Host, std.os.Libc, Darwin,
+        ui.WindowHost, ui.desktop.DesktopSys, ui.desktop.Host.Live, AppKit,
+        objc.Runtime, objc.ArcRuntime, objc.TryRuntime, objc.DarwinArc, objc.DarwinAutoreleasePool,
+        UserHome("/fixture")
+    } {
+        let w = Worker.new()
+        defer Worker.release(move w)
+        defer w.shutdown()
+        let clock = std.sync.Atomic.new(10000u64)
+        check_hover_redraws(w, clock)
+    }
+}
+
+priv fn check_drag_redraws(w: Worker, clock: std.sync.Atomic<u64>) needs { UiServices } {
+    provide { ManualClock(clock) } {
+        let a = ui_fixture()
+        a.show_layout(.Split)
+        let _ = a.chart.update(a.session, a.mode, a.by, a.chart_width(), a.chart_height(), 10000)
+        let sh = ui.Window.headless(.Light)
+        let scene = ui.Scene.open<UiMsg>(512, a.width, a.height)
+        let shell = ui.FakeShell {}
+        let _ = scene.step(a, mut shell, ui.OutlineText {})
+
+        // First hover over row 1 highlights it.
+        scene.input(mut a, .Move { x: 890.0, y: 219.0 })
+        assert a.tick(w, sh)
+        assert a.hover == .Some(.Node(1))
+        scene.invalidate()
+        let _ = scene.step(a, mut shell, ui.OutlineText {})
+
+        // Repeated moves inside the same row when not grabbing produce 0 redraws.
+        for i in 1..20 {
+            scene.input(mut a, .Move { x: 890.0 + i.to_f32(), y: 219.0 })
+            assert !a.tick(w, sh)
+            assert scene.step(a, mut shell, ui.OutlineText {}) is .Idle
+        }
+        // Direct .Drag on the same row when not grabbing also skips redraw.
+        a.messages.push(.Drag(1, 895.0, 220.0))
+        assert !a.tick(w, sh)
+
+        // Grab + sub-threshold jitter (<= 4 px) does not start dragging or redraw.
+        a.messages.push(.Grab(1, 890.0, 219.0))
+        let _ = a.tick(w, sh)
+        a.messages.push(.Drag(1, 892.0, 220.0))
+        assert !a.tick(w, sh)
+        assert a.grab is .Some(g) && !g.dragging
+
+        // Dragging past the 4 px threshold transitions to dragging and redraws.
+        a.messages.push(.Drag(1, 896.0, 222.0))
+        assert a.tick(w, sh)
+        assert a.grab is .Some(g) && g.dragging
+        // Moving while dragging redraws; identical coordinates skip redraw.
+        a.messages.push(.Drag(1, 896.0, 222.0))
+        assert !a.tick(w, sh)
+        a.messages.push(.Drag(1, 850.0, 200.0))
+        assert a.tick(w, sh)
+    }
+}
+
+test "hovering an outline row skips redundant redraws while dragging past threshold redraws" {
+    provide {
+        RealTime, std.sys.Host, std.os.Libc, Darwin,
+        ui.WindowHost, ui.desktop.DesktopSys, ui.desktop.Host.Live, AppKit,
+        objc.Runtime, objc.ArcRuntime, objc.TryRuntime, objc.DarwinArc, objc.DarwinAutoreleasePool,
+        UserHome("/fixture")
+    } {
+        let w = Worker.new()
+        defer Worker.release(move w)
+        defer w.shutdown()
+        let clock = std.sync.Atomic.new(10000u64)
+        check_drag_redraws(w, clock)
+    }
+}
+
+priv fn check_tip_redraws(w: Worker, clock: std.sync.Atomic<u64>) needs { UiServices } {
+    provide { ManualClock(clock) } {
+        let a = ui_fixture()
+        let sh = ui.Window.headless(.Light)
+        let scene = ui.Scene.open<UiMsg>(512, a.width, a.height)
+        let shell = ui.FakeShell {}
+        let _ = scene.step(a, mut shell, ui.OutlineText {})
+
+        let bx = a.sidebar_width() + a.content_width() - 126.0 + 16.0
+        let by = TOOLBAR * 0.5
+        clock.store(20000u64, .Release)
+        // Enter Rescan toolbar button: starts 500 ms timer without redrawing a tooltip yet.
+        scene.input(mut a, .Move { x: bx, y: by })
+        assert !a.tick(w, sh)
+        assert a.tip.is_some() && a.tip_at == 20500
+        let _ = scene.step(a, mut shell, ui.OutlineText {})
+
+        // Repeated moves before tip_at produce 0 redraws.
+        for i in 1..20 {
+            clock.store(20000u64 + i * 20, .Release)
+            scene.input(mut a, .Move { x: bx + (i % 4).to_f32(), y: by })
+            assert !a.tick(w, sh)
+            assert scene.step(a, mut shell, ui.OutlineText {}) is .Idle
+        }
+        // Direct .Tip before tip_at also skips redraw.
+        clock.store(20450u64, .Release)
+        a.messages.push(.Tip(.Rescan, bx + 2.0, by + 1.0))
+        assert !a.tick(w, sh)
+
+        // Reaching tip_at triggers a redraw to show the tooltip.
+        clock.store(20500u64, .Release)
+        assert a.tick(w, sh)
+        scene.invalidate()
+        let _ = scene.step(a, mut shell, ui.OutlineText {})
+
+        // Moving while visible redraws to follow the pointer; leaving hides it.
+        clock.store(20550u64, .Release)
+        a.messages.push(.Tip(.Rescan, bx + 5.0, by + 2.0))
+        assert a.tick(w, sh)
+        a.messages.push(.LeaveTip)
+        assert a.tick(w, sh)
+        assert a.tip.is_none()
+
+        // Leaving before tip_at cancels the timer cleanly without a delayed redraw.
+        clock.store(21000u64, .Release)
+        a.messages.push(.Tip(.Search, bx, by))
+        assert !a.tick(w, sh)
+        clock.store(21200u64, .Release)
+        a.messages.push(.LeaveTip)
+        assert !a.tick(w, sh)
+        clock.store(21600u64, .Release)
+        assert !a.tick(w, sh)
+    }
+}
+
+test "tooltip moves before tip_at skip redraws and render once tip_at arrives" {
+    provide {
+        RealTime, std.sys.Host, std.os.Libc, Darwin,
+        ui.WindowHost, ui.desktop.DesktopSys, ui.desktop.Host.Live, AppKit,
+        objc.Runtime, objc.ArcRuntime, objc.TryRuntime, objc.DarwinArc, objc.DarwinAutoreleasePool,
+        UserHome("/fixture")
+    } {
+        let w = Worker.new()
+        defer Worker.release(move w)
+        defer w.shutdown()
+        let clock = std.sync.Atomic.new(20000u64)
+        check_tip_redraws(w, clock)
+    }
+}
+
+priv fn check_legend_redraws(w: Worker, clock: std.sync.Atomic<u64>) needs { UiServices } {
+    provide { ManualClock(clock) } {
+        let a = ui_fixture()
+        a.by = .Kind
+        let _ = a.chart.update(a.session, a.mode, a.by, a.chart_width(), a.chart_height(), 10000)
+        let sh = ui.Window.headless(.Light)
+        let scene = ui.Scene.open<UiMsg>(512, a.width, a.height)
+        let shell = ui.FakeShell {}
+        let _ = scene.step(a, mut shell, ui.OutlineText {})
+
+        // First .Legend highlights a category; repeated same-category .Legend skips redraws.
+        a.messages.push(.Legend(.Some(.Downloads)))
+        assert a.tick(w, sh)
+        assert a.legend == .Some(.Downloads)
+        for _ in 0..10 {
+            a.messages.push(.Legend(.Some(.Downloads)))
+            assert !a.tick(w, sh)
+        }
+        // Switching category or clearing triggers 1 redraw; repeated .None skips redraw.
+        a.messages.push(.Legend(.Some(.Media)))
+        assert a.tick(w, sh)
+        a.messages.push(.Legend(.None))
+        assert a.tick(w, sh)
+        a.messages.push(.Legend(.None))
+        assert !a.tick(w, sh)
+    }
+}
+
+test "legend hover skips redraws when the highlighted category is unchanged" {
+    provide {
+        RealTime, std.sys.Host, std.os.Libc, Darwin,
+        ui.WindowHost, ui.desktop.DesktopSys, ui.desktop.Host.Live, AppKit,
+        objc.Runtime, objc.ArcRuntime, objc.TryRuntime, objc.DarwinArc, objc.DarwinAutoreleasePool,
+        UserHome("/fixture")
+    } {
+        let w = Worker.new()
+        defer Worker.release(move w)
+        defer w.shutdown()
+        let clock = std.sync.Atomic.new(10000u64)
+        check_legend_redraws(w, clock)
+    }
+}
+
+priv fn check_scan_poll_redraws(w: Worker, clock: std.sync.Atomic<u64>) needs { UiServices } {
+    provide { ManualClock(clock) } {
+        clock.store(2000u64, .Release)
+        let s = Session {
+            root: "/scan",
+            scanning: true,
+            started: 1000,
+            elapsed: 1000,
+            generation: 1,
+            expected: .Some(10000),
+        }
+        w.generation.store(1, .Release)
+        w.active.store(1, .Release)
+        w.progress.with { mut p =>
+            let root = live_node(mut p, "/scan", .None)
+            let d = live_node(mut p, "/scan/a", .Some(root))
+            live_record(mut p, d, 2000, 10, false)
+            p.files = 10
+            p.dirs = 2
+            p.bytes = 2000
+            set_current(mut p, "/scan/a")
+        }
+
+        // First poll takes the initial live snapshot and reports changed.
+        assert s.poll(w)
+        let rev0 = s.revision
+        assert rev0 == 1
+
+        // Polling within the same 0.1 s elapsed bucket with unchanged Progress returns false.
+        clock.store(2012u64, .Release)
+        assert !s.poll(w)
+        clock.store(2036u64, .Release)
+        assert !s.poll(w)
+        assert s.revision == rev0
+
+        // Advancing past the 0.1 s displayed elapsed boundary returns true.
+        clock.store(2060u64, .Release)
+        assert s.poll(w)
+        assert s.revision == rev0
+
+        // Polling past 160 ms while stalled (Progress untouched) does not rebuild live_snapshot.
+        clock.store(2200u64, .Release)
+        let _ = s.poll(w)
+        assert s.revision == rev0
+        clock.store(2212u64, .Release)
+        assert !s.poll(w)
+        assert s.revision == rev0
+
+        // Updating Progress counts immediately wakes poll; after 160 ms it also updates live_snapshot.
+        w.progress.with { mut p =>
+            p.files = 15
+            p.bytes = 3500
+            live_record(mut p, 1, 1500, 5, false)
+            set_current(mut p, "/scan/a/sub")
+        }
+        clock.store(2220u64, .Release)
+        assert s.poll(w)
+        assert s.revision == rev0 + 1
+        assert s.files == 15 && s.bytes == 3500 && s.current == "/scan/a/sub"
+    }
+}
+
+test "active scan poll skips redraws when stalled between updates and wakes on changes" {
+    provide {
+        RealTime, std.sys.Host, std.os.Libc, Darwin,
+        ui.WindowHost, ui.desktop.DesktopSys, ui.desktop.Host.Live, AppKit,
+        objc.Runtime, objc.ArcRuntime, objc.TryRuntime, objc.DarwinArc, objc.DarwinAutoreleasePool,
+        UserHome("/fixture")
+    } {
+        let w = Worker.new()
+        defer Worker.release(move w)
+        defer w.shutdown()
+        let clock = std.sync.Atomic.new(2000u64)
+        check_scan_poll_redraws(w, clock)
+    }
+}
+
+test "snapshots skips forward scan on sorted roots while preserving tail collision and unsorted parity" {
+    provide { std.sys.Host, std.os.Libc, Darwin, UserHome(""), RealTime } {
+        // 1. Wide sorted root without NOT_READABLE: O(1) tail check returns 0.
+        let nodes: Vec<Node> = [Node { name: "wide", size: 0, kind: .Dir }]
+        for i in 0..5000u64 {
+            let ix = nodes.len()
+            nodes.push(Node { name: "f$i", size: 10000 - i, kind: .File, parent: .Some(0) })
+            nodes[0].children.push(ix)
+            nodes[0].size += 10000 - i
+        }
+        let a = Petal { session: Session { root: "/wide", tree: Tree { root_path: "/wide", nodes, sorted: true } }, capture: true }
+        a.snapshots()
+        assert a.unreadable_size == 0
+
+        // 2. Sorted root with colliding NOT_READABLE slices and adjacent .Other slices in tail:
+        //    earliest (largest) NOT_READABLE wins.
+        let other_before = a.session.tree.nodes.len()
+        a.session.tree.nodes.push(Node { name: "macOS", size: 900, kind: .Other, parent: .Some(0) })
+        a.session.tree.nodes[0].children.push(other_before)
+        let nr_big = a.session.tree.nodes.len()
+        a.session.tree.nodes.push(Node { name: NOT_READABLE.clone(), size: 555, kind: .Other, parent: .Some(0) })
+        a.session.tree.nodes[0].children.push(nr_big)
+        let nr_small = a.session.tree.nodes.len()
+        a.session.tree.nodes.push(Node { name: NOT_READABLE.clone(), size: 111, kind: .Other, parent: .Some(0) })
+        a.session.tree.nodes[0].children.push(nr_small)
+        let other_after = a.session.tree.nodes.len()
+        a.session.tree.nodes.push(Node { name: SNAPSHOTS_AND_UNREADABLE.clone(), size: 50, kind: .Other, parent: .Some(0) })
+        a.session.tree.nodes[0].children.push(other_after)
+        a.snapshots()
+        assert a.unreadable_size == 555
+
+        // 3. Unsorted root with NOT_READABLE before normal children falls back to forward scan.
+        let u = ui_fixture()
+        u.session.tree.sorted = false
+        let nr_front = u.session.tree.nodes.len()
+        u.session.tree.nodes.push(Node { name: NOT_READABLE.clone(), size: 888, kind: .Other, parent: .Some(0) })
+        u.session.tree.nodes[0].children = [nr_front, 1, 2]
+        u.snapshots()
+        assert u.unreadable_size == 888
+    }
+}
+
+test "apply_window_resize gates findings_max clamping to the Findings page while clamping active views" {
+    let a = ui_fixture()
+    for i in 0..80u64 {
+        let ix = a.session.tree.nodes.len()
+        a.session.tree.nodes[0].children.push(ix)
+        a.session.tree.nodes.push(Node { name: "c$i", kind: .Dir, size: 1000, parent: .Some(0), items: 1 })
+        a.session.findings.push(Finding {
+            title: "Cache $i", blurb: "b", safety: .Safe, size: 1000 + i,
+            allocated: 1000 + i, path: .Some("/sample/c$i"), nodes: [ix], fix: .Trash
+        })
+    }
+    a.session.sync_findings()
+    a.show_layout(.Split)
+    a.scroll = 99999.0
+    a.nav.findings_scroll = 99999.0
+    a.nav.collector_scroll = 99999.0
+
+    // On Explore: resize clamps list scroll & collector scroll, skips findings_max().
+    apply_window_resize(mut a, 1020.0, 680.0)
+    assert a.width == 1020.0 && a.height == 680.0
+    assert a.scroll == a.scroll_max()
+    assert a.nav.collector_scroll == a.collector_max()
+    assert a.nav.findings_scroll == 99999.0
+
+    // On Collector: resize still skips findings_max().
+    a.nav.page = .Collector
+    apply_window_resize(mut a, 1060.0, 700.0)
+    assert a.nav.findings_scroll == 99999.0
+
+    // On Findings: resize clamps findings_scroll to findings_max().
+    a.nav.page = .Findings
+    apply_window_resize(mut a, 1100.0, 720.0)
+    assert a.nav.findings_scroll == a.findings_max() && a.nav.findings_scroll < 99999.0
+}
+
+priv fn csel_ref_suggestions(s: Session, ix: u64) -> Suggestions {
+    let result = Suggestions {}
+    for i in 0..s.findings.len() {
+        let f = s.findings[i]
+        if ix != 0 {
+            let within = !f.nodes.is_empty()
+            for node in f.nodes {
+                if !s.tree.is_ancestor_or_self(ix, node) { within = false; break }
+            }
+            if !within { continue }
+        }
+        result.indices.push(i)
+        if f.safety != .Safe { result.reviews += 1; continue }
+        if f.pending { result.pending = true }
+    }
+    if !result.pending { result.safe = safe_total(s.findings, result.indices) }
+    result
+}
+
+priv fn csel_assert_suggestions_eq(got: Suggestions, want: Suggestions) {
+    assert got.indices == want.indices
+    assert got.safe == want.safe
+    assert got.reviews == want.reviews
+    assert got.pending == want.pending
+}
+
+test "csel memoized suggestions and Petal.refresh_workspace match reference across empty, small, deep-45, wide, mixed, detached, and tombstone findings" {
+    // 1. Small findings (<= 4 total nodes) stay on the direct path and match reference.
+    let small = ui_fixture()
+    small.session.findings = [
+        Finding { title: "s1", blurb: "", safety: .Safe, size: 100, allocated: 100, nodes: [3], fix: .Trash },
+        Finding { title: "s2", blurb: "", safety: .Review, size: 200, allocated: 200, nodes: [2, 3], fix: .Trash },
+    ]
+    small.session.sync_findings()
+    for q in [0u64, 1, 2, 3] {
+        csel_assert_suggestions_eq(suggestions(small.session, q), csel_ref_suggestions(small.session, q))
+    }
+
+    // 2. Deep-45 wide tree with monorepo, sibling repo, mixed, empty, review, pending, detached, tombstone, OOB findings.
+    let nodes: Vec<Node> = [Node { name: "root", kind: .Dir, size: 0 }]
+    let work = csel_add_node(mut nodes, 0, "work", .Dir, 0)
+    let org = csel_add_node(mut nodes, work, "org", .Dir, 0)
+    let mono = csel_add_node(mut nodes, org, "monorepo", .Dir, 0)
+    let sib = csel_add_node(mut nodes, org, "sibling_repo", .Dir, 0)
+
+    let mono_mid: Vec<u64> = []
+    let mono_leaf_dirs: Vec<u64> = []
+    let mono_leaves: Vec<u64> = []
+    for b in 0..30u64 {
+        let mid = csel_build_chain(mut nodes, mono, 20, "mm$b")
+        mono_mid.push(mid)
+        let leaf_dir = csel_build_chain(mut nodes, mid, 22, "ml$b")
+        mono_leaf_dirs.push(leaf_dir)
+        for k in 0..40u64 {
+            mono_leaves.push(csel_add_node(mut nodes, leaf_dir, "f$k", .File, 1024))
+        }
+    }
+
+    let sib_leaf_dirs: Vec<u64> = []
+    let sib_leaves: Vec<u64> = []
+    for b in 0..10u64 {
+        let leaf_dir = csel_build_chain(mut nodes, sib, 42, "sl$b")
+        sib_leaf_dirs.push(leaf_dir)
+        for k in 0..20u64 {
+            sib_leaves.push(csel_add_node(mut nodes, leaf_dir, "sf$k", .File, 512))
+        }
+    }
+
+    let detached_root = nodes.len()
+    nodes.push(Node { name: "detached", kind: .Dir, size: 0, parent: .None })
+    let detached_leaf = csel_add_node(mut nodes, detached_root, "dl", .File, 128)
+    let tomb_dir = csel_add_node(mut nodes, mono, "tomb", .Dir, 0)
+    let tomb_leaf = csel_add_node(mut nodes, tomb_dir, "tl", .File, 128)
+
+    let tree = Tree { root_path: "/sample", nodes }
+    tree.remove_all([tomb_dir])
+
+    let mixed_nodes: Vec<u64> = [mono_leaves[0], mono_leaves[40], sib_leaves[0]]
+    let branch0_nodes: Vec<u64> = []
+    for k in 0..40u64 { branch0_nodes.push(mono_leaves[k]) }
+
+    let a = Petal { session: Session { root: "/sample", tree }, capture: true }
+    a.session.findings = [
+        Finding { title: "empty", blurb: "", safety: .Safe, size: 0, allocated: 0, nodes: [], fix: .Trash },
+        Finding { title: "mono_all", blurb: "", safety: .Safe, size: 1_200_000, allocated: 1_200_000, nodes: mono_leaves.clone(), fix: .Trash },
+        Finding { title: "branch0", blurb: "", safety: .Safe, size: 40_000, allocated: 40_000, nodes: branch0_nodes, fix: .Trash },
+        Finding { title: "sib_review", blurb: "", safety: .Review, size: 200_000, allocated: 200_000, nodes: sib_leaves.clone(), fix: .Trash },
+        Finding { title: "mixed_pending", blurb: "", safety: .Safe, size: 3000, allocated: 3000, nodes: mixed_nodes, fix: .Trash, pending: true },
+        Finding { title: "detached", blurb: "", safety: .Safe, size: 128, allocated: 128, nodes: [detached_leaf], fix: .Trash },
+        Finding { title: "tombstone", blurb: "", safety: .Safe, size: 128, allocated: 128, nodes: [tomb_leaf], fix: .Trash },
+        Finding { title: "oob", blurb: "", safety: .Safe, size: 128, allocated: 128, nodes: [mono_leaves[0], 999_999], fix: .Trash },
+    ]
+    a.session.sync_findings()
+
+    let query_nodes: Vec<u64> = [
+        0, work, org, mono, sib,
+        mono_mid[0], mono_mid[15], mono_leaf_dirs[0], mono_leaves[0],
+        sib_leaf_dirs[0], sib_leaves[0], detached_root, tomb_dir,
+    ]
+    for q in query_nodes {
+        csel_assert_suggestions_eq(suggestions(a.session, q), csel_ref_suggestions(a.session, q))
+    }
+
+    // 3. Petal.refresh_workspace on Explore (summary + detail_summary) and Findings (finding_selection + scope summary).
+    a.nav.page = .Explore
+    a.nav.selected = mono
+    a.nav.panel = .Details(mono_mid[0])
+    a.refresh_workspace()
+    csel_assert_suggestions_eq(a.summary_for(mono), csel_ref_suggestions(a.session, mono))
+    csel_assert_suggestions_eq(a.summary_for(mono_mid[0]), csel_ref_suggestions(a.session, mono_mid[0]))
+
+    // Findings page with empty collector.
+    a.nav.page = .Findings
+    a.nav.scope = mono
+    a.refresh_workspace()
+    assert a.nav.finding_selection.valid && a.nav.finding_selection.selected.len() == a.session.findings.len()
+    for i in 0..a.session.findings.len() {
+        assert !a.finding_is_collected(i) && !a.session.finding_collected(i)
+    }
+    csel_assert_suggestions_eq(a.summary_for(mono), csel_ref_suggestions(a.session, mono))
+
+    // Findings page with ancestor `mono` collected: refresh_workspace caches shared covered/uncovered across all findings.
+    a.session.collect(mono)
+    a.refresh_workspace()
+    for i in 0..a.session.findings.len() {
+        assert a.finding_is_collected(i) == a.session.finding_collected(i)
+    }
+    assert !a.finding_is_collected(0) && a.finding_is_collected(1) && a.finding_is_collected(2)
+    assert !a.finding_is_collected(3) && !a.finding_is_collected(4)
+
+    // Findings page with both `mono` and `sib` collected: mixed finding becomes collected too.
+    a.session.collect(sib)
+    a.refresh_workspace()
+    for i in 0..a.session.findings.len() {
+        assert a.finding_is_collected(i) == a.session.finding_collected(i)
+    }
+    assert a.finding_is_collected(1) && a.finding_is_collected(2) && a.finding_is_collected(3) && a.finding_is_collected(4)
 }

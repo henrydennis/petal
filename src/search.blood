@@ -3,43 +3,315 @@ namespace petal
 @derive(Copy, Eq)
 pub enum Match { Item(u64), Finding(u64) }
 
+priv const SEARCH_SUB_BATCH: u64 = 4096
+priv const SEARCH_CHUNK: u64 = 524288
+priv const SEARCH_BUDGET_NS: u64 = 6_000_000
+
 pub struct Search {
     text: str = ""
     needle: str = ""
+    ascii: bool = false
+    fold_mask: u8 = 0
+    first: u8 = 0
+    first_mask: u8 = 0
+    last: u8 = 0
+    last_mask: u8 = 0
     hits: Vec<Match> = []
     cursor: u64 = 0
     next: u64 = 0
     limited: bool = false
+    generation: u64 = 0
+    revision: u64 = 0
+    finding_order: u64 = 0
+    nodes_len: u64 = 0
+    findings_len: u64 = 0
+}
+
+priv fn has_non_ascii(bytes: [u8]) -> bool {
+    let seen: u8 = 0
+    let i: u64 = 0
+    let n = bytes.len()
+    while i < n {
+        seen = seen | bytes[i]
+        i += 1
+    }
+    (seen & 0x80) != 0
+}
+
+priv fn is_ascii(s: str) -> bool { !has_non_ascii(s) }
+
+// Blood's std.text.lower maps two non-ASCII scalars to ASCII, İ and K.
+// Keep the conservative check for ſ as well. The exhaustive
+// scalar test verifies the shortcut against the pinned standard library.
+// Track which of those ASCII letters appear in the lowercased needle:
+//   bit 0: 'i' -> guard 0xC4 0xB0 (U+0130)
+//   bit 1: 'k' -> guard 0xE2 0x84 0xAA (U+212A)
+//   bit 2: 's' -> guard 0xC5 0xBF (U+017F)
+priv fn needle_fold_mask(needle: [u8]) -> u8 {
+    let mask: u8 = 0
+    for i in 0..needle.len() {
+        let b = needle[i]
+        if b == 'i' { mask = mask | 1 }
+        else if b == 'k' { mask = mask | 2 }
+        else if b == 's' { mask = mask | 4 }
+    }
+    mask
+}
+
+priv fn has_utf8_pair(hay: [u8], b0: u8, b1: u8) -> bool {
+    let n = hay.len()
+    if n < 2 { return false }
+    let limit = n - 1
+    let pos: u64 = 0
+    while pos < limit {
+        let hit = std.bytes.find_byte(hay, pos, limit, b0)
+        if hit >= limit { return false }
+        if hay[hit + 1] == b1 { return true }
+        pos = hit + 1
+    }
+    false
+}
+
+// Scans for the middle byte `b1` (0x84 for U+212A 'K') rather than lead byte
+// 0xE2, which appears in every macOS screenshot timestamp (U+202F = E2 80 AF)
+// and common punctuation (em-dash, curly quotes, ellipsis).
+priv fn has_utf8_triple(hay: [u8], b0: u8, b1: u8, b2: u8) -> bool {
+    let n = hay.len()
+    if n < 3 { return false }
+    let limit = n - 1
+    let pos: u64 = 1
+    while pos < limit {
+        let hit = std.bytes.find_byte(hay, pos, limit, b1)
+        if hit >= limit { return false }
+        if hay[hit - 1] == b0 && hay[hit + 1] == b2 { return true }
+        pos = hit + 1
+    }
+    false
+}
+
+priv fn has_unicode_ascii_fold(hay: [u8], fold_mask: u8) -> bool {
+    if (fold_mask & 1) != 0 && has_utf8_pair(hay, 0xC4u8, 0xB0u8) { return true }
+    if (fold_mask & 2) != 0 && has_utf8_triple(hay, 0xE2u8, 0x84u8, 0xAAu8) { return true }
+    if (fold_mask & 4) != 0 && has_utf8_pair(hay, 0xC5u8, 0xBFu8) { return true }
+    false
+}
+
+priv fn ascii_verify_ci(hay: [u8], needle: [u8], first: u8, first_mask: u8, last: u8, last_mask: u8, limit: u64, last_off: u64) -> bool {
+    let i: u64 = 0
+    while i < limit {
+        if (((hay[i] | first_mask) ^ first) | ((hay[i + last_off] | last_mask) ^ last)) == 0 {
+            let matched = true
+            let j: u64 = 1
+            while j < last_off {
+                let hb = hay[i + j]
+                let nb = needle[j]
+                if hb != nb {
+                    if hb >= 'A' && hb <= 'Z' && hb + 32 == nb {
+                        j += 1
+                        continue
+                    }
+                    matched = false
+                    break
+                }
+                j += 1
+            }
+            if matched { return true }
+        }
+        i += 1
+    }
+    false
+}
+
+// Case-insensitive ASCII substring search over UTF-8 bytes.
+// Returns 1 on a direct ASCII match (even if non-ASCII bytes appear elsewhere
+// in `hay`, since ASCII bytes always lowercase to themselves in std.text.lower),
+// 0 on a pure-ASCII non-match, or -1 if no direct ASCII match was found and
+// `hay` contains a non-ASCII byte (>= 0x80).
+// Accumulates high bits branchlessly in the dual-endpoint scan so LLVM
+// auto-vectorizes the loop with SIMD.
+priv fn ascii_contains_ci(hay: [u8], needle: [u8], first: u8, first_mask: u8, last: u8, last_mask: u8) -> i8 {
+    let hlen = hay.len()
+    let nlen = needle.len()
+    if hlen < nlen { return 0 }
+    let limit = hlen - nlen + 1
+    let last_off = nlen - 1
+    if last_off == 0 {
+        let any: u8 = 0
+        let hi: u8 = 0
+        let k: u64 = 0
+        while k < hlen {
+            let b = hay[k]
+            hi = hi | b
+            let eq: u8 = if (b | first_mask) == first { 1 } else { 0 }
+            any = any | eq
+            k += 1
+        }
+        if any != 0 { return 1 }
+        if (hi & 0x80) != 0 { return -1 }
+        return 0
+    }
+    let tail = hay[last_off..hlen]
+    let any: u8 = 0
+    let hi: u8 = 0
+    let k: u64 = 0
+    while k < limit {
+        let b = hay[k]
+        let tb = tail[k]
+        hi = hi | b | tb
+        let diff = ((b | first_mask) ^ first) | ((tb | last_mask) ^ last)
+        let eq: u8 = if diff == 0 { 1 } else { 0 }
+        any = any | eq
+        k += 1
+    }
+    if any != 0 {
+        if last_off == 1 || ascii_verify_ci(hay, needle, first, first_mask, last, last_mask, limit, last_off) {
+            return 1
+        }
+    }
+    if (hi & 0x80) != 0 { return -1 }
+    if limit < last_off && has_non_ascii(hay[limit..last_off]) { return -1 }
+    0
+}
+
+priv fn name_matches(name: str, needle: str, ascii: bool, fold_mask: u8, first: u8, first_mask: u8, last: u8, last_mask: u8) -> bool {
+    if ascii {
+        let r = ascii_contains_ci(name, needle, first, first_mask, last, last_mask)
+        if r >= 0 { return r == 1 }
+        if fold_mask == 0 || !has_unicode_ascii_fold(name, fold_mask) { return false }
+    } else if !has_non_ascii(name) {
+        // Every ASCII byte lowercases to ASCII, so a pure-ASCII filename can
+        // never contain a needle with non-ASCII UTF-8 bytes.
+        return false
+    }
+    std.text.lower(name).contains(needle)
+}
+
+pub fn Search.searching(q: Search, s: Session) -> bool {
+    !q.needle.is_empty() && !q.limited && q.next < s.tree.nodes.len()
 }
 
 // Scan the in-memory names incrementally. A rare name on a multi-million
-// node volume must not block typing or redraw. Edits discard unfinished work.
+// node volume must not block typing or redraw. Edits discard unfinished work,
+// while strictly narrowing a completed uncapped search filters its prior hits
+// directly without re-scanning the tree.
 pub fn Search.start(mut q: Search, s: Session, text: str) {
-    q = Search { text: text.clone(), needle: std.text.lower(text.trim()) }
+    let needle = std.text.lower(text.trim())
+    let ascii = !needle.is_empty() && is_ascii(needle)
+    let fold_mask: u8 = if ascii { needle_fold_mask(needle) } else { 0 }
+    let first: u8 = if ascii { needle.byte(0) } else { 0 }
+    let first_mask: u8 = if ascii && first >= 'a' && first <= 'z' { 0x20 } else { 0 }
+    let last: u8 = if ascii { needle.byte(needle.len() - 1) } else { 0 }
+    let last_mask: u8 = if ascii && last >= 'a' && last <= 'z' { 0x20 } else { 0 }
+
+    let nodes_len = s.tree.nodes.len()
+    let findings_len = s.findings.len()
+    let can_narrow = !needle.is_empty()
+        && !q.needle.is_empty()
+        && !q.limited
+        && q.next == nodes_len
+        && q.generation == s.generation
+        && q.revision == s.revision
+        && q.finding_order == s.finding_order
+        && q.nodes_len == nodes_len
+        && q.findings_len == findings_len
+        && needle.len() > q.needle.len()
+        && needle.contains(q.needle)
+
+    if can_narrow {
+        let prev_hits = std.mem.take(mut q.hits)
+        let hits: Vec<Match> = []
+        for hit in prev_hits {
+            match hit {
+                .Finding(i) => {
+                    if i < findings_len && name_matches(s.findings[i].title, needle, ascii, fold_mask, first, first_mask, last, last_mask) {
+                        hits.push(.Finding(i))
+                    }
+                }
+                .Item(ix) => {
+                    if ix < nodes_len && s.tree.nodes[ix].kind != .Other && (ix == 0 || s.tree.nodes[ix].parent.is_some()) &&
+                        name_matches(s.tree.nodes[ix].name, needle, ascii, fold_mask, first, first_mask, last, last_mask) &&
+                        s.tree.is_attached(ix) {
+                        hits.push(.Item(ix))
+                    }
+                }
+            }
+        }
+        q = Search {
+            text: text.clone(), needle: move needle, ascii, fold_mask,
+            first, first_mask, last, last_mask,
+            hits: move hits, cursor: 0, next: nodes_len, limited: false,
+            generation: s.generation, revision: s.revision, finding_order: s.finding_order,
+            nodes_len, findings_len,
+        }
+        return
+    }
+
+    q = Search {
+        text: text.clone(), needle: move needle, ascii, fold_mask,
+        first, first_mask, last, last_mask,
+        generation: s.generation, revision: s.revision, finding_order: s.finding_order,
+        nodes_len, findings_len,
+    }
     if q.needle.is_empty() { return }
-    for i in 0..s.findings.len() {
-        if !std.text.lower(s.findings[i].title).contains(q.needle) { continue }
+    for i in 0..findings_len {
+        if !name_matches(s.findings[i].title, q.needle, q.ascii, q.fold_mask, q.first, q.first_mask, q.last, q.last_mask) { continue }
         if q.hits.len() >= 100 { q.limited = true; break }
         q.hits.push(.Finding(i))
     }
 }
 
-pub fn Search.advance(mut q: Search, s: Session) -> bool {
+// Advance by at most `limit` nodes. Returns true only when visible results or
+// completion status changed, so zero-hit intermediate chunks avoid redraws.
+pub fn Search.advance(mut q: Search, s: Session, limit: u64 = SEARCH_CHUNK) -> bool {
     let t = s.tree
-    if q.needle.is_empty() || q.limited || q.next >= t.nodes.len() { return false }
-    let end = std.num.min(q.next + 16000, t.nodes.len())
-    for i in q.next..end {
-        let node = t.nodes[i]
-        if node.kind == .Other || !std.text.lower(node.name).contains(q.needle) || !t.is_attached(i) { continue }
-        if q.hits.len() >= 100 { q.limited = true; break }
-        q.hits.push(.Item(i))
+    if !q.searching(s) || limit == 0 { return false }
+    let hits_before = q.hits.len()
+    let nodes = t.nodes
+    let end = std.num.min(q.next + limit, nodes.len())
+    let ascii = q.ascii
+    let fold_mask = q.fold_mask
+    let needle = q.needle
+    let first = q.first
+    let first_mask = q.first_mask
+    let last = q.last
+    let last_mask = q.last_mask
+    let i = q.next
+    while i < end {
+        if nodes[i].kind != .Other && (i == 0 || nodes[i].parent.is_some()) {
+            if name_matches(nodes[i].name, needle, ascii, fold_mask, first, first_mask, last, last_mask) && t.is_attached(i) {
+                if q.hits.len() >= 100 {
+                    q.limited = true
+                    break
+                }
+                q.hits.push(.Item(i))
+            }
+        }
+        i += 1
     }
-    q.next = end
-    true
+    q.next = i
+    q.hits.len() != hits_before || !q.searching(s)
+}
+
+pub fn Search.advance_budget(mut q: Search, s: Session, budget_ns: u64) -> bool needs { std.sys.Clock } {
+    if !q.searching(s) { return false }
+    let hits_before = q.hits.len()
+    let start = std.sys.Clock.now()
+    let scanned: u64 = 0
+    while q.searching(s) && scanned < SEARCH_CHUNK {
+        let batch = std.num.min(SEARCH_SUB_BATCH, SEARCH_CHUNK - scanned)
+        let before = q.next
+        let _ = q.advance(s, batch)
+        scanned += q.next.saturating_sub(before)
+        if !q.searching(s) { break }
+        if std.sys.Clock.now().saturating_sub(start) >= budget_ns { break }
+    }
+    q.hits.len() != hits_before || !q.searching(s)
 }
 
 pub fn Petal.show_finding(mut a: Petal, scope: u64, filter: Option<Safety>, index: Option<u64>) {
     if !a.results() || !a.session.valid(scope) { return }
+    let same = a.nav.page == .Findings && a.nav.scope == scope && a.nav.filter == filter
+    let scroll = a.nav.findings_scroll
     a.workspace(.Findings, scope)
     a.nav.filter = filter
     // A background survey can reorder findings between frames. Store the
@@ -48,6 +320,8 @@ pub fn Petal.show_finding(mut a: Petal, scope: u64, filter: Option<Safety>, inde
     if index is .Some(i) && i < a.session.findings.len() && !a.session.findings[i].nodes.is_empty() {
         a.nav.finding = .Some(a.session.findings[i].nodes[0])
     }
+    if same { a.nav.findings_scroll = scroll }
+    a.reveal_finding()
 }
 
 pub fn Petal.visit(mut a: Petal, ix: u64) {

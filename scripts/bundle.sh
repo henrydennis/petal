@@ -35,7 +35,7 @@ STAGE=$(mktemp -d dist/.petal.XXXXXX)
 trap 'rm -rf "$STAGE"' EXIT
 APP="$STAGE/Petal.app"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
-blood build --release petal.main -o "$APP/Contents/MacOS/petal"
+blood build --release --lto thin petal.main -o "$APP/Contents/MacOS/petal"
 CLI_VERSION=$("$APP/Contents/MacOS/petal" --version)
 if [[ "$CLI_VERSION" != "petal $VERSION" ]]; then
     echo "Version mismatch. Run node scripts/sync-version.mjs before bundling." >&2

@@ -114,3 +114,1375 @@ test "reclaim listings sum ordinary files and retain hard links, clones and fold
         assert frees_of([root.clone()]) == dirs + 65536 + 4096 + (1 << 20)
     }
 }
+
+test "batched reclaim accounts for multiple hardlinks and clones in the same directory" {
+    provide { std.sys.Host, std.os.Libc, ScanSys, std.tasks.PoolTasks } {
+        let temp = std.r#test.TempDir.with_prefix("petal-batch-frees")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = temp.path()
+        std.sys.Fs.make_dir_all("$root/box")?
+        scan_file("$root/box/hl_a", 65536)?
+        std.os.link_bytes("$root/box/hl_a", "$root/box/hl_b")?
+        std.os.link_bytes("$root/box/hl_a", "$root/box/hl_c")?
+        scan_file("$root/box/cl_a", 1 << 20)?
+        let cp1 = std.sys.command("/bin/cp")
+        cp1.args = ["-c", "$root/box/cl_a", "$root/box/cl_b"]
+        let _ = std.sys.Process.run(cp1)?
+        let cp2 = std.sys.command("/bin/cp")
+        cp2.args = ["-c", "$root/box/cl_a", "$root/box/cl_c"]
+        let _ = std.sys.Process.run(cp2)?
+        // External clone keeps a second family incomplete unless both dirs are selected.
+        scan_file("$root/box/split_a", 512 << 10)?
+        let cp3 = std.sys.command("/bin/cp")
+        cp3.args = ["-c", "$root/box/split_a", "$root/ext_clone"]
+        let _ = std.sys.Process.run(cp3)?
+        let box_own = allocation("$root/box", false) ?? 0
+        assert frees_of(["$root/box"]) == box_own + 65536 + (1 << 20)
+        assert frees_of(["$root/box", "$root/ext_clone"]) == box_own + 65536 + (1 << 20) + (512 << 10)
+    }
+}
+
+test "fallback grouping matches direct attributes across folders, clones, hard links and missing files" {
+    provide { std.sys.Host, std.os.Libc, ScanSys, std.tasks.PoolTasks } {
+        let temp = std.r#test.TempDir.with_prefix("petal-fbgroup")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = temp.path()
+        let a = "$root/a"
+        let b = "$root/b"
+        std.sys.Fs.make_dir_all(a)?
+        std.sys.Fs.make_dir_all(b)?
+        let selected: Vec<str> = []
+        for i in 0..40 {
+            scan_file("$a/p_$i", 4096)?
+            scan_file("$b/q_$i", 8192)?
+            if i < 20 {
+                selected.push("$a/p_$i")
+                selected.push("$b/q_$i")
+            }
+        }
+        scan_file("$a/hl_one", 16384)?
+        std.os.link_bytes("$a/hl_one", "$b/hl_two")?
+        scan_file("$a/cl_orig", 262144)?
+        let copy = std.sys.command("/bin/cp")
+        copy.args = ["-c", "$a/cl_orig", "$b/cl_copy"]
+        let _ = std.sys.Process.run(copy)?
+        let token = std.sync.Atomic.new(0u64)
+        let spare = scan_slots()
+
+        // Partial link/clone selection plus missing entries.
+        let partial = selected.clone()
+        partial.push("$a/hl_one")
+        partial.push("$a/cl_orig")
+        partial.push("$a/does-not-exist")
+        partial.push("$b/also-missing")
+        let expected_partial = 20 * 4096 + 20 * 8192
+        assert frees_of(partial) == expected_partial
+        assert estimate_paths_mode(partial, token, 0, spare, false) == expected_partial
+
+        // Complete link + clone family across both fallback parent groups.
+        let complete = selected
+        complete.push("$a/hl_one")
+        complete.push("$b/hl_two")
+        complete.push("$a/cl_orig")
+        complete.push("$b/cl_copy")
+        let expected_complete = expected_partial + 16384 + 262144
+        assert frees_of(complete) == expected_complete
+        assert estimate_paths_mode(complete, token, 0, spare, false) == expected_complete
+
+        // Stale token cancels grouped fallback before listing.
+        let stale = std.sync.Atomic.new(9u64)
+        assert estimate_paths_mode(["$a/p_0", "$b/q_0"], stale, 1, spare, false) == 0
+    }
+}
+
+test "adaptive bulk clone attributes trigger on multi-chunk clones and stay off for ordinary and hard links" {
+    provide { std.sys.Host, std.os.Libc, ScanSys, std.tasks.PoolTasks } {
+        let temp = std.r#test.TempDir.with_prefix("petal-adaptive")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = temp.path()
+        let plain_dir = "$root/plain_hl"
+        let clone_dir = "$root/clones"
+        std.sys.Fs.make_dir_all(plain_dir)?
+        std.sys.Fs.make_dir_all(clone_dir)?
+        for i in 0..100 {
+            scan_file("$plain_dir/f_$i", 4096)?
+            std.os.link_bytes("$plain_dir/f_$i", "$plain_dir/l_$i")?
+        }
+        // Without clones, bulk_clones must remain false so ordinary/hardlink walks stay on 0x200.
+        let d_plain = std.os.DirFd.open_dir_nofollow(plain_dir)?
+        defer std.os.DirFd.close_quiet(move d_plain)
+        let buf = std.bytes.Bytes.new()
+        let tok = std.sync.Atomic.new(0u64)
+        let flag_plain = std.sync.Atomic.new(false)
+        let _ = list_directory_reclaim(d_plain, .Reclaim, mut buf, tok, 0, flag_plain)?
+        assert !flag_plain.load(.Relaxed)
+        assert frees_of([plain_dir.clone()]) == (allocation(plain_dir, false) ?? 0) + 100 * 4096
+
+        // Create >500 pure clones across multiple 32KB getattrlistbulk chunks (20 families x 26 files = 520).
+        for g in 0..20 {
+            scan_file("$clone_dir/src_$g", 8192)?
+            for k in 1..26 {
+                let cp = std.sys.command("/bin/cp")
+                cp.args = ["-c", "$clone_dir/src_$g", "$clone_dir/c_${g}_$k"]
+                let _ = std.sys.Process.run(cp)?
+            }
+        }
+        let d_clone = std.os.DirFd.open_dir_nofollow(clone_dir)?
+        defer std.os.DirFd.close_quiet(move d_clone)
+        let flag_clone = std.sync.Atomic.new(false)
+        let listing = list_directory_reclaim(d_clone, .Reclaim, mut buf, tok, 0, flag_clone)?
+        assert flag_clone.load(.Relaxed)
+        assert listing.entries.len() == 520
+        assert frees_of([clone_dir.clone()]) == (allocation(clone_dir, false) ?? 0) + 20 * 8192
+    }
+}
+
+test "hard links of pure and partial clones are accounted accurately in batched directories" {
+    provide { std.sys.Host, std.os.Libc, ScanSys, std.tasks.PoolTasks } {
+        let temp = std.r#test.TempDir.with_prefix("petal-hlclone")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = temp.path()
+        let box_dir = "$root/box"
+        std.sys.Fs.make_dir_all(box_dir)?
+        scan_file("$box_dir/orig", 1 << 20)?
+        let cp1 = std.sys.command("/bin/cp")
+        cp1.args = ["-c", "$box_dir/orig", "$box_dir/pure"]
+        let _ = std.sys.Process.run(cp1)?
+        std.os.link_bytes("$box_dir/pure", "$box_dir/pure_hl")?
+
+        assert frees_of(["$box_dir/pure"]) == 0
+        assert frees_of(["$box_dir/pure", "$box_dir/pure_hl"]) == 0
+        assert frees_of(["$box_dir/orig", "$box_dir/pure"]) == 0
+        assert frees_of(["$box_dir/orig", "$box_dir/pure", "$box_dir/pure_hl"]) == (1 << 20)
+
+        // Add a hard-linked partly edited clone (outside original stays alive).
+        scan_file("$root/ext_orig", 2 << 20)?
+        let cp2 = std.sys.command("/bin/cp")
+        cp2.args = ["-c", "$root/ext_orig", "$box_dir/part"]
+        let _ = std.sys.Process.run(cp2)?
+        let fd = std.sys.Fs.open("$box_dir/part", .ReadWriteNoFollow)?
+        let _ = fd.pwrite(Vec.filled(512 << 10, 5u8), 512 << 10) catch {
+            std.os.Errno { .. } => { std.sys.Fs.close_quiet(move fd); assert false; return },
+        }
+        std.sys.Fs.close(move fd)?
+        std.os.link_bytes("$box_dir/part", "$box_dir/part_hl")?
+        let priv_bytes = allocation("$box_dir/part", true) ?? 0
+        assert priv_bytes >= (512 << 10) && priv_bytes < (2 << 20)
+        assert frees_of(["$box_dir/part"]) == 0
+        assert frees_of(["$box_dir/part", "$box_dir/part_hl"]) == priv_bytes
+        assert frees_of([box_dir.clone()]) == (allocation(box_dir, false) ?? 0) + (1 << 20) + priv_bytes
+    }
+}
+
+test "symlinks and non-existent paths never follow targets or fail estimates" {
+    provide { std.sys.Host, std.os.Libc, ScanSys, std.tasks.PoolTasks } {
+        let temp = std.r#test.TempDir.with_prefix("petal-syms")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = temp.path()
+        scan_file("$root/target_dir/big", 262144)?
+        scan_file("$root/target_file", 65536)?
+        std.sys.Fs.make_dir_all("$root/links")?
+        std.os.symlink("$root/target_dir", "$root/links/to_dir")?
+        std.os.symlink("$root/target_file", "$root/links/to_file")?
+        std.os.symlink("$root/no_such_target", "$root/links/dangling")?
+        std.os.symlink("$root/links", "$root/links/loop")?
+
+        let .Some(s_dir) = metadata("$root/links/to_dir") else { assert false; return }
+        let .Some(s_file) = metadata("$root/links/to_file") else { assert false; return }
+        let .Some(s_dang) = metadata("$root/links/dangling") else { assert false; return }
+        let .Some(s_loop) = metadata("$root/links/loop") else { assert false; return }
+        assert frees_of(["$root/links/to_dir"]) == s_dir.size
+        assert frees_of(["$root/links/to_file"]) == s_file.size
+        assert frees_of(["$root/links/dangling"]) == s_dang.size
+        assert frees_of(["$root/links"]) == (allocation("$root/links", false) ?? 0) + s_dir.size + s_file.size + s_dang.size + s_loop.size
+        assert frees_of(["$root/nonexistent"]) == 0
+        assert frees_of(["$root/nonexistent", "$root/target_file", "$root/gone/file"]) == 65536
+    }
+}
+
+test "intra-directory cancellation aborts mid-walk cleanly" {
+    provide { std.sys.Host, std.os.Libc, ScanSys, std.tasks.PoolTasks } {
+        let temp = std.r#test.TempDir.with_prefix("petal-cancel")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = temp.path()
+        let wide = "$root/wide"
+        std.sys.Fs.make_dir_all(wide)?
+        for i in 0..1000 {
+            scan_file("$wide/f_$i", 4096)?
+        }
+        let dir = std.os.DirFd.open_dir_nofollow(wide)?
+        defer std.os.DirFd.close_quiet(move dir)
+        let buf = std.bytes.Bytes.new()
+        let tok = std.sync.Atomic.new(5u64)
+        let bc = std.sync.Atomic.new(false)
+        // Cancelled token exits before reading any chunks.
+        let empty = list_directory_reclaim(dir, .Reclaim, mut buf, tok, 4, bc)?
+        assert empty.direct == 0 && empty.entries.is_empty()
+        // Concurrent cancellation while walking completes cleanly without hanging.
+        let live_tok = std.sync.Atomic.new(1u64)
+        let _ = scope {
+            let walk = fork {
+                let _ = frees_while_current([wide.clone()], live_tok, 1)
+            }
+            live_tok.store(2, .Release)
+            std.tasks.Task.join_ok(move walk)
+        }
+        assert frees_of([wide.clone()]) == (allocation(wide, false) ?? 0) + 1000 * 4096
+    }
+}
+
+test "Node keeps 88-byte layout with exclusive flag" {
+    assert std.mem.size_of<Node>() == 88
+}
+
+test "per-node exclusive tracks plain, sparse, symlinks, hardlinks and APFS clones" {
+    provide { RealTime, Darwin, UserHome(""), std.sys.Host, std.os.Libc, ScanSys, std.tasks.PoolTasks } {
+        let temp = std.r#test.TempDir.with_prefix("petal-excl-kinds")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = temp.path()
+        // Plain, sparse, symlink, and empty subdir should all be exclusive.
+        scan_file("$root/plain/regular", 65536)?
+        std.sys.Fs.make_dir_all("$root/plain/empty")?
+        scan_file("$root/plain/sparse", 4096)?
+        {
+            let sfd = std.sys.Fs.open("$root/plain/sparse", .ReadWriteNoFollow)?
+            defer std.sys.Fs.close_quiet(move sfd)
+            std.sys.Fs.truncate(sfd, 16 << 20)?
+        }
+        std.os.symlink("$root/plain/regular", "$root/plain/sym")?
+        // Same-dir hardlinks.
+        scan_file("$root/same_hl/a", 32768)?
+        std.os.link_bytes("$root/same_hl/a", "$root/same_hl/b")?
+        // Cross-dir hardlinks.
+        scan_file("$root/cross_a/x", 32768)?
+        std.sys.Fs.make_dir_all("$root/cross_b")?
+        std.os.link_bytes("$root/cross_a/x", "$root/cross_b/y")?
+        // Pure APFS clone.
+        scan_file("$root/pure/orig", 1 << 20)?
+        let cp1 = std.sys.command("/bin/cp")
+        cp1.args = ["-c", "$root/pure/orig", "$root/pure/copy"]
+        let _ = std.sys.Process.run(cp1)?
+        // Partial APFS clone.
+        scan_file("$root/partial/orig", 2 << 20)?
+        let cp2 = std.sys.command("/bin/cp")
+        cp2.args = ["-c", "$root/partial/orig", "$root/partial/edited"]
+        let _ = std.sys.Process.run(cp2)?
+        let pfd = std.sys.Fs.open("$root/partial/edited", .ReadWriteNoFollow)?
+        let _ = pfd.pwrite(Vec.filled(512 << 10, 9u8), 512 << 10) catch {
+            std.os.Errno { .. } => { std.sys.Fs.close_quiet(move pfd); assert false; return },
+        }
+        std.sys.Fs.close(move pfd)?
+
+        let tree = scan(root)
+        assert !tree.nodes[0].exclusive
+        for path in [
+            "$root/plain", "$root/plain/regular", "$root/plain/sparse",
+            "$root/plain/sym", "$root/plain/empty",
+        ] {
+            let ix = tree.find(path) ?? 0
+            assert ix != 0 && tree.nodes[ix].exclusive
+        }
+        // Sparse file should count allocated blocks (< 1 MiB), not logical size.
+        let sparse_ix = tree.find("$root/plain/sparse") ?? 0
+        assert tree.nodes[sparse_ix].size > 0 && tree.nodes[sparse_ix].size < (1 << 20)
+        for path in [
+            "$root/same_hl", "$root/same_hl/a", "$root/same_hl/b",
+            "$root/cross_a", "$root/cross_a/x", "$root/cross_b", "$root/cross_b/y",
+            "$root/pure", "$root/pure/orig", "$root/pure/copy",
+            "$root/partial", "$root/partial/orig", "$root/partial/edited",
+        ] {
+            let ix = tree.find(path) ?? 0
+            assert ix != 0 && !tree.nodes[ix].exclusive
+        }
+    }
+}
+
+test "mixed subtree pruning matches frees_of exactly without opening exclusive subdirs" {
+    provide { RealTime, Darwin, UserHome(""), std.sys.Host, std.os.Libc, ScanSys, std.tasks.PoolTasks } {
+        let temp = std.r#test.TempDir.with_prefix("petal-prune")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = temp.path()
+        scan_file("$root/mixed/excl_a/d1/d2/f1", 65536)?
+        scan_file("$root/mixed/excl_b/sub/f2", 32768)?
+        scan_file("$root/mixed/nested/excl_c/deep/f3", 16384)?
+        scan_file("$root/mixed/nested/shared/orig", 1 << 20)?
+        scan_file("$root/mixed/nested/shared/hl1", 65536)?
+        scan_file("$root/mixed/nested/shared/part_src", 2 << 20)?
+        std.sys.Fs.make_dir_all("$root/mixed/other_shared")?
+        std.os.link_bytes("$root/mixed/nested/shared/hl1", "$root/mixed/other_shared/hl2")?
+        let cp1 = std.sys.command("/bin/cp")
+        cp1.args = ["-c", "$root/mixed/nested/shared/orig", "$root/mixed/other_shared/clone"]
+        let _ = std.sys.Process.run(cp1)?
+        let cp2 = std.sys.command("/bin/cp")
+        cp2.args = ["-c", "$root/mixed/nested/shared/part_src", "$root/mixed/other_shared/part_dst"]
+        let _ = std.sys.Process.run(cp2)?
+        let pfd = std.sys.Fs.open("$root/mixed/other_shared/part_dst", .ReadWriteNoFollow)?
+        let _ = pfd.pwrite(Vec.filled(256 << 10, 3u8), 256 << 10) catch {
+            std.os.Errno { .. } => { std.sys.Fs.close_quiet(move pfd); assert false; return },
+        }
+        std.sys.Fs.close(move pfd)?
+
+        let tree = scan(root)
+        let mixed_ix = tree.find("$root/mixed") ?? 0
+        let excl_a_ix = tree.find("$root/mixed/excl_a") ?? 0
+        let excl_c_ix = tree.find("$root/mixed/nested/excl_c") ?? 0
+        assert mixed_ix != 0 && !tree.nodes[mixed_ix].exclusive
+        assert excl_a_ix != 0 && tree.nodes[excl_a_ix].exclusive
+        assert excl_c_ix != 0 && tree.nodes[excl_c_ix].exclusive
+
+        // Unpruned walk of mixed dir.
+        let unpruned = frees_of(["$root/mixed"])
+
+        // Pruned walk of mixed dir: exact 0-byte parity.
+        let plan = build_reclaim_plan(tree, [mixed_ix], true)
+        assert plan.known_freed == 0 && plan.paths.len() == 1 && plan.pruned.dirs.len() == 2
+        let token = std.sync.Atomic.new(0u64)
+        let pruned = frees_with_plan(plan, token, 0)
+        assert pruned == unpruned
+
+        // Prove pruned walk never opens boundary exclusive subdirs: make excl_a
+        // and excl_c unreadable; pruned walk still returns exact unpruned bytes,
+        // while unpruned frees_of loses their contents.
+        let lock = std.sys.command("/bin/chmod")
+        lock.args = ["000", "$root/mixed/excl_a", "$root/mixed/nested/excl_c"]
+        let _ = std.sys.Process.run(lock)?
+        defer {
+            let unlock = std.sys.command("/bin/chmod")
+            unlock.args = ["755", "$root/mixed/excl_a", "$root/mixed/nested/excl_c"]
+            let _ = (try std.sys.Process.run(unlock)).ok()
+        }
+        let pruned_locked = frees_with_plan(build_reclaim_plan(tree, [mixed_ix], true), token, 0)
+        let unpruned_locked = frees_of(["$root/mixed"])
+        assert pruned_locked == unpruned
+        assert unpruned_locked < unpruned
+
+        // 100%-exclusive root resolves with 0 paths walked even when unreadable on disk.
+        let excl_plan = build_reclaim_plan(tree, [excl_a_ix], true)
+        assert excl_plan.paths.is_empty() && excl_plan.known_freed == tree.nodes[excl_a_ix].size
+        assert frees_with_plan(excl_plan, token, 0) == tree.nodes[excl_a_ix].size
+
+        // allow_hints == false disables pruning completely.
+        let no_hint = build_reclaim_plan(tree, [excl_a_ix], false)
+        assert no_hint.known_freed == 0 && no_hint.paths == ["$root/mixed/excl_a"]
+        assert no_hint.pruned.dirs.is_empty()
+    }
+}
+
+test "missing extended flags on ExFAT or HFS+ never mark directories or files exclusive" {
+    provide { RealTime, Darwin, UserHome(""), std.sys.Host, std.os.Libc, ScanSys, std.tasks.PoolTasks } {
+        let temp = std.r#test.TempDir.with_prefix("petal-noext")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = temp.path()
+        scan_file("$root/sub/file", 8192)?
+        scan_file("$root/plain", 4096)?
+        std.sys.Fs.make_dir_all("$root/empty")?
+
+        // Capture a real getattrlistbulk buffer from APFS, then clear ret_ext
+        // (offset +20) on every record to simulate ExFAT/HFS+ returning ret_dir == 12
+        // without ATTR_CMNEXT_EXT_FLAGS.
+        let dir = std.os.DirFd.open_dir(root)?
+        defer std.os.DirFd.close_quiet(move dir)
+        let attrs = ScanAttrs { common: 0xa204000b, directory: 12, file: 5, extended: 0x200 }
+        let data = std.bytes.Bytes.zeroed(32768)
+        let buf = data.slice_mut(0, 32768)
+        let n = ScanSys.bulk(dir.raw_fd(), mut attrs, mut buf, 0x20)?
+        assert n == 3
+        let pos: u64 = 0
+        for _ in 0..n.to_u64() {
+            let rec_len = std.bytes.load_u32_le(buf, pos).to_u64()
+            assert rec_len >= 24
+            buf[pos + 20] = 0
+            buf[pos + 21] = 0
+            buf[pos + 22] = 0
+            buf[pos + 23] = 0
+            pos += rec_len
+        }
+        let out = Listing {}
+        decode_chunk(dir, buf, n.to_u64(), .Verify, mut out, Set.new())?
+        assert out.errors == 0 && out.uncertain && out.entries.len() == 3
+        for e in out.entries { assert !e.exclusive }
+    }
+}
+
+test "shared catalog hotspots skip extended queries while exclusive grouped findings resolve immediately" {
+    provide { RealTime, Darwin, std.sys.Host, std.os.Libc, ScanSys, std.tasks.PoolTasks } {
+        let temp = std.r#test.TempDir.with_prefix("petal-shared-hot")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = temp.path()
+        scan_file("$root/Library/pnpm/store/v3/pkg", 4096)?
+        scan_file("$root/Downloads/archive.bin", 8192)?
+        scan_file("$root/proj/package.json", 32)?
+        scan_file("$root/proj/package-lock.json", 32)?
+        scan_file("$root/proj/node_modules/pkg/index.js", 8192)?
+        provide { UserHome(root.clone()) } {
+            let rules = scan_rules(root)
+            rules.mode = .Live
+            let progress = std.sync.Mutex.new(Progress {})
+            progress.with { mut p => let _ = live_node(mut p, root, .None) }
+            let ancestors: Set<str> = Set.new()
+            let .Some(pnpm_job) = hotspot(root, "$root/Library/pnpm/store", 15, true, rules, progress, mut ancestors) else {
+                let _ = std.sync.Mutex.into_inner(move progress)
+                assert false
+                return
+            }
+            assert !pnpm_job.verify && !pnpm_job.own_exclusive
+            let _ = std.sync.Mutex.into_inner(move progress)
+
+            let cancel = std.sync.Atomic.new(false)
+            let p2 = std.sync.Mutex.new(Progress {})
+            let tree = scan_with_bases(root, Bases.for_root(root), p2, cancel, .Live)
+            let early = std.sync.Mutex.into_inner(move p2).early_findings
+            let pnpm_ix = tree.find("$root/Library/pnpm/store") ?? 0
+            let dl_ix = tree.find("$root/Downloads") ?? 0
+            let nm_ix = tree.find("$root/proj/node_modules") ?? 0
+            assert pnpm_ix != 0 && !tree.nodes[pnpm_ix].exclusive
+            assert dl_ix != 0 && tree.nodes[dl_ix].exclusive
+            assert nm_ix != 0 && tree.nodes[nm_ix].exclusive
+            let found = from_tree_min(tree, Bases.for_root(root), 1)
+            for f in mut found {
+                if f.pending && (verified_finding(f, early) || nodes_exclusive(tree, f.nodes)) {
+                    f.pending = false
+                }
+                if f.title == "pnpm store" { assert f.pending }
+                else { assert !f.pending }
+            }
+        }
+    }
+}
+
+priv fn hex_plan_pruned_eq(a: PrunedTree, ai: Option<u64>, b: PrunedTree, bi: Option<u64>) -> bool {
+    match (ai, bi) {
+        (.None, .None) => true
+        (.Some(x), .Some(y)) => {
+            let da = a.dirs[x]
+            let db = b.dirs[y]
+            if da.exclusive.len() != db.exclusive.len() || da.children.len() != db.children.len() { return false }
+            for k in da.exclusive.keys_view() {
+                if db.exclusive.lookup(k) != da.exclusive.lookup(k) { return false }
+            }
+            for k in da.children.keys_view() {
+                let .Some(ca) = da.children.lookup(k) else { return false }
+                let .Some(cb) = db.children.lookup(k) else { return false }
+                if !hex_plan_pruned_eq(a, .Some(ca), b, .Some(cb)) { return false }
+            }
+            true
+        }
+        _ => false
+    }
+}
+
+priv fn hex_plan_eq(a: ReclaimPlan, b: ReclaimPlan) -> bool {
+    if a.known_freed != b.known_freed || a.paths != b.paths { return false }
+    if a.pruned.roots.len() != b.pruned.roots.len() || a.pruned.dirs.len() != b.pruned.dirs.len() { return false }
+    for i in 0..a.pruned.roots.len() {
+        if !hex_plan_pruned_eq(a.pruned, a.pruned.roots[i], b.pruned, b.pruned.roots[i]) { return false }
+    }
+    true
+}
+
+priv fn hex_plan_compute_has_exclusive(mut tree: Tree) {
+    let i = tree.nodes.len()
+    while i > 0 {
+        i -= 1
+        if tree.nodes[i].kind != .Dir { continue }
+        let has_excl = false
+        for c in tree.nodes[i].children {
+            if tree.nodes[c].kind == .Dir && (tree.nodes[c].exclusive || tree.nodes[c].has_exclusive) {
+                has_excl = true
+                break
+            }
+        }
+        tree.nodes[i].has_exclusive = has_excl
+    }
+    tree.has_exclusive_tracked = true
+}
+
+test "HexPlan Node stays 88 bytes and has_replacement_char matches U+FFFD exactly" {
+    assert std.mem.size_of<Node>() == 88
+    let samples: Vec<str> = [
+        "", "a", "ab", "abc", "normal_file.txt", "café", "日本語", "🚀",
+        "\u{fffd}", "a\u{fffd}", "\u{fffd}b", "pre\u{fffd}post", "café\u{fffd}dir",
+    ]
+    for s in samples {
+        assert has_replacement_char(s) == s.contains("\u{fffd}")
+    }
+}
+
+test "HexPlan ReclaimPlan parity across tracked, untracked, mixed, deep, hand-built and patched trees" {
+    // 1. Hand-built tree without has_exclusive_tracked (safe fallback even when parent has_exclusive == false).
+    {
+        let nodes: Vec<Node> = [
+            Node { name: "root", kind: .Dir, size: 300, children: [1, 2] },
+            Node { name: "excl_dir", kind: .Dir, size: 200, exclusive: true, parent: .Some(0) },
+            Node { name: "mixed", kind: .Dir, size: 100, parent: .Some(0), children: [3] },
+            Node { name: "deep_excl", kind: .Dir, size: 100, exclusive: true, parent: .Some(2) },
+        ]
+        let hand = Tree { root_path: "/hand", nodes }
+        assert !hand.has_exclusive_tracked
+        let plan_hand = build_reclaim_plan(hand, [0], true)
+        assert plan_hand.pruned.dirs.len() == 2
+        let tracked = Tree { root_path: "/hand", nodes: hand.nodes.clone() }
+        hex_plan_compute_has_exclusive(mut tracked)
+        assert tracked.nodes[0].has_exclusive && tracked.nodes[2].has_exclusive && !tracked.nodes[1].has_exclusive
+        let plan_tracked = build_reclaim_plan(tracked, [0], true)
+        assert hex_plan_eq(plan_hand, plan_tracked)
+    }
+
+    // 2. 0% exclusive, 100% exclusive, 50% mixed + U+FFFD names + deep chain (depth 40).
+    for mode in [0u64, 1, 2] {
+        let nodes: Vec<Node> = [Node { name: "vol", kind: .Dir, size: 0 }]
+        let cur: u64 = 0
+        for d in 1..40 {
+            let ix = nodes.len()
+            let excl = mode == 1 || (mode == 2 && d >= 35)
+            nodes.push(Node { name: "d$d", kind: .Dir, size: 4096, exclusive: excl, parent: .Some(cur) })
+            nodes[cur].children.push(ix)
+            cur = ix
+        }
+        // Add sibling branches: clean non-excl, clean excl, lossy-named excl, lossy-named intermediate.
+        let b1 = nodes.len()
+        nodes.push(Node { name: "cloned_branch", kind: .Dir, size: 8192, exclusive: mode == 1, parent: .Some(0) })
+        nodes[0].children.push(b1)
+        let b1c = nodes.len()
+        nodes.push(Node { name: "inner", kind: .Dir, size: 8192, exclusive: mode == 1, parent: .Some(b1) })
+        nodes[b1].children.push(b1c)
+        let b2 = nodes.len()
+        nodes.push(Node { name: "bad\u{fffd}excl", kind: .Dir, size: 4096, exclusive: mode != 0, parent: .Some(0) })
+        nodes[0].children.push(b2)
+        let b3 = nodes.len()
+        nodes.push(Node { name: "bad\u{fffd}mid", kind: .Dir, size: 4096, exclusive: false, parent: .Some(0) })
+        nodes[0].children.push(b3)
+        let b3c = nodes.len()
+        nodes.push(Node { name: "hidden_excl", kind: .Dir, size: 4096, exclusive: mode != 0, parent: .Some(b3) })
+        nodes[b3].children.push(b3c)
+        if mode == 1 { nodes[0].exclusive = true }
+
+        let untracked = Tree { root_path: "/mix", nodes: nodes.clone(), has_exclusive_tracked: false }
+        let tracked = Tree { root_path: "/mix", nodes, has_exclusive_tracked: false }
+        hex_plan_compute_has_exclusive(mut tracked)
+        let queries: Vec<Vec<u64>> = [[0], [1], [b1], [b3], [1, b1, b2, b3]]
+        for query in queries {
+            let p_un = build_reclaim_plan(untracked, query.clone(), true)
+            let p_tr = build_reclaim_plan(tracked, query, true)
+            assert hex_plan_eq(p_un, p_tr)
+        }
+    }
+
+    // 3. Real scanned tree with APFS clones + refresh/patch + remove.
+    provide { RealTime, Darwin, UserHome(""), std.sys.Host, std.os.Libc, ScanSys, std.tasks.PoolTasks } {
+        let temp = std.r#test.TempDir.with_prefix("petal-hex-plan")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = temp.path()
+        scan_file("$root/a/excl_sub/f1", 32768)?
+        scan_file("$root/a/shared_sub/orig", 1 << 20)?
+        std.sys.Fs.make_dir_all("$root/b/cloned_only")?
+        let cp = std.sys.command("/bin/cp")
+        cp.args = ["-c", "$root/a/shared_sub/orig", "$root/b/cloned_only/copy"]
+        let _ = std.sys.Process.run(cp)?
+        let tree = scan(root)
+        assert tree.has_exclusive_tracked
+        let a_ix = tree.find("$root/a") ?? 0
+        let b_ix = tree.find("$root/b") ?? 0
+        assert a_ix != 0 && b_ix != 0
+        assert tree.nodes[0].has_exclusive && tree.nodes[a_ix].has_exclusive && !tree.nodes[b_ix].has_exclusive
+
+        let untracked = Tree { root_path: tree.root_path.clone(), nodes: tree.nodes.clone(), has_exclusive_tracked: false }
+        assert hex_plan_eq(build_reclaim_plan(tree, [0], true), build_reclaim_plan(untracked, [0], true))
+        assert hex_plan_eq(build_reclaim_plan(tree, [a_ix], true), build_reclaim_plan(untracked, [a_ix], true))
+        assert hex_plan_eq(build_reclaim_plan(tree, [b_ix], true), build_reclaim_plan(untracked, [b_ix], true))
+
+        // Patch `a` keeping `excl_sub` as known_dir -> has_exclusive stays accurate and matches untracked.
+        let fresh = Fresh {
+            ix: a_ix, own: 0,
+            nodes: [Node { name: "a", kind: .Dir, size: 0 }],
+            known_dirs: ["excl_sub", "shared_sub"],
+        }
+        let _ = apply_changes_detailed(mut tree, [move fresh])
+        assert tree.nodes[a_ix].has_exclusive && tree.nodes[0].has_exclusive
+        let untracked_after = Tree { root_path: tree.root_path.clone(), nodes: tree.nodes.clone(), has_exclusive_tracked: false }
+        assert hex_plan_eq(build_reclaim_plan(tree, [0], true), build_reclaim_plan(untracked_after, [0], true))
+
+        // Remove `excl_sub` -> conservative over-approximation still produces bit-exact ReclaimPlan.
+        let excl_ix = tree.find("$root/a/excl_sub") ?? 0
+        assert excl_ix != 0
+        tree.remove(excl_ix)
+        let untracked_rm = Tree { root_path: tree.root_path.clone(), nodes: tree.nodes.clone(), has_exclusive_tracked: false }
+        assert hex_plan_eq(build_reclaim_plan(tree, [0], true), build_reclaim_plan(untracked_rm, [0], true))
+    }
+}
+
+test "HexPlan nodes_exclusive handles small, large, detached and mixed batches" {
+    let nodes: Vec<Node> = [Node { name: "root", kind: .Dir, size: 100, exclusive: true }]
+    let cur: u64 = 0
+    for d in 1..20 {
+        let ix = nodes.len()
+        nodes.push(Node { name: "d$d", kind: .Dir, size: 100, exclusive: true, parent: .Some(cur) })
+        nodes[cur].children.push(ix)
+        cur = ix
+    }
+    let batch: Vec<u64> = []
+    for i in 0..16 {
+        let ix = nodes.len()
+        nodes.push(Node { name: "f$i", kind: .File, size: 4, exclusive: true, parent: .Some(cur) })
+        nodes[cur].children.push(ix)
+        batch.push(ix)
+    }
+    let detached = nodes.len()
+    nodes.push(Node { name: "ghost", kind: .File, size: 4, exclusive: true, parent: .None })
+    let non_excl = nodes.len()
+    nodes.push(Node { name: "shared", kind: .File, size: 4, exclusive: false, parent: .Some(cur) })
+    nodes[cur].children.push(non_excl)
+    let tree = Tree { root_path: "/ne", nodes }
+
+    assert !nodes_exclusive(tree, [])
+    assert nodes_exclusive(tree, [batch[0], batch[1]])
+    assert nodes_exclusive(tree, batch)
+    assert nodes_exclusive(tree, [0, batch[0], batch[1], batch[2], batch[3], batch[4], batch[5], batch[6], batch[7]])
+    let with_detached = batch.clone()
+    with_detached.push(detached)
+    assert !nodes_exclusive(tree, with_detached)
+    let with_non_excl = batch.clone()
+    with_non_excl.push(non_excl)
+    assert !nodes_exclusive(tree, with_non_excl)
+    let with_oob = batch
+    with_oob.push(9999)
+    assert !nodes_exclusive(tree, with_oob)
+}
+
+priv fn frees_fast_cp_clone(src: str, dst: str) needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let cp = std.sys.command("/bin/cp")
+    cp.args = ["-c", src.clone(), dst.clone()]
+    let _ = std.sys.Process.run(cp)?
+}
+
+priv fn frees_fast_make_partial(src: str, dst: str, offset: u64, patch_len: u64, fill: u8)
+    needs { std.sys.Fs, std.sys.Process, std.os.Libc } fails { std.sys.IoError, std.sys.Nonzero, std.os.Errno } {
+    frees_fast_cp_clone(src, dst)?
+    let fd = std.sys.Fs.open(dst, .ReadWriteNoFollow)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let _ = fd.pwrite(Vec.filled(patch_len, fill), offset)?
+}
+
+test "FreesFast hybrid multi-dir dense, sparse, and 1-dir Collector batches match reference parity" {
+    provide { std.sys.Host, std.os.Libc, ScanSys, std.tasks.PoolTasks } {
+        let temp = std.r#test.TempDir.with_prefix("petal-ff-hybrid")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = temp.path()
+        let token = std.sync.Atomic.new(0u64)
+        let spare = scan_slots()
+
+        // External clone source stays unselected so external clones free 0.
+        scan_file("$root/ext_src", 262144)?
+        scan_file("$root/ext_part_src", 1 << 20)?
+
+        // 1. Dense multi-dir batch: 3 dirs x 36 files + clones + partials + hardlinks + symlinks + subdir + missing.
+        let dense: Vec<str> = []
+        let expected_dense: u64 = 0
+        for d in 0..3 {
+            let dir = "$root/dense_$d"
+            std.sys.Fs.make_dir_all(dir)?
+            for i in 0..30 {
+                let p = "$dir/ord_$i"
+                scan_file(p, 4096)?
+                dense.push(p)
+                expected_dense += 4096
+            }
+            // External pure clones (should free 0).
+            for i in 0..3 {
+                let p = "$dir/ext_c_$i"
+                frees_fast_cp_clone("$root/ext_src", p)?
+                dense.push(p)
+            }
+            // Symlinks (never followed).
+            std.os.symlink("$root/ext_src", "$dir/sym_f")?
+            std.os.symlink(dir, "$dir/sym_loop")?
+            dense.push("$dir/sym_f")
+            dense.push("$dir/sym_loop")
+            expected_dense += (metadata("$dir/sym_f") ?? ScanEntry { name: "", is_dir: false, id: Inode { dev: 0, ino: 0 }, nlink: 1, size: 0, dataless: false }).size
+            expected_dense += (metadata("$dir/sym_loop") ?? ScanEntry { name: "", is_dir: false, id: Inode { dev: 0, ino: 0 }, nlink: 1, size: 0, dataless: false }).size
+            // Missing file inside dense dir.
+            dense.push("$dir/missing_$d")
+        }
+        // Complete cross-dir pure clone family across dense_0, dense_1, dense_2.
+        scan_file("$root/dense_0/fam_orig", 131072)?
+        frees_fast_cp_clone("$root/dense_0/fam_orig", "$root/dense_1/fam_c1")?
+        frees_fast_cp_clone("$root/dense_0/fam_orig", "$root/dense_2/fam_c2")?
+        dense.push("$root/dense_0/fam_orig")
+        dense.push("$root/dense_1/fam_c1")
+        dense.push("$root/dense_2/fam_c2")
+        expected_dense += 131072
+
+        // Cross-dir hard link across dense_0 and dense_1.
+        scan_file("$root/dense_0/hl_a", 32768)?
+        std.os.link_bytes("$root/dense_0/hl_a", "$root/dense_1/hl_b")?
+        dense.push("$root/dense_0/hl_a")
+        dense.push("$root/dense_1/hl_b")
+        expected_dense += 32768
+
+        // Partial clone inside dense_2 + cross-dir hard-linked partial clone across dense_1 and dense_2.
+        frees_fast_make_partial("$root/ext_part_src", "$root/dense_2/part_solo", 0, 131072, 3u8)?
+        let solo_priv = allocation("$root/dense_2/part_solo", true) ?? 0
+        assert solo_priv >= 131072 && solo_priv < (1 << 20)
+        dense.push("$root/dense_2/part_solo")
+        expected_dense += solo_priv
+
+        frees_fast_make_partial("$root/ext_part_src", "$root/dense_1/part_hl_a", 65536, 131072, 7u8)?
+        std.os.link_bytes("$root/dense_1/part_hl_a", "$root/dense_2/part_hl_b")?
+        let hl_part_priv = allocation("$root/dense_1/part_hl_a", true) ?? 0
+        dense.push("$root/dense_1/part_hl_a")
+        dense.push("$root/dense_2/part_hl_b")
+        expected_dense += hl_part_priv
+
+        // Selected subdirectory mixed into dense_0.
+        scan_file("$root/dense_0/nested_sub/inside", 16384)?
+        dense.push("$root/dense_0/nested_sub")
+        expected_dense += (allocation("$root/dense_0/nested_sub", false) ?? 0) + 16384
+
+        let dense_fast = frees_of(dense)
+        let dense_ref = estimate_paths_mode(dense, token, 0, spare, false)
+        assert dense_fast == expected_dense
+        assert dense_fast == dense_ref
+
+        // 2. Sparse multi-dir batch: 2 dirs x 200 files on disk, only 34 selected per dir (200 > 34 * 4).
+        let sparse: Vec<str> = []
+        let expected_sparse: u64 = 0
+        for d in 0..2 {
+            let dir = "$root/sparse_$d"
+            std.sys.Fs.make_dir_all(dir)?
+            for i in 0..200 {
+                scan_file("$dir/f_$i", 4096)?
+                if i < 32 {
+                    sparse.push("$dir/f_$i")
+                    expected_sparse += 4096
+                }
+            }
+            sparse.push("$dir/absent_$d")
+        }
+        scan_file("$root/sparse_0/sp_orig", 65536)?
+        frees_fast_cp_clone("$root/sparse_0/sp_orig", "$root/sparse_1/sp_copy")?
+        sparse.push("$root/sparse_0/sp_orig")
+        sparse.push("$root/sparse_1/sp_copy")
+        expected_sparse += 65536
+
+        let sparse_fast = frees_of(sparse)
+        let sparse_ref = estimate_paths_mode(sparse, token, 0, spare, false)
+        assert sparse_fast == expected_sparse
+        assert sparse_fast == sparse_ref
+
+        // 3. Single-dir batch (70 clones + hardlinks + symlinks): must stay on parallel selected_entry.
+        let one_dir = "$root/one_dir"
+        std.sys.Fs.make_dir_all(one_dir)?
+        let one_batch: Vec<str> = []
+        let expected_one: u64 = 0
+        for g in 0..20 {
+            let orig = "$one_dir/o_$g"
+            let c1 = "$one_dir/c1_$g"
+            let c2 = "$one_dir/c2_$g"
+            scan_file(orig, 8192)?
+            frees_fast_cp_clone(orig, c1)?
+            frees_fast_cp_clone(orig, c2)?
+            one_batch.push(orig)
+            one_batch.push(c1)
+            one_batch.push(c2)
+            expected_one += 8192
+        }
+        for i in 0..5 {
+            let a = "$one_dir/hl_a_$i"
+            let b = "$one_dir/hl_b_$i"
+            scan_file(a, 4096)?
+            std.os.link_bytes(a, b)?
+            one_batch.push(a)
+            one_batch.push(b)
+            expected_one += 4096
+        }
+        let one_fast = frees_of(one_batch)
+        let one_ref = estimate_paths_mode(one_batch, token, 0, spare, false)
+        assert one_fast == expected_one
+        assert one_fast == one_ref
+
+        // 4. Cancellation on multi-dir dense batch.
+        let stale = std.sync.Atomic.new(7u64)
+        assert frees_while_current(dense, stale, 6) == 0
+        let live_tok = std.sync.Atomic.new(1u64)
+        let _ = scope {
+            let task = fork {
+                let _ = frees_while_current(dense, live_tok, 1)
+            }
+            live_tok.store(2, .Release)
+            std.tasks.Task.join_ok(move task)
+        }
+    }
+}
+
+test "FreesFast wide partial-clone directory parallelizes PRIVATESIZE with exact parity and cancellation" {
+    provide { std.sys.Host, std.os.Libc, ScanSys, std.tasks.PoolTasks } {
+        let temp = std.r#test.TempDir.with_prefix("petal-ff-partials")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = temp.path()
+        scan_file("$root/base.bin", 512 << 10)?
+        let wide = "$root/wide_partials"
+        std.sys.Fs.make_dir_all(wide)?
+
+        // 80 partial clones (>= PARALLEL_PARTIALS_MIN = 64) with varying private edits + 4 ordinary files.
+        let expected_partials: u64 = 0
+        for i in 0..80 {
+            let dst = "$wide/part_$i"
+            let patch: u64 = if (i & 1) == 0 { 16384 } else { 32768 }
+            let off: u64 = (i % 8) * 32768
+            frees_fast_make_partial("$root/base.bin", dst, off, patch, ((i & 255) + 1).to_u8())?
+            let priv_b = allocation(dst, true) ?? 0
+            assert priv_b >= patch && priv_b < (512 << 10)
+            expected_partials += priv_b
+        }
+        for i in 0..4 {
+            scan_file("$wide/plain_$i", 4096)?
+        }
+        let expected = (allocation(wide, false) ?? 0) + expected_partials + 4 * 4096
+
+        let token = std.sync.Atomic.new(0u64)
+        // Parallel execution (scan_slots() > 0).
+        let par_freed = frees_of([wide.clone()])
+        // Serial reference execution (spare == 0 forces workers == 1).
+        let serial_spare = std.sync.Atomic.new(0u64)
+        let ser_freed = estimate_paths([wide.clone()], token, 0, serial_spare)
+        assert par_freed == expected
+        assert ser_freed == expected
+
+        // Pre-cancelled token returns 0 immediately in resolve_partial_clones.
+        let dir = std.os.DirFd.open_dir_nofollow(wide)?
+        defer std.os.DirFd.close_quiet(move dir)
+        let items: Vec<PartialClone> = []
+        for i in 0..80 { items.push(PartialClone { name: "part_$i", size: 512 << 10 }) }
+        let stale = std.sync.Atomic.new(4u64)
+        assert resolve_partial_clones(dir.raw_fd(), items, stale, 3, scan_slots()) == 0
+    }
+}
+
+test "BulkFb unavailable bulk on one selection root cannot hide sharing on the next" {
+    provide { std.sys.Host, std.os.Libc, ScanSys, std.tasks.PoolTasks, NoSurveyHook } {
+        let temp = std.r#test.TempDir.with_prefix("petal-bf-mixed")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = temp.path()
+        scan_file("$root/unavailable/file", 4096)?
+        scan_file("$root/kept", 1 << 20)?
+        std.sys.Fs.make_dir_all("$root/native")?
+        let copy = std.sys.command("/bin/cp")
+        copy.args = ["-c", "$root/kept", "$root/native/clone"]
+        let _ = std.sys.Process.run(copy)?
+        let paths: Vec<str> = ["$root/unavailable", "$root/native"]
+        let expected = frees_of(paths)
+        assert expected < (1 << 20)
+        // One worker ensures only the first root sees the simulated error.
+        let fault = BulkFault { err: std.os.ENOTSUP, track_calls: true, first_only: true }
+        let actual = estimate_paths_hooked(
+            paths, std.sync.Atomic.new(0u64), 0, std.sync.Atomic.new(0u64), true, PrunedTree {}, fault,
+        )
+        assert actual == expected
+        assert fault.calls.load(.Relaxed) >= 2
+    }
+}
+
+priv fn selroots_ref_selected_ancestor(selected: Set<str>, path: str) -> bool {
+    for i in 0..path.len() {
+        if path.byte(i) != '/' { continue }
+        if selected.contains_str(path[0..i]) { return true }
+        if i + 1 < path.len() && selected.contains_str(path[0..i + 1]) { return true }
+    }
+    false
+}
+
+priv fn selroots_ref(paths: Vec<str>) -> Vec<u64> {
+    let selected = Set.with_capacity<str>(paths.len())
+    let roots = Vec.with_capacity<u64>(paths.len())
+    for i in 0..paths.len() {
+        if selected.insert_str_view(paths[i]) { roots.push(i) }
+    }
+    roots.retain { i => !selroots_ref_selected_ancestor(selected, paths[i]) }
+    roots
+}
+
+priv fn selroots_next_perm(mut perm: Vec<u64>) -> bool {
+    let n = perm.len()
+    if n < 2 { return false }
+    let i = n - 2
+    while perm[i] >= perm[i + 1] {
+        if i == 0 { return false }
+        i -= 1
+    }
+    let j = n - 1
+    while perm[j] <= perm[i] { j -= 1 }
+    let tmp = perm[i]
+    perm[i] = perm[j]
+    perm[j] = tmp
+    let lo = i + 1
+    let hi = n - 1
+    while lo < hi {
+        let t = perm[lo]
+        perm[lo] = perm[hi]
+        perm[hi] = t
+        lo += 1
+        hi -= 1
+    }
+    true
+}
+
+priv fn selroots_rng_next(mut state: u64) -> u64 {
+    let x = state
+    x ^= x << 13
+    x ^= x >> 7
+    x ^= x << 17
+    state = x
+    x
+}
+
+test "selection roots ASCII slash ordering trap across all 5040 permutations" {
+    let base: Vec<str> = [
+        "/a/b", "/a/b-c", "/a/b.d", "/a/b c", "/a/b!e", "/a/b/child", "/a/b/sub/leaf"
+    ]
+    let perm: Vec<u64> = [0, 1, 2, 3, 4, 5, 6]
+    let count: u64 = 0
+    loop {
+        let input = Vec.with_capacity<str>(base.len())
+        for k in 0..perm.len() { input.push(base[perm[k]].clone()) }
+        let got = selection_roots(input)
+        let want = selroots_ref(input)
+        assert got == want
+        assert got.len() == 5
+        for idx in got {
+            assert input[idx] != "/a/b/child" && input[idx] != "/a/b/sub/leaf"
+        }
+        count += 1
+        if !selroots_next_perm(mut perm) { break }
+    }
+    assert count == 5040
+}
+
+test "selection roots edge cases match reference bit-for-bit" {
+    let cases: Vec<Vec<str>> = [
+        [],
+        [""],
+        ["/"],
+        ["/a/b"],
+        ["/a/b", "/a/b"],
+        ["/a/b", "/a/b/c"],
+        ["/a/b/c", "/a/b"],
+        ["/a/b", "/a/b-c"],
+        ["/a/b-c", "/a/b"],
+        ["/a/b/", "/a/b"],
+        ["/a/b", "/a/b/"],
+        ["", "/", "/a", "a/b", "a", ""],
+        ["/a", "", "b/c", "/b", "b"],
+        ["/", "//", "///", "/a", "/a/b"],
+        ["//", "/a", "//a", "///", "/"],
+        ["/a//b", "/a/", "/a", "/a//b/c", "/a//"],
+        ["/a//b", "/a//b/c", "/a//b-d", "/a//b.e", "/a//"],
+        ["/a/b/", "/a/b/c", "/a/b-c", "/a/b/d", "/a/b/"],
+        ["a/b", "a/b-c", "a/b.d", "a/b c", "a/b!e", "a/b/c", "a/b/"],
+        ["a/b/", "a/b/c", "a/b-c", "a/b", "ab", "a/", "a"],
+        ["/tmp/é/sub", "/tmp/é-other", "/tmp/é", "/tmp/é/"],
+        ["/x/0", "/x/!", "/x/-", "/x/.", "/x/", "/x", "/x/ /a", "/x/ "],
+        // Long shared prefix (> 8 bytes) with punctuation divergence right at boundary and past boundary.
+        [
+            "/very/long/shared/prefix/dir",
+            "/very/long/shared/prefix/dir-old",
+            "/very/long/shared/prefix/dir.bak",
+            "/very/long/shared/prefix/dir copy",
+            "/very/long/shared/prefix/dir!1",
+            "/very/long/shared/prefix/dir/sub/file",
+            "/very/long/shared/prefix/dir/a",
+            "/very/long/shared/prefix/dir/",
+        ],
+    ]
+    for c in cases {
+        assert selection_roots(c) == selroots_ref(c)
+    }
+
+    // Deep depth-40 trees: single root covering deep leaves, plus punctuation siblings at depth 40.
+    let deep_prefix = ""
+    for d in 0..39 { deep_prefix.push("/d$d") }
+    let deep: Vec<str> = [
+        "$deep_prefix/node-sib/leaf",
+        "$deep_prefix/node/child/grandchild",
+        "$deep_prefix/node.ext",
+        "$deep_prefix/node",
+        "$deep_prefix/node!bang/x",
+        "$deep_prefix/node/",
+        "$deep_prefix/node/a/b/c",
+        "$deep_prefix/node-sib",
+    ]
+    assert selection_roots(deep) == selroots_ref(deep)
+    assert selection_roots(deep) == [2, 3, 4, 7]
+
+    // Exhaustive check of every ASCII byte in 0x20..=0x35 right after "/a/b".
+    let punct: Vec<str> = [
+        "/a/b/child", "/a/b/sub/leaf", "/a/b", "/a/b/",
+        "/a/b x", "/a/b!x", "/a/b\"x", "/a/b#x", "/a/b$$x", "/a/b%x",
+        "/a/b&x", "/a/b'x", "/a/b(x", "/a/b)x", "/a/b*x", "/a/b+x",
+        "/a/b,x", "/a/b-x", "/a/b.x", "/a/b/x", "/a/b0x", "/a/b1x",
+        "/a/b2x", "/a/b3x", "/a/b4x", "/a/b5x",
+    ]
+    assert selection_roots(punct) == selroots_ref(punct)
+    // Reverse order as well.
+    let punct_rev = Vec.with_capacity<str>(punct.len())
+    for k in 0..punct.len() { punct_rev.push(punct[punct.len() - 1 - k].clone()) }
+    assert selection_roots(punct_rev) == selroots_ref(punct_rev)
+}
+
+test "selection roots randomized fuzz matches reference across 320 tricky path sets" {
+    let tokens: Vec<str> = [
+        "a", "b", "ab", "a-b", "a.b", "a b", "a!b", "a#b", "a0", "a1",
+        "dir", "dir-old", "dir.bak", "dir copy", "é", "longcomponentname", ""
+    ]
+    let rng: u64 = 0x9E37_79B9_7F4A_7C15
+    for trial in 0..320 {
+        let mode = trial % 4
+        let count = (selroots_rng_next(mut rng) % 85) + 1
+        let shared = if mode == 0 {
+            ""
+        } else if mode == 1 {
+            "/"
+        } else if mode == 2 {
+            "/shared/prefix/root"
+        } else {
+            "/deep/common/lcp/segment/01/02/03/04"
+        }
+        let paths = Vec.with_capacity<str>(count)
+        for _ in 0..count {
+            let r = selroots_rng_next(mut rng)
+            let kind = r % 20
+            if kind == 0 {
+                paths.push("")
+                continue
+            }
+            if kind == 1 {
+                paths.push("/")
+                continue
+            }
+            if kind == 2 && !paths.is_empty() {
+                let dup_ix = selroots_rng_next(mut rng) % paths.len()
+                paths.push(paths[dup_ix].clone())
+                continue
+            }
+            let p = shared.clone()
+            let depth = (selroots_rng_next(mut rng) % 6) + 1
+            for d in 0..depth {
+                let tok = tokens[selroots_rng_next(mut rng) % tokens.len()]
+                if d > 0 || !p.is_empty() {
+                    if !p.ends_with("/") { p.push("/") }
+                } else if (selroots_rng_next(mut rng) & 1) == 0 {
+                    p.push("/")
+                }
+                p.push(tok)
+            }
+            let tail = selroots_rng_next(mut rng) % 10
+            if tail == 0 { p.push("/") }
+            else if tail == 1 { p.push("//") }
+            else if tail == 2 { p.push("-x") }
+            else if tail == 3 { p.push(".y") }
+            else if tail == 4 { p.push(" z") }
+            else if tail == 5 { p.push("!w") }
+            paths.push(move p)
+        }
+        let got = selection_roots(paths)
+        let want = selroots_ref(paths)
+        assert got == want
+    }
+}
+
+// Reference copy of origin/main's build_reclaim_plan for bit-exact parity testing.
+priv fn plan_ref_build_reclaim_plan(tree: Tree, nodes: Vec<u64>, allow_hints: bool) -> ReclaimPlan {
+    let plan = ReclaimPlan {}
+    if !allow_hints {
+        for ix in nodes { plan.paths.push(tree.path_of(ix)) }
+        return plan
+    }
+    let roots: Vec<u64> = []
+    if nodes.len() == 1 {
+        let ix = nodes[0]
+        if ix < tree.nodes.len() && tree.is_attached(ix) { roots.push(ix) }
+    } else {
+        let present = Set.with_capacity<u64>(nodes.len())
+        let unique = Vec.with_capacity<u64>(nodes.len())
+        for ix in nodes {
+            if ix < tree.nodes.len() && tree.is_attached(ix) && present.insert(ix) { unique.push(ix) }
+        }
+        for ix in unique {
+            let covered = false
+            let at = tree.nodes[ix].parent
+            while at is .Some(p) {
+                if present.contains(p) { covered = true; break }
+                at = tree.nodes[p].parent
+            }
+            if !covered { roots.push(ix) }
+        }
+    }
+    for ix in roots {
+        if tree.nodes[ix].exclusive {
+            plan.known_freed += tree.nodes[ix].size
+        } else {
+            plan.paths.push(tree.path_of(ix))
+            let di: Option<u64> = if tree.nodes[ix].kind == .Dir { add_pruned_root(mut plan.pruned, tree, ix) } else { .None }
+            plan.pruned.roots.push(di)
+        }
+    }
+    plan
+}
+
+priv fn plan_assert_parity(tree: Tree, nodes: Vec<u64>, allow_hints: bool) {
+    let got = build_reclaim_plan(tree, nodes, allow_hints)
+    let want = plan_ref_build_reclaim_plan(tree, nodes, allow_hints)
+    assert hex_plan_eq(got, want)
+}
+
+priv fn plan_make_deep_tree(root_path: str, depth: u64, branches: u64, files_per_branch: u64, tracked: bool) -> Tree {
+    let nodes: Vec<Node> = [Node { name: "root", kind: .Dir, size: 1024 }]
+    let stem = if depth > 3 { depth - 3 } else { 0 }
+    let cur: u64 = 0
+    for d in 0..stem {
+        let ix = nodes.len()
+        nodes.push(Node { name: "s$d", kind: .Dir, size: 512, parent: .Some(cur) })
+        nodes[cur].children.push(ix)
+        cur = ix
+    }
+    for b in 0..branches {
+        let b_cur = cur
+        let sub_depth = depth - stem
+        for sd in 0..sub_depth {
+            let ix = nodes.len()
+            let excl = sd + 1 == sub_depth && (b % 5 == 0)
+            let name = if b == 3 && sd == 0 { "bad\u{fffd}b$b" } else { "b${b}_d$sd" }
+            nodes.push(Node { name, kind: .Dir, size: 4096 + b * 16, exclusive: excl, parent: .Some(b_cur) })
+            nodes[b_cur].children.push(ix)
+            b_cur = ix
+        }
+        // Add an exclusive child dir and a non-exclusive child dir on some branches for pruning coverage.
+        if b % 3 == 0 {
+            let ed = nodes.len()
+            nodes.push(Node { name: "excl_child", kind: .Dir, size: 8192, exclusive: true, parent: .Some(b_cur) })
+            nodes[b_cur].children.push(ed)
+        }
+        for f in 0..files_per_branch {
+            let ix = nodes.len()
+            let excl = ((b + f) & 1) == 0
+            let kind = if f == 0 { Kind.Other } else { Kind.File }
+            nodes.push(Node { name: "f${b}_$f", kind, size: 4096 * (f + 1), exclusive: excl, parent: .Some(b_cur) })
+            nodes[b_cur].children.push(ix)
+        }
+    }
+    let tree = Tree { root_path: root_path.clone(), nodes, has_exclusive_tracked: false }
+    if tracked { hex_plan_compute_has_exclusive(mut tree) }
+    tree
+}
+
+test "plan_parity covers empty, tiny, root, deep, duplicates, parent-child orders, detached and OOB" {
+    // 1. Empty tree & single-node trees (both "/" and "/tmp/x").
+    let empty_tree = Tree { root_path: "/empty", nodes: [] }
+    plan_assert_parity(empty_tree, [], true)
+    plan_assert_parity(empty_tree, [], false)
+    plan_assert_parity(empty_tree, [0], true)
+    plan_assert_parity(empty_tree, [0, 1, 2, 3, 4], true)
+
+    for rp in ["/", "/tmp/x", "/tmp/x/", ""] {
+        let single_non_excl = Tree { root_path: rp.clone(), nodes: [Node { name: "r", kind: .Dir, size: 123 }] }
+        let single_excl = Tree { root_path: rp.clone(), nodes: [Node { name: "r", kind: .Dir, size: 456, exclusive: true }] }
+        let queries: Vec<Vec<u64>> = [[], [0], [0, 0], [0, 0, 0, 0], [0, 0, 0, 0, 0]]
+        for query in queries {
+            plan_assert_parity(single_non_excl, query, true)
+            plan_assert_parity(single_non_excl, query, false)
+            plan_assert_parity(single_excl, query, true)
+            plan_assert_parity(single_excl, query, false)
+        }
+        // OOB + valid mix for allow_hints = true.
+        plan_assert_parity(single_non_excl, [99], true)
+        plan_assert_parity(single_non_excl, [99, 0, 100, 0], true)
+        plan_assert_parity(single_non_excl, [99, 100, 101, 102, 103, 0], true)
+    }
+
+    // 2. Depth 1 and depth 200 trees across "/" and "/tmp/x", tracked and untracked.
+    for rp in ["/", "/tmp/x"] {
+        for tracked in [false, true] {
+            let t1 = plan_make_deep_tree(rp, 1, 6, 4, tracked)
+            let d1_nodes: Vec<u64> = []
+            for i in 1..t1.nodes.len() { d1_nodes.push(i) }
+            for k in [0u64, 1, 2, 4, 5, d1_nodes.len()] {
+                let slice: Vec<u64> = []
+                for j in 0..k { slice.push(d1_nodes[j]) }
+                plan_assert_parity(t1, slice, true)
+                plan_assert_parity(t1, slice, false)
+            }
+            // Exact path_of parity on every node in depth-1 tree.
+            let p_cache = PlanPathCache {}
+            for i in 0..t1.nodes.len() {
+                assert plan_path_of_cached(t1, i, mut p_cache) == t1.path_of(i)
+            }
+
+            let deep = plan_make_deep_tree(rp, 200, 4, 10, tracked)
+            // Add detached tombstone nodes (depth 1 and depth 30 detached subtree + OOB parent).
+            let ghost_root = deep.nodes.len()
+            deep.nodes.push(Node { name: "ghost_root", kind: .Dir, size: 777, exclusive: true, parent: .None })
+            let g_cur = ghost_root
+            for gd in 0..30 {
+                let ix = deep.nodes.len()
+                deep.nodes.push(Node { name: "g$gd", kind: .Dir, size: 111, parent: .Some(g_cur) })
+                deep.nodes[g_cur].children.push(ix)
+                g_cur = ix
+            }
+            let ghost_leaf = g_cur
+            let ghost_oob_parent = deep.nodes.len()
+            deep.nodes.push(Node { name: "bad_p", kind: .File, size: 99, parent: .Some(999999) })
+
+            let leaf_a = deep.nodes.len() - 35
+            let parent_a = deep.nodes[leaf_a].parent ?? 0
+            let gp_a = deep.nodes[parent_a].parent ?? 0
+            let leaf_b = leaf_a - 1
+            let leaf_c = leaf_a - 2
+            let leaf_d = leaf_a - 15
+
+            // Small sizes (1, 2, 3, 4) with parent+child in BOTH orders, duplicates, detached, OOB.
+            let small_cases: Vec<Vec<u64>> = [
+                [leaf_a],
+                [parent_a, leaf_a],
+                [leaf_a, parent_a],
+                [gp_a, parent_a, leaf_a],
+                [leaf_a, leaf_b, gp_a, leaf_c],
+                [leaf_a, leaf_a, leaf_b, leaf_b],
+                [ghost_leaf, leaf_a, ghost_root, leaf_b],
+                [ghost_oob_parent, 888888, leaf_a, parent_a],
+                [leaf_a, 0, parent_a, leaf_d],
+                [0, leaf_a, parent_a, leaf_d],
+            ]
+            for sc in small_cases {
+                plan_assert_parity(deep, sc, true)
+            }
+            // allow_hints = false on valid in-bounds indices (including detached with valid .None root!).
+            let no_hint_cases: Vec<Vec<u64>> = [
+                [leaf_a],
+                [parent_a, leaf_a],
+                [leaf_a, parent_a],
+                [leaf_a, leaf_b, gp_a, leaf_c],
+                [ghost_leaf, leaf_a, ghost_root, leaf_b, leaf_c, leaf_d],
+            ]
+            for sc in no_hint_cases {
+                plan_assert_parity(deep, sc, false)
+            }
+
+            // Large mixed batch (>4 nodes): all leaves + duplicates + ancestors in both orders + detached + OOB.
+            let large: Vec<u64> = []
+            for i in 1..deep.nodes.len() {
+                if i != ghost_oob_parent { large.push(i) }
+            }
+            // Reversed order (children before parents) + duplicates + OOB.
+            let large_rev: Vec<u64> = []
+            let k = large.len()
+            while k > 0 {
+                k -= 1
+                large_rev.push(large[k])
+            }
+            large_rev.push(leaf_a)
+            large_rev.push(ghost_leaf)
+            large_rev.push(ghost_oob_parent)
+            large_rev.push(777777)
+
+            plan_assert_parity(deep, large, true)
+            plan_assert_parity(deep, large, false)
+            plan_assert_parity(deep, large_rev, true)
+
+            // Root 0 included in a large batch (both first and last).
+            let with_root_first: Vec<u64> = [0, leaf_a, leaf_b, leaf_c, leaf_d, parent_a, ghost_leaf]
+            let with_root_last: Vec<u64> = [leaf_a, leaf_b, leaf_c, leaf_d, parent_a, ghost_leaf, 0]
+            plan_assert_parity(deep, with_root_first, true)
+            plan_assert_parity(deep, with_root_last, true)
+        }
+    }
+}
+
+test "plan_parity covers 500-node interleaved branches, single-child stems, and cycle guard" {
+    // 1. 500-node interleaved multi-branch batch (exercises dir_paths, prev_hit promotion, seen_anc LCA).
+    let tree = plan_make_deep_tree("/tmp/interleaved", 45, 25, 20, true)
+    let branches_files: Vec<Vec<u64>> = []
+    for _ in 0..25 { branches_files.push([]) }
+    for i in 1..tree.nodes.len() {
+        if tree.nodes[i].kind != .Dir {
+            let b = (i * 7) % 25
+            branches_files[b].push(i)
+        }
+    }
+    // Interleave round-robin, plus bursts of 3 consecutive hits to trigger prev_hit promotion.
+    let interleaved: Vec<u64> = []
+    for round in 0..20 {
+        for b in 0..25 {
+            if round < branches_files[b].len() {
+                interleaved.push(branches_files[b][round])
+                if round == 5 && b % 4 == 0 {
+                    interleaved.push(branches_files[b][round])
+                    interleaved.push(branches_files[b][round])
+                }
+            }
+        }
+    }
+    assert interleaved.len() >= 500
+    plan_assert_parity(tree, interleaved, true)
+    plan_assert_parity(tree, interleaved, false)
+
+    // 2. Single-child leaf directories hanging off a deep shared stem (tests seen_anc + children.len() == 1).
+    let nodes: Vec<Node> = [Node { name: "r", kind: .Dir, size: 0 }]
+    let stem: u64 = 0
+    for d in 0..100 {
+        let ix = nodes.len()
+        nodes.push(Node { name: "st$d", kind: .Dir, size: 10, parent: .Some(stem) })
+        nodes[stem].children.push(ix)
+        stem = ix
+    }
+    let solo_leaves: Vec<u64> = []
+    for i in 0..120 {
+        let d_ix = nodes.len()
+        nodes.push(Node { name: "solo_d$i", kind: .Dir, size: 10, parent: .Some(stem) })
+        nodes[stem].children.push(d_ix)
+        let f_ix = nodes.len()
+        nodes.push(Node { name: "only_file", kind: .File, size: 4096, exclusive: false, parent: .Some(d_ix) })
+        nodes[d_ix].children.push(f_ix)
+        solo_leaves.push(f_ix)
+    }
+    let solo_tree = Tree { root_path: "/tmp/solo", nodes }
+    plan_assert_parity(solo_tree, solo_leaves, true)
+    plan_assert_parity(solo_tree, solo_leaves, false)
+
+    // 3. Cycle guard in plan_is_attached_cached terminates cleanly and returns false.
+    let cyc_nodes: Vec<Node> = [
+        Node { name: "root", kind: .Dir, size: 0 },
+        Node { name: "a", kind: .Dir, size: 0, parent: .Some(2) },
+        Node { name: "b", kind: .Dir, size: 0, parent: .Some(1) },
+        Node { name: "c", kind: .File, size: 0, parent: .Some(1) },
+    ]
+    let cyc_tree = Tree { root_path: "/cyc", nodes: cyc_nodes }
+    let ac = PlanAttachCache {}
+    assert plan_is_attached_cached(cyc_tree, 0, mut ac)
+    assert !plan_is_attached_cached(cyc_tree, 1, mut ac)
+    assert !plan_is_attached_cached(cyc_tree, 2, mut ac)
+    assert !plan_is_attached_cached(cyc_tree, 3, mut ac)
+    assert !plan_is_attached_cached(cyc_tree, 4, mut ac)
+}
+
+test "plan path cache skips one-off parents and remembers interleaved groups" {
+    let tree = plan_make_deep_tree("/sample", 200, 100, 1, false)
+    let files: Vec<u64> = []
+    for ix in 1..tree.nodes.len() {
+        if tree.nodes[ix].kind != .Dir { files.push(ix) }
+    }
+    assert files.len() == 100
+    let cache = PlanPathCache {}
+    for ix in files {
+        assert plan_path_of_cached(tree, ix, mut cache) == tree.path_of(ix)
+    }
+    // All leaves have distinct direct parents but share one long stem.
+    // Only the stem should have a retained string in the path map.
+    assert cache.dir_paths.len() == 1
+    for i in 0..10u64 {
+        let ix = files[i]
+        assert plan_path_of_cached(tree, ix, mut cache) == tree.path_of(ix)
+        let parent = tree.nodes[ix].parent ?? 0
+        assert cache.dir_paths.contains(parent)
+    }
+    plan_assert_parity(tree, files, true)
+    plan_assert_parity(tree, files, false)
+}

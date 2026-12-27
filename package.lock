@@ -100,17 +100,5 @@ Lock {
       caps: [.Env, .Fs]
       allow_ffi: true
     }
-    LockedDep {
-      name: "watch"
-      url: "https://github.com/anomalyco/blood.git"
-      version: "0.1.0"
-      ref: "refs/tags/v0.0.19"
-      commit: "2d107f137191b2c89b36998034017627a48fbf34"
-      hash: "blake3:28303b79562db3938cea66fb335f7163ca5bd88ae22f1e5b4ac532f182101d0e"
-      path: "pkg/watch"
-      deps: ["walk"]
-      caps: [.Clock, .Env, .Fs]
-      allow_ffi: true
-    }
   ]
 }
