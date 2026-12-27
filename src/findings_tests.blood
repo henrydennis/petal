@@ -730,3 +730,75 @@ test "FastTree FindingsIndex catalog_nodes matches fresh from_tree on wide dirs,
         assert got2.len() == 1 && want2.len() == 1 && got2[0].nodes == [dl]
     }
 }
+
+priv fn frees_fast_cli_partial(src: str, dst: str, patch_len: u64, fill: u8)
+    needs { std.sys.Fs, std.sys.Process, std.os.Libc } fails { std.sys.IoError, std.sys.Nonzero, std.os.Errno } {
+    cli_bulk_clone_cp(src, dst)?
+    let fd = std.sys.Fs.open(dst, .ReadWriteNoFollow)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let _ = fd.pwrite(Vec.filled(patch_len, fill), 0)?
+}
+
+test "FreesFast cli_findings shares bulk_clones across projects and batches git hardlinks and wide partials" {
+    provide { RealTime, Darwin, std.sys.Host, std.os.Libc, ScanSys, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("petal-ff-cli")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = project_fixture(tmp.path())?
+        defer close_fixture(root)
+
+        // External clone sources so clones stay partial/incomplete unless all members are inside one finding.
+        scan_file("$root/ext_pure.bin", 262144)?
+        scan_file("$root/ext_part.bin", 262144)?
+
+        // 8 JS projects with cloned node_modules (exercises shared bulk_clones across multiple project dirs).
+        for p in 0..8 {
+            fixture_file(root, "ws/app_$p/package.json")?
+            fixture_file(root, "ws/app_$p/pnpm-lock.yaml")?
+            std.sys.Fs.make_dir_all("$root/ws/app_$p/node_modules/pkg")?
+            cli_bulk_clone_cp("$root/ext_pure.bin", "$root/ws/app_$p/node_modules/pkg/ext.js")?
+            if p == 0 {
+                scan_file("$root/ws/app_0/node_modules/pkg/shared.js", 131072)?
+            } else {
+                cli_bulk_clone_cp("$root/ws/app_0/node_modules/pkg/shared.js", "$root/ws/app_$p/node_modules/pkg/shared.js")?
+            }
+        }
+
+        // Rust project with 72 partial clones in target/ (>= PARALLEL_PARTIALS_MIN = 64).
+        fixture_file(root, "ws/rust_app/Cargo.toml")?
+        std.sys.Fs.make_dir_all("$root/ws/rust_app/target/debug")?
+        for i in 0..72 {
+            frees_fast_cli_partial("$root/ext_part.bin", "$root/ws/rust_app/target/debug/obj_$i", 16384, ((i & 127) + 1).to_u8())?
+        }
+
+        // Two git repos with internal AND cross-repo hardlinked loose objects in .git/objects/aa and bb.
+        std.sys.Fs.make_dir_all("$root/ws/repo_a/.git/objects/aa")?
+        std.sys.Fs.make_dir_all("$root/ws/repo_a/.git/objects/bb")?
+        std.sys.Fs.make_dir_all("$root/ws/repo_b/.git/objects/aa")?
+        for i in 0..10 {
+            scan_file("$root/ws/repo_a/.git/objects/aa/obj_$i", 8192)?
+            std.os.link_bytes("$root/ws/repo_a/.git/objects/aa/obj_$i", "$root/ws/repo_a/.git/objects/aa/dup_$i")?
+            if i < 5 {
+                std.os.link_bytes("$root/ws/repo_a/.git/objects/aa/obj_$i", "$root/ws/repo_a/.git/objects/bb/cross_$i")?
+            }
+            scan_file("$root/ws/repo_b/.git/objects/aa/bobj_$i", 12288)?
+            std.os.link_bytes("$root/ws/repo_b/.git/objects/aa/bobj_$i", "$root/ws/repo_b/.git/objects/aa/bdup_$i")?
+        }
+        scan_file("$root/ws/repo_a/.git/objects/pack/p.pack", 131072)?
+
+        provide { UserHome(root.clone()) } {
+            let full = scan(root)
+            let ref_resolved = resolve_findings(full, from_tree_min(full, Bases.for_root(root), 1))
+            for r in mut ref_resolved {
+                if r.finding.title == "node_modules" || r.finding.title == "Cargo build files" {
+                    r.paths.sort()
+                }
+            }
+            let (effective, fast_resolved) = cli_findings(root, 1)
+            assert effective == root
+            assert fast_resolved.len() == ref_resolved.len()
+            assert fast_resolved.len() == 3
+            assert findings_summary(effective, fast_resolved) == findings_summary(full.root_path, ref_resolved)
+            assert findings_json(effective, fast_resolved) == findings_json(full.root_path, ref_resolved)
+        }
+    }
+}

@@ -169,6 +169,46 @@ priv fn reclaim_folder(move entry: ScanEntry, device: u64, pruned: PrunedTree, n
 
 priv struct PartialClone { name: str, size: u64 }
 
+priv const PARALLEL_PARTIALS_MIN: u64 = 64
+priv const BULK_SELECT_MIN_GROUP: u64 = 32
+priv const BULK_SELECT_DENSITY_MULT: u64 = 4
+
+priv fn resolve_partial_clones(fd: i32, partials: Vec<PartialClone>, token: std.sync.Atomic<u64>,
+                               expected: u64, spare: std.sync.Atomic<u64>) -> u64
+    needs { ScanSys, std.tasks.Tasks } {
+    if partials.is_empty() || token.load(.Relaxed) != expected { return 0 }
+    if partials.len() >= PARALLEL_PARTIALS_MIN {
+        let group = scan_group(spare, partials.len())
+        if group.workers > 1 {
+            let chunk_count = std.num.min(partials.len(), group.workers * 4)
+            group.left.store(chunk_count, .Relaxed)
+            let totals = std.tasks.for_n_bounded<u64>(chunk_count, group.workers) { c =>
+                defer finish_job(group, spare)
+                let start = c * partials.len() / chunk_count
+                let end = (c + 1) * partials.len() / chunk_count
+                let sub: u64 = 0
+                for idx in start..end {
+                    if ((idx - start) & 31) == 0 && token.load(.Relaxed) != expected { return 0 }
+                    let private_bytes = allocation_at(fd, partials[idx].name, true) ?? partials[idx].size
+                    sub += std.num.min(private_bytes, partials[idx].size)
+                }
+                sub
+            }
+            if token.load(.Relaxed) != expected { return 0 }
+            let freed: u64 = 0
+            for size in totals { freed += size }
+            return freed
+        }
+    }
+    let freed: u64 = 0
+    for p in partials {
+        if token.load(.Relaxed) != expected { return 0 }
+        let private_bytes = allocation_at(fd, p.name, true) ?? p.size
+        freed += std.num.min(private_bytes, p.size)
+    }
+    freed
+}
+
 // Keep the parent open while its children are in flight. Each descendant
 // open resolves just one component, without following a substituted symlink.
 priv fn reclaim_child(parent: std.os.DirFd, dir_path: str, name: str, device: u64, pruned: PrunedTree, node: Option<u64>,
@@ -240,10 +280,9 @@ priv fn reclaim_dir(dir: std.os.DirFd, dir_path: str, device: u64, pruned: Prune
         }
     }
     if token.load(.Relaxed) != expected { return 0 }
-    for p in partials {
+    if !partials.is_empty() {
+        freed += resolve_partial_clones(dir.raw_fd(), partials, token, expected, spare)
         if token.load(.Relaxed) != expected { return 0 }
-        let private_bytes = allocation_at(dir.raw_fd(), p.name, true) ?? p.size
-        freed += std.num.min(private_bytes, p.size)
     }
     let next: u64 = 0
     while next < folders.len() && token.load(.Relaxed) == expected {
@@ -298,7 +337,7 @@ priv fn reclaim_root(path: str, pruned: PrunedTree, node: Option<u64>, shares: s
     needs { ScanSys, std.os.Libc, std.tasks.Tasks, SurveyHook } {
     if token.load(.Relaxed) != expected { return (0, .None) }
     if direct_attrs {
-        if selected_entry(path) is .Some(entry) {
+        if selected_entry(path, bulk_clones) is .Some(entry) {
             if entry.is_dir {
                 return (reclaim_dir_entry(path, entry.size, entry.id.dev, entry.dataless, pruned, node, shares, token, expected, bulk_clones, spare, buffers), .None)
             }
@@ -458,6 +497,158 @@ priv fn estimate_paths_mode(paths: Vec<str>, token: std.sync.Atomic<u64>, expect
     provide { NoSurveyHook } { estimate_paths_hooked(paths, token, expected, spare, direct_attrs) }
 }
 
+priv struct ParentBatch {
+    parent: str,
+    name_start: u64,
+    indices: Vec<u64> = [],
+}
+
+priv struct BulkGroupResult {
+    freed: u64 = 0,
+    deferred: Vec<u64> = [],
+    fallbacks: Vec<FallbackFile> = [],
+}
+
+priv fn parent_split(path: str) -> Option<u64> {
+    let n = path.len()
+    if n < 2 || path.byte(n - 1) == '/' { return .None }
+    let i = n - 1
+    while i > 0 && path.byte(i) != '/' { i -= 1 }
+    if path.byte(i) != '/' { return .None }
+    if i > 0 && path.byte(i - 1) == '/' { return .None }
+    let name = path[i + 1..n]
+    if name == "." || name == ".." { return .None }
+    .Some(i)
+}
+
+priv fn reclaim_batch_inline(batch: ParentBatch, paths: Vec<str>, pruned: PrunedTree,
+                             shares: std.sync.Mutex<Shares>, spare: std.sync.Atomic<u64>,
+                             token: std.sync.Atomic<u64>, expected: u64,
+                             bulk_clones: std.sync.Atomic<bool>, buffers: BufferPool) -> BulkGroupResult
+    needs { ScanSys, std.os.Libc, std.tasks.Tasks, SurveyHook } {
+    let freed: u64 = 0
+    let fallbacks: Vec<FallbackFile> = []
+    for root_ix in batch.indices {
+        if token.load(.Relaxed) != expected { return BulkGroupResult {} }
+        let (size, fb) = reclaim_root(paths[root_ix], pruned, pruned_root(pruned, root_ix), shares, spare, token, expected, bulk_clones, buffers, true)
+        freed += size
+        if fb is .Some(f) { fallbacks.push(move f) }
+    }
+    BulkGroupResult { freed, fallbacks }
+}
+
+priv fn reclaim_selected_parent(batch: ParentBatch, paths: Vec<str>, pruned: PrunedTree,
+                                shares: std.sync.Mutex<Shares>, spare: std.sync.Atomic<u64>,
+                                token: std.sync.Atomic<u64>, expected: u64,
+                                bulk_clones: std.sync.Atomic<bool>, buffers: BufferPool,
+                                inline_sparse: bool) -> BulkGroupResult
+    needs { ScanSys, std.os.Libc, std.tasks.Tasks, SurveyHook } {
+    if token.load(.Relaxed) != expected { return BulkGroupResult {} }
+    let .Some(entry_count) = dir_entry_count(batch.parent) else {
+        if inline_sparse {
+            return reclaim_batch_inline(batch, paths, pruned, shares, spare, token, expected, bulk_clones, buffers)
+        }
+        return BulkGroupResult { deferred: batch.indices.clone() }
+    }
+    if entry_count > batch.indices.len() * BULK_SELECT_DENSITY_MULT {
+        if inline_sparse {
+            return reclaim_batch_inline(batch, paths, pruned, shares, spare, token, expected, bulk_clones, buffers)
+        }
+        return BulkGroupResult { deferred: batch.indices.clone() }
+    }
+    let dir = std.os.DirFd.open_dir_nofollow(batch.parent) catch {
+        std.os.Errno { .. } => {
+            if inline_sparse {
+                return reclaim_batch_inline(batch, paths, pruned, shares, spare, token, expected, bulk_clones, buffers)
+            }
+            return BulkGroupResult { deferred: batch.indices.clone() }
+        },
+    }
+    defer std.os.DirFd.close_quiet(move dir)
+    let wanted = Map.with_capacity<str, u64>(batch.indices.len())
+    for k in 0..batch.indices.len() {
+        let p = paths[batch.indices[k]]
+        wanted.insert(p[batch.name_start..p.len()].clone(), k)
+    }
+    let data = buffer_pool_take(buffers)
+    let bulk = list_selected_reclaim(dir, wanted, batch.indices.len(), mut data, token, expected, bulk_clones)
+    buffer_pool_give(buffers, move data)
+    if token.load(.Relaxed) != expected { return BulkGroupResult {} }
+    let freed = bulk.direct
+    let partials: Vec<PartialClone> = []
+    if !bulk.shared.is_empty() {
+        let has_shared = for entry in bulk.shared {
+            if entry.nlink > 1 || (entry.shared && entry.refs > 1) { break true }
+        } else { false }
+        if has_shared {
+            freed += shares.with { mut s =>
+                let sub: u64 = 0
+                let idx: u64 = 0
+                for entry in move bulk.shared {
+                    if (idx & 63) == 0 && token.load(.Relaxed) != expected { break }
+                    idx += 1
+                    if entry.nlink > 1 || (entry.shared && entry.refs > 1) {
+                        let (bytes, need_private) = reclaim_shared_locked(mut s, entry)
+                        sub += bytes
+                        if need_private { partials.push(PartialClone { name: move entry.name, size: entry.size }) }
+                    } else if entry.shared && entry.size > 0 {
+                        partials.push(PartialClone { name: move entry.name, size: entry.size })
+                    } else {
+                        sub += entry.size
+                    }
+                }
+                sub
+            }
+        } else {
+            for entry in move bulk.shared {
+                if entry.shared && entry.size > 0 {
+                    partials.push(PartialClone { name: move entry.name, size: entry.size })
+                } else {
+                    freed += entry.size
+                }
+            }
+        }
+    }
+    if token.load(.Relaxed) != expected { return BulkGroupResult {} }
+    if !partials.is_empty() {
+        freed += resolve_partial_clones(dir.raw_fd(), partials, token, expected, spare)
+        if token.load(.Relaxed) != expected { return BulkGroupResult {} }
+    }
+    let deferred: Vec<u64> = []
+    if bulk.matched_count < batch.indices.len() {
+        for k in 0..batch.indices.len() {
+            if !bulk.matched[k] { deferred.push(batch.indices[k]) }
+        }
+    }
+    BulkGroupResult { freed, deferred }
+}
+
+priv fn reclaim_roots_parallel(paths: Vec<str>, roots: Vec<u64>, pruned: PrunedTree,
+                               shares: std.sync.Mutex<Shares>, spare: std.sync.Atomic<u64>,
+                               token: std.sync.Atomic<u64>, expected: u64, bulk_clones: std.sync.Atomic<bool>,
+                               buffers: BufferPool, direct_attrs: bool) -> u64
+    needs { ScanSys, std.os.Libc, std.tasks.Tasks, SurveyHook } {
+    if roots.is_empty() || token.load(.Relaxed) != expected { return 0 }
+    if roots.len() == 1 {
+        let (freed, fb) = reclaim_root(paths[roots[0]], pruned, pruned_root(pruned, roots[0]), shares, spare, token, expected, bulk_clones, buffers, direct_attrs)
+        if fb is .Some(f) { return freed + reclaim_fallbacks([move f], shares, spare, token, expected, bulk_clones, buffers) }
+        return freed
+    }
+    let group = scan_group(spare, roots.len())
+    let results = std.tasks.for_n_bounded<(u64, Option<FallbackFile>)>(roots.len(), group.workers) { i =>
+        defer finish_job(group, spare)
+        reclaim_root(paths[roots[i]], pruned, pruned_root(pruned, roots[i]), shares, spare, token, expected, bulk_clones, buffers, direct_attrs)
+    }
+    let freed: u64 = 0
+    let pending: Vec<FallbackFile> = []
+    for item in move results {
+        let (size, fb) = move item
+        freed += size
+        if fb is .Some(f) { pending.push(move f) }
+    }
+    freed + reclaim_fallbacks(move pending, shares, spare, token, expected, bulk_clones, buffers)
+}
+
 priv fn estimate_paths_hooked(paths: Vec<str>, token: std.sync.Atomic<u64>, expected: u64,
                               spare: std.sync.Atomic<u64>, direct_attrs: bool, pruned: PrunedTree = PrunedTree {}) -> u64
     needs { ScanSys, std.os.Libc, std.tasks.Tasks, SurveyHook } {
@@ -478,17 +669,68 @@ priv fn estimate_paths_hooked(paths: Vec<str>, token: std.sync.Atomic<u64>, expe
         if fb is .Some(f) { return freed + reclaim_fallbacks([move f], shares, spare, token, expected, bulk_clones, buffers) }
         return freed
     }
-    let group = scan_group(spare, roots.len())
-    let results = std.tasks.for_n_bounded<(u64, Option<FallbackFile>)>(roots.len(), group.workers) { i =>
-        defer finish_job(group, spare)
-        reclaim_root(paths[roots[i]], pruned, pruned_root(pruned, roots[i]), shares, spare, token, expected, bulk_clones, buffers, direct_attrs)
+    if direct_attrs && roots.len() >= BULK_SELECT_MIN_GROUP * 2 {
+        let by_parent: Map<str, u64> = Map.new()
+        let groups: Vec<ParentBatch> = []
+        let individual: Vec<u64> = []
+        let last_gi: Option<u64> = .None
+        for root_ix in roots {
+            if pruned_root(pruned, root_ix).is_some() {
+                individual.push(root_ix)
+                continue
+            }
+            let path = paths[root_ix]
+            let .Some(split) = parent_split(path) else {
+                individual.push(root_ix)
+                continue
+            }
+            let parent_view = if split == 0 { "/" } else { path[0..split] }
+            let name_start = split + 1
+            if last_gi is .Some(gi) && groups[gi].parent == parent_view {
+                groups[gi].indices.push(root_ix)
+                continue
+            }
+            if by_parent.lookup_str(parent_view) is .Some(gi) {
+                groups[gi].indices.push(root_ix)
+                last_gi = .Some(gi)
+            } else {
+                let gi = groups.len()
+                let parent_owned = parent_view.clone()
+                by_parent.insert(parent_owned.clone(), gi)
+                let batch = ParentBatch { parent: move parent_owned, name_start }
+                batch.indices.push(root_ix)
+                groups.push(move batch)
+                last_gi = .Some(gi)
+            }
+        }
+        if groups.len() >= 2 {
+            let bulk_groups: Vec<ParentBatch> = []
+            for g in move groups {
+                if g.indices.len() >= BULK_SELECT_MIN_GROUP {
+                    bulk_groups.push(move g)
+                } else {
+                    for ix in g.indices { individual.push(ix) }
+                }
+            }
+            if bulk_groups.len() >= 2 {
+                let group = scan_group(spare, bulk_groups.len())
+                let inline_sparse = bulk_groups.len() >= group.workers
+                let results = std.tasks.for_n_bounded<BulkGroupResult>(bulk_groups.len(), group.workers) { i =>
+                    defer finish_job(group, spare)
+                    reclaim_selected_parent(bulk_groups[i], paths, pruned, shares, spare, token, expected, bulk_clones, buffers, inline_sparse)
+                }
+                if token.load(.Relaxed) != expected { return 0 }
+                let freed: u64 = 0
+                let pending: Vec<FallbackFile> = []
+                for res in move results {
+                    freed += res.freed
+                    for ix in res.deferred { individual.push(ix) }
+                    for fb in move res.fallbacks { pending.push(move fb) }
+                }
+                freed += reclaim_roots_parallel(paths, individual, pruned, shares, spare, token, expected, bulk_clones, buffers, direct_attrs)
+                return freed + reclaim_fallbacks(move pending, shares, spare, token, expected, bulk_clones, buffers)
+            }
+        }
     }
-    let freed: u64 = 0
-    let pending: Vec<FallbackFile> = []
-    for item in move results {
-        let (size, fb) = move item
-        freed += size
-        if fb is .Some(f) { pending.push(move f) }
-    }
-    freed + reclaim_fallbacks(move pending, shares, spare, token, expected, bulk_clones, buffers)
+    reclaim_roots_parallel(paths, roots, pruned, shares, spare, token, expected, bulk_clones, buffers, direct_attrs)
 }

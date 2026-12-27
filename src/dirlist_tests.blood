@@ -491,3 +491,96 @@ test "ReclaimMarkers adapts bulk_clones across directories, skips names on pure 
         assert non_apfs.entries.is_empty() && !non_apfs_flag.load(.Relaxed)
     }
 }
+
+test "FreesFast adaptive selected_entry 0x1300 flips on clones and matches 0x200 across entry kinds" {
+    provide { ScanSys, std.os.Libc, std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("petal-ff-sel")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = temp.path()
+        scan_file("$root/sub/plain", 16384)?
+        std.os.link_bytes("$root/sub/plain", "$root/hardlink")?
+        std.os.symlink("$root/sub/plain", "$root/sym_file")?
+        std.os.symlink("$root/sub", "$root/sym_dir")?
+        scan_file("$root/clone_orig", 262144)?
+        let cp = std.sys.command("/bin/cp")
+        cp.args = ["-c", "$root/clone_orig", "$root/clone_copy"]
+        let _ = std.sys.Process.run(cp)?
+
+        // Plain files, hardlinks, symlinks, and dirs must keep bulk_clones == false.
+        let flag = std.sync.Atomic.new(false)
+        for path in ["$root/sub/plain", "$root/hardlink", "$root/sym_file", "$root/sym_dir", "$root/sub"] {
+            assert selected_entry(path, flag).is_some()
+        }
+        assert !flag.load(.Relaxed)
+
+        // First clone flips adaptive flag to true and resolves clone_id/refs.
+        let .Some(c1) = selected_entry("$root/clone_orig", flag) else { assert false; return }
+        assert flag.load(.Relaxed)
+        assert c1.shared && c1.refs == 2 && c1.clone_id != 0
+
+        // Subsequent queries use 0x1300 directly and match 0x200 across clones, plain files, symlinks, and dirs.
+        let .Some(c2) = selected_entry("$root/clone_copy", flag) else { assert false; return }
+        assert c2.shared && c2.refs == 2 && c2.clone_id == c1.clone_id && c2.size == c1.size
+
+        let cold = std.sync.Atomic.new(false)
+        for path in ["$root/sub/plain", "$root/hardlink", "$root/sym_file", "$root/sym_dir", "$root/sub"] {
+            let .Some(a) = selected_entry(path, cold) else { assert false; return }
+            let .Some(b) = selected_entry(path, flag) else { assert false; return }
+            assert a.is_dir == b.is_dir && a.id == b.id && a.nlink == b.nlink
+            assert a.size == b.size && a.dataless == b.dataless && a.shared == b.shared
+        }
+        assert selected_entry("$root/does-not-exist", flag).is_none()
+    }
+}
+
+test "FreesFast dir_entry_count reports child count and rejects non-directories and symlinks" {
+    provide { ScanSys, std.os.Libc, std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("petal-ff-cnt")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = temp.path()
+        std.sys.Fs.make_dir_all("$root/empty")?
+        std.sys.Fs.make_dir_all("$root/box/sub")?
+        scan_file("$root/box/f1", 4096)?
+        scan_file("$root/box/f2", 4096)?
+        std.os.symlink("$root/box/f1", "$root/box/sym")?
+        std.os.symlink("$root/box", "$root/link_to_box")?
+
+        assert dir_entry_count("$root/empty") == .Some(0)
+        assert dir_entry_count("$root/box") == .Some(4)
+        assert dir_entry_count("$root/box/f1").is_none()
+        assert dir_entry_count("$root/link_to_box").is_none()
+        assert dir_entry_count("$root/missing").is_none()
+    }
+}
+
+test "FreesFast Data volume mount exclusions align across admits, admits_bytes, and cli_admits" {
+    let rules = Rules {
+        device: 10, data_device: 20,
+        spare: std.sync.Atomic.new(1u64), bulk_spare: std.sync.Atomic.new(1u64),
+    }
+    let cli = CliRules { device: 10, data_device: 20, spare: std.sync.Atomic.new(1u64) }
+    let excluded: Vec<str> = [
+        "/dev", "/Volumes", "/System/Volumes", "/net", "/home",
+        "/System/Volumes/Data/dev", "/System/Volumes/Data/Volumes",
+        "/System/Volumes/Data/net", "/System/Volumes/Data/home",
+    ]
+    for p in excluded {
+        assert is_excluded_dir(p)
+        assert !admits(rules, p, 10) && !admits(rules, p, 20)
+        assert !admits_bytes(rules, std.bytes.of_str(p), 10) && !admits_bytes(rules, std.bytes.of_str(p), 20)
+        assert !cli_admits(cli, p, 10) && !cli_admits(cli, p, 20)
+    }
+    let allowed: Vec<str> = [
+        "/Users", "/System/Volumes/Data", "/System/Volumes/Data/Users",
+        "/System/Volumes/Data/Applications", "/System/Volumes/Data/VolumesExtra",
+        "/System/Volumes/Data/home2",
+    ]
+    for p in allowed {
+        assert !is_excluded_dir(p)
+        assert admits(rules, p, 10) && admits(rules, p, 20)
+        assert admits_bytes(rules, std.bytes.of_str(p), 10) && admits_bytes(rules, std.bytes.of_str(p), 20)
+        assert cli_admits(cli, p, 10) && cli_admits(cli, p, 20)
+        // Wrong device is still rejected.
+        assert !admits(rules, p, 99) && !admits_bytes(rules, std.bytes.of_str(p), 99) && !cli_admits(cli, p, 99)
+    }
+}
