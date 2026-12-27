@@ -496,7 +496,10 @@ test "off-UI trash fallback preserves partial Finder moves and keeps failures in
             TrashItem { ix: 3, path: "$root/manager_fail" },
         ]
         let manager_calls: Vec<str> = []
-        let reply = trash_fallback_with(items, "Finder error") { path, is_dir =>
+        let ids: Vec<Option<Inode>> = []
+        for item in items { ids.push(trash_identity(item.path)) }
+        let outcome = FinderOutcome { reason: "Finder error", retryable: true }
+        let reply = trash_fallback_with(items, ids, outcome) { path, is_dir =>
             assert !is_dir
             manager_calls.push(path.clone())
             path.ends_with("manager_ok")
@@ -597,7 +600,8 @@ test "pending trash rejects a redirected parent before any notification arrives"
         assert trash_parent_matches(selected, mut checked)
         std.sys.Fs.rename("$root/original", "$root/saved")?
         std.sys.Fs.symlink("$root/other", "$root/original")?
-        let reply = trash_fallback_with([TrashItem { ix, path: selected }], "Finder error") { _, _ =>
+        let outcome = FinderOutcome { reason: "Finder error", retryable: true }
+        let reply = trash_fallback_with([TrashItem { ix, path: selected }], [.None], outcome) { _, _ =>
             assert false
             false
         }
