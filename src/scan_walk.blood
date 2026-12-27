@@ -725,9 +725,16 @@ priv fn walk_open(tree: std.sync.Mutex<ScanTree>, mut buffer: std.bytes.Bytes, d
                 sync_counters(mut p, rules)
                 if want_cur { set_current(mut p, job.path) }
                 if need_child_live {
-                    let index_child = child_depth <= 2
+                    let check_index = job.depth == 0 || p.pending_children.contains(job.live)
+                    if !check_index {
+                        let n = subdirs.len()
+                        p.pending_parts.reserve(n)
+                        p.live_parents.reserve(n)
+                        p.hotspot_root.reserve(n)
+                        p.added.reserve(n)
+                    }
                     for sub in mut subdirs {
-                        sub.live = live_node(mut p, sub.path, .Some(job.live), index_child)
+                        sub.live = live_walk_child(mut p, sub.path, sub.name, job.live, check_index)
                     }
                 }
                 live_record(mut p, job.live, bytes + job.own, files, leaf)

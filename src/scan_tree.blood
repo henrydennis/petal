@@ -18,6 +18,7 @@ pub struct Tree {
     hardlinks: Vec<Inode> = [], snapshots: Vec<Snapshot> = [],
     purgeable: Option<u64> = .None,
     sorted: bool = false,
+    live_visible: Vec<u64> = [],
     dir_own: Map<u64, u64> = Map.new(),
     free_list: Vec<u64> = [],
     quarantine: Vec<u64> = [],

@@ -37,7 +37,7 @@ priv fn hotspot(root: str, path: str, category: u64, shared: bool, rules: Rules,
         depth += 1
         paths.push(at.clone())
         if depth <= LIVE_DEPTH && live != NO_LIVE {
-            live = progress.with { mut p => live_hotspot_node(mut p, at, live, depth > 2) }
+            live = progress.with { mut p => live_hotspot_node(mut p, at, live) }
             live_ancestors.push(live)
         }
     }
