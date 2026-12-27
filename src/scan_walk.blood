@@ -91,9 +91,7 @@ priv fn scan_rules(root: str) -> Rules needs { ScanSys, std.os.Libc, std.sys.Fs,
 }
 
 priv fn admits(rules: Rules, path: str, dev: u64) -> bool {
-    (dev == rules.device || dev == rules.data_device) &&
-        path != "/dev" && path != "/Volumes" && path != "/System/Volumes" &&
-        path != "/net" && path != "/home"
+    (dev == rules.device || dev == rules.data_device) && !is_excluded_dir(path)
 }
 
 priv fn bytes_eq(buf: [u8], text: str) -> bool {
@@ -111,12 +109,15 @@ priv fn push_path_segment(mut path: std.bytes.Bytes, name: str) {
 
 priv fn admits_bytes(rules: Rules, path: [u8], dev: u64) -> bool {
     if dev != rules.device && dev != rules.data_device { return false }
-    if path.len > 15 { return true }
+    if path.len > 28 { return true }
     match path.len {
         4 => !bytes_eq(path, "/dev") && !bytes_eq(path, "/net"),
         5 => !bytes_eq(path, "/home"),
         8 => !bytes_eq(path, "/Volumes"),
         15 => !bytes_eq(path, "/System/Volumes"),
+        24 => !bytes_eq(path, "/System/Volumes/Data/dev") && !bytes_eq(path, "/System/Volumes/Data/net"),
+        25 => !bytes_eq(path, "/System/Volumes/Data/home"),
+        28 => !bytes_eq(path, "/System/Volumes/Data/Volumes"),
         _ => true,
     }
 }
@@ -438,7 +439,7 @@ priv fn fold_totals_dir(mut buffer: std.bytes.Bytes, dir: std.os.DirFd, mut path
             let dev = listing.entries[i].id.dev
             let admitted = if dev != rules.device && dev != rules.data_device {
                 false
-            } else if base_len >= 15 {
+            } else if base_len >= 28 {
                 true
             } else {
                 push_path_segment(mut path_buf, listing.entries[i].name)

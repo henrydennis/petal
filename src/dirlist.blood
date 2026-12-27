@@ -267,21 +267,46 @@ priv fn selected_file(path: str, mut entry: ScanEntry) -> bool needs { ScanSys }
     true
 }
 
+// Query a directory's child entry count without opening or enumerating it.
+// Rejects non-directories, symlinks, dataless folders, and volumes omitting
+// ATTR_DIR_ENTRYCOUNT.
+priv fn dir_entry_count(path: str) -> Option<u64> needs { ScanSys } {
+    let attrs = ScanAttrs { common: 0x80040008, directory: 2 }
+    let buf: [u8; 36] = [0; 36]
+    if call_getattrlist(path, mut attrs, mut buf, 1) != 0 ||
+        std.bytes.load_u32_le(buf, 0) != 36 ||
+        std.bytes.load_u32_le(buf, 4) != 0x80040008 ||
+        std.bytes.load_u32_le(buf, 8) != 0 ||
+        std.bytes.load_u32_le(buf, 12) != 2 ||
+        std.bytes.load_u32_le(buf, 16) != 0 ||
+        std.bytes.load_u32_le(buf, 20) != 0 { return .None }
+    let objtype = std.bytes.load_u32_le(buf, 24)
+    let st_flags = std.bytes.load_u32_le(buf, 28)
+    if objtype != 2 || (st_flags & 0x40000000) != 0 { return .None }
+    .Some(std.bytes.load_u32_le(buf, 32).to_u64())
+}
+
 // Single-syscall metadata + sharing query for a selected path (file, symlink,
 // or directory), avoiding a separate lstat + getattrlist pair on the fast path.
-priv fn selected_entry(path: str) -> Option<ScanEntry> needs { ScanSys } {
-    let attrs = ScanAttrs { common: 0x8204000a, directory: 8, file: 5, extended: 0x200 }
-    let buf: [u8; 64] = [0; 64]
+// Requests CLONEID + CLONE_REFCNT inline once a clone has been observed.
+priv fn selected_entry(path: str, bulk_clones: std.sync.Atomic<bool> = std.sync.Atomic.new(false)) -> Option<ScanEntry> needs { ScanSys } {
+    let want_clone = bulk_clones.load(.Relaxed)
+    let req_ext: u32 = if want_clone { 0x1300 } else { 0x200 }
+    let attrs = ScanAttrs { common: 0x8204000a, directory: 8, file: 5, extended: req_ext }
+    let buf: [u8; 80] = [0; 80]
     if call_getattrlist(path, mut attrs, mut buf, 0x21) != 0 { return .None }
-    let len = std.bytes.load_u32_le(buf, 0)
+    let len = std.bytes.load_u32_le(buf, 0).to_u64()
     let ret_cmn = std.bytes.load_u32_le(buf, 4)
     let ret_vol = std.bytes.load_u32_le(buf, 8)
     let ret_dir = std.bytes.load_u32_le(buf, 12)
     let ret_file = std.bytes.load_u32_le(buf, 16)
     let ret_ext = std.bytes.load_u32_le(buf, 20)
-    if ret_cmn != 0x8204000a || ret_vol != 0 { return .None }
-    let has_ext = ret_ext == 0x200
-    if !has_ext && ret_ext != 0 { return .None }
+    if ret_cmn != 0x8204000a || ret_vol != 0 || (ret_ext & ~req_ext) != 0 { return .None }
+    let has_id = (ret_ext & 0x100) != 0
+    let has_flags = (ret_ext & 0x200) != 0
+    let has_refcnt = (ret_ext & 0x1000) != 0
+    let ext_bytes: u64 = (if has_id { 8 } else { 0 }) + (if has_flags { 8 } else { 0 }) + (if has_refcnt { 4 } else { 0 })
+    let req_ext_bytes: u64 = if want_clone { 20 } else { 8 }
     let dev = std.bytes.load_u32_le(buf, 24).to_u64()
     let objtype = std.bytes.load_u32_le(buf, 28)
     let st_flags = std.bytes.load_u32_le(buf, 32)
@@ -289,18 +314,18 @@ priv fn selected_entry(path: str) -> Option<ScanEntry> needs { ScanSys } {
     let dataless = (st_flags & 0x40000000) != 0
     if objtype == 2 {
         if ret_dir != 8 || ret_file != 0 { return .None }
-        if has_ext {
-            if len != 60 { return .None }
-        } else if len != 52 && len != 60 {
+        if ret_ext != 0 {
+            if len != 52 + ext_bytes { return .None }
+        } else if len != 52 && len != 52 + req_ext_bytes {
             return .None
         }
         let size = std.bytes.load_u64_le(buf, 44)
         return .Some(ScanEntry { name: "", is_dir: true, id: Inode { dev, ino }, nlink: 1, size, dataless })
     }
     if ret_dir != 0 || ret_file != 5 { return .None }
-    if has_ext {
-        if len != 64 { return .None }
-    } else if len != 56 && len != 64 {
+    if ret_ext != 0 {
+        if len != 56 + ext_bytes { return .None }
+    } else if len != 56 && len != 56 + req_ext_bytes {
         return .None
     }
     let entry = ScanEntry {
@@ -309,7 +334,28 @@ priv fn selected_entry(path: str) -> Option<ScanEntry> needs { ScanSys } {
         size: std.bytes.load_u64_le(buf, 48),
         dataless,
     }
-    if has_ext { set_sharing(std.os.AT_FDCWD, path, std.bytes.load_u64_le(buf, 56), mut entry) }
+    if has_flags {
+        let at: u64 = 56
+        let clone_id: u64 = 0
+        if has_id {
+            clone_id = std.bytes.load_u64_le(buf, at)
+            at += 8
+        }
+        let flags = std.bytes.load_u64_le(buf, at)
+        at += 8
+        let refs: u64 = 1
+        if has_refcnt { refs = std.bytes.load_u32_le(buf, at).to_u64() }
+        entry.shared = (flags & 1) != 0
+        if entry.shared && (flags & 0x40) != 0 {
+            if has_id && has_refcnt {
+                entry.clone_id = clone_id
+                entry.refs = refs
+            } else {
+                bulk_clones.store(true, .Relaxed)
+                clone_info(std.os.AT_FDCWD, path, mut entry)
+            }
+        }
+    }
     .Some(move entry)
 }
 
@@ -621,6 +667,110 @@ priv fn decode_reclaim_chunk(fd: std.os.DirFd, raw: [u8], count: u64, mode: List
             },
         }
     }
+}
+
+priv struct SelectedBulk {
+    direct: u64 = 0,
+    shared: Vec<ScanEntry> = [],
+    matched: Vec<bool> = [],
+    matched_count: u64 = 0,
+}
+
+priv fn decode_selected_reclaim_chunk(fd: std.os.DirFd, raw: [u8], count: u64,
+                                      wanted: Map<str, u64>, target_count: u64,
+                                      mut out: SelectedBulk,
+                                      token: std.sync.Atomic<u64>, expected: u64,
+                                      bulk_clones: std.sync.Atomic<bool>) -> bool
+    needs { std.os.Libc, ScanSys } {
+    let pos: u64 = 0
+    for i in 0..count {
+        if (i & 63) == 0 && token.load(.Relaxed) != expected { return false }
+        if out.matched_count >= target_count { return false }
+        match walk.bulk_decode_rec(raw, pos, 0) {
+            .Truncated => return false,
+            .DotSkip { rec_end } => { pos = rec_end },
+            .Malformed { rec_end } => { pos = rec_end },
+            .Entry { rec_end, noff, raw_len, entry_err, ret_cmn, ret_file, objtype,
+                     dev, ino, nlink, st_fl, dsize, .. } => {
+                let start = pos
+                pos = rec_end
+                if entry_err != 0 || objtype == 2 { continue }
+                let name = std.text.from_utf8_slice(raw[noff..noff + raw_len]) ?? continue
+                let .Some(slot) = wanted.lookup_str(name) else { continue }
+                if out.matched[slot] { continue }
+                if (ret_cmn & 0x204000b) != 0x204000b || (ret_file & 1) == 0 { continue }
+                let size = dsize
+                if (ret_file & 4) == 0 {
+                    if objtype != 1 { continue }
+                    let st = fd.fstatat(name, std.os.AT_SYMLINK_NOFOLLOW) catch {
+                        std.os.Errno { .. } => continue,
+                    }
+                    size = stat_file_size(st)
+                }
+                out.matched[slot] = true
+                out.matched_count += 1
+                let dataless = (st_fl & 0x40000000) != 0
+                let sharing = bulk_sharing(raw, start, noff, ret_cmn, ret_file)
+                let shared = sharing.has_flags && (sharing.flags & 1) != 0
+                if !dataless && nlink == 1 && !shared {
+                    out.direct += size
+                    continue
+                }
+                let cloned = shared && (sharing.flags & 0x40) != 0
+                let entry = ScanEntry {
+                    name: "", is_dir: false, id: Inode { dev, ino },
+                    nlink: nlink.to_u64(), size, dataless, shared,
+                }
+                if cloned {
+                    if sharing.has_clone {
+                        entry.clone_id = sharing.clone_id
+                        entry.refs = sharing.refs
+                        if entry.refs <= 1 && size > 0 { entry.name = name.clone() }
+                    } else {
+                        bulk_clones.store(true, .Relaxed)
+                        if token.load(.Relaxed) != expected { return false }
+                        clone_info(fd.raw_fd(), name, mut entry)
+                        if entry.refs <= 1 && size > 0 { entry.name = name.clone() }
+                    }
+                } else if shared && size > 0 {
+                    entry.name = name.clone()
+                }
+                out.shared.push(move entry)
+            },
+        }
+    }
+    true
+}
+
+// Enumerate a dense parent directory via getattrlistbulk and account only the
+// selected non-directory entries. Directories, missing names, and unsupported
+// volumes remain unmatched so the caller falls back to reclaim_root.
+priv fn list_selected_reclaim(fd: std.os.DirFd, wanted: Map<str, u64>, target_count: u64,
+                              mut data: std.bytes.Bytes, token: std.sync.Atomic<u64>, expected: u64,
+                              bulk_clones: std.sync.Atomic<bool>) -> SelectedBulk
+    needs { std.os.Libc, ScanSys } {
+    let out = SelectedBulk { matched: Vec.filled(target_count, false) }
+    let ext: u32 = if bulk_clones.load(.Relaxed) { 0x1300 } else { 0x200 }
+    let attrs = ScanAttrs { common: 0xa204000b, directory: 12, file: 5, extended: ext }
+    if data.len() < BULK_BUF_SIZE { data = std.bytes.Bytes.zeroed(BULK_BUF_SIZE) }
+    loop {
+        if token.load(.Relaxed) != expected || out.matched_count >= target_count { break }
+        if attrs.extended == 0x200 && bulk_clones.load(.Relaxed) {
+            attrs.extended = 0x1300
+        }
+        let buf = data.slice_mut(0, BULK_BUF_SIZE)
+        let n = ScanSys.bulk(fd.raw_fd(), mut attrs, mut buf, 0x20) catch {
+            std.os.Errno { code } => {
+                if code == std.os.EINTR { continue }
+                break
+            },
+        }
+        if n == 0 { break }
+        if !decode_selected_reclaim_chunk(fd, buf, n.to_u64(), wanted, target_count, mut out, token, expected, bulk_clones) {
+            break
+        }
+    }
+    out
 }
 
 @derive(Copy, Eq)

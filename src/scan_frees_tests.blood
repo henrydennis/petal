@@ -748,3 +748,212 @@ test "HexPlan nodes_exclusive handles small, large, detached and mixed batches" 
     with_oob.push(9999)
     assert !nodes_exclusive(tree, with_oob)
 }
+
+priv fn frees_fast_cp_clone(src: str, dst: str) needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let cp = std.sys.command("/bin/cp")
+    cp.args = ["-c", src.clone(), dst.clone()]
+    let _ = std.sys.Process.run(cp)?
+}
+
+priv fn frees_fast_make_partial(src: str, dst: str, offset: u64, patch_len: u64, fill: u8)
+    needs { std.sys.Fs, std.sys.Process, std.os.Libc } fails { std.sys.IoError, std.sys.Nonzero, std.os.Errno } {
+    frees_fast_cp_clone(src, dst)?
+    let fd = std.sys.Fs.open(dst, .ReadWriteNoFollow)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let _ = fd.pwrite(Vec.filled(patch_len, fill), offset)?
+}
+
+test "FreesFast hybrid multi-dir dense, sparse, and 1-dir Collector batches match reference parity" {
+    provide { std.sys.Host, std.os.Libc, ScanSys, std.tasks.PoolTasks } {
+        let temp = std.r#test.TempDir.with_prefix("petal-ff-hybrid")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = temp.path()
+        let token = std.sync.Atomic.new(0u64)
+        let spare = scan_slots()
+
+        // External clone source stays unselected so external clones free 0.
+        scan_file("$root/ext_src", 262144)?
+        scan_file("$root/ext_part_src", 1 << 20)?
+
+        // 1. Dense multi-dir batch: 3 dirs x 36 files + clones + partials + hardlinks + symlinks + subdir + missing.
+        let dense: Vec<str> = []
+        let expected_dense: u64 = 0
+        for d in 0..3 {
+            let dir = "$root/dense_$d"
+            std.sys.Fs.make_dir_all(dir)?
+            for i in 0..30 {
+                let p = "$dir/ord_$i"
+                scan_file(p, 4096)?
+                dense.push(p)
+                expected_dense += 4096
+            }
+            // External pure clones (should free 0).
+            for i in 0..3 {
+                let p = "$dir/ext_c_$i"
+                frees_fast_cp_clone("$root/ext_src", p)?
+                dense.push(p)
+            }
+            // Symlinks (never followed).
+            std.os.symlink("$root/ext_src", "$dir/sym_f")?
+            std.os.symlink(dir, "$dir/sym_loop")?
+            dense.push("$dir/sym_f")
+            dense.push("$dir/sym_loop")
+            expected_dense += (metadata("$dir/sym_f") ?? ScanEntry { name: "", is_dir: false, id: Inode { dev: 0, ino: 0 }, nlink: 1, size: 0, dataless: false }).size
+            expected_dense += (metadata("$dir/sym_loop") ?? ScanEntry { name: "", is_dir: false, id: Inode { dev: 0, ino: 0 }, nlink: 1, size: 0, dataless: false }).size
+            // Missing file inside dense dir.
+            dense.push("$dir/missing_$d")
+        }
+        // Complete cross-dir pure clone family across dense_0, dense_1, dense_2.
+        scan_file("$root/dense_0/fam_orig", 131072)?
+        frees_fast_cp_clone("$root/dense_0/fam_orig", "$root/dense_1/fam_c1")?
+        frees_fast_cp_clone("$root/dense_0/fam_orig", "$root/dense_2/fam_c2")?
+        dense.push("$root/dense_0/fam_orig")
+        dense.push("$root/dense_1/fam_c1")
+        dense.push("$root/dense_2/fam_c2")
+        expected_dense += 131072
+
+        // Cross-dir hard link across dense_0 and dense_1.
+        scan_file("$root/dense_0/hl_a", 32768)?
+        std.os.link_bytes("$root/dense_0/hl_a", "$root/dense_1/hl_b")?
+        dense.push("$root/dense_0/hl_a")
+        dense.push("$root/dense_1/hl_b")
+        expected_dense += 32768
+
+        // Partial clone inside dense_2 + cross-dir hard-linked partial clone across dense_1 and dense_2.
+        frees_fast_make_partial("$root/ext_part_src", "$root/dense_2/part_solo", 0, 131072, 3u8)?
+        let solo_priv = allocation("$root/dense_2/part_solo", true) ?? 0
+        assert solo_priv >= 131072 && solo_priv < (1 << 20)
+        dense.push("$root/dense_2/part_solo")
+        expected_dense += solo_priv
+
+        frees_fast_make_partial("$root/ext_part_src", "$root/dense_1/part_hl_a", 65536, 131072, 7u8)?
+        std.os.link_bytes("$root/dense_1/part_hl_a", "$root/dense_2/part_hl_b")?
+        let hl_part_priv = allocation("$root/dense_1/part_hl_a", true) ?? 0
+        dense.push("$root/dense_1/part_hl_a")
+        dense.push("$root/dense_2/part_hl_b")
+        expected_dense += hl_part_priv
+
+        // Selected subdirectory mixed into dense_0.
+        scan_file("$root/dense_0/nested_sub/inside", 16384)?
+        dense.push("$root/dense_0/nested_sub")
+        expected_dense += (allocation("$root/dense_0/nested_sub", false) ?? 0) + 16384
+
+        let dense_fast = frees_of(dense)
+        let dense_ref = estimate_paths_mode(dense, token, 0, spare, false)
+        assert dense_fast == expected_dense
+        assert dense_fast == dense_ref
+
+        // 2. Sparse multi-dir batch: 2 dirs x 200 files on disk, only 34 selected per dir (200 > 34 * 4).
+        let sparse: Vec<str> = []
+        let expected_sparse: u64 = 0
+        for d in 0..2 {
+            let dir = "$root/sparse_$d"
+            std.sys.Fs.make_dir_all(dir)?
+            for i in 0..200 {
+                scan_file("$dir/f_$i", 4096)?
+                if i < 32 {
+                    sparse.push("$dir/f_$i")
+                    expected_sparse += 4096
+                }
+            }
+            sparse.push("$dir/absent_$d")
+        }
+        scan_file("$root/sparse_0/sp_orig", 65536)?
+        frees_fast_cp_clone("$root/sparse_0/sp_orig", "$root/sparse_1/sp_copy")?
+        sparse.push("$root/sparse_0/sp_orig")
+        sparse.push("$root/sparse_1/sp_copy")
+        expected_sparse += 65536
+
+        let sparse_fast = frees_of(sparse)
+        let sparse_ref = estimate_paths_mode(sparse, token, 0, spare, false)
+        assert sparse_fast == expected_sparse
+        assert sparse_fast == sparse_ref
+
+        // 3. Single-dir batch (70 clones + hardlinks + symlinks): must stay on parallel selected_entry.
+        let one_dir = "$root/one_dir"
+        std.sys.Fs.make_dir_all(one_dir)?
+        let one_batch: Vec<str> = []
+        let expected_one: u64 = 0
+        for g in 0..20 {
+            let orig = "$one_dir/o_$g"
+            let c1 = "$one_dir/c1_$g"
+            let c2 = "$one_dir/c2_$g"
+            scan_file(orig, 8192)?
+            frees_fast_cp_clone(orig, c1)?
+            frees_fast_cp_clone(orig, c2)?
+            one_batch.push(orig)
+            one_batch.push(c1)
+            one_batch.push(c2)
+            expected_one += 8192
+        }
+        for i in 0..5 {
+            let a = "$one_dir/hl_a_$i"
+            let b = "$one_dir/hl_b_$i"
+            scan_file(a, 4096)?
+            std.os.link_bytes(a, b)?
+            one_batch.push(a)
+            one_batch.push(b)
+            expected_one += 4096
+        }
+        let one_fast = frees_of(one_batch)
+        let one_ref = estimate_paths_mode(one_batch, token, 0, spare, false)
+        assert one_fast == expected_one
+        assert one_fast == one_ref
+
+        // 4. Cancellation on multi-dir dense batch.
+        let stale = std.sync.Atomic.new(7u64)
+        assert frees_while_current(dense, stale, 6) == 0
+        let live_tok = std.sync.Atomic.new(1u64)
+        let _ = scope {
+            let task = fork {
+                let _ = frees_while_current(dense, live_tok, 1)
+            }
+            live_tok.store(2, .Release)
+            std.tasks.Task.join_ok(move task)
+        }
+    }
+}
+
+test "FreesFast wide partial-clone directory parallelizes PRIVATESIZE with exact parity and cancellation" {
+    provide { std.sys.Host, std.os.Libc, ScanSys, std.tasks.PoolTasks } {
+        let temp = std.r#test.TempDir.with_prefix("petal-ff-partials")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = temp.path()
+        scan_file("$root/base.bin", 512 << 10)?
+        let wide = "$root/wide_partials"
+        std.sys.Fs.make_dir_all(wide)?
+
+        // 80 partial clones (>= PARALLEL_PARTIALS_MIN = 64) with varying private edits + 4 ordinary files.
+        let expected_partials: u64 = 0
+        for i in 0..80 {
+            let dst = "$wide/part_$i"
+            let patch: u64 = if (i & 1) == 0 { 16384 } else { 32768 }
+            let off: u64 = (i % 8) * 32768
+            frees_fast_make_partial("$root/base.bin", dst, off, patch, ((i & 255) + 1).to_u8())?
+            let priv_b = allocation(dst, true) ?? 0
+            assert priv_b >= patch && priv_b < (512 << 10)
+            expected_partials += priv_b
+        }
+        for i in 0..4 {
+            scan_file("$wide/plain_$i", 4096)?
+        }
+        let expected = (allocation(wide, false) ?? 0) + expected_partials + 4 * 4096
+
+        let token = std.sync.Atomic.new(0u64)
+        // Parallel execution (scan_slots() > 0).
+        let par_freed = frees_of([wide.clone()])
+        // Serial reference execution (spare == 0 forces workers == 1).
+        let serial_spare = std.sync.Atomic.new(0u64)
+        let ser_freed = estimate_paths([wide.clone()], token, 0, serial_spare)
+        assert par_freed == expected
+        assert ser_freed == expected
+
+        // Pre-cancelled token returns 0 immediately in resolve_partial_clones.
+        let dir = std.os.DirFd.open_dir_nofollow(wide)?
+        defer std.os.DirFd.close_quiet(move dir)
+        let items: Vec<PartialClone> = []
+        for i in 0..80 { items.push(PartialClone { name: "part_$i", size: 512 << 10 }) }
+        let stale = std.sync.Atomic.new(4u64)
+        assert resolve_partial_clones(dir.raw_fd(), items, stale, 3, scan_slots()) == 0
+    }
+}
