@@ -718,6 +718,16 @@ priv fn fi_has_strict_ancestor_in(tree: Tree, ix: u64, ancestors: Set<u64>) -> b
     false
 }
 
+priv fn fi_covered_by_target(tree: Tree, targets: Vec<u64>, ix: u64) -> bool {
+    let at = ix
+    while at != 0 && at < tree.nodes.len() {
+        if tree.nodes[at].name == "target" && fi_sorted_contains(tree, targets, at) { return true }
+        let .Some(parent) = tree.nodes[at].parent else { break }
+        at = parent
+    }
+    false
+}
+
 priv fn dir_markers(tree: Tree, ix: u64, need_nm: bool, need_target: bool) -> (bool, bool, bool) {
     let has_cargo = false
     let has_package = false
@@ -911,8 +921,8 @@ priv fn FindingsIndex.collect_dir_shallow(mut idx: FindingsIndex, tree: Tree, ix
     }
 }
 
-priv fn FindingsIndex.apply_shallow_batch(mut idx: FindingsIndex, tree: Tree, move batch: FiShallowBatch,
-                                          mut scan_roots: Vec<u64>) {
+priv fn fi_apply_shallow_batch(mut idx: FindingsIndex, tree: Tree, move batch: FiShallowBatch,
+                               mut scan_roots: Vec<u64>) {
     if !batch.rem_modules.is_empty() && !idx.modules.is_empty() {
         if batch.rem_modules.len() <= FI_SMALL_BATCH {
             for val in batch.rem_modules { let _ = fi_sorted_remove_one(tree, mut idx.modules, val) }
@@ -964,6 +974,9 @@ priv fn FindingsIndex.apply_shallow_batch(mut idx: FindingsIndex, tree: Tree, mo
             idx.gits.retain { g => !fi_has_strict_ancestor_in(tree, g, new_set) }
         }
     }
+    if !scan_roots.is_empty() && !idx.targets.is_empty() {
+        scan_roots.retain { r => !fi_covered_by_target(tree, idx.targets, r) }
+    }
 }
 
 priv fn FindingsIndex.refresh_catalog(mut idx: FindingsIndex, tree: Tree, changed_paths: Vec<str>) {
@@ -1009,7 +1022,7 @@ priv fn fi_apply_trash(mut idx: FindingsIndex, tree: Tree, marker_parents: Set<u
             idx.collect_dir_shallow(tree, p, mut batch)
         }
     }
-    idx.apply_shallow_batch(tree, move batch, mut scan_roots)
+    fi_apply_shallow_batch(mut idx, tree, move batch, mut scan_roots)
     if !scan_roots.is_empty() { idx.scan_subtrees(tree, scan_roots) }
 }
 
@@ -1039,7 +1052,7 @@ priv fn fi_apply_splice(mut idx: FindingsIndex, tree: Tree, delta: StructuralDel
             visitable_cache.insert(ix, ok)
             if ok { idx.collect_dir_shallow(tree, ix, mut batch) }
         }
-        idx.apply_shallow_batch(tree, move batch, mut scan_roots)
+        fi_apply_shallow_batch(mut idx, tree, move batch, mut scan_roots)
     }
     for ix in delta.recursive_dirs {
         if !tree.is_attached(ix) { continue }
