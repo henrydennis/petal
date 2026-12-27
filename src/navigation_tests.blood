@@ -974,7 +974,7 @@ test "search UTF-8 fast-paths match std.text.lower for non-ASCII queries and Uni
     }
     let q_na = Search {}
     q_na.start(ascii_only, "café")
-    assert !q_na.ascii && !q_na.ascii_direct
+    assert !q_na.ascii && q_na.fold_mask == 0
     assert q_na.advance(ascii_only) && q_na.hits.is_empty()
 
     // Direct UTF-8-tolerant ASCII fast-path (no 'i', 'k', 's') vs folding-aware path ('i', 'k', 's').
@@ -982,7 +982,7 @@ test "search UTF-8 fast-paths match std.text.lower for non-ASCII queries and Uni
     for query in direct_queries {
         let q = Search {}
         q.start(s, query)
-        assert q.ascii && q.ascii_direct
+        assert q.ascii && q.fold_mask == 0
         let _ = q.advance(s)
         let exp = search_fast_full_scan(s, query)
         assert q.hits == exp.hits && q.limited == exp.limited
@@ -993,7 +993,7 @@ test "search UTF-8 fast-paths match std.text.lower for non-ASCII queries and Uni
     for query in fold_queries {
         let q = Search {}
         q.start(s, query)
-        if q.ascii { assert !q.ascii_direct }
+        if q.ascii { assert q.fold_mask != 0 }
         let _ = q.advance(s)
         let exp = search_fast_full_scan(s, query)
         assert q.hits == exp.hits && q.limited == exp.limited
@@ -1607,4 +1607,160 @@ test "HexPlan Explorer.back history is capped with LIFO order and bounded sync_s
     a.sync_selection()
     for loc in a.nav.back { assert loc.focus != removed }
     for loc in a.nav.forward { assert loc.focus != removed }
+}
+
+priv fn search_utf_expected(s: Session, query: str) -> Vec<Match> {
+    let needle = std.text.lower(query.trim())
+    let hits: Vec<Match> = []
+    if needle.is_empty() { return hits }
+    for f in 0..s.findings.len() {
+        if std.text.lower(s.findings[f].title).contains(needle) { hits.push(.Finding(f)) }
+    }
+    for ix in 0..s.tree.nodes.len() {
+        let n = s.tree.nodes[ix]
+        if n.kind != .Other && (ix == 0 || n.parent.is_some()) && std.text.lower(n.name).contains(needle) && s.tree.is_attached(ix) {
+            hits.push(.Item(ix))
+        }
+    }
+    hits
+}
+
+test "SearchUtf: exhaustive scan of all Unicode scalars verifies exact UTF-8 fold guard" {
+    let ascii_lowering_scalars: Vec<u32> = []
+    let cp: u32 = 0x80
+    while cp <= 0x10_FFFF {
+        if cp == 0xD800 {
+            cp = 0xE000
+            continue
+        }
+        let s = std.text.from_scalar(cp)
+        let lowered = std.text.lower(s)
+        let saw_ascii = false
+        for i in 0..lowered.len() {
+            let b = lowered.byte(i)
+            if b < 0x80 {
+                saw_ascii = true
+                let bit = needle_fold_mask([b])
+                assert bit != 0
+                assert has_unicode_ascii_fold(s, bit)
+                assert lowered.len() <= s.len()
+            }
+        }
+        if saw_ascii { ascii_lowering_scalars.push(cp) }
+        cp += 1
+    }
+    // In Blood's std.text.lower, U+0130 ('İ' -> 'i') and U+212A ('K' -> 'k') are the
+    // only non-ASCII scalars lowering to ASCII (with U+017F 'ſ' also guarded defensively).
+    assert ascii_lowering_scalars.len() == 2
+    assert ascii_lowering_scalars[0] == 0x0130
+    assert ascii_lowering_scalars[1] == 0x212A
+    // Defensive guard for U+017F ('ſ' = 0xC5 0xBF) under bit 2 ('s').
+    assert has_unicode_ascii_fold(std.text.from_scalar(0x017F), 4)
+}
+
+test "SearchUtf: fold guard handles macOS screenshots, CJK, accents, emoji and repeated false lead bytes" {
+    // 1. Direct guard checks on boundaries, false-positive lead bytes, and bit isolation.
+    assert !has_unicode_ascii_fold("", 7)
+    assert !has_unicode_ascii_fold("a", 7)
+    assert !has_unicode_ascii_fold("ab", 7)
+    assert !has_unicode_ascii_fold([0xC4u8], 7)
+    assert !has_unicode_ascii_fold([0xC5u8], 7)
+    assert !has_unicode_ascii_fold([0xE2u8], 7)
+    assert !has_unicode_ascii_fold([0xE2u8, 0x84u8], 7)
+
+    let mac_ss = "Screenshot 2026-12-26 at 10.15.30\u{202f}AM.png"
+    assert !has_unicode_ascii_fold(mac_ss, 7)
+    // U+2122 '™' (0xE2 0x84 0xA2) and U+2103 '℃' (0xE2 0x84 0x83) share the first two bytes with 'K'.
+    assert !has_unicode_ascii_fold("Brand™_25℃_Report—Final…\u{202f}AM.pdf", 7)
+    // Latin Extended-A false lead bytes for 0xC4 (ĀĆčĐ) and 0xC5 (ŁńŚźŽ).
+    assert !has_unicode_ascii_fold("ĀāĆčĐ_ŁńŚźŽ_日本語_Café_🚀.txt", 7)
+
+    // Bit isolation across İ (bit 0), K (bit 1), ſ (bit 2).
+    assert has_unicode_ascii_fold("xİy", 1) && !has_unicode_ascii_fold("xİy", 6)
+    assert has_unicode_ascii_fold("xKy", 2) && !has_unicode_ascii_fold("xKy", 5)
+    assert has_unicode_ascii_fold("xſy", 4) && !has_unicode_ascii_fold("xſy", 3)
+
+    // Repeated false 0xC4 / 0xC5 / 0xE2 lead bytes before a real İ / ſ / K at the end of a long name.
+    let long_c4 = "ĀāĆčĐ_ĀāĆčĐ_ĀāĆčĐ_0123456789_0123456789_0123456789_ĀāĆčĐ_tail_İnvoice.pdf"
+    let long_c5 = "ŁńŚźŽ_ŁńŚźŽ_ŁńŚźŽ_0123456789_0123456789_0123456789_ŁńŚźŽ_tail_ſcope.log"
+    let long_e2 = "2026\u{202f}AM—™℃…\u{202f}PM—™℃…_0123456789_0123456789_0123456789_™℃_tail_disK.bin"
+    assert has_unicode_ascii_fold(long_c4, 1) && !has_unicode_ascii_fold(long_c4, 6)
+    assert has_unicode_ascii_fold(long_c5, 4) && !has_unicode_ascii_fold(long_c5, 3)
+    assert has_unicode_ascii_fold(long_e2, 2) && !has_unicode_ascii_fold(long_e2, 5)
+
+    // 2. Verify fold_mask bit combinations on Search.start.
+    let names: Vec<str> = [
+        mac_ss.clone(),
+        "Screenshot 2026-12-26 at 10.15.31\u{202f}PM.png",
+        "Screen Recording 2026-12-26 at 09.00.00\u{202f}AM.mov",
+        "日本語ドキュメント_2026.pdf",
+        "写真アルバム_東京旅行_invoice.heic",
+        "Café_Résumé_Rapport.docx",
+        "Über_Datenbank_Archiv.tar.gz",
+        "🚀_Launch_Notes_📸.md",
+        "Brand™_25℃_Report—Final…\u{202f}AM.pdf",
+        "ĀāĆčĐ_ŁńŚźŽ_no_fold_here.txt",
+        long_c4.clone(),
+        long_c5.clone(),
+        long_e2.clone(),
+        "Screenshot 2026-12-26 at 10.15.30\u{202f}AM_İnvoice_disK.png",
+        "300K_kelvin_ſample_İtem.dat",
+    ]
+    let nodes: Vec<Node> = [Node { name: "SearchUtfRoot", size: 1000, kind: .Dir, children: [], items: names.len() }]
+    for i in 0..names.len() {
+        let ix = nodes.len()
+        nodes[0].children.push(ix)
+        nodes.push(Node { name: names[i].clone(), kind: .File, size: 1, parent: .Some(0) })
+    }
+    let s = Session { root: "/search-utf", tree: Tree { root_path: "/search-utf", nodes: move nodes }, generation: 1, revision: 1 }
+    s.findings.push(Finding {
+        title: "Screenshot 2026-12-26 at 10.15.30\u{202f}AM — ™℃ disK İnvoice", blurb: "",
+        safety: .Safe, size: 10, allocated: 10, nodes: [1], fix: .Trash,
+    })
+
+    let mask_checks: Vec<(str, u8)> = [
+        ("readme", 0),
+        ("invoice", 1),
+        ("pack", 2),
+        ("screenshot", 4),
+        ("kit", 3),
+        ("images", 5),
+        ("ask", 6),
+        ("disk_size", 7),
+        ("café", 0),
+    ]
+    for check in mask_checks {
+        let q = Search {}
+        q.start(s, check.0)
+        assert q.fold_mask == check.1
+    }
+
+    // 3. Full Search parity against std.text.lower across every query class.
+    let queries: Vec<str> = [
+        "screenshot", "screenshots", "screen recording", "am.png", "pm.png",
+        "invoice", "tail_invoice", "disk", "tail_disk", "disk_size", "300k",
+        "item", "scope", "sample", "brand", "report", "no_fold",
+        "pdf", "heic", "docx", "tar.gz", "missing_i", "missing_k", "missing_s", "missing_iks",
+        "İnvoice", "disK", "ſcope", "日本語", "café", "🚀", "™", "\u{202f}",
+    ]
+    for query in queries {
+        let q = Search {}
+        q.start(s, query)
+        let _ = q.advance(s)
+        let exp = search_utf_expected(s, query)
+        assert q.hits == exp
+    }
+
+    // 4. Progressive narrowing across Unicode fold matches preserves exact hits.
+    let qn = Search {}
+    qn.start(s, "invo")
+    assert qn.advance(s) && !qn.searching(s)
+    assert qn.hits == search_utf_expected(s, "invo")
+    qn.start(s, "invoice")
+    assert !qn.searching(s)
+    assert qn.hits == search_utf_expected(s, "invoice")
+    qn.start(s, "tail_invoice")
+    assert !qn.searching(s)
+    assert qn.hits == search_utf_expected(s, "tail_invoice")
+    assert qn.hits == [.Item(11)]
 }
