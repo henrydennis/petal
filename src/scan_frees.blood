@@ -149,39 +149,341 @@ priv fn add_pruned_root(mut pruned: PrunedTree, tree: Tree, root_ix: u64) -> Opt
     dir_id.lookup(root_ix)
 }
 
+priv struct PlanAttachCache {
+    attached: Set<u64> = Set.new()
+    detached: Set<u64> = Set.new()
+    trail: Vec<u64> = []
+    last_parent: Option<u64> = .None
+    last_ok: bool = false
+}
+
+priv fn plan_is_attached_cached(tree: Tree, ix: u64, mut cache: PlanAttachCache) -> bool {
+    let len = tree.nodes.len()
+    if ix >= len { return false }
+    if ix == 0 { return true }
+    let .Some(parent) = tree.nodes[ix].parent else { return false }
+    if parent == 0 { return true }
+    if parent >= len { return false }
+    if cache.last_parent is .Some(lp) && lp == parent { return cache.last_ok }
+    let has_attached = !cache.attached.is_empty()
+    let has_detached = !cache.detached.is_empty()
+    if has_attached && cache.attached.contains(parent) {
+        cache.last_parent = .Some(parent)
+        cache.last_ok = true
+        return true
+    }
+    if has_detached && cache.detached.contains(parent) {
+        cache.last_parent = .Some(parent)
+        cache.last_ok = false
+        return false
+    }
+    cache.trail.clear()
+    let at = parent
+    let result = false
+    loop {
+        if at == 0 { result = true; break }
+        if at >= len { break }
+        if has_attached && cache.attached.contains(at) { result = true; break }
+        if has_detached && cache.detached.contains(at) { break }
+        if cache.trail.len() >= len { break }
+        cache.trail.push(at)
+        let .Some(next) = tree.nodes[at].parent else { break }
+        at = next
+    }
+    if result {
+        for n in cache.trail { let _ = cache.attached.insert(n) }
+    } else {
+        for n in cache.trail { let _ = cache.detached.insert(n) }
+    }
+    cache.last_parent = .Some(parent)
+    cache.last_ok = result
+    result
+}
+
+priv struct PlanCoverCache {
+    covered: Set<u64> = Set.new()
+    uncovered: Set<u64> = Set.new()
+    trail: Vec<u64> = []
+    last_parent: Option<u64> = .None
+    last_covered: bool = false
+}
+
+priv fn plan_has_present_ancestor(tree: Tree, ix: u64, present: Set<u64>, mut cache: PlanCoverCache) -> bool {
+    let .Some(parent) = tree.nodes[ix].parent else { return false }
+    if cache.last_parent is .Some(lp) && lp == parent { return cache.last_covered }
+    if present.contains(parent) {
+        cache.last_parent = .Some(parent)
+        cache.last_covered = true
+        return true
+    }
+    if parent == 0 && tree.nodes[0].parent.is_none() {
+        cache.last_parent = .Some(0)
+        cache.last_covered = false
+        return false
+    }
+    let has_covered = !cache.covered.is_empty()
+    let has_uncovered = !cache.uncovered.is_empty()
+    if has_covered && cache.covered.contains(parent) {
+        cache.last_parent = .Some(parent)
+        cache.last_covered = true
+        return true
+    }
+    if has_uncovered && cache.uncovered.contains(parent) {
+        cache.last_parent = .Some(parent)
+        cache.last_covered = false
+        return false
+    }
+    let max_steps = tree.nodes.len()
+    cache.trail.clear()
+    cache.trail.push(parent)
+    let at = tree.nodes[parent].parent
+    let result = false
+    while at is .Some(p) {
+        if present.contains(p) || (has_covered && cache.covered.contains(p)) {
+            result = true
+            break
+        }
+        if has_uncovered && cache.uncovered.contains(p) {
+            break
+        }
+        if cache.trail.len() >= max_steps { break }
+        cache.trail.push(p)
+        at = tree.nodes[p].parent
+    }
+    if result {
+        for n in cache.trail { let _ = cache.covered.insert(n) }
+    } else {
+        for n in cache.trail { let _ = cache.uncovered.insert(n) }
+    }
+    cache.last_parent = .Some(parent)
+    cache.last_covered = result
+    result
+}
+
+priv struct PlanPathCache {
+    last_parent: Option<u64> = .None
+    last_parent_path: str = ""
+    last_parent_in_map: bool = false
+    prev_hit: Option<u64> = .None
+    dir_paths: Map<u64, str> = Map.new()
+    seen_anc: Set<u64> = Set.new()
+    stack: Vec<u64> = []
+}
+
+priv fn plan_join_child_path(parent_path: str, name: str) -> str {
+    let need_slash = !parent_path.is_empty() && !parent_path.ends_with("/")
+    let extra: u64 = if need_slash { 1 } else { 0 }
+    let out = std.bytes.Bytes.with_capacity(parent_path.len() + extra + name.len())
+    out.push_str(parent_path)
+    if need_slash { out.push_byte('/') }
+    out.push_str(name)
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+priv fn plan_build_path_from(tree: Tree, base_path: str, trail: Vec<u64>) -> str {
+    let total_len = base_path.len()
+    let k = trail.len()
+    while k > 0 {
+        k -= 1
+        total_len += tree.nodes[trail[k]].name.len() + 1
+    }
+    let out = std.bytes.Bytes.with_capacity(total_len)
+    out.push_str(base_path)
+    let need_slash = !base_path.is_empty() && !base_path.ends_with("/")
+    let i = trail.len()
+    while i > 0 {
+        i -= 1
+        let name = tree.nodes[trail[i]].name
+        if need_slash { out.push_byte('/') }
+        out.push_str(name)
+        if !name.is_empty() { need_slash = name.byte(name.len() - 1) != '/' }
+        else if need_slash { need_slash = false }
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+priv fn plan_compute_dir_path(tree: Tree, dir_ix: u64, mut cache: PlanPathCache) -> str {
+    cache.stack.clear()
+    let has_map = !cache.dir_paths.is_empty()
+    let at = dir_ix
+    loop {
+        let .Some(p) = tree.nodes[at].parent else {
+            return plan_build_path_from(tree, tree.root_path, cache.stack)
+        }
+        if has_map {
+            if cache.dir_paths.get_view(at) is .Some(base_path) {
+                return plan_build_path_from(tree, base_path, cache.stack)
+            }
+        }
+        if at != dir_ix && !cache.seen_anc.insert(at) {
+            let anc_stack: Vec<u64> = [at]
+            let anc = p
+            let shared_path = loop {
+                let .Some(ap) = tree.nodes[anc].parent else {
+                    break plan_build_path_from(tree, tree.root_path, anc_stack)
+                }
+                if has_map {
+                    if cache.dir_paths.get_view(anc) is .Some(base_path) {
+                        break plan_build_path_from(tree, base_path, anc_stack)
+                    }
+                }
+                anc_stack.push(anc)
+                anc = ap
+            }
+            let result = plan_build_path_from(tree, shared_path, cache.stack)
+            cache.dir_paths.insert(at, move shared_path)
+            return result
+        }
+        cache.stack.push(at)
+        at = p
+    }
+}
+
+priv fn plan_path_of_cached(tree: Tree, ix: u64, allow_hints: bool, mut cache: PlanPathCache) -> str {
+    let .Some(parent) = tree.nodes[ix].parent else { return tree.root_path.clone() }
+    let name = tree.nodes[ix].name
+    if parent == 0 || tree.nodes[parent].parent.is_none() {
+        return plan_join_child_path(tree.root_path, name)
+    }
+    if cache.last_parent is .Some(lp) && lp == parent {
+        return plan_join_child_path(cache.last_parent_path, name)
+    }
+    if !cache.dir_paths.is_empty() {
+        if cache.dir_paths.get_view(parent) is .Some(parent_path) {
+            let result = plan_join_child_path(parent_path, name)
+            if cache.prev_hit is .Some(ph) && ph == parent {
+                let promoted = parent_path.to_owned()
+                if cache.last_parent is .Some(old_p) && !cache.last_parent_in_map {
+                    if !allow_hints || tree.nodes[old_p].children.len() > 1 {
+                        let evicted = ""
+                        std.mem.swap(mut evicted, mut cache.last_parent_path)
+                        cache.dir_paths.insert(old_p, move evicted)
+                    }
+                }
+                cache.last_parent = .Some(parent)
+                cache.last_parent_path = move promoted
+                cache.last_parent_in_map = true
+                cache.prev_hit = .None
+            } else {
+                cache.prev_hit = .Some(parent)
+            }
+            return result
+        }
+    }
+    cache.prev_hit = .None
+    let is_first = cache.last_parent.is_none()
+    if cache.last_parent is .Some(old_p) && !cache.last_parent_in_map {
+        if !allow_hints || tree.nodes[old_p].children.len() > 1 {
+            let evicted = ""
+            std.mem.swap(mut evicted, mut cache.last_parent_path)
+            cache.dir_paths.insert(old_p, move evicted)
+        }
+    }
+    let parent_path = if is_first { tree.path_of(parent) } else { plan_compute_dir_path(tree, parent, mut cache) }
+    let result = plan_join_child_path(parent_path, name)
+    cache.last_parent = .Some(parent)
+    cache.last_parent_path = move parent_path
+    cache.last_parent_in_map = false
+    result
+}
+
+priv fn plan_emit_root_with_path(mut plan: ReclaimPlan, tree: Tree, ix: u64, move path: str) {
+    plan.paths.push(move path)
+    let di: Option<u64> = if tree.nodes[ix].kind == .Dir { add_pruned_root(mut plan.pruned, tree, ix) } else { .None }
+    plan.pruned.roots.push(di)
+}
+
 priv fn build_reclaim_plan(tree: Tree, nodes: Vec<u64>, allow_hints: bool) -> ReclaimPlan {
     let plan = ReclaimPlan {}
+    let n = nodes.len()
+    if n == 0 { return plan }
     if !allow_hints {
-        for ix in nodes { plan.paths.push(tree.path_of(ix)) }
+        plan.paths = Vec.with_capacity<str>(n)
+        if n <= 4 {
+            for ix in nodes { plan.paths.push(tree.path_of(ix)) }
+            return plan
+        }
+        let path_cache = PlanPathCache {}
+        for ix in nodes {
+            plan.paths.push(plan_path_of_cached(tree, ix, false, mut path_cache))
+        }
         return plan
     }
-    let roots: Vec<u64> = []
-    if nodes.len() == 1 {
+    let node_count = tree.nodes.len()
+    if n == 1 {
         let ix = nodes[0]
-        if ix < tree.nodes.len() && tree.is_attached(ix) { roots.push(ix) }
-    } else {
-        let present = Set.with_capacity<u64>(nodes.len())
-        let unique = Vec.with_capacity<u64>(nodes.len())
-        for ix in nodes {
-            if ix < tree.nodes.len() && tree.is_attached(ix) && present.insert(ix) { unique.push(ix) }
-        }
-        for ix in unique {
-            let covered = false
-            let at = tree.nodes[ix].parent
-            while at is .Some(p) {
-                if present.contains(p) { covered = true; break }
-                at = tree.nodes[p].parent
+        if ix < node_count && tree.is_attached(ix) {
+            if tree.nodes[ix].exclusive {
+                plan.known_freed = tree.nodes[ix].size
+            } else {
+                plan_emit_root_with_path(mut plan, tree, ix, tree.path_of(ix))
             }
-            if !covered { roots.push(ix) }
+        }
+        return plan
+    }
+    if n <= 4 {
+        let kept: [u64; 4] = [0; 4]
+        let kept_len: u64 = 0
+        for ix in nodes {
+            if ix >= node_count { continue }
+            let dup = for j in 0..kept_len {
+                if kept[j] == ix { break true }
+            } else { false }
+            if dup { continue }
+            if tree.is_attached(ix) {
+                kept[kept_len] = ix
+                kept_len += 1
+            }
+        }
+        for i in 0..kept_len {
+            let ix = kept[i]
+            let covered = false
+            if kept_len > 1 {
+                let at = tree.nodes[ix].parent
+                while at is .Some(p) {
+                    let hit = for j in 0..kept_len {
+                        if kept[j] == p { break true }
+                    } else { false }
+                    if hit { covered = true; break }
+                    at = tree.nodes[p].parent
+                }
+            }
+            if !covered {
+                if tree.nodes[ix].exclusive {
+                    plan.known_freed += tree.nodes[ix].size
+                } else {
+                    plan_emit_root_with_path(mut plan, tree, ix, tree.path_of(ix))
+                }
+            }
+        }
+        return plan
+    }
+    let present = Set.with_capacity<u64>(n)
+    let unique = Vec.with_capacity<u64>(n)
+    let attach_cache = PlanAttachCache {}
+    for ix in nodes {
+        if plan_is_attached_cached(tree, ix, mut attach_cache) && present.insert(ix) {
+            unique.push(ix)
         }
     }
-    for ix in roots {
+    if unique.is_empty() { return plan }
+    if present.contains(0) && tree.nodes[0].parent.is_none() {
+        if tree.nodes[0].exclusive {
+            plan.known_freed = tree.nodes[0].size
+        } else {
+            plan_emit_root_with_path(mut plan, tree, 0, tree.root_path.clone())
+        }
+        return plan
+    }
+    let cover_cache = PlanCoverCache {}
+    let path_cache = PlanPathCache {}
+    for ix in unique {
+        if plan_has_present_ancestor(tree, ix, present, mut cover_cache) { continue }
         if tree.nodes[ix].exclusive {
             plan.known_freed += tree.nodes[ix].size
         } else {
-            plan.paths.push(tree.path_of(ix))
-            let di: Option<u64> = if tree.nodes[ix].kind == .Dir { add_pruned_root(mut plan.pruned, tree, ix) } else { .None }
-            plan.pruned.roots.push(di)
+            let path = plan_path_of_cached(tree, ix, true, mut path_cache)
+            plan_emit_root_with_path(mut plan, tree, ix, move path)
         }
     }
     plan

@@ -981,3 +981,277 @@ test "BulkFb unavailable bulk on one selection root cannot hide sharing on the n
         assert fault.calls.load(.Relaxed) >= 2
     }
 }
+
+// Reference copy of origin/main's build_reclaim_plan for bit-exact parity testing.
+priv fn plan_ref_build_reclaim_plan(tree: Tree, nodes: Vec<u64>, allow_hints: bool) -> ReclaimPlan {
+    let plan = ReclaimPlan {}
+    if !allow_hints {
+        for ix in nodes { plan.paths.push(tree.path_of(ix)) }
+        return plan
+    }
+    let roots: Vec<u64> = []
+    if nodes.len() == 1 {
+        let ix = nodes[0]
+        if ix < tree.nodes.len() && tree.is_attached(ix) { roots.push(ix) }
+    } else {
+        let present = Set.with_capacity<u64>(nodes.len())
+        let unique = Vec.with_capacity<u64>(nodes.len())
+        for ix in nodes {
+            if ix < tree.nodes.len() && tree.is_attached(ix) && present.insert(ix) { unique.push(ix) }
+        }
+        for ix in unique {
+            let covered = false
+            let at = tree.nodes[ix].parent
+            while at is .Some(p) {
+                if present.contains(p) { covered = true; break }
+                at = tree.nodes[p].parent
+            }
+            if !covered { roots.push(ix) }
+        }
+    }
+    for ix in roots {
+        if tree.nodes[ix].exclusive {
+            plan.known_freed += tree.nodes[ix].size
+        } else {
+            plan.paths.push(tree.path_of(ix))
+            let di: Option<u64> = if tree.nodes[ix].kind == .Dir { add_pruned_root(mut plan.pruned, tree, ix) } else { .None }
+            plan.pruned.roots.push(di)
+        }
+    }
+    plan
+}
+
+priv fn plan_assert_parity(tree: Tree, nodes: Vec<u64>, allow_hints: bool) {
+    let got = build_reclaim_plan(tree, nodes, allow_hints)
+    let want = plan_ref_build_reclaim_plan(tree, nodes, allow_hints)
+    assert hex_plan_eq(got, want)
+}
+
+priv fn plan_make_deep_tree(root_path: str, depth: u64, branches: u64, files_per_branch: u64, tracked: bool) -> Tree {
+    let nodes: Vec<Node> = [Node { name: "root", kind: .Dir, size: 1024 }]
+    let stem = if depth > 3 { depth - 3 } else { 0 }
+    let cur: u64 = 0
+    for d in 0..stem {
+        let ix = nodes.len()
+        nodes.push(Node { name: "s$d", kind: .Dir, size: 512, parent: .Some(cur) })
+        nodes[cur].children.push(ix)
+        cur = ix
+    }
+    for b in 0..branches {
+        let b_cur = cur
+        let sub_depth = depth - stem
+        for sd in 0..sub_depth {
+            let ix = nodes.len()
+            let excl = sd + 1 == sub_depth && (b % 5 == 0)
+            let name = if b == 3 && sd == 0 { "bad\u{fffd}b$b" } else { "b${b}_d$sd" }
+            nodes.push(Node { name, kind: .Dir, size: 4096 + b * 16, exclusive: excl, parent: .Some(b_cur) })
+            nodes[b_cur].children.push(ix)
+            b_cur = ix
+        }
+        // Add an exclusive child dir and a non-exclusive child dir on some branches for pruning coverage.
+        if b % 3 == 0 {
+            let ed = nodes.len()
+            nodes.push(Node { name: "excl_child", kind: .Dir, size: 8192, exclusive: true, parent: .Some(b_cur) })
+            nodes[b_cur].children.push(ed)
+        }
+        for f in 0..files_per_branch {
+            let ix = nodes.len()
+            let excl = ((b + f) & 1) == 0
+            let kind = if f == 0 { Kind.Other } else { Kind.File }
+            nodes.push(Node { name: "f${b}_$f", kind, size: 4096 * (f + 1), exclusive: excl, parent: .Some(b_cur) })
+            nodes[b_cur].children.push(ix)
+        }
+    }
+    let tree = Tree { root_path: root_path.clone(), nodes, has_exclusive_tracked: false }
+    if tracked { hex_plan_compute_has_exclusive(mut tree) }
+    tree
+}
+
+test "plan_parity covers empty, tiny, root, deep, duplicates, parent-child orders, detached and OOB" {
+    // 1. Empty tree & single-node trees (both "/" and "/tmp/x").
+    let empty_tree = Tree { root_path: "/empty", nodes: [] }
+    plan_assert_parity(empty_tree, [], true)
+    plan_assert_parity(empty_tree, [], false)
+    plan_assert_parity(empty_tree, [0], true)
+    plan_assert_parity(empty_tree, [0, 1, 2, 3, 4], true)
+
+    for rp in ["/", "/tmp/x", "/tmp/x/", ""] {
+        let single_non_excl = Tree { root_path: rp.clone(), nodes: [Node { name: "r", kind: .Dir, size: 123 }] }
+        let single_excl = Tree { root_path: rp.clone(), nodes: [Node { name: "r", kind: .Dir, size: 456, exclusive: true }] }
+        let queries: Vec<Vec<u64>> = [[], [0], [0, 0], [0, 0, 0, 0], [0, 0, 0, 0, 0]]
+        for query in queries {
+            plan_assert_parity(single_non_excl, query, true)
+            plan_assert_parity(single_non_excl, query, false)
+            plan_assert_parity(single_excl, query, true)
+            plan_assert_parity(single_excl, query, false)
+        }
+        // OOB + valid mix for allow_hints = true.
+        plan_assert_parity(single_non_excl, [99], true)
+        plan_assert_parity(single_non_excl, [99, 0, 100, 0], true)
+        plan_assert_parity(single_non_excl, [99, 100, 101, 102, 103, 0], true)
+    }
+
+    // 2. Depth 1 and depth 200 trees across "/" and "/tmp/x", tracked and untracked.
+    for rp in ["/", "/tmp/x"] {
+        for tracked in [false, true] {
+            let t1 = plan_make_deep_tree(rp, 1, 6, 4, tracked)
+            let d1_nodes: Vec<u64> = []
+            for i in 1..t1.nodes.len() { d1_nodes.push(i) }
+            for k in [0u64, 1, 2, 4, 5, d1_nodes.len()] {
+                let slice: Vec<u64> = []
+                for j in 0..k { slice.push(d1_nodes[j]) }
+                plan_assert_parity(t1, slice, true)
+                plan_assert_parity(t1, slice, false)
+            }
+            // Exact path_of parity on every node in depth-1 tree.
+            let p_cache = PlanPathCache {}
+            for i in 0..t1.nodes.len() {
+                assert plan_path_of_cached(t1, i, false, mut p_cache) == t1.path_of(i)
+            }
+
+            let deep = plan_make_deep_tree(rp, 200, 4, 10, tracked)
+            // Add detached tombstone nodes (depth 1 and depth 30 detached subtree + OOB parent).
+            let ghost_root = deep.nodes.len()
+            deep.nodes.push(Node { name: "ghost_root", kind: .Dir, size: 777, exclusive: true, parent: .None })
+            let g_cur = ghost_root
+            for gd in 0..30 {
+                let ix = deep.nodes.len()
+                deep.nodes.push(Node { name: "g$gd", kind: .Dir, size: 111, parent: .Some(g_cur) })
+                deep.nodes[g_cur].children.push(ix)
+                g_cur = ix
+            }
+            let ghost_leaf = g_cur
+            let ghost_oob_parent = deep.nodes.len()
+            deep.nodes.push(Node { name: "bad_p", kind: .File, size: 99, parent: .Some(999999) })
+
+            let leaf_a = deep.nodes.len() - 35
+            let parent_a = deep.nodes[leaf_a].parent ?? 0
+            let gp_a = deep.nodes[parent_a].parent ?? 0
+            let leaf_b = leaf_a - 1
+            let leaf_c = leaf_a - 2
+            let leaf_d = leaf_a - 15
+
+            // Small sizes (1, 2, 3, 4) with parent+child in BOTH orders, duplicates, detached, OOB.
+            let small_cases: Vec<Vec<u64>> = [
+                [leaf_a],
+                [parent_a, leaf_a],
+                [leaf_a, parent_a],
+                [gp_a, parent_a, leaf_a],
+                [leaf_a, leaf_b, gp_a, leaf_c],
+                [leaf_a, leaf_a, leaf_b, leaf_b],
+                [ghost_leaf, leaf_a, ghost_root, leaf_b],
+                [ghost_oob_parent, 888888, leaf_a, parent_a],
+                [leaf_a, 0, parent_a, leaf_d],
+                [0, leaf_a, parent_a, leaf_d],
+            ]
+            for sc in small_cases {
+                plan_assert_parity(deep, sc, true)
+            }
+            // allow_hints = false on valid in-bounds indices (including detached with valid .None root!).
+            let no_hint_cases: Vec<Vec<u64>> = [
+                [leaf_a],
+                [parent_a, leaf_a],
+                [leaf_a, parent_a],
+                [leaf_a, leaf_b, gp_a, leaf_c],
+                [ghost_leaf, leaf_a, ghost_root, leaf_b, leaf_c, leaf_d],
+            ]
+            for sc in no_hint_cases {
+                plan_assert_parity(deep, sc, false)
+            }
+
+            // Large mixed batch (>4 nodes): all leaves + duplicates + ancestors in both orders + detached + OOB.
+            let large: Vec<u64> = []
+            for i in 1..deep.nodes.len() {
+                if i != ghost_oob_parent { large.push(i) }
+            }
+            // Reversed order (children before parents) + duplicates + OOB.
+            let large_rev: Vec<u64> = []
+            let k = large.len()
+            while k > 0 {
+                k -= 1
+                large_rev.push(large[k])
+            }
+            large_rev.push(leaf_a)
+            large_rev.push(ghost_leaf)
+            large_rev.push(ghost_oob_parent)
+            large_rev.push(777777)
+
+            plan_assert_parity(deep, large, true)
+            plan_assert_parity(deep, large, false)
+            plan_assert_parity(deep, large_rev, true)
+
+            // Root 0 included in a large batch (both first and last).
+            let with_root_first: Vec<u64> = [0, leaf_a, leaf_b, leaf_c, leaf_d, parent_a, ghost_leaf]
+            let with_root_last: Vec<u64> = [leaf_a, leaf_b, leaf_c, leaf_d, parent_a, ghost_leaf, 0]
+            plan_assert_parity(deep, with_root_first, true)
+            plan_assert_parity(deep, with_root_last, true)
+        }
+    }
+}
+
+test "plan_parity covers 500-node interleaved branches, single-child stems, and cycle guard" {
+    // 1. 500-node interleaved multi-branch batch (exercises dir_paths, prev_hit promotion, seen_anc LCA).
+    let tree = plan_make_deep_tree("/tmp/interleaved", 45, 25, 20, true)
+    let branches_files: Vec<Vec<u64>> = []
+    for _ in 0..25 { branches_files.push([]) }
+    for i in 1..tree.nodes.len() {
+        if tree.nodes[i].kind != .Dir {
+            let b = (i * 7) % 25
+            branches_files[b].push(i)
+        }
+    }
+    // Interleave round-robin, plus bursts of 3 consecutive hits to trigger prev_hit promotion.
+    let interleaved: Vec<u64> = []
+    for round in 0..20 {
+        for b in 0..25 {
+            if round < branches_files[b].len() {
+                interleaved.push(branches_files[b][round])
+                if round == 5 && b % 4 == 0 {
+                    interleaved.push(branches_files[b][round])
+                    interleaved.push(branches_files[b][round])
+                }
+            }
+        }
+    }
+    assert interleaved.len() >= 500
+    plan_assert_parity(tree, interleaved, true)
+    plan_assert_parity(tree, interleaved, false)
+
+    // 2. Single-child leaf directories hanging off a deep shared stem (tests seen_anc + children.len() == 1).
+    let nodes: Vec<Node> = [Node { name: "r", kind: .Dir, size: 0 }]
+    let stem: u64 = 0
+    for d in 0..100 {
+        let ix = nodes.len()
+        nodes.push(Node { name: "st$d", kind: .Dir, size: 10, parent: .Some(stem) })
+        nodes[stem].children.push(ix)
+        stem = ix
+    }
+    let solo_leaves: Vec<u64> = []
+    for i in 0..120 {
+        let d_ix = nodes.len()
+        nodes.push(Node { name: "solo_d$i", kind: .Dir, size: 10, parent: .Some(stem) })
+        nodes[stem].children.push(d_ix)
+        let f_ix = nodes.len()
+        nodes.push(Node { name: "only_file", kind: .File, size: 4096, exclusive: false, parent: .Some(d_ix) })
+        nodes[d_ix].children.push(f_ix)
+        solo_leaves.push(f_ix)
+    }
+    let solo_tree = Tree { root_path: "/tmp/solo", nodes }
+    plan_assert_parity(solo_tree, solo_leaves, true)
+    plan_assert_parity(solo_tree, solo_leaves, false)
+
+    // 3. Cycle guard in plan_is_attached_cached terminates cleanly and returns false.
+    let cyc_nodes: Vec<Node> = [
+        Node { name: "root", kind: .Dir, size: 0 },
+        Node { name: "a", kind: .Dir, size: 0, parent: .Some(2) },
+        Node { name: "b", kind: .Dir, size: 0, parent: .Some(1) },
+        Node { name: "c", kind: .File, size: 0, parent: .Some(1) },
+    ]
+    let cyc_tree = Tree { root_path: "/cyc", nodes: cyc_nodes }
+    let ac = PlanAttachCache {}
+    assert plan_is_attached_cached(cyc_tree, 0, mut ac)
+    assert !plan_is_attached_cached(cyc_tree, 1, mut ac)
+    assert !plan_is_attached_cached(cyc_tree, 2, mut ac)
+    assert !plan_is_attached_cached(cyc_tree, 3, mut ac)
+    assert !plan_is_attached_cached(cyc_tree, 4, mut ac)
+}
