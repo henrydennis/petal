@@ -755,7 +755,7 @@ priv fn discover_projects_dir(dir: std.os.DirFd, path: str, depth: u64, bases: B
             },
             name => {
                 if !(name == "System" && off_limits(bases, child_path)) && !entry.dataless &&
-                    !(rules.skip_empty && entry.empty_readable && !(depth < 4 && is_tcc_candidate(name))) {
+                    !(rules.skip_empty && entry.empty_readable && !is_tcc_candidate(name)) {
                     children.push(ProjectChild { name: move entry.name, path: move child_path, kind: .Recurse })
                 }
             },

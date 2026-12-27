@@ -466,7 +466,7 @@ priv fn fold_totals_dir(mut buffer: std.bytes.Bytes, dir: std.os.DirFd, mut path
             }
             let skipped = false
             if admitted && rules.skip_empty && listing.entries[i].empty_readable &&
-                !(child_depth <= 4 && is_tcc_candidate(listing.entries[i].name)) {
+                !is_tcc_candidate(listing.entries[i].name) {
                 let is_target = false
                 if has_targets {
                     push_path_segment(mut path_buf, listing.entries[i].name)
@@ -710,7 +710,7 @@ priv fn walk_open(tree: std.sync.Mutex<ScanTree>, mut buffer: std.bytes.Bytes, d
         if listing.entries[i].is_dir {
             let dev = listing.entries[i].id.dev
             let can_skip = rules.skip_empty && listing.entries[i].empty_readable &&
-                !(child_depth <= 4 && is_tcc_candidate(listing.entries[i].name))
+                !is_tcc_candidate(listing.entries[i].name)
             let path = if can_skip && !need_empty_path { "" } else { std.path.join(job.path, listing.entries[i].name) }
             let admitted = if can_skip && !need_empty_path {
                 dev == rules.device || dev == rules.data_device

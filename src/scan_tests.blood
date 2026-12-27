@@ -1365,3 +1365,23 @@ test "EmptyDir skips readable empty dirs, enforces TCC guard, and matches non-sk
         }
     }
 }
+
+test "EmptyDir checks protected names past the fourth level and still skips ordinary siblings" {
+    provide { RealTime, Darwin, std.sys.Host, std.os.Libc, ScanSys, std.tasks.PoolTasks, UserHome("") } {
+        let tmp = std.r#test.TempDir.with_prefix("petal-ed-nested")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+        let home = "$root/System/Volumes/Data/Users/test"
+        std.sys.Fs.make_dir_all("$home/Desktop")?
+        std.sys.Fs.make_dir_all("$home/Library/Mail")?
+        std.sys.Fs.make_dir_all("$home/Library/Messages")?
+        std.sys.Fs.make_dir_all("$home/ordinary")?
+        let modes: Vec<ScanMode> = [.Full, .Live, .Findings, .Report(0), .Report(1)]
+        for mode in modes {
+            let (fast, _, skipped) = empty_dir_scan_with_progress(root, mode, true)
+            let (reference, _, _) = empty_dir_scan_with_progress(root, mode, false)
+            empty_dir_assert_trees_eq(fast, reference)
+            assert skipped == 1
+        }
+    }
+}

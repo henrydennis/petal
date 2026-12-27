@@ -585,6 +585,109 @@ test "FreesFast Data volume mount exclusions align across admits, admits_bytes, 
     }
 }
 
+priv fn adapt_tgt_build_attr_buf(name: str, ret_cmn: u32, ret_file: u32, objtype: u32,
+                                 dev: u32, ino: u64, nlink: u32, alloc_size: u64,
+                                 override_total: u32 = 0) -> Vec<u8> {
+    let raw_name = std.bytes.of_str(name)
+    let body: u64 = if objtype == 2 { 52 } else { 64 }
+    let rec_len = body + raw_name.len() + 1
+    let buf = Vec.filled<u8>(rec_len, 0)
+    buf.put_u32_le(0, if override_total > 0 { override_total } else { rec_len.to_u32() })
+    buf.put_u32_le(4, ret_cmn)
+    buf.put_u32_le(16, ret_file)
+    buf.put_u32_le(24, (body - 24).to_u32())
+    buf.put_u32_le(28, (raw_name.len() + 1).to_u32())
+    buf.put_u32_le(32, dev)
+    buf.put_u32_le(36, objtype)
+    buf.put_u32_le(40, 0)
+    buf.put_u64_le(44, ino)
+    if objtype != 2 && (ret_file & 1) != 0 { buf.put_u32_le(52, nlink) }
+    if objtype != 2 && (ret_file & 4) != 0 { buf.put_u64_le(56, alloc_size) }
+    for i in 0..raw_name.len() { buf[body + i] = raw_name[i] }
+    buf[body + raw_name.len()] = 0
+    buf
+}
+
+test "AdaptTgt targeted_entry_at covers regular, missing, symlink, dir, hardlink, case/Unicode mismatch, long names, and fallback" {
+    provide { ScanSys, std.os.Libc, std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("petal-pr-at-dirlist")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = temp.path()
+        scan_file("$root/empty.bin", 0)?
+        scan_file("$root/reg.bin", 16384)?
+        std.os.link_bytes("$root/reg.bin", "$root/hardlink.bin")?
+        std.sys.Fs.make_dir_all("$root/subdir")?
+        std.os.symlink("$root/reg.bin", "$root/sym_file")?
+        std.os.symlink("$root/subdir", "$root/sym_dir")?
+        std.os.symlink("$root/no_such_target", "$root/sym_dangling")?
+        scan_file("$root/MixedCase.txt", 4096)?
+        scan_file("$root/caf\u{00e9}.txt", 4096)?
+        let long_name = "long_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.bin"
+        assert long_name.len() > 200
+        scan_file("$root/$long_name", 8192)?
+
+        let dir = std.os.DirFd.open_dir_nofollow(root)?
+        defer std.os.DirFd.close_quiet(move dir)
+
+        // 1. Regular files, hardlinks, symlinks, dirs, and >200B names agree with entry_at.
+        let matching_names: Vec<str> = [
+            "empty.bin", "reg.bin", "hardlink.bin", "subdir",
+            "sym_file", "sym_dir", "sym_dangling", "MixedCase.txt",
+            "caf\u{00e9}.txt", long_name.clone(),
+        ]
+        for nm in matching_names {
+            let .Found(got) = targeted_entry_at(dir, nm) else { assert false; return }
+            let .Found(want) = entry_at(dir, nm) else { assert false; return }
+            assert got.is_dir == want.is_dir
+            assert got.id == want.id
+            assert got.dataless == want.dataless
+            if !got.is_dir {
+                assert got.nlink == want.nlink
+                assert got.size == want.size
+            }
+        }
+        let .Found(hl) = targeted_entry_at(dir, "hardlink.bin") else { assert false; return }
+        assert !hl.is_dir && hl.nlink == 2 && hl.size >= 16384
+        let .Found(sd) = targeted_entry_at(dir, "subdir") else { assert false; return }
+        assert sd.is_dir
+        let .Found(sf) = targeted_entry_at(dir, "sym_dir") else { assert false; return }
+        assert !sf.is_dir && sf.nlink == 1 && sf.size == 0
+
+        // 2. Missing file returns .Missing; empty or embedded-NUL names return .Error.
+        assert targeted_entry_at(dir, "does_not_exist.bin") is .Missing
+        assert targeted_entry_at(dir, "") is .Error
+        assert targeted_entry_at(dir, "reg.bin\u{0}bad") is .Error
+
+        // 3. Case-only mismatch and Unicode NFD vs NFC mismatch return .Mismatch.
+        assert targeted_entry_at(dir, "mixedcase.txt") is .Mismatch
+        assert targeted_entry_at(dir, "cafe\u{0301}.txt") is .Mismatch
+
+        // 4. Fallback path on ENOTSUP, DARWIN_EOPNOTSUPP, and EINVAL agrees with primary path.
+        for code in [std.os.ENOTSUP, DARWIN_EOPNOTSUPP, std.os.EINVAL] {
+            let .Found(fb_reg) = targeted_entry_at_impl(dir, "reg.bin", code) else { assert false; return }
+            let .Found(pr_reg) = targeted_entry_at(dir, "reg.bin") else { assert false; return }
+            assert fb_reg.id == pr_reg.id && fb_reg.nlink == pr_reg.nlink && fb_reg.size == pr_reg.size
+            assert targeted_entry_at_impl(dir, "does_not_exist.bin", code) is .Missing
+            assert targeted_entry_at_impl(dir, "mixedcase.txt", code) is .Mismatch
+            assert targeted_entry_at_impl(dir, "cafe\u{0301}.txt", code) is .Mismatch
+        }
+        // Non-fallback errno (EACCES) returns .Error without falling back.
+        assert targeted_entry_at_impl(dir, "reg.bin", std.os.EACCES) is .Error
+
+        // 5. decode_targeted_attr_buf returns .None (triggering fallback) when ATTR_CMN_NAME or
+        //    ATTR_FILE_ALLOCSIZE is omitted (e.g. FAT32) or when FSOPT_REPORT_FULLSIZE indicates truncation.
+        let ok_buf = adapt_tgt_build_attr_buf("reg.bin", 0x8204000b, 5, 1, 7, 99, 1, 4096)
+        assert decode_targeted_attr_buf(ok_buf, "reg.bin") is .Some(.Found(_))
+        assert decode_targeted_attr_buf(ok_buf, "REG.BIN") is .Some(.Mismatch)
+        let no_name = adapt_tgt_build_attr_buf("reg.bin", 0x8204000a, 5, 1, 7, 99, 1, 4096)
+        assert decode_targeted_attr_buf(no_name, "reg.bin").is_none()
+        let no_alloc = adapt_tgt_build_attr_buf("reg.bin", 0x8204000b, 1, 1, 7, 99, 1, 0)
+        assert decode_targeted_attr_buf(no_alloc, "reg.bin").is_none()
+        let trunc = adapt_tgt_build_attr_buf("reg.bin", 0x8204000b, 5, 1, 7, 99, 1, 4096, 2048)
+        assert decode_targeted_attr_buf(trunc, "reg.bin").is_none()
+    }
+}
+
 priv fn empty_dir_build_rec(name: str, objtype: u32, dev: u32, ino: u64, st_fl: u32,
                             has_useraccess: bool, user_access: u32,
                             ret_dir: u32, dir_entry_count: u32, mnt_status: u32,
