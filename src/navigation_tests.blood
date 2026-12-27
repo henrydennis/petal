@@ -1977,13 +1977,31 @@ priv fn name_sort_assert_parity(names: Vec<str>, include_other: bool) {
             assert a.nav.rows[i].group == exp[i].1
             assert a.nav.rows[i].depth == 0
         }
-        // Warm sort_cache hit after layout round-trip.
+        // The layout round-trip reuses stashed rows without looking up the sort cache.
         a.show_layout(.Orbit)
         a.show_layout(.Outline)
         assert a.nav.rows.len() == exp.len()
         for i in 0..exp.len() {
             assert a.nav.rows[i].ix == exp[i].0
             assert a.nav.rows[i].group == exp[i].1
+        }
+
+        // Discard both row buffers so a rebuild must use the packed entry.
+        if n >= SORT_CACHE_MIN_CHILDREN && n <= SORT_CACHE_MAX_ITEMS {
+            let clock = a.nav.sort_cache.clock
+            assert a.nav.sort_cache.entries.len() == 1
+            assert a.nav.sort_cache.entries[0].order == order
+            a.nav.rows.clear()
+            a.nav.rows_stash.clear()
+            a.nav.rows_key = .None
+            a.rebuild_rows()
+            assert a.nav.sort_cache.entries[0].used == clock + 1
+            assert a.nav.rows.len() == exp.len()
+            for i in 0..exp.len() {
+                assert a.nav.rows[i].ix == exp[i].0
+                assert a.nav.rows[i].group == exp[i].1
+                assert a.nav.rows[i].depth == 0
+            }
         }
     }
 }
