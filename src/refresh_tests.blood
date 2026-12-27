@@ -1504,3 +1504,99 @@ test "wide Session.refresh coalescing handles K=1, 16, 17, 100 and subdir, case,
         assert s.out_of_date && !s.refreshing && w.requests.try_recv().is_err()
     }
 }
+
+priv fn dir_lookup_wide_tree(root: str, n_files: u64) -> (Tree, u64, u64, u64) {
+    let nodes: Vec<Node> = Vec.with_capacity(n_files + 8)
+    nodes.push(Node { name: display_name(root), kind: .Dir, size: n_files * 1024 + 8192, children: [1], items: n_files + 2 })
+    nodes.push(Node { name: "wide", kind: .Dir, size: n_files * 1024 + 8192, parent: .Some(0), children: Vec.with_capacity(n_files + 4), items: n_files + 2 })
+    for i in 0..n_files {
+        let ix = nodes.len()
+        nodes[1].children.push(ix)
+        nodes.push(Node { name: "f_$i.bin", kind: .File, size: 1024, parent: .Some(1), items: 1 })
+    }
+    let like_dir = nodes.len()
+    nodes[1].children.push(like_dir)
+    nodes.push(Node { name: "like_dir", kind: .File, size: 4096, parent: .Some(1), items: 1 })
+    let present_dir = nodes.len()
+    nodes[1].children.push(present_dir)
+    nodes.push(Node { name: "present_dir", kind: .Dir, size: 4096, parent: .Some(1), children: [present_dir + 1], items: 1 })
+    nodes.push(Node { name: "inner.bin", kind: .File, size: 4096, parent: .Some(present_dir), items: 1 })
+    (Tree { root_path: root.clone(), nodes }, 1, like_dir, present_dir)
+}
+
+test "DirLookup refresh admin_paths, send_admin, and record_hardlink_dirs handle missing dirs, file-named-like-dir, root, and present dirs" {
+    provide { RealTime, Darwin, UserHome(""), std.sys.Host, std.os.Libc } {
+        let (tree, wide_ix, _like_dir, present_dir) = dir_lookup_wide_tree("/dlroot", 4200)
+        let w = Worker.new()
+        defer Worker.release(move w)
+        defer w.shutdown()
+
+        // 1. Session.refresh(admin_paths): missing dirs + file-named-like-dir do not block wide,
+        // while present_dir is blocked and root blocks everything.
+        let admin_paths: Vec<str> = []
+        for i in 0..20 { admin_paths.push("/dlroot/wide/missing_$i") }
+        admin_paths.push("/dlroot/wide/like_dir")
+        admin_paths.push("/dlroot/wide/present_dir")
+        let s = Session { root: "/dlroot", tree: tree.clone(), admin_paths }
+        let _ = s.file_changes.insert("/dlroot/wide/f_0.bin")
+        let _ = s.file_changes.insert("/dlroot/wide/present_dir/inner.bin")
+        s.refresh(w, 1000)
+        assert s.out_of_date && s.refreshing
+        let .Ok(req1) = w.requests.try_recv() else { assert false; return }
+        let .Refresh { stale: st1, .. } = req1.action else { assert false; return }
+        assert st1.len() == 1 && st1[0].ix == wide_ix && st1[0].files == ["f_0.bin"]
+
+        // Trailing slash "/dlroot/wide/" protects descendant present_dir via fallback_admin, not wide itself.
+        s.refreshing = false
+        s.out_of_date = false
+        s.admin_paths = ["/dlroot/wide/"]
+        let _ = s.file_changes.insert("/dlroot/wide/f_0.bin")
+        let _ = s.file_changes.insert("/dlroot/wide/present_dir/inner.bin")
+        s.refresh(w, 2000)
+        assert s.out_of_date && s.refreshing
+        let .Ok(req_ts) = w.requests.try_recv() else { assert false; return }
+        let .Refresh { stale: st_ts, .. } = req_ts.action else { assert false; return }
+        assert st_ts.len() == 1 && st_ts[0].ix == wide_ix && st_ts[0].files == ["f_0.bin"]
+
+        // Root path in admin_paths blocks everything (both non-slash root and "/" root).
+        s.refreshing = false
+        s.out_of_date = false
+        s.admin_paths = ["/dlroot"]
+        let _ = s.file_changes.insert("/dlroot/wide/f_1.bin")
+        s.refresh(w, 3000)
+        assert s.out_of_date && !s.refreshing && w.requests.try_recv().is_err()
+
+        let (slash_tree, _, _, _) = dir_lookup_wide_tree("/", 100)
+        let s_root = Session { root: "/", tree: move slash_tree, admin_paths: ["/"] }
+        let _ = s_root.file_changes.insert("/wide/f_0.bin")
+        s_root.refresh(w, 4000)
+        assert s_root.out_of_date && !s_root.refreshing && w.requests.try_recv().is_err()
+
+        // 2. Session.send_admin: ignores missing dirs & file-named-like-dir, includes root & present_dir.
+        let s_adm = Session { root: "/dlroot", tree: tree.clone(), admin_reading: true }
+        let unreadable: Vec<Unreadable> = []
+        for i in 0..20 { unreadable.push(Unreadable { path: "/dlroot/wide/missing_$i", whole: false, errors: 1 }) }
+        unreadable.push(Unreadable { path: "/dlroot/wide/like_dir", whole: false, errors: 1 })
+        unreadable.push(Unreadable { path: "/dlroot", whole: false, errors: 1 })
+        unreadable.push(Unreadable { path: "/dlroot/wide/present_dir", whole: true, errors: 2 })
+        s_adm.tree.unreadable = unreadable
+        s_adm.send_admin(w)
+        assert s_adm.asked.len() == 2
+        assert s_adm.asked[0].ix == 0 && !s_adm.asked[0].recursive
+        assert s_adm.asked[1].ix == present_dir && s_adm.asked[1].recursive
+        let .Ok(req_adm) = w.requests.try_recv() else { assert false; return }
+        let .Admin { job, .. } = req_adm.action else { assert false; return }
+        assert job.stale.len() == 2
+
+        // 3. record_hardlink_dirs: ignores missing dirs & file-named-like-dir, records root & present_dir.
+        let hl_tree = tree.clone()
+        let hl_paths: Vec<str> = []
+        for i in 0..20 { hl_paths.push("/dlroot/wide/missing_$i") }
+        hl_paths.push("/dlroot/wide/like_dir")
+        hl_paths.push("/dlroot")
+        hl_paths.push("/dlroot/wide/present_dir")
+        record_hardlink_dirs(mut hl_tree, hl_paths)
+        assert hl_tree.hardlink_dirs.len() == 2
+        assert hl_tree.hardlink_dirs.contains(0) && hl_tree.hardlink_dirs.contains(present_dir)
+    }
+}

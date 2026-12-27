@@ -41,7 +41,7 @@ pub fn Session.send_admin(mut s: Session, w: Worker) needs { Platform } {
     s.asked.clear()
     let lookup = FolderLookup { batch: s.tree.unreadable.len() >= 8 }
     for folder in s.tree.unreadable {
-        if lookup.find(s.tree, folder.path) is .Some(ix) && s.tree.nodes[ix].kind == .Dir {
+        if folder_lookup_find_dir(mut lookup, s.tree, folder.path) is .Some(ix) {
             s.asked.push(s.tree.stale(ix, folder.whole))
         }
     }

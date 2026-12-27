@@ -1470,3 +1470,206 @@ test "splice quarantine owner_cache cleanup evicts detached entries in both smal
         for kx in kept_ids { assert sb.findings_index.owner_cache.lookup(kx) == .Some(true) }
     }
 }
+
+priv fn dir_lookup_deep_tree(root: str, depth: u64, per_branch: u64) -> (Tree, Vec<u64>, Vec<u64>, u64, u64) {
+    let nodes: Vec<Node> = [Node { name: display_name(root), kind: .Dir, size: 0 }]
+    // Branch A (kept)
+    let cur_a: u64 = 0
+    for d in 0..depth {
+        let ix = nodes.len()
+        nodes[cur_a].children.push(ix)
+        nodes.push(Node { name: "a$d", kind: .Dir, size: per_branch * 1024, parent: .Some(cur_a), items: per_branch })
+        cur_a = ix
+    }
+    let keep_nodes: Vec<u64> = []
+    for i in 0..per_branch {
+        let ix = nodes.len()
+        nodes[cur_a].children.push(ix)
+        let kind: Kind = if i % 5 == 0 { .Dir } else { .File }
+        nodes.push(Node { name: "keep_$i", kind, size: 1024, parent: .Some(cur_a), items: 1 })
+        keep_nodes.push(ix)
+    }
+    // Branch B (mid ancestor will be detached)
+    let cur_b: u64 = 0
+    let drop_mid: u64 = 0
+    for d in 0..depth {
+        let ix = nodes.len()
+        nodes[cur_b].children.push(ix)
+        nodes.push(Node { name: "b$d", kind: .Dir, size: per_branch * 1024, parent: .Some(cur_b), items: per_branch })
+        if d == depth / 2 { drop_mid = ix }
+        cur_b = ix
+    }
+    let drop_nodes: Vec<u64> = []
+    for i in 0..per_branch {
+        let ix = nodes.len()
+        nodes[cur_b].children.push(ix)
+        let kind: Kind = if i % 5 == 0 { .Dir } else { .File }
+        nodes.push(Node { name: "drop_$i", kind, size: 1024, parent: .Some(cur_b), items: 1 })
+        drop_nodes.push(ix)
+    }
+    // Unrelated depth-1 folder for triggering non-structural splice.
+    let other_dir = nodes.len()
+    nodes[0].children.push(other_dir)
+    nodes.push(Node { name: "other", kind: .Dir, size: 1024, parent: .Some(0), children: [other_dir + 1], items: 1 })
+    nodes.push(Node { name: "ping.txt", kind: .File, size: 1024, parent: .Some(other_dir), items: 1 })
+    (Tree { root_path: root.clone(), nodes }, keep_nodes, drop_nodes, drop_mid, other_dir)
+}
+
+test "DirLookup selection_paths matches Tree.path_of bit-for-bit across root formats, depths, and mixed kinds" {
+    for root in ["/", "/tmp/foo", "/tmp/foo/", ""] {
+        let (tree, keep_nodes, drop_nodes, _, other_dir) = dir_lookup_deep_tree(root, 200, 25)
+        // Add depth-1 file & dir, depth-64 node (overflow boundary), detached node, and child of detached parent.
+        let top_file = tree.nodes.len()
+        tree.nodes[0].children.push(top_file)
+        tree.nodes.push(Node { name: "top.txt", kind: .File, size: 10, parent: .Some(0), items: 1 })
+        let top_dir = tree.nodes.len()
+        tree.nodes[0].children.push(top_dir)
+        tree.nodes.push(Node { name: "topdir", kind: .Dir, size: 10, parent: .Some(0), items: 1 })
+        let detached_solo = tree.nodes.len()
+        tree.nodes.push(Node { name: "orphan", kind: .File, size: 10, parent: .None, items: 1 })
+        let detached_parent = tree.nodes.len()
+        tree.nodes.push(Node { name: "gone_parent", kind: .Dir, size: 10, parent: .None })
+        let child_of_detached = tree.nodes.len()
+        tree.nodes.push(Node { name: "child_of_gone", kind: .File, size: 10, parent: .Some(detached_parent), items: 1 })
+
+        // Small collector (<= 16) and large collector (> 16, memoized path).
+        let small: Vec<u64> = [0, top_file, top_dir, 64, 65, keep_nodes[0], drop_nodes[0], detached_solo, child_of_detached]
+        let s_small = Session { root: root.clone(), tree: tree.clone(), collector: small.clone() }
+        let got_small = s_small.selection_paths()
+        assert got_small.len() == small.len()
+        for i in 0..small.len() { assert got_small[i] == tree.path_of(small[i]) }
+
+        let large: Vec<u64> = [0, top_file, top_dir, other_dir, 1, 63, 64, 65, 199, detached_solo, child_of_detached]
+        for ix in keep_nodes { large.push(ix) }
+        for ix in drop_nodes { large.push(ix) }
+        assert large.len() > 16
+        let s_large = Session { root: root.clone(), tree: tree.clone(), collector: large.clone() }
+        let got_large = s_large.selection_paths()
+        assert got_large.len() == large.len()
+        for i in 0..large.len() { assert got_large[i] == tree.path_of(large[i]) }
+        if root == "/" {
+            assert got_large[0] == "/"
+            assert got_large[1] == "/top.txt"
+            assert got_large[2] == "/topdir"
+        } else if root == "/tmp/foo" {
+            assert got_large[0] == "/tmp/foo"
+            assert got_large[1] == "/tmp/foo/top.txt"
+            assert got_large[2] == "/tmp/foo/topdir"
+        }
+    }
+}
+
+test "DirLookup exact_node_set memoized attachment matches scalar across ordered, unordered, duplicates, and detached subtrees" {
+    let (tree, keep_nodes, drop_nodes, drop_mid, _) = dir_lookup_deep_tree("/eroot", 200, 24)
+    let all_nodes: Vec<u64> = []
+    for ix in keep_nodes { all_nodes.push(ix) }
+    for ix in drop_nodes { all_nodes.push(ix) }
+    assert all_nodes.len() == 48
+
+    let s = Session { root: "/eroot", tree: tree.clone(), collector: all_nodes.clone() }
+    s.rebuild_collector_index()
+    let rev = all_nodes.clone()
+    rev.reverse()
+    let empty_set: Set<u64> = Set.new()
+
+    // Attached: ordered & unordered, with valid collector_set and with empty collector_set.
+    assert exact_node_set(s.tree, s.collector, s.collector_set, all_nodes)
+    assert exact_node_set(s.tree, s.collector, empty_set, all_nodes)
+    assert exact_node_set(s.tree, s.collector, s.collector_set, rev)
+    assert exact_node_set(s.tree, s.collector, empty_set, rev)
+
+    // Duplicate in nodes -> false in both ordered & unordered.
+    let dup_nodes = rev.clone()
+    dup_nodes[dup_nodes.len() - 1] = dup_nodes[0]
+    assert !exact_node_set(s.tree, s.collector, s.collector_set, dup_nodes)
+    assert !exact_node_set(s.tree, s.collector, empty_set, dup_nodes)
+
+    // Boundary n == 16 and n == 17.
+    let b16: Vec<u64> = []
+    let b17: Vec<u64> = []
+    for i in 0..16 { b16.push(keep_nodes[i]) }
+    for i in 0..17 { b17.push(keep_nodes[i]) }
+    let s16 = Session { root: "/eroot", tree: tree.clone(), collector: b16.clone() }
+    s16.rebuild_collector_index()
+    let s17 = Session { root: "/eroot", tree: tree.clone(), collector: b17.clone() }
+    s17.rebuild_collector_index()
+    let rev16 = b16.clone(); rev16.reverse()
+    let rev17 = b17.clone(); rev17.reverse()
+    assert exact_node_set(s16.tree, s16.collector, s16.collector_set, rev16)
+    assert exact_node_set(s17.tree, s17.collector, s17.collector_set, rev17)
+
+    // surveyed_collector_frees end-to-end with > 16 nodes at depth 200.
+    s.findings = [Finding {
+        title: "node_modules", blurb: "", safety: .Safe, size: 123456, allocated: 123456,
+        nodes: rev.clone(), pending: false, fix: .Trash,
+    }]
+    assert s.surveyed_collector_frees() == .Some(123456)
+
+    // Partially detached subtree (mid-chain ancestor detached while descendants still point to it).
+    s.tree.nodes[drop_mid].parent = .None
+    assert !exact_node_set(s.tree, s.collector, s.collector_set, all_nodes)
+    assert !exact_node_set(s.tree, s.collector, empty_set, all_nodes)
+    assert !exact_node_set(s.tree, s.collector, s.collector_set, rev)
+    assert !exact_node_set(s.tree, s.collector, empty_set, rev)
+    assert s.surveyed_collector_frees().is_none()
+
+    // Keeping only the attached branch still succeeds.
+    let s_keep = Session { root: "/eroot", tree: s.tree.clone(), collector: keep_nodes.clone() }
+    s_keep.rebuild_collector_index()
+    assert exact_node_set(s_keep.tree, s_keep.collector, s_keep.collector_set, keep_nodes)
+
+    // Single directly-detached leaf under an attached parent -> false.
+    s_keep.tree.nodes[keep_nodes[10]].parent = .None
+    assert !exact_node_set(s_keep.tree, s_keep.collector, s_keep.collector_set, keep_nodes)
+}
+
+test "DirLookup Session.splice memoized collector retention handles partially detached deep subtrees" {
+    provide { RealTime, Darwin, UserHome("/shome"), std.sys.Host, std.os.Libc } {
+        let (tree, keep_nodes, drop_nodes, drop_mid, other_dir) = dir_lookup_deep_tree("/sroot", 200, 25)
+        let top_keep = tree.nodes.len()
+        tree.nodes[0].children.push(top_keep)
+        tree.nodes.push(Node { name: "top_keep.bin", kind: .File, size: 512, parent: .Some(0), items: 1 })
+        let top_drop = tree.nodes.len()
+        tree.nodes[0].children.push(top_drop)
+        tree.nodes.push(Node { name: "top_drop.bin", kind: .File, size: 512, parent: .Some(0), items: 1 })
+
+        let col: Vec<u64> = [top_keep, top_drop]
+        for i in 0..25 {
+            col.push(keep_nodes[i])
+            col.push(drop_nodes[i])
+        }
+        assert col.len() == 52
+        let s = Session { root: "/sroot", tree: move tree, collector: col }
+        s.rebuild_collector_index()
+        s.collector_frees = .Some(99999)
+
+        // Detach drop_mid (taking all 25 drop_nodes with it) and delete top_drop via targeted root patch.
+        let read = FoldersRead { fresh: [
+            Fresh { ix: drop_mid, gone: true },
+            Fresh { ix: 0, targeted: true, files: [FilePatch { name: "top_drop.bin", present: false }] },
+        ] }
+        s.splice(move read, .None)
+
+        let expected: Vec<u64> = [top_keep]
+        for ix in keep_nodes { expected.push(ix) }
+        assert s.collector == expected
+        assert s.collector_set.len() == expected.len()
+        for ix in expected { assert s.collector_set.contains(ix) }
+        for ix in drop_nodes { assert !s.collector_set.contains(ix) }
+        assert !s.collector_set.contains(top_drop)
+        assert s.collector_frees.is_none()
+
+        // Synthetic partially detached ancestor (ancestor.parent = .None while children still point up)
+        // plus one directly detached leaf under an attached parent during an unrelated splice.
+        let cut_anc = s.tree.nodes[keep_nodes[0]].parent ?? 0
+        assert cut_anc != 0
+        let anc_parent = s.tree.nodes[cut_anc].parent ?? 0
+        s.tree.nodes[anc_parent].parent = .None
+        let read2 = FoldersRead { fresh: [
+            Fresh { ix: other_dir, targeted: true, files: [FilePatch { name: "ping.txt", present: true, size: 2048 }] },
+        ] }
+        s.splice(move read2, .None)
+        assert s.collector == [top_keep]
+        assert s.collector_set.len() == 1 && s.collector_set.contains(top_keep)
+    }
+}
