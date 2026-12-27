@@ -18,6 +18,8 @@ priv struct Rules {
     full_pool: bool = true,
     skip_empty: bool = true,
     empty_skipped: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64),
+    bulk_fallback: std.sync.Atomic<bool> = std.sync.Atomic.new(false),
+    bulk_fault: BulkFault = BulkFault {},
     has_hotspots: std.sync.Atomic<bool> = std.sync.Atomic.new(false),
     active_hotspots: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64),
     files: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64),
@@ -291,24 +293,28 @@ priv fn mark_cloud(progress: std.sync.Mutex<Progress>, job: ScanJob) {
 // from the same open directory, even if the first request advanced its
 // cursor. Ordinary metadata cannot establish exclusive ownership.
 priv fn retry_listing(dir: std.os.DirFd, mut buffer: std.bytes.Bytes, names: Set<str>, dir_path: str = "",
-                      cancelled: std.sync.Atomic<bool> = std.sync.Atomic.new(false)) -> Listing
+                      cancelled: std.sync.Atomic<bool> = std.sync.Atomic.new(false),
+                      bulk_fallback: std.sync.Atomic<bool> = std.sync.Atomic.new(false),
+                      bulk_fault: BulkFault = BulkFault {}) -> Listing
     needs { ScanSys, std.os.Libc } fails { std.os.Errno } {
     let fresh = dir.open_dir_at_nofollow(".")?
     defer std.os.DirFd.close_quiet(move fresh)
-    let listing = list_directory(fresh, .Scan, mut buffer, names, dir_path, cancelled)?
+    let listing = list_directory(fresh, .Scan, mut buffer, names, dir_path, cancelled, bulk_fallback, bulk_fault)?
     listing.uncertain = true
     listing
 }
 
 priv fn scan_entries(dir: std.os.DirFd, mode: ListingMode, mut buffer: std.bytes.Bytes, names: Set<str>, dir_path: str = "",
-                      cancelled: std.sync.Atomic<bool> = std.sync.Atomic.new(false)) -> Listing
+                      cancelled: std.sync.Atomic<bool> = std.sync.Atomic.new(false),
+                      bulk_fallback: std.sync.Atomic<bool> = std.sync.Atomic.new(false),
+                      bulk_fault: BulkFault = BulkFault {}) -> Listing
     needs { ScanSys, std.os.Libc } fails { std.os.Errno } {
-    if mode != .Verify { return list_directory(dir, mode, mut buffer, names, dir_path, cancelled)? }
-    let first = list_directory(dir, .Verify, mut buffer, names, dir_path, cancelled) catch {
-        std.os.Errno { .. } => return retry_listing(dir, mut buffer, names, dir_path, cancelled)?,
+    if mode != .Verify { return list_directory(dir, mode, mut buffer, names, dir_path, cancelled, bulk_fallback, bulk_fault)? }
+    let first = list_directory(dir, .Verify, mut buffer, names, dir_path, cancelled, bulk_fallback, bulk_fault) catch {
+        std.os.Errno { .. } => return retry_listing(dir, mut buffer, names, dir_path, cancelled, bulk_fallback, bulk_fault)?,
     }
     if first.errors > 0 {
-        if (try retry_listing(dir, mut buffer, names, dir_path, cancelled)).ok() is .Some(retry) && retry.errors < first.errors {
+        if (try retry_listing(dir, mut buffer, names, dir_path, cancelled, bulk_fallback, bulk_fault)).ok() is .Some(retry) && retry.errors < first.errors {
             return move retry
         }
     }
@@ -320,7 +326,7 @@ priv fn scan_listing(dir: std.os.DirFd, job: ScanJob, rules: Rules, progress: st
     gate()
     let mode = if job.depth >= rules.file_depth { ListingMode.Totals }
         else if job.verify { ListingMode.Verify } else { ListingMode.Scan }
-    let listing = scan_entries(dir, mode, mut buffer, rules.finding_names, job.path, cancelled) catch {
+    let listing = scan_entries(dir, mode, mut buffer, rules.finding_names, job.path, cancelled, rules.bulk_fallback, rules.bulk_fault) catch {
         std.os.Errno { .. } => {
             record_failure(progress, job.path, true, 1, if job.depth <= LIVE_DEPTH { job.live } else { NO_LIVE })
             Listing { uncertain: true }
@@ -386,7 +392,7 @@ priv fn fold_totals_child(mut buffer: std.bytes.Bytes, dir: std.os.DirFd,
     defer std.os.DirFd.close_quiet(move child)
     gate()
     let mount_dir = dir_path_for_mount_check(path_buf.view_of())
-    let listing = list_directory(child, .Totals, mut buffer, rules.finding_names, mount_dir, cancelled) catch {
+    let listing = list_directory(child, .Totals, mut buffer, rules.finding_names, mount_dir, cancelled, rules.bulk_fallback, rules.bulk_fault) catch {
         std.os.Errno { .. } => {
             let path = std.text.from_utf8_lossy(path_buf.view_of())
             record_failure(progress, path, true, 1)

@@ -2243,3 +2243,340 @@ test "FiBatch Session.splice and Session.trash_result stay bit-exact across K = 
         }
     }
 }
+
+priv fn csel_add_node(mut nodes: Vec<Node>, parent: u64, name: str, kind: Kind, size: u64) -> u64 {
+    let ix = nodes.len()
+    nodes.push(Node { name: name.clone(), kind, size, parent: .Some(parent), items: if kind == .File { 1 } else { 0 } })
+    nodes[parent].children.push(ix)
+    ix
+}
+
+priv fn csel_build_chain(mut nodes: Vec<Node>, start: u64, depth: u64, prefix: str) -> u64 {
+    let cur = start
+    for d in 0..depth {
+        cur = csel_add_node(mut nodes, cur, "${prefix}_d$d", .Dir, 0)
+    }
+    cur
+}
+
+priv fn csel_ref_finding_collected(s: Session, i: u64) -> bool {
+    if i >= s.findings.len() || !s.findings[i].collectable() || s.findings[i].nodes.is_empty() { return false }
+    if s.collector_set.is_empty() { return false }
+    for ix in s.findings[i].nodes {
+        if !covered_by_member(s.tree, s.collector_set, ix) { return false }
+    }
+    true
+}
+
+priv fn csel_ref_trash_focus(s: Session, failed: Vec<u64>) -> u64 {
+    let failed_set = Set.with_capacity<u64>(failed.len())
+    for ix in failed { let _ = failed_set.insert(ix) }
+    let focus = s.focus
+    for ix in s.collector {
+        if failed_set.contains(ix) { continue }
+        if s.tree.is_ancestor_or_self(ix, focus) { focus = s.tree.nodes[ix].parent ?? 0 }
+    }
+    focus
+}
+
+test "csel memoized finding_collected, collect_finding, uncollect_finding, and collect supersede match reference across deep, wide, mixed, detached, and tombstone trees" {
+    let nodes: Vec<Node> = [Node { name: "root", kind: .Dir, size: 0 }]
+    let work = csel_add_node(mut nodes, 0, "work", .Dir, 0)
+    let org = csel_add_node(mut nodes, work, "org", .Dir, 0)
+    let mono = csel_add_node(mut nodes, org, "monorepo", .Dir, 0)
+    let sib = csel_add_node(mut nodes, org, "sibling_repo", .Dir, 0)
+
+    let mono_branch_dirs: Vec<u64> = []
+    let mono_leaves: Vec<u64> = []
+    for b in 0..30u64 {
+        let leaf_dir = csel_build_chain(mut nodes, mono, 42, "m$b")
+        mono_branch_dirs.push(leaf_dir)
+        for k in 0..40u64 {
+            mono_leaves.push(csel_add_node(mut nodes, leaf_dir, "f$k", .File, 1024))
+        }
+    }
+
+    let sib_branch_dirs: Vec<u64> = []
+    let sib_leaves: Vec<u64> = []
+    for b in 0..10u64 {
+        let leaf_dir = csel_build_chain(mut nodes, sib, 42, "s$b")
+        sib_branch_dirs.push(leaf_dir)
+        for k in 0..20u64 {
+            sib_leaves.push(csel_add_node(mut nodes, leaf_dir, "sf$k", .File, 512))
+        }
+    }
+
+    // Detached subtree and tombstone node.
+    let detached_root = nodes.len()
+    nodes.push(Node { name: "detached", kind: .Dir, size: 0, parent: .None })
+    let detached_child = csel_add_node(mut nodes, detached_root, "dleaf", .File, 100)
+    let tomb_dir = csel_add_node(mut nodes, mono, "tomb", .Dir, 0)
+    let tomb_leaf = csel_add_node(mut nodes, tomb_dir, "tleaf", .File, 100)
+
+    let tree = Tree { root_path: "/sample", nodes }
+    tree.remove_all([tomb_dir])
+
+    let mixed_nodes: Vec<u64> = []
+    for j in 0..100u64 { mixed_nodes.push(mono_leaves[j]) }
+    for j in 0..50u64 { mixed_nodes.push(sib_leaves[j]) }
+
+    let detached_nodes: Vec<u64> = []
+    let tomb_nodes: Vec<u64> = []
+    let oob_nodes: Vec<u64> = []
+    for j in 0..20u64 {
+        detached_nodes.push(mono_leaves[j])
+        tomb_nodes.push(mono_leaves[j])
+        oob_nodes.push(mono_leaves[j])
+    }
+    detached_nodes.push(detached_root)
+    detached_nodes.push(detached_child)
+    tomb_nodes.push(tomb_dir)
+    tomb_nodes.push(tomb_leaf)
+    oob_nodes.push(999_999)
+
+    let s = Session { root: "/sample", tree }
+    s.findings = [
+        Finding { title: "empty", blurb: "", safety: .Safe, size: 0, allocated: 0, nodes: [], fix: .Trash },
+        Finding { title: "one", blurb: "", safety: .Safe, size: 1024, allocated: 1024, nodes: [mono_leaves[0]], fix: .Trash },
+        Finding { title: "two", blurb: "", safety: .Safe, size: 2048, allocated: 2048, nodes: [mono_leaves[0], mono_leaves[1]], fix: .Trash },
+        Finding { title: "mono_all", blurb: "", safety: .Safe, size: 1_200_000, allocated: 1_200_000, nodes: mono_leaves.clone(), fix: .Trash },
+        Finding { title: "sib_all", blurb: "", safety: .Safe, size: 200_000, allocated: 200_000, nodes: sib_leaves.clone(), fix: .Trash },
+        Finding { title: "mixed", blurb: "", safety: .Safe, size: 150_000, allocated: 150_000, nodes: mixed_nodes, fix: .Trash },
+        Finding { title: "detached", blurb: "", safety: .Safe, size: 100, allocated: 100, nodes: detached_nodes, fix: .Trash },
+        Finding { title: "tombstone", blurb: "", safety: .Safe, size: 100, allocated: 100, nodes: tomb_nodes, fix: .Trash },
+        Finding { title: "oob", blurb: "", safety: .Safe, size: 100, allocated: 100, nodes: oob_nodes, fix: .Trash },
+    ]
+    s.sync_findings()
+
+    // 1. Empty collector: all finding_collected == false, uncollect_finding is a no-op.
+    for i in 0..s.findings.len() {
+        assert s.finding_collected(i) == csel_ref_finding_collected(s, i)
+        assert !s.finding_collected(i)
+    }
+    s.notice = ""
+    s.uncollect_finding(3)
+    assert s.notice.is_empty() && s.collector.is_empty()
+
+    // 2. Ancestor `mono` collected: covers mono_all, one, two; not sib_all, mixed, detached, tombstone, oob.
+    s.collect(mono)
+    for i in 0..s.findings.len() {
+        assert s.finding_collected(i) == csel_ref_finding_collected(s, i)
+    }
+    assert !s.finding_collected(0) && s.finding_collected(1) && s.finding_collected(2)
+    assert s.finding_collected(3) && !s.finding_collected(4) && !s.finding_collected(5)
+    assert !s.finding_collected(6) && !s.finding_collected(7) && !s.finding_collected(8)
+
+    // uncollect_finding on `sib_all` (200 uncovered nodes while `mono` is collected): no notice!
+    s.notice = ""
+    s.uncollect_finding(4)
+    assert s.notice.is_empty() && s.collector == [mono]
+
+    // uncollect_finding on `mono_all` (1200 nodes covered by `mono`): sets parent-folder notice!
+    s.notice = ""
+    s.uncollect_finding(3)
+    assert !s.notice.is_empty() && s.collector == [mono]
+
+    // uncollect_finding on `two` (<= 2 nodes covered by `mono`): sets parent-folder notice!
+    s.notice = ""
+    s.uncollect_finding(2)
+    assert !s.notice.is_empty() && s.collector == [mono]
+
+    // 3. Partial branch coverage (half of mono branches collected).
+    s.empty_collector()
+    for b in 0..15u64 { s.collect(mono_branch_dirs[b]) }
+    for i in 0..s.findings.len() {
+        assert s.finding_collected(i) == csel_ref_finding_collected(s, i)
+    }
+    assert s.finding_collected(1) && s.finding_collected(2) && !s.finding_collected(3)
+
+    // 4. Small collect supersede (<= 8 members): 5 mono leaves + 2 sib leaves -> collect(mono).
+    s.empty_collector()
+    for k in 0..5u64 { s.collect(mono_leaves[k]) }
+    s.collect(sib_leaves[0])
+    s.collect(sib_leaves[1])
+    assert s.collector.len() == 7
+    s.collect(mono)
+    assert s.collector == [sib_leaves[0], sib_leaves[1], mono]
+    assert s.collector_set.len() == 3 && s.collector_set.contains(mono)
+
+    // 5. Large collect supersede (> 8 members): 1200 mono leaves + 200 sib leaves -> collect(mono).
+    s.empty_collector()
+    s.collect_finding(3)
+    s.collect_finding(4)
+    assert s.collector.len() == 1400 && s.collector_set.len() == 1400
+    for i in 0..s.findings.len() {
+        assert s.finding_collected(i) == csel_ref_finding_collected(s, i)
+    }
+    assert s.finding_collected(3) && s.finding_collected(4) && s.finding_collected(5)
+    s.collect(mono)
+    assert s.collector.len() == 201 && s.collector_set.len() == 201
+    assert s.collector[200] == mono && s.collector_set.contains(mono)
+    for k in 0..200u64 {
+        assert s.collector[k] == sib_leaves[k] && s.collector_set.contains(sib_leaves[k])
+    }
+    assert s.finding_collected(3) && s.finding_collected(4) && s.finding_collected(5)
+
+    // 6. collect_finding supersede path (> 8 members): finding has descendants then ancestor.
+    s.empty_collector()
+    for k in 0..15u64 { s.collect(mono_leaves[k]) }
+    for k in 0..5u64 { s.collect(sib_leaves[k]) }
+    let sup_nodes: Vec<u64> = []
+    for k in 15..30u64 { sup_nodes.push(mono_leaves[k]) }
+    sup_nodes.push(mono)
+    sup_nodes.push(mono_leaves[35])
+    let sup_idx = s.findings.len()
+    s.findings.push(Finding { title: "sup", blurb: "", safety: .Safe, size: 1000, allocated: 1000, nodes: sup_nodes, fix: .Trash })
+    s.collect_finding(sup_idx)
+    assert s.collector.len() == 6 && s.collector_set.len() == 6
+    for k in 0..5u64 { assert s.collector[k] == sib_leaves[k] }
+    assert s.collector[5] == mono && s.collector_set.contains(mono)
+
+    // 7. uncollect_finding removes direct members and leaves siblings untouched with no notice.
+    s.empty_collector()
+    s.collect_finding(3)
+    s.collect_finding(4)
+    s.notice = ""
+    s.uncollect_finding(3)
+    assert s.notice.is_empty() && s.collector.len() == 200 && s.collector_set.len() == 200
+    assert !s.finding_collected(3) && s.finding_collected(4)
+}
+
+priv fn csel_make_trash_session() -> (Session, Vec<u64>, Vec<u64>, u64, u64, u64) {
+    let nodes: Vec<Node> = [Node { name: "root", kind: .Dir, size: 0 }]
+    let focus_chain: Vec<u64> = [0]
+    let cur: u64 = 0
+    for d in 0..48u64 {
+        cur = csel_add_node(mut nodes, cur, "f_$d", .Dir, 0)
+        focus_chain.push(cur)
+    }
+    let wide_branch = csel_build_chain(mut nodes, 0, 47, "w")
+    let wide_leaves: Vec<u64> = []
+    for k in 0..1200u64 {
+        wide_leaves.push(csel_add_node(mut nodes, wide_branch, "wl_$k", .File, 64))
+    }
+    let det_root = nodes.len()
+    nodes.push(Node { name: "det_root", kind: .Dir, size: 0, parent: .None })
+    let det_child = csel_add_node(mut nodes, det_root, "det_child", .Dir, 0)
+    let sib = csel_add_node(mut nodes, 0, "sib", .Dir, 0)
+    let tree = Tree { root_path: "/sample", nodes }
+    let s = Session { root: "/sample", tree }
+    (s, focus_chain, wide_leaves, det_root, det_child, sib)
+}
+
+test "csel Session.trash_result focus_ancestors matches reference across empty, small, deep-48, wide-1k, multi-ancestor, failed, detached, and OOB focus" {
+    provide { RealTime, Darwin, std.sys.Host, std.os.Libc, UserHome("") } {
+        // Case A: empty collector.
+        let (s0, fc0, _, _, _, _) = csel_make_trash_session()
+        s0.focus = fc0[48]
+        let exp0 = csel_ref_trash_focus(s0, [])
+        s0.trash_result(TrashReply {})
+        assert s0.focus == exp0 && s0.focus == fc0[48]
+
+        // Case B: 1-node collector (direct uncached path): focus inside removed ancestor.
+        let (s1, fc1, _, _, _, _) = csel_make_trash_session()
+        s1.focus = fc1[48]
+        s1.collector = [fc1[20]]
+        s1.rebuild_collector_index()
+        let exp1 = csel_ref_trash_focus(s1, [])
+        s1.trash_result(TrashReply {})
+        assert s1.focus == exp1 && s1.focus == fc1[19]
+
+        // Case C: 2-node collector: focus inside second node.
+        let (s2, fc2, _, _, _, sib2) = csel_make_trash_session()
+        s2.focus = fc2[48]
+        s2.collector = [sib2, fc2[30]]
+        s2.rebuild_collector_index()
+        let exp2 = csel_ref_trash_focus(s2, [])
+        s2.trash_result(TrashReply {})
+        assert s2.focus == exp2 && s2.focus == fc2[29]
+
+        // Case D: 1,200 wide leaves + ancestor at depth 24, focus at depth 48 -> moves to depth 23.
+        let (s3, fc3, wl3, _, _, _) = csel_make_trash_session()
+        s3.focus = fc3[48]
+        let col3 = wl3.clone()
+        col3.push(fc3[24])
+        s3.collector = col3
+        s3.rebuild_collector_index()
+        let exp3 = csel_ref_trash_focus(s3, [])
+        s3.trash_result(TrashReply {})
+        assert s3.focus == exp3 && s3.focus == fc3[23]
+
+        // Case E: same as D, but ancestor at depth 24 FAILED to trash -> focus stays at depth 48.
+        let (s4, fc4, wl4, _, _, _) = csel_make_trash_session()
+        s4.focus = fc4[48]
+        let col4 = wl4.clone()
+        col4.push(fc4[24])
+        s4.collector = col4
+        s4.rebuild_collector_index()
+        let exp4 = csel_ref_trash_focus(s4, [fc4[24]])
+        s4.trash_result(TrashReply { failed: [fc4[24]] })
+        assert s4.focus == exp4 && s4.focus == fc4[48]
+
+        // Case F: multiple ancestors in collector (> 16 items), child-before-parent order [fc[30], fc[10]].
+        let (s5, fc5, wl5, _, _, _) = csel_make_trash_session()
+        s5.focus = fc5[48]
+        let col5: Vec<u64> = []
+        for k in 0..20u64 { col5.push(wl5[k]) }
+        col5.push(fc5[30])
+        col5.push(wl5[20])
+        col5.push(fc5[10])
+        col5.push(wl5[21])
+        s5.collector = col5
+        s5.rebuild_collector_index()
+        let exp5 = csel_ref_trash_focus(s5, [])
+        s5.trash_result(TrashReply {})
+        assert s5.focus == exp5 && s5.focus == fc5[9]
+
+        // Case G: multiple ancestors in collector (> 16 items), parent-before-child order [fc[10], fc[30]].
+        let (s6, fc6, wl6, _, _, _) = csel_make_trash_session()
+        s6.focus = fc6[48]
+        let col6: Vec<u64> = []
+        for k in 0..20u64 { col6.push(wl6[k]) }
+        col6.push(fc6[10])
+        col6.push(wl6[20])
+        col6.push(fc6[30])
+        col6.push(wl6[21])
+        s6.collector = col6
+        s6.rebuild_collector_index()
+        let exp6 = csel_ref_trash_focus(s6, [])
+        s6.trash_result(TrashReply {})
+        assert s6.focus == exp6 && s6.focus == fc6[9]
+
+        // Case H: detached focus chain (> 16 items) — trashing detached root resets focus to 0.
+        let (s7, _, wl7, det_root7, det_child7, _) = csel_make_trash_session()
+        s7.focus = det_child7
+        let col7: Vec<u64> = []
+        for k in 0..20u64 { col7.push(wl7[k]) }
+        col7.push(det_root7)
+        col7.push(wl7[20])
+        s7.collector = col7
+        s7.rebuild_collector_index()
+        let exp7 = csel_ref_trash_focus(s7, [])
+        s7.trash_result(TrashReply {})
+        assert s7.focus == exp7 && s7.focus == 0
+
+        // Case I: detached focus chain (> 16 items) — trashing detached child moves focus to detached root.
+        let (s8, _, wl8, det_root8, det_child8, _) = csel_make_trash_session()
+        s8.focus = det_child8
+        let col8: Vec<u64> = []
+        for k in 0..20u64 { col8.push(wl8[k]) }
+        col8.push(det_child8)
+        col8.push(wl8[20])
+        s8.collector = col8
+        s8.rebuild_collector_index()
+        let exp8 = csel_ref_trash_focus(s8, [])
+        s8.trash_result(TrashReply {})
+        assert s8.focus == exp8 && s8.focus == det_root8
+
+        // Case J: out-of-bounds focus (> 16 items) stays unchanged.
+        let (s9, _, wl9, _, _, _) = csel_make_trash_session()
+        s9.focus = 999_999
+        let col9: Vec<u64> = []
+        for k in 0..20u64 { col9.push(wl9[k]) }
+        s9.collector = col9
+        s9.rebuild_collector_index()
+        let exp9 = csel_ref_trash_focus(s9, [])
+        s9.trash_result(TrashReply {})
+        assert s9.focus == exp9 && s9.focus == 999_999
+    }
+}

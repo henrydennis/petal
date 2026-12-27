@@ -7,6 +7,9 @@ priv struct CliRules {
     workers: u64,
     skip_empty: bool = true,
     token: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64),
+    cancelled: std.sync.Atomic<bool> = std.sync.Atomic.new(false),
+    bulk_fallback: std.sync.Atomic<bool> = std.sync.Atomic.new(false),
+    bulk_fault: BulkFault = BulkFault {},
 }
 
 priv fn cli_scan_rules(root: str) -> CliRules needs { ScanSys, std.os.Libc, std.sys.Fs, std.tasks.Tasks } {
@@ -253,9 +256,9 @@ priv fn walk_finding_dir(dir: std.os.DirFd, path: str, accs: ActiveSet, nested: 
         else if discover { ListingMode.ReclaimMarkers }
         else { ListingMode.Reclaim }
     let listing = if mode == .Sharing {
-        list_directory(dir, mode, mut buffer, Set.new(), path) ?? return
+        list_directory(dir, mode, mut buffer, Set.new(), path, rules.cancelled, rules.bulk_fallback, rules.bulk_fault) ?? return
     } else {
-        list_directory_reclaim(dir, mode, mut buffer, rules.token, 0, bulk_clones, path) ?? return
+        list_directory_reclaim(dir, mode, mut buffer, rules.token, 0, bulk_clones, path, rules.bulk_fallback, rules.bulk_fault) ?? return
     }
     let n_accs = accs.len.to_u64()
     let local_alloc: [u64; 3] = [0, 0, 0]
@@ -536,7 +539,7 @@ priv fn walk_totals_dir(dir: std.os.DirFd, rules: CliRules,
                         hardlinks: std.sync.Mutex<Set<Inode>>, pool: std.sync.Mutex<Vec<std.bytes.Bytes>>,
                         mut buffer: std.bytes.Bytes) -> u64
     needs { ScanSys, std.os.Libc, std.tasks.Tasks } {
-    let listing = list_directory(dir, .Totals, mut buffer) ?? return 0
+    let listing = list_directory(dir, .Totals, mut buffer, Set.new(), "", rules.cancelled, rules.bulk_fallback, rules.bulk_fault) ?? return 0
     let total = listing.direct
     let folders: Vec<str> = []
     let first_linked: u64 = 0
@@ -611,7 +614,7 @@ priv fn walk_git_repo(parent: std.os.DirFd, name: str, git_path: str, rules: Cli
     if !obj_meta.is_dir || obj_meta.dataless || !cli_admits(rules, obj_path, obj_meta.id.dev) { return }
     let obj_fd = git_fd.open_dir_at_nofollow("objects") ?? return
     defer std.os.DirFd.close_quiet(move obj_fd)
-    let listing = list_directory(obj_fd, .Scan, mut buffer) ?? return
+    let listing = list_directory(obj_fd, .Scan, mut buffer, Set.new(), "", rules.cancelled, rules.bulk_fallback, rules.bulk_fault) ?? return
     let loose: u64 = 0
     let buckets: Vec<str> = []
     for entry in move listing.entries {
@@ -707,7 +710,7 @@ priv fn discover_projects_dir(dir: std.os.DirFd, path: str, depth: u64, bases: B
                               pool: std.sync.Mutex<Vec<std.bytes.Bytes>>, ctx: ProjectContext,
                               bulk_clones: std.sync.Atomic<bool>, mut buffer: std.bytes.Bytes)
     needs { ScanSys, Platform, std.tasks.Tasks } {
-    let listing = list_directory(dir, .ProjectScan, mut buffer, Set.new(), path) ?? return
+    let listing = list_directory(dir, .ProjectScan, mut buffer, Set.new(), path, rules.cancelled, rules.bulk_fallback, rules.bulk_fault) ?? return
     if !listing.hardlink_inodes.is_empty() {
         hardlinks.with { mut set =>
             for id in listing.hardlink_inodes { let _ = set.insert(id) }
@@ -783,7 +786,7 @@ priv fn discover_projects_dir(dir: std.os.DirFd, path: str, depth: u64, bases: B
     }
 }
 
-priv fn measure_file_target(target: CatalogTarget, hardlinks: std.sync.Mutex<Set<Inode>>,
+priv fn measure_file_target(target: CatalogTarget, rules: CliRules, hardlinks: std.sync.Mutex<Set<Inode>>,
                             buckets: std.sync.Mutex<Vec<AccBucket>>) needs { ScanSys, std.os.Libc } {
     let meta = ScanEntry {
         name: target.meta.name.clone(), is_dir: target.meta.is_dir, id: target.meta.id,
@@ -792,7 +795,7 @@ priv fn measure_file_target(target: CatalogTarget, hardlinks: std.sync.Mutex<Set
     let got = selected_file(target.path, mut meta)
     if !got {
         let parent = std.path.parent(target.path) ?? "."
-        if read_listing(parent, .Sharing) is .Some(listing) {
+        if read_listing(parent, .Sharing, rules.bulk_fallback, rules.bulk_fault) is .Some(listing) {
             for entry in move listing.entries {
                 if entry.name == meta.name {
                     meta = move entry
@@ -882,7 +885,7 @@ priv fn walk_catalog_target(target: CatalogTarget, nested: Map<str, u64>, bases:
                             ctx: ProjectContext, bulk_clones: std.sync.Atomic<bool>)
     needs { ScanSys, Platform, std.tasks.Tasks } {
     if !target.is_dir {
-        measure_file_target(target, hardlinks, buckets)
+        measure_file_target(target, rules, hardlinks, buckets)
         return
     }
     let own = allocation(target.path, false) ?? target.meta.size
@@ -897,7 +900,8 @@ priv fn walk_catalog_target(target: CatalogTarget, nested: Map<str, u64>, bases:
                      ctx, bulk_clones, mut buffer)
 }
 
-priv fn cli_findings(root: str, min_size: u64 = MIN_SIZE, skip_empty: bool = true) -> (str, Vec<Resolved>)
+priv fn cli_findings(root: str, min_size: u64 = MIN_SIZE, skip_empty: bool = true,
+                     bulk_fault: BulkFault = BulkFault {}) -> (str, Vec<Resolved>)
     needs { Platform, ScanSys, std.tasks.Tasks } {
     disable_cloud_downloads()
     let effective = findings_root(root)
@@ -910,6 +914,8 @@ priv fn cli_findings(root: str, min_size: u64 = MIN_SIZE, skip_empty: bool = tru
     if metadata(effective) is .Some(st) && st.dataless { return (effective, []) }
     let rules = cli_scan_rules(effective)
     rules.skip_empty = skip_empty
+    rules.bulk_fault.err = bulk_fault.err
+    rules.bulk_fault.track_calls = bulk_fault.track_calls
     let hardlinks = std.sync.Mutex.new(Set.new<Inode>())
     defer { let _ = std.sync.Mutex.into_inner(move hardlinks) }
     let pool = std.sync.Mutex.new(Vec.new<std.bytes.Bytes>())
@@ -1020,5 +1026,8 @@ priv fn cli_findings(root: str, min_size: u64 = MIN_SIZE, skip_empty: bool = tru
     // Preserve exact two-stage sort order and tie-breaking of from_tree + resolve_findings.
     resolved.sort_by { a, b => b.finding.size.cmp(a.finding.size) }
     resolved.sort_by { a, b => (b.frees ?? b.finding.size).cmp(a.frees ?? a.finding.size) }
+    if bulk_fault.track_calls {
+        let _ = bulk_fault.calls.fetch_add(rules.bulk_fault.calls.load(.Relaxed), .Relaxed)
+    }
     (effective, resolved)
 }

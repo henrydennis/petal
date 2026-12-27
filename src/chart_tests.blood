@@ -1340,5 +1340,10 @@ test "ringaabb headless Metal full-circle split rings have zero hairline seams a
         ringaabb_assert_zero_interior_seams(1600.0, 1000.0, 180.0, 290.0, 1.0)
         // Semi-transparent full-circle tall ring at 1600x1000@2x (catches both gaps and double-blended seams).
         ringaabb_assert_zero_interior_seams(1600.0, 1000.0, 180.0, 290.0, 0.5)
+        // At odd window sizes, rounding differences on shared edges used
+        // to produce isolated missed or double-blended interior pixels.
+        ringaabb_assert_zero_interior_seams(1201.0, 891.0, 220.0, 281.0, 0.5)
+        ringaabb_assert_zero_interior_seams(1919.0, 1079.0, 88.5, 470.0, 0.8)
+        ringaabb_assert_zero_interior_seams(1711.0, 1299.0, 75.0, 611.0, 0.5)
     }
 }

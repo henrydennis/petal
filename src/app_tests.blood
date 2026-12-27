@@ -957,3 +957,142 @@ test "apply_window_resize gates findings_max clamping to the Findings page while
     apply_window_resize(mut a, 1100.0, 720.0)
     assert a.nav.findings_scroll == a.findings_max() && a.nav.findings_scroll < 99999.0
 }
+
+priv fn csel_ref_suggestions(s: Session, ix: u64) -> Suggestions {
+    let result = Suggestions {}
+    for i in 0..s.findings.len() {
+        let f = s.findings[i]
+        if ix != 0 {
+            let within = !f.nodes.is_empty()
+            for node in f.nodes {
+                if !s.tree.is_ancestor_or_self(ix, node) { within = false; break }
+            }
+            if !within { continue }
+        }
+        result.indices.push(i)
+        if f.safety != .Safe { result.reviews += 1; continue }
+        if f.pending { result.pending = true }
+    }
+    if !result.pending { result.safe = safe_total(s.findings, result.indices) }
+    result
+}
+
+priv fn csel_assert_suggestions_eq(got: Suggestions, want: Suggestions) {
+    assert got.indices == want.indices
+    assert got.safe == want.safe
+    assert got.reviews == want.reviews
+    assert got.pending == want.pending
+}
+
+test "csel memoized suggestions and Petal.refresh_workspace match reference across empty, small, deep-45, wide, mixed, detached, and tombstone findings" {
+    // 1. Small findings (<= 4 total nodes) stay on the direct path and match reference.
+    let small = ui_fixture()
+    small.session.findings = [
+        Finding { title: "s1", blurb: "", safety: .Safe, size: 100, allocated: 100, nodes: [3], fix: .Trash },
+        Finding { title: "s2", blurb: "", safety: .Review, size: 200, allocated: 200, nodes: [2, 3], fix: .Trash },
+    ]
+    small.session.sync_findings()
+    for q in [0u64, 1, 2, 3] {
+        csel_assert_suggestions_eq(suggestions(small.session, q), csel_ref_suggestions(small.session, q))
+    }
+
+    // 2. Deep-45 wide tree with monorepo, sibling repo, mixed, empty, review, pending, detached, tombstone, OOB findings.
+    let nodes: Vec<Node> = [Node { name: "root", kind: .Dir, size: 0 }]
+    let work = csel_add_node(mut nodes, 0, "work", .Dir, 0)
+    let org = csel_add_node(mut nodes, work, "org", .Dir, 0)
+    let mono = csel_add_node(mut nodes, org, "monorepo", .Dir, 0)
+    let sib = csel_add_node(mut nodes, org, "sibling_repo", .Dir, 0)
+
+    let mono_mid: Vec<u64> = []
+    let mono_leaf_dirs: Vec<u64> = []
+    let mono_leaves: Vec<u64> = []
+    for b in 0..30u64 {
+        let mid = csel_build_chain(mut nodes, mono, 20, "mm$b")
+        mono_mid.push(mid)
+        let leaf_dir = csel_build_chain(mut nodes, mid, 22, "ml$b")
+        mono_leaf_dirs.push(leaf_dir)
+        for k in 0..40u64 {
+            mono_leaves.push(csel_add_node(mut nodes, leaf_dir, "f$k", .File, 1024))
+        }
+    }
+
+    let sib_leaf_dirs: Vec<u64> = []
+    let sib_leaves: Vec<u64> = []
+    for b in 0..10u64 {
+        let leaf_dir = csel_build_chain(mut nodes, sib, 42, "sl$b")
+        sib_leaf_dirs.push(leaf_dir)
+        for k in 0..20u64 {
+            sib_leaves.push(csel_add_node(mut nodes, leaf_dir, "sf$k", .File, 512))
+        }
+    }
+
+    let detached_root = nodes.len()
+    nodes.push(Node { name: "detached", kind: .Dir, size: 0, parent: .None })
+    let detached_leaf = csel_add_node(mut nodes, detached_root, "dl", .File, 128)
+    let tomb_dir = csel_add_node(mut nodes, mono, "tomb", .Dir, 0)
+    let tomb_leaf = csel_add_node(mut nodes, tomb_dir, "tl", .File, 128)
+
+    let tree = Tree { root_path: "/sample", nodes }
+    tree.remove_all([tomb_dir])
+
+    let mixed_nodes: Vec<u64> = [mono_leaves[0], mono_leaves[40], sib_leaves[0]]
+    let branch0_nodes: Vec<u64> = []
+    for k in 0..40u64 { branch0_nodes.push(mono_leaves[k]) }
+
+    let a = Petal { session: Session { root: "/sample", tree }, capture: true }
+    a.session.findings = [
+        Finding { title: "empty", blurb: "", safety: .Safe, size: 0, allocated: 0, nodes: [], fix: .Trash },
+        Finding { title: "mono_all", blurb: "", safety: .Safe, size: 1_200_000, allocated: 1_200_000, nodes: mono_leaves.clone(), fix: .Trash },
+        Finding { title: "branch0", blurb: "", safety: .Safe, size: 40_000, allocated: 40_000, nodes: branch0_nodes, fix: .Trash },
+        Finding { title: "sib_review", blurb: "", safety: .Review, size: 200_000, allocated: 200_000, nodes: sib_leaves.clone(), fix: .Trash },
+        Finding { title: "mixed_pending", blurb: "", safety: .Safe, size: 3000, allocated: 3000, nodes: mixed_nodes, fix: .Trash, pending: true },
+        Finding { title: "detached", blurb: "", safety: .Safe, size: 128, allocated: 128, nodes: [detached_leaf], fix: .Trash },
+        Finding { title: "tombstone", blurb: "", safety: .Safe, size: 128, allocated: 128, nodes: [tomb_leaf], fix: .Trash },
+        Finding { title: "oob", blurb: "", safety: .Safe, size: 128, allocated: 128, nodes: [mono_leaves[0], 999_999], fix: .Trash },
+    ]
+    a.session.sync_findings()
+
+    let query_nodes: Vec<u64> = [
+        0, work, org, mono, sib,
+        mono_mid[0], mono_mid[15], mono_leaf_dirs[0], mono_leaves[0],
+        sib_leaf_dirs[0], sib_leaves[0], detached_root, tomb_dir,
+    ]
+    for q in query_nodes {
+        csel_assert_suggestions_eq(suggestions(a.session, q), csel_ref_suggestions(a.session, q))
+    }
+
+    // 3. Petal.refresh_workspace on Explore (summary + detail_summary) and Findings (finding_selection + scope summary).
+    a.nav.page = .Explore
+    a.nav.selected = mono
+    a.nav.panel = .Details(mono_mid[0])
+    a.refresh_workspace()
+    csel_assert_suggestions_eq(a.summary_for(mono), csel_ref_suggestions(a.session, mono))
+    csel_assert_suggestions_eq(a.summary_for(mono_mid[0]), csel_ref_suggestions(a.session, mono_mid[0]))
+
+    // Findings page with empty collector.
+    a.nav.page = .Findings
+    a.nav.scope = mono
+    a.refresh_workspace()
+    assert a.nav.finding_selection.valid && a.nav.finding_selection.selected.len() == a.session.findings.len()
+    for i in 0..a.session.findings.len() {
+        assert !a.finding_is_collected(i) && !a.session.finding_collected(i)
+    }
+    csel_assert_suggestions_eq(a.summary_for(mono), csel_ref_suggestions(a.session, mono))
+
+    // Findings page with ancestor `mono` collected: refresh_workspace caches shared covered/uncovered across all findings.
+    a.session.collect(mono)
+    a.refresh_workspace()
+    for i in 0..a.session.findings.len() {
+        assert a.finding_is_collected(i) == a.session.finding_collected(i)
+    }
+    assert !a.finding_is_collected(0) && a.finding_is_collected(1) && a.finding_is_collected(2)
+    assert !a.finding_is_collected(3) && !a.finding_is_collected(4)
+
+    // Findings page with both `mono` and `sib` collected: mixed finding becomes collected too.
+    a.session.collect(sib)
+    a.refresh_workspace()
+    for i in 0..a.session.findings.len() {
+        assert a.finding_is_collected(i) == a.session.finding_collected(i)
+    }
+    assert a.finding_is_collected(1) && a.finding_is_collected(2) && a.finding_is_collected(3) && a.finding_is_collected(4)
+}

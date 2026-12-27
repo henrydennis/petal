@@ -135,6 +135,14 @@ priv fn ring_wedge_tri_count(r_in: f32, r_out: f32, start: f32, end: f32, full: 
     total
 }
 
+// The Metal shader tests both directions of a shared edge separately.
+// A binary grid keeps the two cross products consistent at pixel centers.
+// On the 1/32 pt grid each coordinate moves by at most 1/64 pt.
+priv fn ring_grid_point(x: f32, y: f32, snap: bool) -> simd<f32, 2> {
+    if !snap { return std.simd.f32x2.from_array([x, y]) }
+    std.simd.f32x2.from_array([(x * 32.0).round() / 32.0, (y * 32.0).round() / 32.0])
+}
+
 priv fn append_ring_wedge_segs(mut out: Vec<ui.engine.TriInst>, cx: f32, cy: f32,
                                r_in: f32, r_out: f32, start: f32, end: f32, full: bool, segs: u64, ink: ui.Color) {
     let base = ui.engine.tri_solid(0.0, 0.0, 0.0, 0.0, 0.0, 0.0, ink, 1.0, ui.engine.NO_CLIP, 0u32)
@@ -189,13 +197,15 @@ priv fn append_ring_wedge_segs(mut out: Vec<ui.engine.TriInst>, cx: f32, cy: f32
     let ds = (r_in + r_out) * 0.5 * da
     let prev_m = ring_spoke_splits(dr, ds, c0, s0)
     let first_m = prev_m
+    // Leave very narrow wedges alone so nearby spokes stay distinct.
+    let snap = r_in * da > 0.125
     let zero_pt = std.simd.f32x2.from_array([0.0, 0.0])
     let l_pts: [simd<f32, 2>; 5] = [zero_pt; 5]
     let r_pts: [simd<f32, 2>; 5] = [zero_pt; 5]
     let first_pts: [simd<f32, 2>; 5] = [zero_pt; 5]
     for s in 0..(prev_m + 1) {
         let r = if s == 0 { r_in } else if s == prev_m { r_out } else { r_in + dr * (s.to_f32() / prev_m.to_f32()) }
-        let pt = std.simd.f32x2.from_array([cx + r * c0, cy + r * s0])
+        let pt = ring_grid_point(cx + r * c0, cy + r * s0, snap)
         l_pts[s] = pt
         first_pts[s] = pt
     }
@@ -213,7 +223,7 @@ priv fn append_ring_wedge_segs(mut out: Vec<ui.engine.TriInst>, cx: f32, cy: f32
             next_m = ring_spoke_splits(dr, ds, ca, sa)
             for s in 0..(next_m + 1) {
                 let r = if s == 0 { r_in } else if s == next_m { r_out } else { r_in + dr * (s.to_f32() / next_m.to_f32()) }
-                r_pts[s] = std.simd.f32x2.from_array([cx + r * ca, cy + r * sa])
+                r_pts[s] = ring_grid_point(cx + r * ca, cy + r * sa, snap)
             }
         }
         let sharp_start = k > 0 || full
