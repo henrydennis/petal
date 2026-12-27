@@ -1385,3 +1385,80 @@ test "EmptyDir checks protected names past the fourth level and still skips ordi
         }
     }
 }
+
+test "BulkFb multi-dir scan_with_bases, frees_of, and read_changes flip sticky bulk_fallback once with exact parity" {
+    provide { RealTime, Darwin, std.sys.Host, std.os.Libc, ScanSys, std.tasks.PoolTasks } {
+        let temp = std.r#test.TempDir.with_prefix("petal-bf-scan")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = temp.path()
+
+        // Multi-level tree with ~35 dirs, files, empty dirs, hardlinks, symlinks, and hotspot Downloads.
+        for i in 0..8 {
+            scan_file("$root/branch_$i/leaf_a/f1.bin", 4096 + i * 4096)?
+            scan_file("$root/branch_$i/leaf_b/deep/f2.bin", 8192)?
+            std.sys.Fs.make_dir_all("$root/branch_$i/empty_$i")?
+        }
+        scan_file("$root/Downloads/pkg.dmg", 32768)?
+        scan_file("$root/Downloads/sub/patch.bin", 16384)?
+        scan_file("$root/.hidden/secret.bin", 4096)?
+        scan_file("$root/links/orig.bin", 16384)?
+        std.os.link_bytes("$root/links/orig.bin", "$root/links/copy.bin")?
+        std.os.symlink("$root/branch_0", "$root/sym_branch")?
+
+        provide { UserHome(root.clone()) } {
+            let modes: Vec<ScanMode> = [.Full, .Live, .Report(1), .Report(2), .Findings]
+            for mode in modes {
+                let p_ref = std.sync.Mutex.new(Progress {})
+                let c_ref = std.sync.Atomic.new(false)
+                let ref_tree = scan_with_bases(root, Bases.for_root(root), p_ref, c_ref, mode)
+                let ref_prog = std.sync.Mutex.into_inner(move p_ref)
+
+                let fault = BulkFault { err: std.os.ENOTSUP, track_calls: true }
+                let p_fb = std.sync.Mutex.new(Progress {})
+                let c_fb = std.sync.Atomic.new(false)
+                let (fb_tree, _) = scan_with_options(
+                    root, Bases.for_root(root), p_fb, c_fb, mode, true, fault,
+                )
+                let fb_prog = std.sync.Mutex.into_inner(move p_fb)
+                // Root dir is always listed synchronously before workers spawn, so ENOTSUP flips
+                // bulk_fallback on call #1 and every subsequent directory skips ScanSys.bulk.
+                assert fault.calls.load(.Relaxed) == 1
+                assert fb_tree.errors == 0 && ref_tree.errors == 0
+                assert fingerprint(fb_tree) == fingerprint(ref_tree)
+                assert fb_tree.dir_count == ref_tree.dir_count
+                assert fb_tree.folded_folders == ref_tree.folded_folders
+                assert fb_prog.dirs == ref_prog.dirs
+                assert fb_prog.files == ref_prog.files
+                assert fb_prog.bytes == ref_prog.bytes
+            }
+
+            // Reclaim walk (`estimate_paths_hooked`) flips sticky bulk_fallback on root dir and matches APFS bytes.
+            let ref_freed = frees_of([root.clone()])
+            let rfault = BulkFault { err: std.os.ENOTSUP, track_calls: true }
+            let rtok = std.sync.Atomic.new(0u64)
+            let rspare = scan_slots()
+            let fb_freed = provide { NoSurveyHook } {
+                estimate_paths_hooked(
+                    [root.clone()], rtok, 0, rspare, true, PrunedTree {}, rfault,
+                )
+            }
+            assert rfault.calls.load(.Relaxed) == 1
+            assert fb_freed == ref_freed && fb_freed > 0
+
+            // Incremental refresh (`read_folders_impl`) shares Rules.bulk_fallback across stale folders.
+            let base_tree = scan(root)
+            let stale: Vec<Stale> = []
+            for i in 0..8 {
+                let ix = base_tree.find("$root/branch_$i") ?? 0
+                assert ix != 0
+                stale.push(base_tree.stale(ix, false))
+            }
+            let cfault = BulkFault { err: std.os.ENOTSUP, track_calls: true }
+            let read_fb = read_folders_impl(
+                root, stale, [], std.sync.Atomic.new(false), true, cfault,
+            )
+            assert cfault.calls.load(.Relaxed) >= 1 && cfault.calls.load(.Relaxed) <= 8
+            assert read_fb.errors == 0 && read_fb.fresh.len() == 8
+        }
+    }
+}
