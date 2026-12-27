@@ -55,6 +55,50 @@ priv fn map_watched_folder(raw: str, root: str, canonical: str) -> str {
     }
 }
 
+priv fn fsev_find_last_slash(buf: [u8], trimmed: u64) -> u64 {
+    let i = trimmed
+    while i > 0 {
+        i -= 1
+        if buf[i] == '/' { return i }
+    }
+    trimmed
+}
+
+priv fn fsev_bytes_within_scan(canonical: str, buf: [u8], len: u64) -> bool {
+    let clen = canonical.len()
+    if clen == 0 || len < clen { return false }
+    for i in 0..clen {
+        if buf[i] != canonical.byte(i) { return false }
+    }
+    len == clen || canonical.byte(clen - 1) == '/' || buf[clen] == '/'
+}
+
+priv fn fsev_scan_remaining_root_changed(flag_chunk: [u32], start: u64, count: u64,
+                                          event_flags: u64, next_base: u64, num_events: u64) -> bool
+    needs { Darwin } {
+    for k in start..count {
+        if (flag_chunk[k] & FSEVENTS_FLAG_ROOT_CHANGED) != 0 { return true }
+    }
+    let scan_chunk: [u32; 64] = [0; 64]
+    let pos = next_base
+    while pos < num_events {
+        let rem = std.num.min(64, num_events - pos)
+        let _ = Darwin.copy_flags(mut scan_chunk, event_flags + pos * 4, rem * 4)
+        let acc: u32 = 0
+        for k in 0..rem { acc |= scan_chunk[k] }
+        if (acc & FSEVENTS_FLAG_ROOT_CHANGED) != 0 { return true }
+        pos += rem
+    }
+    false
+}
+
+priv fn fsev_emit_root_changed(mut target: WatchTarget, use_set: bool) {
+    if use_set { target.seen.clear() }
+    target.ended = true
+    let _ = target.sink.send(Reply { id: target.id, result: .Events { folders: [], lost: true } })
+    if target.wake_sink is .Some(ws) { let _ = ws.send(1u8) }
+}
+
 priv fn dispatch_fsevents_batch(info: u64, num_events: u64, event_paths: u64, event_flags: u64) needs { Darwin } {
     if info == 0 || num_events == 0 || event_paths == 0 || event_flags == 0 { return }
     let _ = std.hot.try_with_box_mut<WatchTarget, ()>(info, |mut target: WatchTarget| -> () {
@@ -64,11 +108,13 @@ priv fn dispatch_fsevents_batch(info: u64, num_events: u64, event_paths: u64, ev
         let small_batch = num_events <= 256
         let use_set = false
         let lost = false
+        let capped_done = false
         let flag_chunk: [u32; 64] = [0; 64]
         let ptr_chunk: [u64; 64] = [0; 64]
         let prev_ptr: u64 = 0
         let prev_len: u64 = 0
         let prev_flag: u32 = 0
+        let parent_prefix_len: u64 = 0
         let base: u64 = 0
         while base < num_events {
             let count = std.num.min(64, num_events - base)
@@ -77,25 +123,68 @@ priv fn dispatch_fsevents_batch(info: u64, num_events: u64, event_paths: u64, ev
             for j in 0..count {
                 let flag = flag_chunk[j]
                 if (flag & FSEVENTS_FLAG_ROOT_CHANGED) != 0 {
-                    target.ended = true
-                    let _ = target.sink.send(Reply { id: target.id, result: .Events { folders: [], lost: true } })
-                    if target.wake_sink is .Some(ws) { let _ = ws.send(1u8) }
+                    fsev_emit_root_changed(mut target, use_set)
                     return
                 }
                 if (flag & FSEVENTS_FLAG_LOST_MASK) != 0 {
                     lost = true
+                    if folders.len() >= 32768 {
+                        if fsev_scan_remaining_root_changed(flag_chunk, j + 1, count, event_flags, base + count, num_events) {
+                            fsev_emit_root_changed(mut target, use_set)
+                            return
+                        }
+                        capped_done = true
+                        break
+                    }
                     continue
                 }
                 if (flag & FSEVENTS_FLAG_HISTORY_DONE) != 0 { continue }
                 let cstr_ptr = ptr_chunk[j]
-                if cstr_ptr == 0 { lost = true; continue }
+                if cstr_ptr == 0 {
+                    lost = true
+                    if folders.len() >= 32768 {
+                        if fsev_scan_remaining_root_changed(flag_chunk, j + 1, count, event_flags, base + count, num_events) {
+                            fsev_emit_root_changed(mut target, use_set)
+                            return
+                        }
+                        capped_done = true
+                        break
+                    }
+                    continue
+                }
                 if cstr_ptr == prev_ptr && prev_flag == flag { continue }
                 let cap = target.scratch.len()
                 let len = Darwin.cstr_len(cstr_ptr, cap)
-                if len == 0 || len >= cap { lost = true; continue }
-                // Fast-path: consecutive events for the same directory require
-                // zero copies, zero UTF-8 decoding, and zero heap allocations.
-                if len == prev_len && prev_flag == flag && Darwin.mem_cmp(cstr_ptr, target.scratch.view_of(), len) == 0 {
+                if len == 0 || len >= cap {
+                    lost = true
+                    if folders.len() >= 32768 {
+                        if fsev_scan_remaining_root_changed(flag_chunk, j + 1, count, event_flags, base + count, num_events) {
+                            fsev_emit_root_changed(mut target, use_set)
+                            return
+                        }
+                        capped_done = true
+                        break
+                    }
+                    continue
+                }
+                let item = flag & (FSEVENTS_ITEM_FILE | FSEVENTS_ITEM_DIR | FSEVENTS_ITEM_SYMLINK)
+                // Fast-path 1: consecutive large-batch item events sharing the same
+                // raw parent prefix under canonical skip copy, UTF-8 decode, mapping,
+                // parent extraction, and set lookup with zero heap allocations.
+                let prefix_mismatch = false
+                if !small_batch && item != 0 && parent_prefix_len > 0 && folders.len() < 32768 && len > parent_prefix_len {
+                    if Darwin.mem_cmp(cstr_ptr, target.scratch.view_of(), parent_prefix_len) == 0 {
+                        if Darwin.mem_chr(cstr_ptr + parent_prefix_len, 47i32, len - parent_prefix_len) == 0 {
+                            continue
+                        }
+                    } else {
+                        prefix_mismatch = true
+                    }
+                }
+                // Fast-path 2: consecutive events for the exact same path and flag
+                // require zero copies, zero UTF-8 decoding, and zero heap allocations.
+                if !prefix_mismatch && len == prev_len && prev_flag == flag &&
+                    Darwin.mem_cmp(cstr_ptr, target.scratch.view_of(), len) == 0 {
                     prev_ptr = cstr_ptr
                     continue
                 }
@@ -103,12 +192,28 @@ priv fn dispatch_fsevents_batch(info: u64, num_events: u64, event_paths: u64, ev
                 prev_ptr = cstr_ptr
                 prev_len = len
                 prev_flag = flag
+                parent_prefix_len = 0
                 let trimmed = len
                 while trimmed > 1 && target.scratch[trimmed - 1] == '/' { trimmed -= 1 }
-                let raw = std.text.from_utf8_lossy(target.scratch.view_of()[0..trimmed])
-                let mapped = map_watched_folder(raw, target.root, target.canonical)
-                let item = flag & (FSEVENTS_ITEM_FILE | FSEVENTS_ITEM_DIR | FSEVENTS_ITEM_SYMLINK)
-                if item != 0 && mapped != target.root {
+                let raw_parent_prefix: u64 = 0
+                let mapped = ""
+                if !small_batch && item != 0 {
+                    let slash_pos = fsev_find_last_slash(target.scratch.view_of(), trimmed)
+                    if slash_pos < trimmed && slash_pos + 1 < trimmed &&
+                        (slash_pos == 0 || target.scratch[slash_pos - 1] != '/') {
+                        let parent_end = if slash_pos == 0 { 1 } else { slash_pos }
+                        if fsev_bytes_within_scan(target.canonical, target.scratch.view_of(), parent_end) {
+                            raw_parent_prefix = slash_pos + 1
+                            let raw_parent = std.text.from_utf8_lossy(target.scratch.view_of()[0..parent_end])
+                            mapped = map_watched_folder(raw_parent, target.root, target.canonical)
+                        }
+                    }
+                }
+                if raw_parent_prefix == 0 {
+                    let raw = std.text.from_utf8_lossy(target.scratch.view_of()[0..trimmed])
+                    mapped = map_watched_folder(raw, target.root, target.canonical)
+                }
+                if raw_parent_prefix == 0 && item != 0 && mapped != target.root {
                     // Uncertain identity, directory changes and large batches
                     // always use full folder reconciliation. Session.refresh
                     // also caps each parent across multiple callbacks.
@@ -120,20 +225,44 @@ priv fn dispatch_fsevents_batch(info: u64, num_events: u64, event_paths: u64, ev
                     let parent = std.path.parent(mapped) ?? target.root.clone()
                     mapped = move parent
                 }
-                if folders.len() >= 32768 { lost = true; continue }
-                if use_set {
-                    if target.seen.insert(mapped.clone()) { folders.push(move mapped) }
-                } else {
-                    if folders.contains(mapped) { continue }
-                    if folders.len() >= 16 {
-                        target.seen.clear()
-                        for existing in folders { let _ = target.seen.insert(existing.clone()) }
-                        let _ = target.seen.insert(mapped.clone())
-                        use_set = true
+                if folders.len() >= 32768 {
+                    lost = true
+                    if fsev_scan_remaining_root_changed(flag_chunk, j + 1, count, event_flags, base + count, num_events) {
+                        fsev_emit_root_changed(mut target, use_set)
+                        return
                     }
-                    folders.push(move mapped)
+                    capped_done = true
+                    break
+                }
+                if use_set {
+                    if !target.seen.contains(mapped) {
+                        let _ = target.seen.insert(mapped.clone())
+                        folders.push(move mapped)
+                    }
+                } else {
+                    if !folders.contains(mapped) {
+                        if folders.len() >= 16 {
+                            target.seen.clear()
+                            for existing in folders { let _ = target.seen.insert(existing.clone()) }
+                            let _ = target.seen.insert(mapped.clone())
+                            use_set = true
+                        }
+                        folders.push(move mapped)
+                    }
+                }
+                if raw_parent_prefix > 0 && folders.len() < 32768 {
+                    parent_prefix_len = raw_parent_prefix
+                }
+                if lost && folders.len() >= 32768 {
+                    if fsev_scan_remaining_root_changed(flag_chunk, j + 1, count, event_flags, base + count, num_events) {
+                        fsev_emit_root_changed(mut target, use_set)
+                        return
+                    }
+                    capped_done = true
+                    break
                 }
             }
+            if capped_done { break }
             base += count
         }
         if use_set { target.seen.clear() }

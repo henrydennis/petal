@@ -14,7 +14,7 @@ Package {
             "realpath", "getuid", "geteuid", "setuid", "getpid", "getppid", "confstr", "stat", "lstat",
             "statfs", "getfsstat", "statvfs", "fs_snapshot_list", "open", "close", "pipe", "localtime_r", "strftime",
             "CFURLCreateFromFileSystemRepresentation", "CFURLCopyResourcePropertyForKey", "CFNumberGetValue",
-            "calloc", "free", "memcpy", "memcmp", "strnlen", "CFRelease", "CFStringCreateWithCString", "CFArrayCreate",
+            "calloc", "free", "memcpy", "memcmp", "memchr", "strnlen", "CFRelease", "CFStringCreateWithCString", "CFArrayCreate",
             "kCFTypeArrayCallBacks",
             "dispatch_queue_create", "dispatch_sync_f", "dispatch_release",
             "FSEventStreamCreate", "FSEventStreamSetDispatchQueue", "FSEventStreamStart",
