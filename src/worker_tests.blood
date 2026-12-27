@@ -675,7 +675,7 @@ test "out-of-order survey replies re-sort findings, clear surveying state and re
             Finding { title: "Medium", blurb: "", safety: .Review, size: 600, allocated: 600, nodes: [2], fix: .Trash, pending: true },
             Finding { title: "Small", blurb: "", safety: .Safe, size: 300, allocated: 300, nodes: [3], fix: .Trash, pending: true },
         ]
-        s.queue_surveys(w)
+        s.queue_surveys(w, 900)
         assert s.surveying.lookup(1) is .Some(active) && !active.stale
         assert s.surveying.lookup(2) is .Some(active) && !active.stale
         assert s.surveying.lookup(3) is .Some(active) && !active.stale
@@ -695,7 +695,7 @@ test "out-of-order survey replies re-sort findings, clear surveying state and re
         // Stale reply for Medium clears surveying and asks for a fresh survey.
         s.receive(w, .Survey { title: "Medium", nodes: [2], allocated: 600, bytes: 100 }, 1001)
         assert s.surveying.lookup(2).is_none()
-        assert s.surveys_due
+        assert !s.surveys_due && s.survey_wake_at == 6001
         assert s.findings[1].pending && s.findings[1].title == "Medium" && s.findings[1].size == 600
 
         // Big resolves smaller than Small (e.g. APFS clones) and sorts to the bottom.
@@ -706,13 +706,15 @@ test "out-of-order survey replies re-sort findings, clear surveying state and re
         assert s.findings[1].title == "Small" && !s.findings[1].pending && s.findings[1].size == 300
         assert s.findings[2].title == "Big" && !s.findings[2].pending && s.findings[2].size == 50
 
-        // Re-queuing submits only the stale Medium finding.
-        s.queue_surveys(w)
+        // Re-queuing submits only the stale Medium finding, once due.
+        s.queue_surveys(w, 6000)
+        assert !w.surveys.try_recv().is_ok()
+        s.queue_surveys(w, 6001)
         assert s.surveying.lookup(2) is .Some(active) && !active.stale
         assert w.surveys.try_recv().is_ok()
         assert !w.surveys.try_recv().is_ok()
 
-        s.receive(w, .Survey { title: "Medium", nodes: [2], allocated: 600, bytes: 450 }, 1003)
+        s.receive(w, .Survey { title: "Medium", nodes: [2], allocated: 600, bytes: 450 }, 6100)
         assert s.surveying.lookup(2).is_none() && !s.surveys_due
         assert s.findings[0].title == "Medium" && !s.findings[0].pending && s.findings[0].size == 450
         assert s.findings[1].title == "Small" && s.findings[1].size == 300
