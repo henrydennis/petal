@@ -219,6 +219,7 @@ priv fn scan_with_options(root: str, bases: Bases, progress: std.sync.Mutex<Prog
                       dir_own: batch.dir_own, folded_folders: rules.folded_folders.load(.Relaxed),
                       dir_count: batch.dir_count, dir_count_tracked: true,
                       wide_folders: rules.wide_folders.load(.Relaxed), has_exclusive_tracked: true }
+    for link in batch.links { tree.link_owners.insert(link.ix, link.id) }
     if !result.hardlink_dirs.is_empty() {
         let lookup = FolderLookup { batch: result.hardlink_dirs.len() >= 8 }
         for path in result.hardlink_dirs.items_view() {

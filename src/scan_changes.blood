@@ -10,7 +10,11 @@ priv fn targeted_file_limit(child_count: u64) -> u64 {
 // The same flat representation crosses the administrator boundary. A listed
 // folder contains just files and new directories. Existing folders retain IDs.
 @derive(std.Json)
-pub struct Stale { ix: u64, path: str, recursive: bool, known_dirs: Vec<str> = [], files: Vec<str> = [] }
+pub struct Stale {
+    ix: u64, path: str, recursive: bool, known_dirs: Vec<str> = [], files: Vec<str> = [],
+    // Local recovery can seed the batch with links still counted elsewhere.
+    outside_links: Vec<Inode> = [],
+}
 
 @derive(std.Json)
 pub struct FilePatch { name: str, present: bool, size: u64 = 0 }
@@ -22,9 +26,12 @@ pub struct LinkedFile { name: str, id: Inode, size: u64, nlink: u64 = 2 }
 pub struct Fresh {
     ix: u64, gone: bool = false, recursive: bool = false, own: u64 = 0,
     nodes: Vec<Node> = [], known_dirs: Vec<str> = [], linked: Vec<str> = [],
-    // Privileged replies keep the existing wire format of linked names.
-    // A local refresh also knows each link's inode, size and link count.
+    // Local refreshes reconcile measured sizes and link counts across listings.
+    // Both kinds of reply return file slots for the live ownership index.
     link_details: Vec<LinkedFile> = [],
+    links: Vec<LinkSlot> = [],
+    // A metadata failure has no new measurement of the folder itself.
+    preserve_own: bool = false,
     targeted: bool = false, files: Vec<FilePatch> = [],
 }
 
@@ -44,8 +51,29 @@ priv fn stale_with_path(tree: Tree, ix: u64, recursive: bool, move path: str) ->
     Stale { ix, path, recursive, known_dirs }
 }
 
+// A protected folder has lost its children, including the old zero-size aliases.
+// On retry, seed the walk only with links still counted outside this batch.
+priv fn outside_hardlinks(tree: Tree, refreshing: Set<u64>) -> Vec<Inode> {
+    let ids: Vec<Inode> = []
+    tree.link_owners.for_each { slot, id =>
+        if tree.nodes[slot].parent is .Some(parent) && !refreshing.contains(parent) && tree.is_attached(parent) {
+            ids.push(id)
+        }
+    }
+    ids
+}
+
 pub fn Tree.stale(tree: Tree, ix: u64, recursive: bool) -> Stale {
-    stale_with_path(tree, ix, recursive, tree.path_of(ix))
+    let item = stale_with_path(tree, ix, recursive, tree.path_of(ix))
+    if !recursive && tree.nodes[ix].children.is_empty() && !tree.link_owners.is_empty() {
+        for issue in tree.unreadable {
+            if issue.whole && issue.path == item.path {
+                item.outside_links = outside_hardlinks(tree, Set.new())
+                break
+            }
+        }
+    }
+    item
 }
 
 priv fn stale_files(tree: Tree, ix: u64, move files: Vec<str>, move path: str = "") -> Stale {
@@ -98,24 +126,60 @@ priv fn flush_read_hardlinks(mut nodes: Vec<Node>, mut pending: Vec<(u64, Inode)
     pending.clear()
 }
 
+// An open can race with a rename. Recheck both existence and type, following
+// only the explicitly selected root. Permission failures remain retryable.
+priv fn failed_refresh(stale: Stale, own: u64, progress: std.sync.Mutex<Progress>,
+                       preserve_own: bool = false) -> Fresh needs { std.os.Libc, std.sys.Fs } {
+    let gone = if stale.ix == 0 {
+        match (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(stale.path))) {
+            .Ok(st) => st.kind != .Dir,
+            .Err(e) => e.kind is .NotFound || e.kind is .NotDir,
+        }
+    } else {
+        match (try std.os.lstat(stale.path)) {
+            .Ok(st) => (std.sys.stat_mode(st) & 0xf000) != 0x4000,
+            .Err(e) => e.code == std.os.ENOENT || e.code == std.os.ENOTDIR,
+        }
+    }
+    if gone { return Fresh { ix: stale.ix, gone: true } }
+    record_failure(progress, stale.path, true, 1)
+    let nodes: Vec<Node> = [Node { name: display_name(stale.path), size: own, kind: .Dir }]
+    Fresh { ix: stale.ix, recursive: true, own, nodes, preserve_own }
+}
+
+priv fn read_recursive_refresh(stale: Stale, job: ScanJob, rules: Rules, state: std.sync.Mutex<WalkState>,
+                               progress: std.sync.Mutex<Progress>, cancelled: std.sync.Atomic<bool>, buffers: BufferPool)
+    -> Fresh needs { ScanSys, Platform, std.tasks.Tasks } {
+    let batch = try_walk_batch(job, rules, state, progress, cancelled, buffers) catch {
+        std.os.Errno { .. } => return failed_refresh(stale, job.own, progress),
+    }
+    Fresh { ix: stale.ix, recursive: true, own: job.own, nodes: batch.nodes, links: batch.links }
+}
+
 priv fn read_one(root: str, stale: Stale, rules: Rules, state: std.sync.Mutex<WalkState>, progress: std.sync.Mutex<Progress>,
                  cancelled: std.sync.Atomic<bool>, buffers: BufferPool, local_refresh: bool) -> Fresh needs { ScanSys, Platform, std.tasks.Tasks } {
     if cancelled.load(.Relaxed) { return Fresh { ix: stale.ix } }
-    let gone = Fresh { ix: stale.ix, gone: true }
-    let .Some(meta) = metadata(stale.path) else { return gone }
+    let .Some(meta) = metadata(stale.path) else { return failed_refresh(stale, 0, progress, true) }
     // Keep the user's spelling in the tree. Only the explicitly selected
     // root may point through a symlink. Descendants must still be directories.
     let is_root = stale.ix == 0 && stale.path == root
     let listing_path = if is_root && !meta.is_dir {
-        canonical_path(root) ?? return gone
+        let real = canonical_path(root) ?? return failed_refresh(stale, meta.size, progress)
+        if metadata(real) is .Some(target) && !target.is_dir { return Fresh { ix: stale.ix, gone: true } }
+        move real
     } else { stale.path.clone() }
-    if !is_root && (!meta.is_dir || (meta.id.dev != rules.device && meta.id.dev != rules.data_device)) { return gone }
-    let own = if is_root { meta.size } else { allocation(stale.path, false) ?? return gone }
+    if !is_root && !meta.is_dir { return Fresh { ix: stale.ix, gone: true } }
+    if rules.device == std.u64.MAX { return failed_refresh(stale, meta.size, progress) }
+    if !is_root && meta.id.dev != rules.device && meta.id.dev != rules.data_device {
+        return Fresh { ix: stale.ix, gone: true }
+    }
+    let own = if is_root { meta.size } else {
+        allocation(stale.path, false) ?? return failed_refresh(stale, meta.size, progress)
+    }
     let job = ScanJob { path: listing_path.clone(), name: display_name(stale.path), own, depth: LIVE_DEPTH + 1,
                         live: NO_LIVE, dataless: meta.dataless }
     if stale.recursive || job.dataless {
-        let batch = walk_batch(job, rules, state, progress, cancelled, buffers)
-        return Fresh { ix: stale.ix, recursive: true, own, nodes: batch.nodes }
+        return read_recursive_refresh(stale, job, rules, state, progress, cancelled, buffers)
     }
     if !stale.files.is_empty() && own == 0 {
         if read_targeted(listing_path, stale, rules, cancelled) is .Some(targeted) {
@@ -124,7 +188,7 @@ priv fn read_one(root: str, stale: Stale, rules: Rules, state: std.sync.Mutex<Wa
     }
     if cancelled.load(.Relaxed) { return Fresh { ix: stale.ix } }
     let .Some(listing) = read_listing_with(listing_path, .Scan, buffers, cancelled, rules.bulk_fallback, rules.bulk_fault) else {
-        return if cancelled.load(.Relaxed) { Fresh { ix: stale.ix } } else { gone }
+        return if cancelled.load(.Relaxed) { Fresh { ix: stale.ix } } else { failed_refresh(stale, own, progress) }
     }
     if cancelled.load(.Relaxed) { return Fresh { ix: stale.ix } }
     if listing.errors > 0 { record_failure(progress, stale.path, false, listing.errors) }
@@ -141,6 +205,7 @@ priv fn read_one(root: str, stale: Stale, rules: Rules, state: std.sync.Mutex<Wa
         if !entry.is_dir {
             let file_ix = result.nodes.len()
             if entry.nlink > 1 {
+                result.links.push(LinkSlot { ix: file_ix, id: entry.id })
                 if local_refresh {
                     result.link_details.push(LinkedFile { name: entry.name.clone(), id: entry.id, size: entry.size, nlink: entry.nlink })
                 } else {
@@ -162,6 +227,8 @@ priv fn read_one(root: str, stale: Stale, rules: Rules, state: std.sync.Mutex<Wa
                 depth: job.depth + 1, live: NO_LIVE, dataless: entry.dataless,
             }
             let batch = walk_batch(sub, rules, state, progress, cancelled, buffers)
+            let offset = result.nodes.len()
+            for link in batch.links { result.links.push(LinkSlot { ix: offset + link.ix, id: link.id }) }
             graft_nodes(mut result.nodes, 0, move batch.nodes)
         }
     }
@@ -183,6 +250,11 @@ priv fn read_folders_impl(root: str, stale: Vec<Stale>, hardlinks: Vec<Inode>,
     rules.bulk_fault.track_calls = bulk_fault.track_calls
     let walk = WalkState {}
     for id in hardlinks { let _ = walk.hardlinks.insert(id) }
+    if local_refresh {
+        for item in stale {
+            for id in item.outside_links { let _ = walk.hardlinks.insert(id) }
+        }
+    }
     let state = std.sync.Mutex.new(move walk)
     let progress = std.sync.Mutex.new(Progress {})
     let buffers = buffer_pool_new()
@@ -760,6 +832,15 @@ priv fn patch(mut tree: Tree, move change: Fresh, owners: Map<Inode, (u64, str)>
     if change.recursive {
         if ix == 0 { delta.full_rebuild = true } else { delta.recursive_dirs.push(ix) }
     }
+    if change.preserve_own {
+        // The previous total includes descendants that are about to be removed.
+        change.own = tree.dir_own.lookup(ix) ?? tree.nodes[ix].size
+        if !tree.dir_own.contains(ix) {
+            for old_child in tree.nodes[ix].children {
+                change.own = change.own.saturating_sub(tree.nodes[old_child].size)
+            }
+        }
+    }
     let old = std.mem.take(mut tree.nodes[ix].children)
     let preserve_subdirs = has_valid_subdir_children(change.nodes)
     let want = if !change.nodes.is_empty() && !change.nodes[0].children.is_empty() {
@@ -773,6 +854,7 @@ priv fn patch(mut tree: Tree, move change: Fresh, owners: Map<Inode, (u64, str)>
     let known: Set<str> = if change.known_dirs.is_empty() { Set.new() } else { Set.with_capacity(change.known_dirs.len()) }
     let linked: Map<str, LinkedFile> = Map.new()
     let has_linked = !change.link_details.is_empty() || !change.linked.is_empty()
+    let had_links = tree.hardlink_dirs.contains(ix)
     let named_links: Set<str> = Set.new()
     for name in move change.linked { let _ = named_links.insert(move name) }
     for name in move change.known_dirs { let _ = known.insert(move name) }
@@ -783,6 +865,7 @@ priv fn patch(mut tree: Tree, move change: Fresh, owners: Map<Inode, (u64, str)>
         if tree.nodes[c].kind == Kind.Other || (!change.recursive && tree.nodes[c].kind == Kind.Dir && known.contains(tree.nodes[c].name)) {
             tree.nodes[ix].children.push(c)
         } else if !change.recursive && tree.nodes[c].kind == Kind.File {
+            if had_links && !named_links.contains_str(tree.nodes[c].name) { let _ = tree.link_owners.remove(c) }
             tree.nodes[c].exclusive = false
             files.insert(tree.nodes[c].name.clone(), c)
             tree.nodes[c].parent = .None
@@ -861,7 +944,13 @@ priv fn patch(mut tree: Tree, move change: Fresh, owners: Map<Inode, (u64, str)>
     }
     if need_shallow { delta.shallow_dirs.push(ix) }
     if has_linked { let _ = tree.hardlink_dirs.insert(ix) }
-    else if !change.recursive && !tree.hardlink_dirs.is_empty() { let _ = tree.hardlink_dirs.remove(ix) }
+    else if had_links { let _ = tree.hardlink_dirs.remove(ix) }
+    for link in change.links {
+        let slot = translated[link.ix]
+        if tree.nodes[slot].parent is .Some(dir) { let _ = tree.hardlink_dirs.insert(dir) }
+        if tree.nodes[slot].size > 0 { tree.link_owners.insert(slot, link.id) }
+        else { let _ = tree.link_owners.remove(slot) }
+    }
     for i in 1..translated.len() {
         let at = translated[i]
         if tree.nodes[at].kind == Kind.Dir {
@@ -950,6 +1039,10 @@ priv fn apply_changes_with_delta(mut tree: Tree, move fresh: Vec<Fresh>,
     // Delay slot reuse by one cycle so Session.splice and Petal.tick always
     // see detached nodes as unattached before their indices can be recycled.
     let ready = std.mem.take(mut tree.quarantine)
+    if !tree.link_owners.is_empty() {
+        for ix in ready { let _ = tree.link_owners.remove(ix) }
+        for ix in newly_freed { let _ = tree.link_owners.remove(ix) }
+    }
     if !ready.is_empty() { tree.free_list.append_move(move ready) }
     tree.quarantine = move newly_freed
     (summary, move delta)

@@ -173,6 +173,10 @@ test "binary wire round-trips empty, unicode, long names, wide/deep trees, and g
                     nodes,
                     known_dirs: ["kept_a", "kept_日本語"],
                     linked: ["hardlink_1.bin"],
+                    links: [
+                        LinkSlot { ix: 52, id: Inode { dev: 3, ino: 29 } },
+                        LinkSlot { ix: 51, id: Inode { dev: 8, ino: std.u64.MAX } },
+                    ],
                 },
             ],
             errors: 4,
@@ -195,12 +199,48 @@ test "binary wire round-trips empty, unicode, long names, wide/deep trees, and g
     assert f1.ix == 12 && !f1.gone && f1.recursive && f1.own == 4096
     assert f1.known_dirs == ["kept_a", "kept_日本語"]
     assert f1.linked == ["hardlink_1.bin"]
+    assert f1.links.len() == 2
+    assert f1.links[0].ix == 51 && f1.links[0].id == Inode { dev: 8, ino: std.u64.MAX }
+    assert f1.links[1].ix == 52 && f1.links[1].id == Inode { dev: 3, ino: 29 }
     assert f1.nodes.len() == 354
     assert f1.nodes[0].items == 550 && f1.nodes[0].children.is_empty()
     assert f1.nodes[50].name == "deep_層_50" && f1.nodes[50].parent == .Some(49)
     assert f1.nodes[51].name == long_name && f1.nodes[51].size == 123456789012 && f1.nodes[51].items == 1
     assert f1.nodes[52].name == "emoji_🎉_\"quotes\"_\n_tab\t.bin" && f1.nodes[52].items == 7
     assert f1.nodes[53].kind == .Other && f1.nodes[53].size == 8192 && f1.nodes[53].items == 0
+}
+
+test "binary wire validates hard-link slots and rejects partial or misplaced inode data" {
+    let link = LinkSlot { ix: 2, id: Inode { dev: 3, ino: 7 } }
+    let reply = AdminReply { read: FoldersRead { fresh: [Fresh {
+        ix: 4, recursive: true, links: [link],
+        nodes: [
+            Node { name: "r", kind: .Dir, size: 4096 },
+            Node { name: "d", kind: .Dir, size: 4096, parent: .Some(0) },
+            Node { name: "f", kind: .File, size: 4096, parent: .Some(1), items: 1 },
+        ],
+    }] } }
+    let .Some(frame) = encode_admin_reply_frame(reply) else { assert false; return }
+    let end = frame.len() - ADMIN_TRAILER_BYTES
+    let .Some(decoded) = decode_admin_reply_payload(frame.view_of()[8..end]) else { assert false; return }
+    let slots = decoded.read.fresh[0].links
+    assert slots.len() == 1 && slots[0].ix == link.ix && slots[0].id == link.id
+    for cut in 1..17 {
+        assert decode_admin_reply_payload(frame.view_of()[8..end - cut]).is_none()
+    }
+    // The last record has a 14-byte header, one name byte and a 16-byte inode.
+    let tag = end - 31
+    for invalid in [NODE_FLAG_LINK, NODE_FLAG_LINK | 2u8, NODE_FLAG_LINK | 0x81u8] {
+        let bytes = frame.slice_mut(tag, tag + 1)
+        bytes[0] = invalid
+        assert decode_admin_reply_payload(frame.view_of()[8..end]).is_none()
+    }
+    for ix in [0u64, 1u64, 3u64, std.u64.MAX] {
+        reply.read.fresh[0].links[0].ix = ix
+        assert encode_admin_reply_frame(reply).is_none()
+    }
+    reply.read.fresh[0].links = [link, link]
+    assert encode_admin_reply_frame(reply).is_none()
 }
 
 test "binary wire rejects truncation at every boundary, corruption, bogus lengths, and invalid topology" {
@@ -901,6 +941,7 @@ priv fn assert_reply_parity(a: AdminReply, b: AdminReply) {
         assert fa.ix == fb.ix
         assert fa.gone == fb.gone
         assert fa.recursive == fb.recursive
+        assert fa.preserve_own == fb.preserve_own
         assert fa.own == fb.own
         assert fa.known_dirs == fb.known_dirs
         assert fa.linked == fb.linked

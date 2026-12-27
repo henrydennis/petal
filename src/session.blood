@@ -501,7 +501,7 @@ pub fn Session.refresh(mut s: Session, w: Worker, now: u64) {
     let full_folders: Set<u64> = Set.with_capacity(s.changes.len())
     let targeted_slot: Map<u64, u64> = Map.new()
     let targeted: Vec<TargetedBucket> = []
-    let total = s.changes.len() + s.file_changes.len() + s.admin_paths.len()
+    let total = s.changes.len() + s.file_changes.len() + s.admin_paths.len() + s.tree.unreadable.len()
     let lookup = FolderLookup { batch: total >= 8 }
     let admin_nodes: Set<u64> = Set.new()
     let fallback_admin: Set<str> = Set.new()
@@ -518,8 +518,16 @@ pub fn Session.refresh(mut s: Session, w: Worker, now: u64) {
             let _ = fallback_admin.insert(admin.clone())
         }
     }
+    // Resolve each warning once. A deep event can be the first sign that a
+    // previously unreadable directory is accessible again.
+    let incomplete: Map<u64, bool> = Map.new()
+    for issue in s.tree.unreadable {
+        if folder_lookup_find_dir(mut lookup, s.tree, issue.path) is .Some(ix) {
+            incomplete.insert(ix, issue.whole)
+        }
+    }
     for path in s.changes.items_view() {
-        let .Some(ix) = lookup.changed_folder(s.tree, path) else { continue }
+        let .Some(ix) = lookup.changed_folder(s.tree, path, incomplete) else { continue }
         let _ = full_folders.insert(ix)
     }
     // Group file events by parent folder first (caching the last resolved parent)
@@ -554,7 +562,7 @@ pub fn Session.refresh(mut s: Session, w: Worker, now: u64) {
             match resolved {
                 .Some(ix) => ix
                 .None => {
-                    if lookup.changed_folder(s.tree, parent_path) is .Some(ix) { let _ = full_folders.insert(ix) }
+                    if lookup.changed_folder(s.tree, parent_path, incomplete) is .Some(ix) { let _ = full_folders.insert(ix) }
                     continue
                 }
             }
@@ -597,6 +605,20 @@ pub fn Session.refresh(mut s: Session, w: Worker, now: u64) {
             targeted.push(TargetedBucket { ix: parent_ix, limit, files: [move name] })
         }
     }
+    // A permission change can report only the parent. Relist its protected
+    // children by ID instead of treating them as new folders. A file event
+    // inside an incomplete listing also needs the whole folder back.
+    if !incomplete.is_empty() {
+        let retry: Vec<u64> = []
+        for ix in incomplete.keys_view() {
+            if targeted_slot.contains(ix) ||
+               (s.tree.nodes[ix].parent is .Some(parent) && full_folders.contains(parent)) {
+                retry.push(ix)
+            }
+        }
+        for ix in retry { let _ = full_folders.insert(ix) }
+    }
+    let recovering = false
     let invalidate = false
     let stale: Vec<Stale> = []
     for ix in full_folders.items_view() {
@@ -606,6 +628,7 @@ pub fn Session.refresh(mut s: Session, w: Worker, now: u64) {
             invalidate = true
             continue
         }
+        if incomplete.lookup(ix) ?? false { recovering = true }
         stale.push(Stale { ix, path: move dir, recursive: false, known_dirs: folder_lookup_known_dirs(lookup, s.tree, ix) })
     }
     for slot in 0..targeted.len() {
@@ -631,6 +654,14 @@ pub fn Session.refresh(mut s: Session, w: Worker, now: u64) {
     s.file_changes.clear()
     s.last_refresh = now
     if !stale.is_empty() {
+        if recovering && !s.tree.link_owners.is_empty() {
+            // Privileged folders skipped above still own their files.
+            let submitted: Set<u64> = Set.with_capacity(stale.len())
+            for item in stale {
+                if item.files.is_empty() { let _ = submitted.insert(item.ix) }
+            }
+            stale[0].outside_links = outside_hardlinks(s.tree, submitted)
+        }
         s.refreshing = true
         let refresh_purgeable = s.root == "/" && match s.purgeable_at {
             .Some(at) => now >= at + 30_000
@@ -676,6 +707,7 @@ pub fn Session.splice(mut s: Session, move read: FoldersRead, volumes: Option<St
     // and allocation unchanged. Only reuse savings outside the read folders.
     let affected: Set<u64> = Set.new()
     let listed: Set<u64> = Set.new()
+    let relisted: Set<u64> = Set.new()
     let evict_git = !s.findings_index.git_loose.is_empty()
     for change in read.fresh {
         if !s.tree.is_attached(change.ix) { continue }
@@ -686,6 +718,7 @@ pub fn Session.splice(mut s: Session, move read: FoldersRead, volumes: Option<St
             let _ = s.findings_index.owner_cache.remove(change.ix)
         }
         let _ = listed.insert(change.ix)
+        if !change.targeted && !s.tree.unreadable.is_empty() { let _ = relisted.insert(change.ix) }
         let at = change.ix
         while affected.insert(at) {
             if evict_git { let _ = s.findings_index.git_loose.remove(at) }
@@ -712,6 +745,39 @@ pub fn Session.splice(mut s: Session, move read: FoldersRead, volumes: Option<St
                     s.survey_pace.insert(f.nodes[0], pace)
                 }
                 break
+            }
+        }
+    }
+    // A new listing supersedes earlier errors for that folder.
+    // Resolve the old IDs before patching so a detached subtree loses its
+    // stale warnings even if new nodes appear at the same paths.
+    let lookup = FolderLookup { batch: true }
+    let previous: Vec<(Unreadable, Option<u64>)> = []
+    for issue in move std.mem.take(mut s.tree.unreadable) {
+        // If a previous batch already detached this path, its nearest
+        // surviving ancestor can retire the warning on a complete relist.
+        let ix = lookup.changed_folder(s.tree, issue.path)
+        previous.push((move issue, ix))
+    }
+    let has_replies = !read.fresh.is_empty()
+    let (summary, delta) = apply_changes_with_delta(mut s.tree, move read.fresh, s.findings_index.catalog_names)
+    record_hardlink_dirs(mut s.tree, read.hardlink_dirs)
+    for pair in move previous {
+        let (issue, ix) = move pair
+        if ix is .Some(at) && (relisted.contains(at) || !s.tree.is_attached(at)) {
+            s.tree.errors = s.tree.errors.saturating_sub(issue.errors)
+        } else { s.tree.unreadable.push(move issue) }
+    }
+    // A recursive parent can detach a child in this same batch. Its failed
+    // read must not add a warning that no remaining folder can clear.
+    if has_replies && !read.unreadable.is_empty() {
+        let current = FolderLookup { batch: read.unreadable.len() >= 8 }
+        let incoming = std.mem.take(mut read.unreadable)
+        for issue in move incoming {
+            if folder_lookup_find_dir(mut current, s.tree, issue.path).is_some() {
+                read.unreadable.push(move issue)
+            } else {
+                read.errors = read.errors.saturating_sub(issue.errors)
             }
         }
     }
@@ -742,8 +808,6 @@ pub fn Session.splice(mut s: Session, move read: FoldersRead, volumes: Option<St
             }
         }
     }
-    let (summary, delta) = apply_changes_with_delta(mut s.tree, move read.fresh, s.findings_index.catalog_names)
-    record_hardlink_dirs(mut s.tree, read.hardlink_dirs)
     if volumes is .Some(current) { refresh_volume_slices(mut s.tree, current) }
     if summary.changed == 0 && volumes.is_none() { return }
     if !s.tree.is_attached(s.focus) {

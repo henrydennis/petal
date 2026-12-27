@@ -151,7 +151,13 @@ priv struct WalkState {
 @derive(Copy)
 priv struct PendingLink { id: Inode, slot: u64, size: u64, live: u64 }
 
-priv struct WalkResult { nodes: Vec<Node>, dir_own: Map<u64, u64> = Map.new(), dir_count: u64 = 0 }
+@derive(Copy, std.Json)
+pub struct LinkSlot { ix: u64, id: Inode }
+
+priv struct WalkResult {
+    nodes: Vec<Node>, dir_own: Map<u64, u64> = Map.new(), dir_count: u64 = 0,
+    links: Vec<LinkSlot> = [],
+}
 
 // Each branch of a scan writes directly into one flat tree. Allocate sibling
 // IDs in listing order before dispatch so equally sized entries stay stable.
@@ -166,6 +172,7 @@ priv struct ScanTree {
     pending_slots: Map<u64, u64> = Map.new(),
     ready_hotspots: Map<u64, WalkResult> = Map.new(),
     pending_links: Vec<PendingLink> = [],
+    links: Vec<LinkSlot> = [],
 }
 
 priv struct ScanJob {
@@ -194,6 +201,7 @@ priv fn graft(mut build: ScanTree, parent: u64, move batch: WalkResult) {
     let root_dir: u64 = if batch.nodes[0].kind == .Dir { 1 } else { 0 }
     graft_nodes(mut build.nodes, parent, move batch.nodes)
     build.dir_count += root_dir + batch.dir_count
+    for link in batch.links { build.links.push(LinkSlot { ix: base + link.ix, id: link.id }) }
     batch.dir_own.for_each { k, v => build.dir_own.insert(k + base, v) }
 }
 
@@ -610,6 +618,8 @@ priv fn deliver_hotspot(tree: std.sync.Mutex<ScanTree>, h_idx: u64, move batch: 
             batch.dir_own.for_each { k, v =>
                 build.dir_own.insert(if k == 0 { slot_ix } else { k + offset }, v)
             }
+            // Link slots always name files below the grafted root.
+            for link in batch.links { build.links.push(LinkSlot { ix: offset + link.ix, id: link.id }) }
             graft_into(mut build.nodes, slot_ix, move batch.nodes)
             build.dir_count += batch.dir_count
             let at = build.nodes[slot_ix].parent
@@ -650,6 +660,7 @@ priv fn settle_ordinary_links(tree: std.sync.Mutex<ScanTree>, state: std.sync.Mu
             for link in links {
                 if link.size == 0 { continue }
                 build.nodes[link.slot].size = link.size
+                build.links.push(LinkSlot { ix: link.slot, id: link.id })
                 let at = build.nodes[link.slot].parent
                 while at is .Some(parent) {
                     if parent == 0 { break }
@@ -752,6 +763,7 @@ priv fn walk_open(tree: std.sync.Mutex<ScanTree>, mut buffer: std.bytes.Bytes, d
     }
     let defer_links = !linked.is_empty() && !job.priority && rules.active_hotspots.load(.Acquire) > 0
     if defer_links {
+        state.with { mut s => let _ = s.hardlink_dirs.insert(job.path.clone()) }
         for idx in linked { bytes -= listing.entries[idx].size }
         ordered = false
         progress.with { mut p => hold_live_links(mut p, job.live) }
@@ -791,6 +803,9 @@ priv fn walk_open(tree: std.sync.Mutex<ScanTree>, mut buffer: std.bytes.Bytes, d
                     })
                     add_file(mut build.nodes, ix, move entry.name, 0)
                 } else {
+                    if entry.nlink > 1 && entry.size > 0 && (rules.mode == .Live || rules.mode == .Full) {
+                        build.links.push(LinkSlot { ix: build.nodes.len(), id: entry.id })
+                    }
                     add_file(mut build.nodes, ix, move entry.name, entry.size, entry.exclusive)
                 }
             }
@@ -990,6 +1005,7 @@ priv fn walk_open(tree: std.sync.Mutex<ScanTree>, mut buffer: std.bytes.Bytes, d
     tree.with { mut build =>
         if retain_files && deferred_count > 0 && !cancelled.load(.Relaxed) {
             for entry in move deferred_files {
+                if entry.size > 0 { build.links.push(LinkSlot { ix: build.nodes.len(), id: entry.id }) }
                 add_file(mut build.nodes, ix, move entry.name, entry.size)
             }
         }
@@ -1027,18 +1043,27 @@ priv fn walk_batch(job: ScanJob, rules: Rules, state: std.sync.Mutex<WalkState>,
                    buffers: BufferPool,
                    bases: Bases = Bases {}, started: u64 = 0) -> WalkResult
     needs { ScanSys, Platform, std.tasks.Tasks } {
+    try_walk_batch(job, rules, state, progress, cancelled, buffers, bases, started) catch {
+        std.os.Errno { .. } => {
+            record_failed_dir(rules, progress, job)
+            WalkResult { nodes: [Node { name: job.name.clone(), size: job.own, kind: .Dir }] }
+        },
+    }
+}
+
+// Only opening the starting folder can fail here. Refreshes recheck whether
+// it still exists before recording a warning. Child failures stay in the walk.
+priv fn try_walk_batch(job: ScanJob, rules: Rules, state: std.sync.Mutex<WalkState>,
+                       progress: std.sync.Mutex<Progress>, cancelled: std.sync.Atomic<bool>,
+                       buffers: BufferPool, bases: Bases = Bases {}, started: u64 = 0) -> WalkResult
+    needs { ScanSys, Platform, std.tasks.Tasks } fails { std.os.Errno } {
     let nodes: Vec<Node> = [Node { name: job.name.clone(), size: job.own, kind: .Dir }]
     if cancelled.load(.Relaxed) { return WalkResult { nodes } }
     if job.dataless {
         mark_cloud(progress, job)
         return WalkResult { nodes }
     }
-    let dir = open_job(job) catch {
-        std.os.Errno { .. } => {
-            record_failed_dir(rules, progress, job)
-            return WalkResult { nodes }
-        },
-    }
+    let dir = open_job(job)?
     defer std.os.DirFd.close_quiet(move dir)
     let buffer = buffer_pool_take(buffers)
     let listing = scan_listing(dir, job, rules, progress, mut buffer, cancelled)
@@ -1066,7 +1091,7 @@ priv fn walk_batch(job: ScanJob, rules: Rules, state: std.sync.Mutex<WalkState>,
     flush_live(mut accum, rules, progress, "", false)
     buffer_pool_give(buffers, move buffer)
     let result = std.sync.Mutex.into_inner(move tree)
-    WalkResult { nodes: result.nodes, dir_own: result.dir_own, dir_count: result.dir_count }
+    WalkResult { nodes: result.nodes, dir_own: result.dir_own, dir_count: result.dir_count, links: result.links }
 }
 
 priv fn record_failed_path(rules: Rules, progress: std.sync.Mutex<Progress>, path: str) {

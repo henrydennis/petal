@@ -50,7 +50,10 @@ pub fn Session.send_admin(mut s: Session, w: Worker) needs { Platform } {
         s.notice = "No protected folders remain in this scan."
         return
     }
-    let job = AdminJob { root: s.tree.root_path.clone(), stale: s.asked.clone(), hardlinks: s.tree.hardlinks.clone() }
+    // The last counted file may have disappeared since the initial scan.
+    // An empty live index means the helper should start without any seeds.
+    let hardlinks = outside_hardlinks(s.tree, Set.new())
+    let job = AdminJob { root: s.tree.root_path.clone(), stale: s.asked.clone(), hardlinks }
     w.submit(s.generation, .Admin { job, startup: s.root == "/" })
 }
 

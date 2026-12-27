@@ -2095,3 +2095,380 @@ test "AdaptTgt real APFS E2E refresh at K=16, 17, 64, 256, 512 and escalations m
         assert_tree_matches_scan(s.tree, scan(root))
     }
 }
+
+test "unreadable refresh retains the folder, counts the failure once and recovers" {
+    provide { RealTime, Darwin, UserHome("/tmp"), std.sys.Host, std.os.Libc, ScanSys, AdminSys, std.tasks.PoolTasks } {
+        if AdminSys.effective_uid() == 0 { return }
+        let temp = std.r#test.TempDir.with_prefix("petal-relist")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = temp.path()
+        let dir = "$root/photos"
+        scan_file("$dir/image", 8192)?
+        let fd = std.os.DirFd.open_dir_nofollow(dir)?
+        defer std.os.DirFd.close_quiet(move fd)
+        let session = Session { tree: scan(root), root: root.clone() }
+        let ix = session.tree.find(dir) ?? 0
+        assert ix != 0
+        session.focus = ix
+        session.collect(ix)
+        std.os.fchmod(fd.raw_fd(), 0)?
+        defer { std.os.fchmod(fd.raw_fd(), 448) ?? () }
+        for _ in 0..2 {
+            let read = read_changes(root, [session.tree.stale(ix, false)])
+            session.splice(move read, .None)
+            assert session.tree.find(dir) == .Some(ix)
+            assert session.focus == ix && session.collector.len() == 1 && session.collector[0] == ix
+            assert session.tree.errors == 1
+            assert session.tree.unreadable.len() == 1
+            assert session.tree.unreadable[0] == Unreadable { path: dir.clone(), whole: true, errors: 1 }
+            assert session.tree.nodes[0].size == scan(root).nodes[0].size
+        }
+        std.os.fchmod(fd.raw_fd(), 448)?
+        let read = read_changes(root, [session.tree.stale(ix, false)])
+        session.splice(move read, .None)
+        assert session.tree.errors == 0 && session.tree.unreadable.is_empty()
+        assert session.tree.find("$dir/image").is_some()
+        assert session.tree.nodes[0].size == scan(root).nodes[0].size
+
+        std.sys.Fs.rename(dir, "$root/moved")?
+        let removed = read_changes(root, [session.tree.stale(ix, false)])
+        session.splice(move removed, .None)
+        assert !session.tree.is_attached(ix)
+        assert session.collector.is_empty() && session.focus == 0
+    }
+}
+
+test "refresh retires errors below a removed folder but preserves unrelated warnings" {
+    provide { RealTime, Darwin, UserHome("/tmp"), std.sys.Host, std.os.Libc } {
+        let s = chart_example()
+        s.tree.errors = 4
+        s.tree.unreadable = [
+            Unreadable { path: "/chart/Music/Albums", whole: false, errors: 2 },
+            Unreadable { path: "/chart/Music/vanished", whole: true, errors: 1 },
+            Unreadable { path: "/chart/Downloads", whole: true, errors: 1 },
+        ]
+        s.splice(FoldersRead { fresh: [Fresh { ix: 1, gone: true }] }, .None)
+        assert s.tree.errors == 1 && s.tree.unreadable.len() == 1
+        assert s.tree.unreadable[0].path == "/chart/Downloads"
+    }
+}
+
+priv fn apply_refresh_event(mut s: Session, w: Worker) needs { Platform, ScanSys, std.tasks.Tasks } {
+    s.refresh(w, 1)
+    let .Ok(req) = w.requests.try_recv() else { assert false; return }
+    let .Refresh { root, stale, .. } = req.action else { assert false; return }
+    s.receive(w, .Refreshed { changes: read_changes(root, stale), volumes: .None }, 2)
+}
+
+test "parent and deep file events retry the whole protected folder" {
+    provide { RealTime, Darwin, UserHome("/tmp"), std.sys.Host, std.os.Libc, ScanSys, AdminSys, std.tasks.PoolTasks } {
+        if AdminSys.effective_uid() == 0 { return }
+        let temp = std.r#test.TempDir.with_prefix("petal-retry")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = temp.path()
+        let dir = "$root/photos"
+        scan_file("$dir/first", 16384)?
+        scan_file("$dir/second", 32768)?
+        scan_file("$dir/sub/deep/image", 8192)?
+        let fd = std.os.DirFd.open_dir_nofollow(dir)?
+        defer std.os.DirFd.close_quiet(move fd)
+        defer { std.os.fchmod(fd.raw_fd(), 448) ?? () }
+        let w = Worker.new()
+        defer Worker.release(move w)
+        defer w.shutdown()
+        let s = Session { root: root.clone(), tree: scan(root) }
+        let ix = s.tree.find(dir) ?? 0
+        assert ix != 0
+        s.focus = ix
+        s.collect(ix)
+        for stage in 0..4 {
+            std.os.fchmod(fd.raw_fd(), 0)?
+            s.splice(read_changes(root, [s.tree.stale(ix, false)]), .None)
+            assert s.tree.errors == 1 && s.tree.nodes[ix].children.is_empty()
+            std.os.fchmod(fd.raw_fd(), 448)?
+            if stage == 0 { let _ = s.changes.insert(root.clone()) }
+            else if stage == 1 { let _ = s.file_changes.insert("$dir/first") }
+            else if stage == 2 { let _ = s.file_changes.insert("$dir/sub/deep/image") }
+            else { let _ = s.changes.insert("$dir/sub/deep") }
+            apply_refresh_event(mut s, w)
+            assert s.tree.find("$dir/sub/deep/image").is_some()
+            assert s.tree.find(dir) == .Some(ix) && s.focus == ix && s.collector == [ix]
+            assert s.tree.find("$dir/first").is_some() && s.tree.find("$dir/second").is_some()
+            assert s.tree.errors == 0 && s.tree.unreadable.is_empty()
+            assert s.tree.nodes[0].size == scan(root).nodes[0].size
+        }
+    }
+}
+
+test "overlapping failed listings keep only the attached warning in either order" {
+    provide { RealTime, Darwin, UserHome("/tmp"), std.sys.Host, std.os.Libc, ScanSys, AdminSys, std.tasks.PoolTasks } {
+        if AdminSys.effective_uid() == 0 { return }
+        let temp = std.r#test.TempDir.with_prefix("petal-nested-retry")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = temp.path()
+        let parent = "$root/outer"
+        let child = "$parent/inner"
+        scan_file("$child/picture", 16384)?
+        let fd = std.os.DirFd.open_dir_nofollow(parent)?
+        defer std.os.DirFd.close_quiet(move fd)
+        defer { std.os.fchmod(fd.raw_fd(), 448) ?? () }
+        for order in 0..2 {
+            let s = Session { root: root.clone(), tree: scan(root) }
+            let outer = s.tree.find(parent) ?? 0
+            let inner = s.tree.find(child) ?? 0
+            assert outer != 0 && inner != 0
+            s.tree.errors = 3 // Other errors are independent of the listing warnings.
+            let batch: Vec<Stale> = [s.tree.stale(outer, false), s.tree.stale(inner, false)]
+            if order == 1 { batch.reverse() }
+            std.os.fchmod(fd.raw_fd(), 0)?
+            s.splice(read_changes(root, batch), .None)
+            assert s.tree.errors == 4 && s.tree.unreadable.len() == 1
+            assert s.tree.unreadable[0].path == parent
+            std.os.fchmod(fd.raw_fd(), 448)?
+            s.splice(read_changes(root, [s.tree.stale(outer, false)]), .None)
+            assert s.tree.find("$child/picture").is_some()
+            assert s.tree.unreadable.is_empty() && s.tree.errors == 3
+        }
+    }
+}
+
+// Exercise the same binary request and reply as the helper without elevation.
+priv fn retry_through_wire(job: AdminJob) -> AdminReply needs { Platform, ScanSys, std.tasks.Tasks } {
+    let .Some(request) = encode_admin_job(job) else { assert false; return AdminReply {} }
+    let .Some(decoded) = decode_admin_job(request.view_of()) else { assert false; return AdminReply {} }
+    let .Some(frame) = encode_admin_reply_full(13, 12, read_admin(decoded)) else { assert false; return AdminReply {} }
+    let reply = parse_admin_reply_bytes(frame.view_of())
+    assert reply.error.is_empty()
+    move reply
+}
+
+test "metadata failure keeps only the unreadable directory's own allocation on local and admin retry" {
+    provide { RealTime, Darwin, UserHome("/tmp"), std.sys.Host, std.os.Libc, ScanSys, AdminSys, std.tasks.PoolTasks } {
+        if AdminSys.effective_uid() == 0 { return }
+        let temp = std.r#test.TempDir.with_prefix("petal-retry-own")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = temp.path()
+        let parent = "$root/outer"
+        let dir = "$parent/inner"
+        scan_file("$dir/picture", 16384)?
+        let fd = std.os.DirFd.open_dir_nofollow(parent)?
+        defer std.os.DirFd.close_quiet(move fd)
+        let s = Session { root: root.clone(), tree: scan(root) }
+        let ix = s.tree.find(dir) ?? 0
+        assert ix != 0
+        // Model a filesystem where a directory consumes one block.
+        let old = s.tree.dir_own.lookup(ix) ?? 0
+        for at in s.tree.ancestry(ix) { s.tree.nodes[at].size = s.tree.nodes[at].size - old + 4096 }
+        s.tree.dir_own.insert(ix, 4096)
+        std.os.fchmod(fd.raw_fd(), 0)?
+        defer { std.os.fchmod(fd.raw_fd(), 448) ?? () }
+        assert metadata(dir).is_none()
+        let admin = Session { root: root.clone(), tree: s.tree.clone() }
+        let reply = retry_through_wire(AdminJob { root: root.clone(), stale: [admin.tree.stale(ix, true)] })
+        admin.splice(move reply.read, .None)
+        assert admin.tree.nodes[ix].size == 4096 && admin.tree.errors == 1
+        s.splice(read_changes(root, [s.tree.stale(ix, false)]), .None)
+        assert admin.tree.nodes[0].size == s.tree.nodes[0].size
+        assert s.tree.find(dir) == .Some(ix) && s.tree.nodes[ix].size == 4096
+        assert s.tree.nodes[ix].children.is_empty() && s.tree.errors == 1
+    }
+}
+
+test "failed refresh rechecks a replacement file or symlink and invalidates a replaced root" {
+    provide { RealTime, Darwin, UserHome("/tmp"), std.sys.Host, std.os.Libc, ScanSys, std.tasks.PoolTasks } {
+        let temp = std.r#test.TempDir.with_prefix("petal-retry-replaced")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let base = temp.path()
+        let root = "$base/scan"
+        let dir = "$root/inner"
+        scan_file("$dir/picture", 16384)?
+        let s = Session { root: root.clone(), tree: scan(root) }
+        let ix = s.tree.find(dir) ?? 0
+        assert ix != 0
+        let stale = s.tree.stale(ix, false)
+        let progress = std.sync.Mutex.new(Progress {})
+        defer { let _ = std.sync.Mutex.into_inner(move progress) }
+        std.sys.Fs.rename(dir, "$base/moved")?
+        scan_file(dir, 8192)?
+        assert failed_refresh(stale, 0, progress).gone
+        std.sys.Fs.rename(dir, "$base/file")?
+        std.os.symlink("$base/moved", dir)?
+        assert failed_refresh(stale, 0, progress).gone
+        let errors = progress.with { mut p => p.errors }
+        assert errors == 0
+        std.sys.Fs.rename(root, "$base/old")?
+        scan_file(root, 8192)?
+        s.splice(read_changes(root, [s.tree.stale(0, false)]), .None)
+        assert s.out_of_date && s.tree.unreadable.is_empty()
+    }
+}
+
+test "a recursive retry drops a folder renamed between metadata and open" {
+    provide { RealTime, Darwin, UserHome("/tmp"), std.sys.Host, std.os.Libc, ScanSys, std.tasks.PoolTasks } {
+        let temp = std.r#test.TempDir.with_prefix("petal-rename-open")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = temp.path()
+        let dir = "$root/photos"
+        scan_file("$dir/image", 16384)?
+        let tree = scan(root)
+        let ix = tree.find(dir) ?? 0
+        assert ix != 0
+        let stale = tree.stale(ix, true)
+        let rules = scan_rules(root)
+        let state = std.sync.Mutex.new(WalkState {})
+        defer { let _ = std.sync.Mutex.into_inner(move state) }
+        let progress = std.sync.Mutex.new(Progress {})
+        defer { let _ = std.sync.Mutex.into_inner(move progress) }
+        let buffers = buffer_pool_new()
+        defer buffer_pool_release(move buffers)
+        let .Some(meta) = metadata(dir) else { assert false; return }
+        let job = ScanJob { path: dir.clone(), name: "photos", own: meta.size, depth: LIVE_DEPTH + 1, live: NO_LIVE }
+        std.sys.Fs.rename(dir, "$root/moved")?
+        let fresh = read_recursive_refresh(stale, job, rules, state, progress, std.sync.Atomic.new(false), buffers)
+        assert fresh.gone
+        let errors = progress.with { mut p => p.errors }
+        assert errors == 0
+        let _ = apply_changes_detailed(mut tree, [move fresh])
+        assert !tree.is_attached(ix)
+    }
+}
+
+test "retrying either side of a hard link counts the allocation once" {
+    provide { RealTime, Darwin, UserHome("/tmp"), std.sys.Host, std.os.Libc, ScanSys, AdminSys, std.tasks.PoolTasks } {
+        if AdminSys.effective_uid() == 0 { return }
+        let temp = std.r#test.TempDir.with_prefix("petal-retry-links")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = temp.path()
+        scan_file("$root/left/data", 65536)?
+        std.sys.Fs.make_dir_all("$root/right")?
+        std.os.link_bytes("$root/left/data", "$root/right/copy")?
+        let s = Session { root: root.clone(), tree: scan_tree(root, .Live, false) }
+        let total = s.tree.nodes[0].size
+        assert total >= 65536 && s.tree.link_owners.len() == 1
+        let w = Worker.new()
+        defer Worker.release(move w)
+        defer w.shutdown()
+        for stage in 0..4 {
+            let dir = if stage % 2 == 0 { "$root/left" } else { "$root/right" }
+            let ix = s.tree.find(dir) ?? 0
+            assert ix != 0
+            let owned = s.tree.nodes[ix].size
+            let fd = std.os.DirFd.open_dir_nofollow(dir)?
+            defer std.os.DirFd.close_quiet(move fd)
+            std.os.fchmod(fd.raw_fd(), 0)?
+            defer { std.os.fchmod(fd.raw_fd(), 448) ?? () }
+            s.splice(read_changes(root, [s.tree.stale(ix, false)]), .None)
+            std.os.fchmod(fd.raw_fd(), 448)?
+
+            let retry = Session { root: root.clone(), tree: s.tree.clone(), admin_reading: true }
+            retry.send_admin(w)
+            let .Ok(req) = w.requests.try_recv() else { assert false; return }
+            let .Admin { job, .. } = req.action else { assert false; return }
+            assert job.stale.len() == 1 && job.stale[0].ix == ix && job.stale[0].recursive
+            retry.admin_result(retry_through_wire(job), .None, 2)
+            assert retry.tree.errors == 0 && retry.tree.nodes[0].size == total
+            assert retry.tree.link_owners.len() == 1
+            if owned > 0 { assert retry.tree.hardlink_dirs.contains(ix) }
+
+            let _ = s.changes.insert(root.clone())
+            apply_refresh_event(mut s, w)
+            assert s.tree.errors == 0 && s.tree.unreadable.is_empty()
+            assert s.tree.nodes[0].size == total && s.tree.nodes[ix].size == owned
+            assert s.tree.link_owners.len() == 1
+        }
+    }
+}
+
+test "a partial admin retry retains the owner of a counted hard link" {
+    provide { RealTime, Darwin, UserHome("/tmp"), std.sys.Host, std.os.Libc, ScanSys, std.tasks.PoolTasks } {
+        let temp = std.r#test.TempDir.with_prefix("petal-partial-links")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = temp.path()
+        scan_file("$root/photos/data", 65536)?
+        std.os.link_bytes("$root/photos/data", "$root/photos/copy")?
+        let s = Session { root: root.clone(), tree: scan(root) }
+        let ix = s.tree.find("$root/photos") ?? 0
+        let total = s.tree.nodes[0].size
+        let seeds = outside_hardlinks(s.tree, Set.new())
+        assert ix != 0 && seeds.len() == 1
+        let job = AdminJob { root: root.clone(), stale: [s.tree.stale(ix, false)], hardlinks: seeds.clone() }
+        let reply = retry_through_wire(job)
+        s.splice(move reply.read, .None)
+        assert s.tree.nodes[0].size == total
+        assert outside_hardlinks(s.tree, Set.new()) == seeds
+    }
+}
+
+test "an admin retry after losing the final owner ignores the initial hard-link snapshot" {
+    provide { RealTime, Darwin, UserHome("/tmp"), std.sys.Host, std.os.Libc, ScanSys, AdminSys, std.tasks.PoolTasks } {
+        if AdminSys.effective_uid() == 0 { return }
+        let temp = std.r#test.TempDir.with_prefix("petal-old-seeds")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = temp.path()
+        scan_file("$root/locked/file", 8192)?
+        scan_file("$root/photos/data", 65536)?
+        std.os.link_bytes("$root/photos/data", "$root/photos/copy")?
+        let locked = std.os.DirFd.open_dir_nofollow("$root/locked")?
+        defer std.os.DirFd.close_quiet(move locked)
+        let photos = std.os.DirFd.open_dir_nofollow("$root/photos")?
+        defer std.os.DirFd.close_quiet(move photos)
+        std.os.fchmod(locked.raw_fd(), 0)?
+        defer { std.os.fchmod(locked.raw_fd(), 448) ?? () }
+        let s = Session { root: root.clone(), tree: scan_tree(root, .Live, false), admin_reading: true }
+        std.os.fchmod(locked.raw_fd(), 448)?
+        assert s.tree.hardlinks.len() == 1 && s.tree.link_owners.len() == 1
+        let ix = s.tree.find("$root/photos") ?? 0
+        assert ix != 0
+        std.os.fchmod(photos.raw_fd(), 0)?
+        defer { std.os.fchmod(photos.raw_fd(), 448) ?? () }
+        s.splice(read_changes(root, [s.tree.stale(ix, false)]), .None)
+        std.os.fchmod(photos.raw_fd(), 448)?
+        assert s.tree.link_owners.is_empty() && s.tree.unreadable.len() == 2
+        let w = Worker.new()
+        defer Worker.release(move w)
+        defer w.shutdown()
+        s.send_admin(w)
+        let .Ok(req) = w.requests.try_recv() else { assert false; return }
+        let .Admin { job, .. } = req.action else { assert false; return }
+        assert job.hardlinks.is_empty()
+        s.admin_result(retry_through_wire(job), .None, 2)
+        assert s.tree.errors == 0 && s.tree.nodes[0].size == scan(root).nodes[0].size
+        assert s.tree.link_owners.len() == 1 && s.tree.hardlink_dirs.contains(ix)
+    }
+}
+
+test "a watcher retry keeps hard links seeded by a skipped privileged folder" {
+    provide { RealTime, Darwin, UserHome("/tmp"), std.sys.Host, std.os.Libc, ScanSys, AdminSys, std.tasks.PoolTasks } {
+        if AdminSys.effective_uid() == 0 { return }
+        let temp = std.r#test.TempDir.with_prefix("petal-blocked-owner")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = temp.path()
+        scan_file("$root/left/dir/data", 65536)?
+        std.sys.Fs.make_dir_all("$root/right/dir")?
+        std.os.link_bytes("$root/left/dir/data", "$root/right/dir/copy")?
+        let s = Session { root: root.clone(), tree: scan_tree(root, .Live, false) }
+        let total = s.tree.nodes[0].size
+        let left = s.tree.find("$root/left/dir/data") ?? 0
+        assert left != 0 && s.tree.link_owners.len() == 1
+        let owner = if s.tree.nodes[left].size > 0 { "$root/left" } else { "$root/right" }
+        let alias = if s.tree.nodes[left].size > 0 { "$root/right/dir" } else { "$root/left/dir" }
+        let ix = s.tree.find(alias) ?? 0
+        assert ix != 0
+        let fd = std.os.DirFd.open_dir_nofollow(alias)?
+        defer std.os.DirFd.close_quiet(move fd)
+        std.os.fchmod(fd.raw_fd(), 0)?
+        defer { std.os.fchmod(fd.raw_fd(), 448) ?? () }
+        s.splice(read_changes(root, [s.tree.stale(ix, false)]), .None)
+        std.os.fchmod(fd.raw_fd(), 448)?
+        assert s.tree.errors == 1 && s.tree.link_owners.len() == 1
+        s.admin_paths = [owner.clone()]
+        let _ = s.changes.insert("$owner/dir")
+        let _ = s.changes.insert(alias.clone())
+        let w = Worker.new()
+        defer Worker.release(move w)
+        defer w.shutdown()
+        apply_refresh_event(mut s, w)
+        assert s.out_of_date && s.tree.errors == 0
+        assert s.tree.nodes[0].size == total && s.tree.link_owners.len() == 1
+    }
+}
