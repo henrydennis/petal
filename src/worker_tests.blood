@@ -1740,4 +1740,3 @@ test "fsevents differential parity: post-32k cap flag-only scan and post-cap Roo
         }
     }
 }
-

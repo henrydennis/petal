@@ -61,8 +61,17 @@ pub fn Petal.refresh_workspace(mut a: Petal) {
         }
     }
     if a.nav.page == .Findings && !a.nav.finding_selection.matches(s) {
-        let selected: Vec<bool> = []
-        for i in 0..s.findings.len() { selected.push(s.finding_collected(i)) }
+        let selected = Vec.with_capacity<bool>(s.findings.len())
+        if s.collector_set.is_empty() {
+            for _ in 0..s.findings.len() { selected.push(false) }
+        } else if !has_many_finding_nodes(s.findings, 16) {
+            for i in 0..s.findings.len() { selected.push(s.finding_collected(i)) }
+        } else {
+            let memo = CoveredMemo {}
+            for i in 0..s.findings.len() {
+                selected.push(finding_collected_cached(s, i, mut memo))
+            }
+        }
         a.nav.finding_selection = FindingSelectionCache {
             valid: true, collector_version: s.collector_version, revision: s.revision,
             order: s.finding_order, selected
@@ -100,9 +109,42 @@ pub fn Petal.summary_for(a: Petal, ix: u64) -> Suggestions {
     suggestions(a.session, ix)
 }
 
+priv fn has_many_finding_nodes(findings: Vec<Finding>, limit: u64) -> bool {
+    let total: u64 = 0
+    for f in findings {
+        total += f.nodes.len()
+        if total > limit { return true }
+    }
+    false
+}
+
+priv fn suggestions_memo(s: Session, ix: u64) -> Suggestions {
+    let result = Suggestions {}
+    let memo = AncestorMemo {}
+    for i in 0..s.findings.len() {
+        let f = s.findings[i]
+        let within = !f.nodes.is_empty()
+        for node in f.nodes {
+            if !is_ancestor_or_self_cached(s.tree, ix, mut memo, node) {
+                within = false
+                break
+            }
+        }
+        if !within { continue }
+        result.indices.push(i)
+        if f.safety != .Safe { result.reviews += 1; continue }
+        if f.pending { result.pending = true }
+    }
+    if !result.pending { result.safe = safe_total(s.findings, result.indices) }
+    result
+}
+
 // A grouped action is available in a folder only when every affected path
 // belongs to that folder. This keeps a local review from acting elsewhere.
 priv fn suggestions(s: Session, ix: u64) -> Suggestions {
+    if ix != 0 && has_many_finding_nodes(s.findings, 16) {
+        return suggestions_memo(s, ix)
+    }
     let result = Suggestions {}
     for i in 0..s.findings.len() {
         let f = s.findings[i]
