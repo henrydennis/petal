@@ -893,3 +893,119 @@ test "FiFast dir-first FindingsIndex.build preserves exact project, non-Cargo ta
         assert idx.gits == [in_git]
     }
 }
+
+priv fn cam_snap_baseline_safe_total(found: Vec<Finding>, included: Vec<u64>) -> u64 {
+    let total: u64 = 0
+    for i in included {
+        let f = found[i]
+        if f.safety != .Safe { continue }
+        let nested = false
+        if f.path is .Some(path) {
+            for j in included {
+                let other = found[j]
+                if other.safety == .Safe && other.path is .Some(base) && path != base && at_or_under(path, base) {
+                    nested = true
+                    break
+                }
+            }
+        }
+        if !nested { total += f.size }
+    }
+    total
+}
+
+priv fn cam_snap_mk_finding(path: Option<str>, safety: Safety, size: u64) -> Finding {
+    Finding { title: "t", blurb: "b", safety, size, allocated: size, path: path.clone(), nodes: [], fix: .Trash }
+}
+
+test "safe_total matches quadratic reference across ASCII boundaries, slashes, duplicates, empty paths, and root" {
+    // 1. Adversarial ASCII ordering around '/' (47): ' ' (32), '-' (45), '.' (46) < '/' < '0' (48), '_' (95), 'a' (97).
+    let tricky: Vec<Finding> = [
+        cam_snap_mk_finding(.Some("/a/b"), .Safe, 100),
+        cam_snap_mk_finding(.Some("/a/b-extra"), .Safe, 200),
+        cam_snap_mk_finding(.Some("/a/b-extra/sub"), .Safe, 25),
+        cam_snap_mk_finding(.Some("/a/b.d"), .Safe, 300),
+        cam_snap_mk_finding(.Some("/a/b.d/child"), .Safe, 35),
+        cam_snap_mk_finding(.Some("/a/b space"), .Safe, 400),
+        cam_snap_mk_finding(.Some("/a/b/c"), .Safe, 50),
+        cam_snap_mk_finding(.Some("/a/b/c/d"), .Safe, 10),
+        cam_snap_mk_finding(.Some("/a/bc"), .Safe, 500),
+        cam_snap_mk_finding(.Some("/a/b0"), .Safe, 600),
+        cam_snap_mk_finding(.Some("/a"), .Review, 9999),
+        cam_snap_mk_finding(.Some("/a/b"), .ManageInApp, 8888),
+        cam_snap_mk_finding(.None, .Safe, 77),
+    ]
+    let all_tricky: Vec<u64> = []
+    for i in 0..tricky.len() { all_tricky.push(i) }
+    assert safe_total(tricky, all_tricky) == cam_snap_baseline_safe_total(tricky, all_tricky)
+    assert safe_total(tricky, all_tricky) == 100 + 200 + 300 + 400 + 500 + 600 + 77
+
+    // 2. Trailing slashes, double slashes, duplicates, duplicate indices, empty paths, and root "/".
+    let slashes: Vec<Finding> = [
+        cam_snap_mk_finding(.Some("/t"), .Safe, 10),
+        cam_snap_mk_finding(.Some("/t/"), .Safe, 20),
+        cam_snap_mk_finding(.Some("/t/a"), .Safe, 30),
+        cam_snap_mk_finding(.Some("/t//"), .Safe, 40),
+        cam_snap_mk_finding(.Some("/u/"), .Safe, 50),
+        cam_snap_mk_finding(.Some("/u/x"), .Safe, 60),
+        cam_snap_mk_finding(.Some("/u/-y"), .Safe, 70),
+        cam_snap_mk_finding(.Some("/dup"), .Safe, 80),
+        cam_snap_mk_finding(.Some("/dup"), .Safe, 90),
+        cam_snap_mk_finding(.Some("/dup/child"), .Safe, 100),
+    ]
+    let all_slashes: Vec<u64> = []
+    for i in 0..slashes.len() { all_slashes.push(i) }
+    assert safe_total(slashes, all_slashes) == cam_snap_baseline_safe_total(slashes, all_slashes)
+    // Duplicate indices in included list:
+    let dup_inc: Vec<u64> = [7, 7, 8, 9]
+    assert safe_total(slashes, dup_inc) == cam_snap_baseline_safe_total(slashes, dup_inc)
+    assert safe_total(slashes, [0]) == 10
+    assert safe_total(slashes, []) == 0
+
+    let roots: Vec<Finding> = [
+        cam_snap_mk_finding(.Some(""), .Safe, 3),
+        cam_snap_mk_finding(.Some("/"), .Safe, 5),
+        cam_snap_mk_finding(.Some("/"), .Safe, 7),
+        cam_snap_mk_finding(.Some("/abs"), .Safe, 11),
+        cam_snap_mk_finding(.Some("rel"), .Safe, 13),
+        cam_snap_mk_finding(.Some("rel/sub"), .Safe, 17),
+        cam_snap_mk_finding(.Some("rel-sib"), .Safe, 19),
+    ]
+    // Empty path + root + relative paths in every combination of subsets.
+    let subsets: Vec<Vec<u64>> = [
+        [0, 1, 2, 3, 4, 5, 6],
+        [1, 2, 3, 4, 5, 6],
+        [0, 3, 4, 5, 6],
+        [0, 4, 5, 6],
+        [3, 4, 5, 6],
+    ]
+    for sub in subsets {
+        assert safe_total(roots, sub) == cam_snap_baseline_safe_total(roots, sub)
+    }
+
+    // 3. Deterministic randomized parity across 80 adversarial subsets.
+    let pool: Vec<Option<str>> = [
+        .None, .Some(""), .Some("/"), .Some("/a"), .Some("/a/"), .Some("/a-"),
+        .Some("/a-/x"), .Some("/a.d"), .Some("/a.d/y"), .Some("/a/b"), .Some("/a/b/"),
+        .Some("/a/b-1"), .Some("/a/b-1/z"), .Some("/a/b.2"), .Some("/a/b/c"),
+        .Some("/a/bc"), .Some("/a/b0"), .Some("/a/b_"), .Some("/a/b "),
+        .Some("rel"), .Some("rel/x"), .Some("rel-y"),
+    ]
+    let seed: u64 = 17
+    for _ in 0..80 {
+        let found: Vec<Finding> = []
+        let inc: Vec<u64> = []
+        seed = (seed * 48271) % 2147483647
+        let count = 1 + (seed % 30)
+        for k in 0..count {
+            seed = (seed * 48271) % 2147483647
+            let p_ix = seed % pool.len()
+            seed = (seed * 48271) % 2147483647
+            let s_ix = seed % 4
+            let safety: Safety = if s_ix == 0 { .Review } else if s_ix == 1 { .ManageInApp } else { .Safe }
+            found.push(cam_snap_mk_finding(pool[p_ix].clone(), safety, 17 + k * 13))
+            inc.push(k)
+        }
+        assert safe_total(found, inc) == cam_snap_baseline_safe_total(found, inc)
+    }
+}
