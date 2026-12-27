@@ -768,3 +768,131 @@ test "shallow reports keep catalog hard links in their priority folders" {
         }
     }
 }
+
+priv fn dir_cnt_check_tree(tree: Tree) {
+    assert tree.dir_count_tracked
+    let dfs = folder_count_dfs(tree)
+    assert tree.dir_count + tree.folded_folders == dfs
+    assert folder_count(tree) == dfs
+}
+
+test "tracked dir_count stays exact through remove, remove_all, volume slices and apply_changes_detailed" {
+    provide { RealTime, Darwin, std.sys.Host, std.os.Libc, ScanSys, std.tasks.PoolTasks } {
+        let temp = std.r#test.TempDir.with_prefix("petal-pr-dc-mut")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = temp.path()
+        let home = "$root/Users/guest"
+        scan_file("$home/Downloads/sub1/leaf1/f1.bin", 16384)?
+        scan_file("$home/Downloads/sub2/f2.bin", 8192)?
+        scan_file("$home/Library/Caches/App/deep/f3.bin", 4096)?
+        scan_file("$root/work/a/b/c/f4.bin", 4096)?
+        scan_file("$root/work/a/d/f5.bin", 4096)?
+        std.sys.Fs.make_dir_all("$root/work/empty_dir")?
+        std.sys.Fs.make_dir_all("$root/work/keep_dir/sub")?
+        scan_file("$root/work/flat.txt", 1024)?
+
+        provide { UserHome(home.clone()) } {
+            // 1. Live and Full scans both start tracked and exact (including nested hotspots).
+            let live_tree = scan_tree(root, .Live)
+            dir_cnt_check_tree(live_tree)
+            let tree = scan_tree(root, .Full)
+            dir_cnt_check_tree(tree)
+            assert folder_count(live_tree) == folder_count(tree)
+
+            // 2. add_volume_slices only touches .Other nodes and preserves dir_count parity.
+            let layout1 = DiskLayout {
+                name: "Disk", data_root: root.clone(), container_used: tree.nodes[0].size + 8192,
+                data_used: tree.nodes[0].size + 4096,
+                extras: [Extra { name: "macOS", size: 4096 }],
+                snapshots: [], data_device: "disk1s1",
+            }
+            add_volume_slices(mut tree, layout1)
+            dir_cnt_check_tree(tree)
+            let layout2 = DiskLayout {
+                name: "Disk", data_root: root.clone(), container_used: tree.nodes[0].size,
+                data_used: tree.nodes[0].size, extras: [], snapshots: [], data_device: "disk1s1",
+            }
+            add_volume_slices(mut tree, layout2)
+            dir_cnt_check_tree(tree)
+
+            // 3. Tree.remove on a file and on a nested folder subtree.
+            let flat_ix = tree.find("$root/work/flat.txt") ?? 0
+            assert flat_ix != 0
+            let before_file_rm = tree.dir_count
+            tree.remove(flat_ix)
+            assert tree.dir_count == before_file_rm
+            dir_cnt_check_tree(tree)
+
+            let b_ix = tree.find("$root/work/a/b") ?? 0
+            assert b_ix != 0
+            let before_b_rm = tree.dir_count
+            tree.remove(b_ix) // removes b and b/c (2 dirs)
+            assert tree.dir_count == before_b_rm - 2
+            dir_cnt_check_tree(tree)
+
+            // 4. Tree.remove_all with overlapping parent+child in both orders, duplicates and root 0.
+            let sub1_ix = tree.find("$home/Downloads/sub1") ?? 0
+            let leaf1_ix = tree.find("$home/Downloads/sub1/leaf1") ?? 0
+            let d_ix = tree.find("$root/work/a/d") ?? 0
+            let a_ix = tree.find("$root/work/a") ?? 0
+            assert sub1_ix != 0 && leaf1_ix != 0 && d_ix != 0 && a_ix != 0
+            let before_rm_all = tree.dir_count
+            // Order: child before parent (leaf1, sub1), parent before child (a, d), duplicate (sub1), and root (0).
+            tree.remove_all([0, leaf1_ix, sub1_ix, sub1_ix, a_ix, d_ix])
+            assert tree.dir_count == before_rm_all - 4
+            dir_cnt_check_tree(tree)
+
+            // 5. apply_changes_detailed: targeted file edit (add, modify, remove).
+            let work_ix = tree.find("$root/work") ?? 0
+            assert work_ix != 0
+            scan_file("$root/work/new_file.txt", 2048)?
+            let t_stale = stale_files(tree, work_ix, ["new_file.txt", "flat.txt"])
+            let t_read = read_changes(root, [t_stale])
+            assert t_read.fresh.len() == 1 && t_read.fresh[0].targeted
+            let _ = apply_changes_detailed(mut tree, move t_read.fresh)
+            dir_cnt_check_tree(tree)
+
+            // 6. apply_changes_detailed: non-recursive patch keeping keep_dir, adding nested dirs and removing empty_dir.
+            std.sys.Fs.remove_tree("$root/work/a")?
+            std.sys.Fs.remove_tree("$root/work/empty_dir")?
+            scan_file("$root/work/added_dir/nested1/nested2/x.bin", 4096)?
+            let nr_stale = tree.stale(work_ix, false)
+            let nr_read = read_changes(root, [nr_stale])
+            let before_nr = tree.dir_count
+            let _ = apply_changes_detailed(mut tree, move nr_read.fresh)
+            // Removed empty_dir (-1), added added_dir/nested1/nested2 (+3), kept keep_dir/sub.
+            assert tree.dir_count == before_nr + 2
+            dir_cnt_check_tree(tree)
+
+            // 7. apply_changes_detailed: recursive patch replacing a whole multi-level subtree.
+            scan_file("$root/work/added_dir/extra_branch/leaf/y.bin", 4096)?
+            let added_ix = tree.find("$root/work/added_dir") ?? 0
+            assert added_ix != 0
+            let rec_stale = tree.stale(added_ix, true)
+            let rec_read = read_changes(root, [rec_stale])
+            let _ = apply_changes_detailed(mut tree, move rec_read.fresh)
+            dir_cnt_check_tree(tree)
+
+            // 8. apply_changes_detailed: batch with child gone + parent refresh and parent gone + child gone.
+            let nested1_ix = tree.find("$root/work/added_dir/nested1") ?? 0
+            let nested2_ix = tree.find("$root/work/added_dir/nested1/nested2") ?? 0
+            assert nested1_ix != 0 && nested2_ix != 0
+            let _ = apply_changes_detailed(mut tree, [
+                Fresh { ix: nested2_ix, gone: true },
+                Fresh { ix: nested1_ix, gone: true },
+            ])
+            dir_cnt_check_tree(tree)
+
+            // 9. Remove remaining top-level folders down to 0 tracked folders.
+            let work_now = tree.find("$root/work") ?? 0
+            let users_now = tree.find("$root/Users") ?? 0
+            assert work_now != 0 && users_now != 0
+            let _ = apply_changes_detailed(mut tree, [
+                Fresh { ix: work_now, gone: true },
+                Fresh { ix: users_now, gone: true },
+            ])
+            assert tree.dir_count == 0 && folder_count(tree) == 0
+            dir_cnt_check_tree(tree)
+        }
+    }
+}
