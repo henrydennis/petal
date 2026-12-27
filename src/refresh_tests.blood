@@ -1221,7 +1221,8 @@ priv fn wide_ref_assert_patch_exact(base: Tree, ix: u64, patches: Vec<FilePatch>
     let got = base.clone()
     let want = base.clone()
     let freed: Vec<u64> = []
-    patch_targeted(mut got, ix, patches.clone(), mut freed)
+    let delta = StructuralDelta {}
+    patch_targeted(mut got, ix, patches.clone(), mut freed, Set.new(), mut delta)
     wide_ref_seq_patch_targeted(mut want, ix, patches.clone())
     assert got.nodes[ix].children == want.nodes[ix].children
     assert got.nodes[ix].size == want.nodes[ix].size
@@ -1333,7 +1334,8 @@ test "wide targeted patch matches sequential reference bit-exact across ties, re
             }
         }
         let freed: Vec<u64> = []
-        patch_targeted(mut cur_got, 1, batch.clone(), mut freed)
+        let delta = StructuralDelta {}
+        patch_targeted(mut cur_got, 1, batch.clone(), mut freed, Set.new(), mut delta)
         wide_ref_seq_patch_targeted(mut cur_want, 1, batch)
         assert cur_got.nodes[1].children == cur_want.nodes[1].children
         assert cur_got.nodes[1].size == cur_want.nodes[1].size
@@ -1502,5 +1504,231 @@ test "wide Session.refresh coalescing handles K=1, 16, 17, 100 and subdir, case,
         let _ = s.file_changes.insert("/wroot/wide/f_1.bin")
         s.refresh(w, 10000)
         assert s.out_of_date && !s.refreshing && w.requests.try_recv().is_err()
+    }
+}
+
+test "FiFast Session.splice incremental FindingsIndex has exact parity across excluded, marker, target, bundle, catalog, and batch cases" {
+    provide { RealTime, Darwin, std.sys.Host, std.os.Libc } {
+        let tmp = std.r#test.TempDir.with_prefix("petal-pr-fi-splice")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = project_fixture(tmp.path())?
+        defer close_fixture(root)
+        for rel in ["work/proj_js", "work/proj_rust", "work/proj_rust/target/nested_js",
+                    "work/renamed_proj", "work/batch_rust", "work/batch_rust/target/sub",
+                    "Library/Caches/Homebrew"] {
+            std.sys.Fs.make_dir_all("$root/$rel")?
+        }
+
+        provide { UserHome(root.clone()) } {
+            let nodes: Vec<Node> = [Node { name: display_name(root), kind: .Dir, size: 0 }]
+            let lib = fi_fast_add_node(mut nodes, 0, "Library", .Dir, 0)
+            let caches = fi_fast_add_node(mut nodes, lib, "Caches", .Dir, 0)
+            let _ = fi_fast_add_node(mut nodes, caches, "base.bin", .File, MIN_SIZE)
+            let apps = fi_fast_add_node(mut nodes, 0, "Applications", .Dir, 0)
+            let hidden = fi_fast_add_node(mut nodes, 0, ".hidden", .Dir, 0)
+            let work = fi_fast_add_node(mut nodes, 0, "work", .Dir, 0)
+
+            // JS project starting with package.json + yarn.lock but NO node_modules yet.
+            let proj_js = fi_fast_add_node(mut nodes, work, "proj_js", .Dir, 0)
+            let _ = fi_fast_add_node(mut nodes, proj_js, "package.json", .File, 512)
+            let _ = fi_fast_add_node(mut nodes, proj_js, "yarn.lock", .File, 512)
+
+            // Rust dir starting with target/ containing nested JS + nested .git, NO Cargo.toml yet.
+            let proj_rust = fi_fast_add_node(mut nodes, work, "proj_rust", .Dir, 0)
+            let pr_tgt = fi_fast_add_node(mut nodes, proj_rust, "target", .Dir, 0)
+            let _ = fi_fast_add_node(mut nodes, pr_tgt, "artifact.o", .File, MIN_SIZE)
+            let njs = fi_fast_add_node(mut nodes, pr_tgt, "nested_js", .Dir, 0)
+            let _ = fi_fast_add_node(mut nodes, njs, "package.json", .File, 512)
+            let _ = fi_fast_add_node(mut nodes, njs, "bun.lock", .File, 512)
+            let njs_nm = fi_fast_add_node(mut nodes, njs, "node_modules", .Dir, 0)
+            let _ = fi_fast_add_node(mut nodes, njs_nm, "a.js", .File, MIN_SIZE)
+            let njs_git = fi_fast_add_node(mut nodes, njs, ".git", .Dir, 0)
+            let njs_objs = fi_fast_add_node(mut nodes, njs_git, "objects", .Dir, 0)
+            let njs_aa = fi_fast_add_node(mut nodes, njs_objs, "aa", .Dir, 0)
+            let _ = fi_fast_add_node(mut nodes, njs_aa, "1234", .File, MIN_SIZE)
+
+            // Batch test dir: has target/sub, no Cargo.toml yet.
+            let batch_rust = fi_fast_add_node(mut nodes, work, "batch_rust", .Dir, 0)
+            let br_tgt = fi_fast_add_node(mut nodes, batch_rust, "target", .Dir, 0)
+            let br_sub = fi_fast_add_node(mut nodes, br_tgt, "sub", .Dir, 0)
+
+            fi_fast_propagate(mut nodes)
+            let s = Session { root: root.clone(), tree: Tree { root_path: root.clone(), nodes } }
+            s.rebuild_findings()
+            fi_fast_assert_session_parity(s)
+
+            // 1. Subdir created inside excluded areas (Library/Caches, Applications, .hidden)
+            //    including a fake project inside Library/Caches AND a real catalog subdir Homebrew.
+            s.splice(FoldersRead { fresh: [
+                Fresh { ix: caches, nodes: [
+                    Node { name: "Caches", kind: .Dir, size: 0 },
+                    Node { name: "base.bin", kind: .File, size: MIN_SIZE, parent: .Some(0), items: 1 },
+                    Node { name: "Homebrew", kind: .Dir, size: 0, parent: .Some(0) },
+                    Node { name: "bottle.tar", kind: .File, size: MIN_SIZE, parent: .Some(2), items: 1 },
+                    Node { name: "fake_proj", kind: .Dir, size: 0, parent: .Some(0) },
+                    Node { name: ".git", kind: .Dir, size: 0, parent: .Some(4) },
+                ] },
+                Fresh { ix: apps, nodes: [
+                    Node { name: "Applications", kind: .Dir, size: 0 },
+                    Node { name: "sub", kind: .Dir, size: 0, parent: .Some(0) },
+                    Node { name: ".git", kind: .Dir, size: 0, parent: .Some(1) },
+                ] },
+                Fresh { ix: hidden, nodes: [
+                    Node { name: ".hidden", kind: .Dir, size: 0 },
+                    Node { name: "sub", kind: .Dir, size: 0, parent: .Some(0) },
+                    Node { name: ".git", kind: .Dir, size: 0, parent: .Some(1) },
+                ] },
+            ] }, .None)
+            fi_fast_assert_session_parity(s)
+
+            // 2. Create node_modules & .git in proj_js where package.json + yarn.lock already exist.
+            s.splice(FoldersRead { fresh: [Fresh { ix: proj_js, nodes: [
+                Node { name: "proj_js", kind: .Dir, size: 0 },
+                Node { name: "package.json", kind: .File, size: 512, parent: .Some(0), items: 1 },
+                Node { name: "yarn.lock", kind: .File, size: 512, parent: .Some(0), items: 1 },
+                Node { name: "node_modules", kind: .Dir, size: 0, parent: .Some(0) },
+                Node { name: "pkg.js", kind: .File, size: MIN_SIZE, parent: .Some(3), items: 1 },
+                Node { name: ".git", kind: .Dir, size: 0, parent: .Some(0) },
+                Node { name: "objects", kind: .Dir, size: 0, parent: .Some(5) },
+                Node { name: "ab", kind: .Dir, size: 0, parent: .Some(6) },
+                Node { name: "obj1", kind: .File, size: MIN_SIZE, parent: .Some(7), items: 1 },
+            ] }] }, .None)
+            let js_nm_ix = s.tree.find("$root/work/proj_js/node_modules") ?? 0
+            let js_git_ix = s.tree.find("$root/work/proj_js/.git") ?? 0
+            assert s.findings_index.modules.contains(js_nm_ix)
+            assert s.findings_index.gits.contains(js_git_ix)
+            fi_fast_assert_session_parity(s)
+
+            // 3. Subdir created inside indexed node_modules & .git -> skipped cleanly.
+            s.splice(FoldersRead { fresh: [
+                Fresh { ix: js_nm_ix, nodes: [
+                    Node { name: "node_modules", kind: .Dir, size: 0 },
+                    Node { name: "pkg.js", kind: .File, size: MIN_SIZE, parent: .Some(0), items: 1 },
+                    Node { name: "inner", kind: .Dir, size: 0, parent: .Some(0) },
+                    Node { name: ".git", kind: .Dir, size: 0, parent: .Some(2) },
+                ] },
+            ] }, .None)
+            fi_fast_assert_session_parity(s)
+
+            // 4. Add Cargo.toml via targeted patch to proj_rust -> hides nested_js node_modules & .git, adds pr_tgt!
+            assert s.findings_index.modules.contains(njs_nm)
+            assert s.findings_index.gits.contains(njs_git)
+            assert !s.findings_index.targets.contains(pr_tgt)
+            s.splice(FoldersRead { fresh: [Fresh { ix: proj_rust, targeted: true, files: [
+                FilePatch { name: "Cargo.toml", present: true, size: 512 },
+            ] }] }, .None)
+            assert s.findings_index.targets.contains(pr_tgt)
+            assert !s.findings_index.modules.contains(njs_nm)
+            assert !s.findings_index.gits.contains(njs_git)
+            fi_fast_assert_session_parity(s)
+
+            // 5. Remove Cargo.toml via targeted patch -> removes pr_tgt, re-exposes nested_js node_modules & .git!
+            s.splice(FoldersRead { fresh: [Fresh { ix: proj_rust, targeted: true, files: [
+                FilePatch { name: "Cargo.toml", present: false },
+            ] }] }, .None)
+            assert !s.findings_index.targets.contains(pr_tgt)
+            assert s.findings_index.modules.contains(njs_nm)
+            assert s.findings_index.gits.contains(njs_git)
+            fi_fast_assert_session_parity(s)
+
+            // 6. Add Cargo.toml via full patch (with known_dirs: ["target"]) -> hides nested again.
+            s.splice(FoldersRead { fresh: [Fresh { ix: proj_rust, known_dirs: ["target"], nodes: [
+                Node { name: "proj_rust", kind: .Dir, size: 0 },
+                Node { name: "Cargo.toml", kind: .File, size: 512, parent: .Some(0), items: 1 },
+            ] }] }, .None)
+            assert s.findings_index.targets.contains(pr_tgt)
+            assert !s.findings_index.modules.contains(njs_nm)
+            fi_fast_assert_session_parity(s)
+
+            // 7. Create a .app bundle inside work/ containing node_modules & .git + a renamed_proj folder with .git.
+            s.splice(FoldersRead { fresh: [Fresh { ix: work, known_dirs: ["proj_js", "proj_rust", "batch_rust"], nodes: [
+                Node { name: "work", kind: .Dir, size: 0 },
+                Node { name: "Release.app", kind: .Dir, size: 0, parent: .Some(0) },
+                Node { name: "Contents", kind: .Dir, size: 0, parent: .Some(1) },
+                Node { name: ".git", kind: .Dir, size: 0, parent: .Some(2) },
+                Node { name: "renamed_proj", kind: .Dir, size: 0, parent: .Some(0) },
+                Node { name: "package.json", kind: .File, size: 256, parent: .Some(4), items: 1 },
+                Node { name: "pnpm-lock.yaml", kind: .File, size: 256, parent: .Some(4), items: 1 },
+                Node { name: "node_modules", kind: .Dir, size: 0, parent: .Some(4) },
+                Node { name: "big.js", kind: .File, size: MIN_SIZE, parent: .Some(7), items: 1 },
+                Node { name: "empty_sub", kind: .Dir, size: 0, parent: .Some(0) },
+            ] }] }, .None)
+            let ren_nm = s.tree.find("$root/work/renamed_proj/node_modules") ?? 0
+            assert ren_nm != 0 && s.findings_index.modules.contains(ren_nm)
+            fi_fast_assert_session_parity(s)
+
+            // 8. Delete Release.app and empty_sub + remove package.json from proj_js via targeted patch.
+            s.splice(FoldersRead { fresh: [
+                Fresh { ix: work, known_dirs: ["proj_js", "proj_rust", "batch_rust", "renamed_proj"], nodes: [
+                    Node { name: "work", kind: .Dir, size: 0 },
+                ] },
+                Fresh { ix: proj_js, targeted: true, files: [
+                    FilePatch { name: "package.json", present: false },
+                ] },
+            ] }, .None)
+            assert !s.findings_index.modules.contains(js_nm_ix)
+            fi_fast_assert_session_parity(s)
+
+            // 9. Multi-Fresh batch where child (batch_rust/target/sub) adds .git AND parent (batch_rust)
+            //    adds Cargo.toml in the SAME batch (child listed BEFORE parent!).
+            s.splice(FoldersRead { fresh: [
+                Fresh { ix: br_sub, nodes: [
+                    Node { name: "sub", kind: .Dir, size: 0 },
+                    Node { name: ".git", kind: .Dir, size: 0, parent: .Some(0) },
+                ] },
+                Fresh { ix: batch_rust, targeted: true, files: [
+                    FilePatch { name: "Cargo.toml", present: true, size: 256 },
+                ] },
+            ] }, .None)
+            assert s.findings_index.targets.contains(br_tgt)
+            let br_sub_git = s.tree.find("$root/work/batch_rust/target/sub/.git") ?? 0
+            assert br_sub_git != 0 && !s.findings_index.gits.contains(br_sub_git)
+            fi_fast_assert_session_parity(s)
+
+            // 10. Recursive replacement of a non-root project folder (renamed_proj).
+            let ren_ix = s.tree.find("$root/work/renamed_proj") ?? 0
+            s.splice(FoldersRead { fresh: [Fresh { ix: ren_ix, recursive: true, nodes: [
+                Node { name: "renamed_proj", kind: .Dir, size: 0 },
+                Node { name: "Cargo.toml", kind: .File, size: 256, parent: .Some(0), items: 1 },
+                Node { name: "target", kind: .Dir, size: 0, parent: .Some(0) },
+                Node { name: "out.o", kind: .File, size: MIN_SIZE, parent: .Some(2), items: 1 },
+            ] }] }, .None)
+            assert !s.findings_index.modules.contains(ren_nm)
+            let ren_tgt = s.tree.find("$root/work/renamed_proj/target") ?? 0
+            assert ren_tgt != 0 && s.findings_index.targets.contains(ren_tgt)
+            fi_fast_assert_session_parity(s)
+
+            // 11. Gone on Homebrew catalog dir and gone on proj_js/.git.
+            let hb_ix = s.tree.find("$root/Library/Caches/Homebrew") ?? 0
+            s.splice(FoldersRead { fresh: [
+                Fresh { ix: hb_ix, gone: true },
+                Fresh { ix: js_git_ix, gone: true },
+            ] }, .None)
+            assert !s.findings_index.gits.contains(js_git_ix)
+            fi_fast_assert_session_parity(s)
+
+            // 12. Root-is-project (ix == 0) structural splices (add/remove Cargo.toml + new target).
+            let rtmp = std.r#test.TempDir.with_prefix("petal-pr-fi-splice-root")?
+            defer std.r#test.TempDir.close_quiet(move rtmp)
+            let rroot = project_fixture(rtmp.path())?
+            defer close_fixture(rroot)
+            let rs = Session { root: rroot.clone(), tree: Tree { root_path: rroot.clone(), nodes: [
+                Node { name: display_name(rroot), kind: .Dir, size: 0 },
+            ] } }
+            rs.rebuild_findings()
+            rs.splice(FoldersRead { fresh: [Fresh { ix: 0, nodes: [
+                Node { name: display_name(rroot), kind: .Dir, size: 0 },
+                Node { name: "Cargo.toml", kind: .File, size: 128, parent: .Some(0), items: 1 },
+                Node { name: "target", kind: .Dir, size: 0, parent: .Some(0) },
+                Node { name: "bin", kind: .File, size: MIN_SIZE, parent: .Some(2), items: 1 },
+            ] }] }, .None)
+            assert rs.findings_index.targets.len() == 1
+            fi_fast_assert_session_parity(rs)
+            rs.splice(FoldersRead { fresh: [Fresh { ix: 0, targeted: true, files: [
+                FilePatch { name: "Cargo.toml", present: false },
+            ] }] }, .None)
+            assert rs.findings_index.targets.is_empty()
+            fi_fast_assert_session_parity(rs)
+        }
     }
 }

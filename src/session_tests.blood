@@ -1474,3 +1474,196 @@ test "splice quarantine owner_cache cleanup evicts detached entries in both smal
         for kx in kept_ids { assert sb.findings_index.owner_cache.lookup(kx) == .Some(true) }
     }
 }
+
+priv fn fi_fast_assert_session_parity(s: Session) needs { Platform } {
+    let home = home_path()
+    let fresh = FindingsIndex.build(s.tree, bases_with_home(s.tree.root_path, home), home, Map.new())
+    fi_fast_assert_index_eq(s.tree, s.findings_index, fresh)
+    let expected = fresh.findings(s.tree, MIN_SIZE)
+    assert s.findings.len() == expected.len()
+    for i in 0..expected.len() {
+        assert s.findings[i].title == expected[i].title
+        assert s.findings[i].path == expected[i].path
+        assert s.findings[i].nodes == expected[i].nodes
+        assert s.findings[i].allocated == expected[i].allocated
+        assert s.findings[i].safety == expected[i].safety
+        assert s.findings[i].fix == expected[i].fix
+    }
+}
+
+priv fn fi_fast_trash_nodes(mut s: Session, ids: Vec<u64>, failed: Vec<u64> = []) needs { Platform } {
+    s.collector = ids.clone()
+    s.rebuild_collector_index()
+    s.trashing = true
+    s.trash_result(TrashReply { failed: failed.clone() })
+}
+
+test "FiFast Session.trash_result incremental FindingsIndex has exact parity across every Trash case" {
+    provide { RealTime, Darwin, std.sys.Host, std.os.Libc } {
+        let tmp = std.r#test.TempDir.with_prefix("petal-pr-fi-trash")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = project_fixture(tmp.path())?
+        defer close_fixture(root)
+        for rel in ["work/js_dual_lock", "work/js_pkg", "work/rust_nested",
+                    "work/rust_nested/target/inner_js", "work/rust_direct", "work/git_repo",
+                    "work/nested_parent/sub_proj", "work/App.app/Contents"] {
+            std.sys.Fs.make_dir_all("$root/$rel")?
+        }
+
+        provide { UserHome(root.clone()) } {
+            let nodes: Vec<Node> = [Node { name: display_name(root), kind: .Dir, size: 0 }]
+
+            // Catalog folder: Downloads + regular file inside.
+            let dl = fi_fast_add_node(mut nodes, 0, "Downloads", .Dir, 0)
+            let dl_keep = fi_fast_add_node(mut nodes, dl, "keep.dmg", .File, MIN_SIZE)
+            let dl_drop = fi_fast_add_node(mut nodes, dl, "drop.dmg", .File, 4096)
+
+            // Catalog file: Docker.raw.
+            let lib = fi_fast_add_node(mut nodes, 0, "Library", .Dir, 0)
+            let cont = fi_fast_add_node(mut nodes, lib, "Containers", .Dir, 0)
+            let dock = fi_fast_add_node(mut nodes, cont, "com.docker.docker", .Dir, 0)
+            let ddata0 = fi_fast_add_node(mut nodes, dock, "Data", .Dir, 0)
+            let vms = fi_fast_add_node(mut nodes, ddata0, "vms", .Dir, 0)
+            let v0 = fi_fast_add_node(mut nodes, vms, "0", .Dir, 0)
+            let ddata = fi_fast_add_node(mut nodes, v0, "data", .Dir, 0)
+            let docker_raw = fi_fast_add_node(mut nodes, ddata, "Docker.raw", .File, MIN_SIZE + 1024)
+
+            let work = fi_fast_add_node(mut nodes, 0, "work", .Dir, 0)
+
+            // 1. JS project with TWO lockfiles (trashing one keeps node_modules; trashing second removes it).
+            let js_dual = fi_fast_add_node(mut nodes, work, "js_dual_lock", .Dir, 0)
+            let _ = fi_fast_add_node(mut nodes, js_dual, "package.json", .File, 1024)
+            let lock1 = fi_fast_add_node(mut nodes, js_dual, "yarn.lock", .File, 2048)
+            let lock2 = fi_fast_add_node(mut nodes, js_dual, "pnpm-lock.yaml", .File, 2048)
+            let js_dual_nm = fi_fast_add_node(mut nodes, js_dual, "node_modules", .Dir, 0)
+            let _ = fi_fast_add_node(mut nodes, js_dual_nm, "lib.js", .File, MIN_SIZE)
+
+            // 2. JS project where package.json is trashed.
+            let js_pkg = fi_fast_add_node(mut nodes, work, "js_pkg", .Dir, 0)
+            let pkg_file = fi_fast_add_node(mut nodes, js_pkg, "package.json", .File, 1024)
+            let _ = fi_fast_add_node(mut nodes, js_pkg, "bun.lock", .File, 1024)
+            let js_pkg_nm = fi_fast_add_node(mut nodes, js_pkg, "node_modules", .Dir, 0)
+            let _ = fi_fast_add_node(mut nodes, js_pkg_nm, "dep.js", .File, MIN_SIZE)
+
+            // 3. Rust project whose target/ hides a nested JS project AND a nested .git repo!
+            // Trashing Cargo.toml must remove target/ AND expose the nested findings inside target/.
+            let rn = fi_fast_add_node(mut nodes, work, "rust_nested", .Dir, 0)
+            let rn_cargo = fi_fast_add_node(mut nodes, rn, "Cargo.toml", .File, 1024)
+            let rn_tgt = fi_fast_add_node(mut nodes, rn, "target", .Dir, 0)
+            let _ = fi_fast_add_node(mut nodes, rn_tgt, "artifact.o", .File, MIN_SIZE)
+            let inner_js = fi_fast_add_node(mut nodes, rn_tgt, "inner_js", .Dir, 0)
+            let _ = fi_fast_add_node(mut nodes, inner_js, "package.json", .File, 512)
+            let _ = fi_fast_add_node(mut nodes, inner_js, "yarn.lock", .File, 512)
+            let inner_js_nm = fi_fast_add_node(mut nodes, inner_js, "node_modules", .Dir, 0)
+            let _ = fi_fast_add_node(mut nodes, inner_js_nm, "mod.js", .File, MIN_SIZE)
+            let inner_git = fi_fast_add_node(mut nodes, inner_js, ".git", .Dir, 0)
+            let inner_objs = fi_fast_add_node(mut nodes, inner_git, "objects", .Dir, 0)
+            let inner_ab = fi_fast_add_node(mut nodes, inner_objs, "ab", .Dir, 0)
+            let _ = fi_fast_add_node(mut nodes, inner_ab, "deadbeef", .File, MIN_SIZE)
+
+            // 4. Rust project where target/ itself is trashed.
+            let rd = fi_fast_add_node(mut nodes, work, "rust_direct", .Dir, 0)
+            let _ = fi_fast_add_node(mut nodes, rd, "Cargo.toml", .File, 1024)
+            let rd_tgt = fi_fast_add_node(mut nodes, rd, "target", .Dir, 0)
+            let _ = fi_fast_add_node(mut nodes, rd_tgt, "bin", .File, MIN_SIZE)
+
+            // 5. Git repo: trash loose object first, then .git dir.
+            let gr = fi_fast_add_node(mut nodes, work, "git_repo", .Dir, 0)
+            let gr_git = fi_fast_add_node(mut nodes, gr, ".git", .Dir, 0)
+            let gr_objs = fi_fast_add_node(mut nodes, gr_git, "objects", .Dir, 0)
+            let gr_cd = fi_fast_add_node(mut nodes, gr_objs, "cd", .Dir, 0)
+            let gr_loose = fi_fast_add_node(mut nodes, gr_cd, "012345", .File, MIN_SIZE)
+
+            // 6. Nested project parent folder trashed as a whole.
+            let np = fi_fast_add_node(mut nodes, work, "nested_parent", .Dir, 0)
+            let sp = fi_fast_add_node(mut nodes, np, "sub_proj", .Dir, 0)
+            let _ = fi_fast_add_node(mut nodes, sp, "package.json", .File, 512)
+            let _ = fi_fast_add_node(mut nodes, sp, "package-lock.json", .File, 512)
+            let sp_nm = fi_fast_add_node(mut nodes, sp, "node_modules", .Dir, 0)
+            let _ = fi_fast_add_node(mut nodes, sp_nm, "a.js", .File, MIN_SIZE)
+
+            // 7. Bundle containing node_modules.
+            let app = fi_fast_add_node(mut nodes, work, "App.app", .Dir, 0)
+            let app_c = fi_fast_add_node(mut nodes, app, "Contents", .Dir, 0)
+            let _ = fi_fast_add_node(mut nodes, app_c, "node_modules", .Dir, MIN_SIZE)
+
+            fi_fast_propagate(mut nodes)
+            let s = Session { root: root.clone(), tree: Tree { root_path: root.clone(), nodes } }
+            s.rebuild_findings()
+            fi_fast_assert_session_parity(s)
+
+            // Case 1: regular file inside Downloads (with partial failure for dl_keep).
+            fi_fast_trash_nodes(mut s, [dl_drop, dl_keep], [dl_keep])
+            assert s.collector == [dl_keep]
+            fi_fast_assert_session_parity(s)
+
+            // Case 2: trash first of two lockfiles -> js_dual_nm stays indexed.
+            fi_fast_trash_nodes(mut s, [lock1])
+            assert s.findings_index.modules.contains(js_dual_nm)
+            fi_fast_assert_session_parity(s)
+
+            // Case 3: trash second lockfile -> js_dual_nm removed, owner_cache cleared for js_dual.
+            fi_fast_trash_nodes(mut s, [lock2])
+            assert !s.findings_index.modules.contains(js_dual_nm)
+            assert s.findings_index.owner_cache.lookup(js_dual).is_none()
+            fi_fast_assert_session_parity(s)
+
+            // Case 4: trash package.json -> js_pkg_nm removed, owner_cache cleared for js_pkg.
+            fi_fast_trash_nodes(mut s, [pkg_file])
+            assert !s.findings_index.modules.contains(js_pkg_nm)
+            assert s.findings_index.owner_cache.lookup(js_pkg).is_none()
+            fi_fast_assert_session_parity(s)
+
+            // Case 5: trash Cargo.toml -> rn_tgt removed AND inner_js_nm + inner_git DISCOVERED!
+            assert !s.findings_index.modules.contains(inner_js_nm)
+            assert !s.findings_index.gits.contains(inner_git)
+            fi_fast_trash_nodes(mut s, [rn_cargo])
+            assert !s.findings_index.targets.contains(rn_tgt)
+            assert s.findings_index.modules.contains(inner_js_nm)
+            assert s.findings_index.gits.contains(inner_git)
+            fi_fast_assert_session_parity(s)
+
+            // Case 6: trash target/ directly.
+            fi_fast_trash_nodes(mut s, [rd_tgt])
+            assert !s.findings_index.targets.contains(rd_tgt)
+            fi_fast_assert_session_parity(s)
+
+            // Case 7: trash loose git object, then .git dir.
+            fi_fast_trash_nodes(mut s, [gr_loose])
+            fi_fast_assert_session_parity(s)
+            fi_fast_trash_nodes(mut s, [gr_git])
+            assert !s.findings_index.gits.contains(gr_git)
+            fi_fast_assert_session_parity(s)
+
+            // Case 8: trash bundle, nested project parent, Docker.raw, and Downloads.
+            fi_fast_trash_nodes(mut s, [app])
+            fi_fast_assert_session_parity(s)
+            fi_fast_trash_nodes(mut s, [np])
+            assert !s.findings_index.modules.contains(sp_nm)
+            assert s.findings_index.owner_cache.lookup(sp).is_none()
+            fi_fast_assert_session_parity(s)
+            fi_fast_trash_nodes(mut s, [docker_raw])
+            fi_fast_assert_session_parity(s)
+            fi_fast_trash_nodes(mut s, [dl])
+            fi_fast_assert_session_parity(s)
+
+            // Case 9: root-is-project (ix == 0) marker trash.
+            let rtmp = std.r#test.TempDir.with_prefix("petal-pr-fi-trash-root")?
+            defer std.r#test.TempDir.close_quiet(move rtmp)
+            let rroot = project_fixture(rtmp.path())?
+            defer close_fixture(rroot)
+            let rnodes: Vec<Node> = [Node { name: display_name(rroot), kind: .Dir, size: 0 }]
+            let rpkg = fi_fast_add_node(mut rnodes, 0, "package.json", .File, 512)
+            let _ = fi_fast_add_node(mut rnodes, 0, "yarn.lock", .File, 512)
+            let rnm = fi_fast_add_node(mut rnodes, 0, "node_modules", .Dir, 0)
+            let _ = fi_fast_add_node(mut rnodes, rnm, "x.js", .File, MIN_SIZE)
+            fi_fast_propagate(mut rnodes)
+            let rs = Session { root: rroot.clone(), tree: Tree { root_path: rroot.clone(), nodes: rnodes } }
+            rs.rebuild_findings()
+            assert rs.findings_index.modules == [rnm]
+            fi_fast_trash_nodes(mut rs, [rpkg])
+            assert rs.findings_index.modules.is_empty()
+            fi_fast_assert_session_parity(rs)
+        }
+    }
+}

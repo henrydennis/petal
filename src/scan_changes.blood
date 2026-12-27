@@ -213,9 +213,19 @@ priv fn patch_insert_after(a: PatchInsert, b: PatchInsert) -> bool {
     if a.tie_side == 0 { a.seq < b.seq } else { a.seq > b.seq }
 }
 
-priv fn patch_targeted(mut tree: Tree, ix: u64, move files: Vec<FilePatch>, mut newly_freed: Vec<u64>) {
+priv struct StructuralDelta {
+    full_rebuild: bool = false,
+    recursive_dirs: Vec<u64> = [],
+    shallow_dirs: Vec<u64> = [],
+    new_dirs: Vec<u64> = [],
+    new_catalog_files: Vec<u64> = [],
+}
+
+priv fn patch_targeted(mut tree: Tree, ix: u64, move files: Vec<FilePatch>, mut newly_freed: Vec<u64>,
+                       catalog_names: Set<str>, mut delta: StructuralDelta) {
     if files.is_empty() { return }
     tree.nodes[ix].exclusive = false
+    let need_shallow = false
     // Keep only the last patch per filename if a caller supplied duplicates.
     let deduped: Vec<FilePatch> = if files.len() <= 1 { move files } else {
         let seen: Map<str, u64> = Map.new()
@@ -311,6 +321,7 @@ priv fn patch_targeted(mut tree: Tree, ix: u64, move files: Vec<FilePatch>, mut 
         if existing is .Some(c) {
             if tree.nodes[c].parent != .Some(ix) || tree.nodes[c].kind != Kind.File { continue }
             if !p.present {
+                if project_marker(tree.nodes[c].name) != .Other { need_shallow = true }
                 tree.nodes[ix].size = tree.nodes[ix].size.saturating_sub(tree.nodes[c].size)
                 tree.nodes[ix].items = tree.nodes[ix].items.saturating_sub(tree.nodes[c].items)
                 remove_pos.push(pos)
@@ -327,13 +338,18 @@ priv fn patch_targeted(mut tree: Tree, ix: u64, move files: Vec<FilePatch>, mut 
                 }
             }
         } else if p.present {
+            let is_marker = project_marker(p.name) != .Other
+            let is_cat_file = p.name == "Docker.raw" || catalog_names.contains_str(p.name)
             let node = Node { name: p.name, size: p.size, kind: .File, parent: .Some(ix), items: 1 }
             let c = alloc_node(mut tree.nodes, mut tree.free_list, move node)
+            if is_marker { need_shallow = true }
+            if is_cat_file { delta.new_catalog_files.push(c) }
             tree.nodes[ix].size += p.size
             tree.nodes[ix].items += 1
             inserts.push(PatchInsert { ix: c, size: p.size, tie_side: 1, seq: cur_seq })
         }
     }
+    if need_shallow { delta.shallow_dirs.push(ix) }
     if remove_pos.is_empty() && inserts.is_empty() {
         tree.nodes[ix].children = move children
         return
@@ -566,9 +582,13 @@ priv fn has_valid_subdir_children(in_nodes: Vec<Node>) -> bool {
 /// Rebase new nodes onto the existing folder. Files still present keep their
 /// selection and the original scan's decision about which hard link to count.
 priv fn patch(mut tree: Tree, move change: Fresh, owners: Map<Inode, (u64, str)>, mut newly_freed: Vec<u64>,
-              catalog_names: Set<str>) -> bool {
+              catalog_names: Set<str>, mut delta: StructuralDelta) -> bool {
     let structural = change.recursive
+    let need_shallow = false
     let ix = change.ix
+    if change.recursive {
+        if ix == 0 { delta.full_rebuild = true } else { delta.recursive_dirs.push(ix) }
+    }
     let old = std.mem.take(mut tree.nodes[ix].children)
     let preserve_subdirs = has_valid_subdir_children(change.nodes)
     let want = if !change.nodes.is_empty() && !change.nodes[0].children.is_empty() {
@@ -638,6 +658,11 @@ priv fn patch(mut tree: Tree, move change: Fresh, owners: Map<Inode, (u64, str)>
                 continue
             }
         }
+        let is_top_dir = !change.recursive && local == 0 && node.kind == Kind.Dir
+        let is_top_file = !change.recursive && local == 0 && node.kind == Kind.File
+        let is_top_proj_dir = is_top_dir && (node.name == "node_modules" || node.name == "target" || node.name == ".git")
+        let is_top_marker = is_top_file && project_marker(node.name) != .Other
+        let is_top_cat_file = is_top_file && (node.name == "Docker.raw" || catalog_names.contains_str(node.name))
         if node.kind == Kind.Dir || (parent == ix && node.kind == Kind.File && structural_file(node.name, catalog_names)) {
             structural = true
         }
@@ -645,15 +670,21 @@ priv fn patch(mut tree: Tree, move change: Fresh, owners: Map<Inode, (u64, str)>
         node.exclusive = false
         if !(preserve_subdirs && node.kind == Kind.Dir) { node.children.clear() }
         let child = alloc_node(mut tree.nodes, mut tree.free_list, move node)
+        if is_top_dir { delta.new_dirs.push(child) }
+        if is_top_proj_dir || is_top_marker { need_shallow = true }
+        if is_top_cat_file { delta.new_catalog_files.push(child) }
         translated.push(child)
         if local == 0 || !preserve_subdirs { tree.nodes[parent].children.push(child) }
     }
     for c in maybe_dead {
         if tree.nodes[c].parent.is_none() {
-            if structural_file(tree.nodes[c].name, catalog_names) { structural = true }
+            let dead_name = tree.nodes[c].name
+            if structural_file(dead_name, catalog_names) { structural = true }
+            if !change.recursive && project_marker(dead_name) != .Other { need_shallow = true }
             reclaim_subtree(mut tree.nodes, c, mut newly_freed, mut tree.hardlink_dirs, mut tree.dir_own)
         }
     }
+    if need_shallow { delta.shallow_dirs.push(ix) }
     if has_linked { let _ = tree.hardlink_dirs.insert(ix) }
     else if !change.recursive && !tree.hardlink_dirs.is_empty() { let _ = tree.hardlink_dirs.remove(ix) }
     for i in 1..translated.len() {
@@ -694,9 +725,10 @@ pub fn record_hardlink_dirs(mut tree: Tree, paths: Vec<str>) {
 @derive(Copy)
 pub struct ChangeSummary { changed: u64 = 0, structural: bool = false }
 
-pub fn apply_changes_detailed(mut tree: Tree, move fresh: Vec<Fresh>,
-                              catalog_names: Set<str> = Set.new()) -> ChangeSummary {
+priv fn apply_changes_with_delta(mut tree: Tree, move fresh: Vec<Fresh>,
+                                 catalog_names: Set<str> = Set.new()) -> (ChangeSummary, StructuralDelta) {
     let summary = ChangeSummary {}
+    let delta = StructuralDelta {}
     let edits = TreeEdits {}
     let newly_freed: Vec<u64> = []
     let owners = reconcile_hardlinks(tree, fresh)
@@ -705,6 +737,9 @@ pub fn apply_changes_detailed(mut tree: Tree, move fresh: Vec<Fresh>,
         if !tree.is_attached(ix) { continue }
         if change.gone {
             if ix != 0 {
+                if tree.nodes[ix].kind == Kind.File && project_marker(tree.nodes[ix].name) != .Other {
+                    if tree.nodes[ix].parent is .Some(p) { delta.shallow_dirs.push(p) }
+                }
                 detach_node(mut edits, mut tree.nodes, ix, mut newly_freed, mut tree.hardlink_dirs, mut tree.dir_own)
                 summary.changed += 1
                 summary.structural = true
@@ -722,8 +757,8 @@ pub fn apply_changes_detailed(mut tree: Tree, move fresh: Vec<Fresh>,
             for file in change.files {
                 if structural_file(file.name, catalog_names) { summary.structural = true; break }
             }
-            patch_targeted(mut tree, ix, move change.files, mut newly_freed)
-        } else if patch(mut tree, move change, owners, mut newly_freed, catalog_names) {
+            patch_targeted(mut tree, ix, move change.files, mut newly_freed, catalog_names, mut delta)
+        } else if patch(mut tree, move change, owners, mut newly_freed, catalog_names, mut delta) {
             summary.structural = true
         }
         let size = tree.nodes[ix].size
@@ -738,5 +773,10 @@ pub fn apply_changes_detailed(mut tree: Tree, move fresh: Vec<Fresh>,
     let ready = std.mem.take(mut tree.quarantine)
     if !ready.is_empty() { tree.free_list.append_move(move ready) }
     tree.quarantine = move newly_freed
-    summary
+    (summary, move delta)
+}
+
+priv fn apply_changes_detailed(mut tree: Tree, move fresh: Vec<Fresh>,
+                               catalog_names: Set<str> = Set.new()) -> ChangeSummary {
+    apply_changes_with_delta(mut tree, move fresh, catalog_names).0
 }
