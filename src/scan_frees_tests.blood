@@ -958,6 +958,30 @@ test "FreesFast wide partial-clone directory parallelizes PRIVATESIZE with exact
     }
 }
 
+test "BulkFb unavailable bulk on one selection root cannot hide sharing on the next" {
+    provide { std.sys.Host, std.os.Libc, ScanSys, std.tasks.PoolTasks, NoSurveyHook } {
+        let temp = std.r#test.TempDir.with_prefix("petal-bf-mixed")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = temp.path()
+        scan_file("$root/unavailable/file", 4096)?
+        scan_file("$root/kept", 1 << 20)?
+        std.sys.Fs.make_dir_all("$root/native")?
+        let copy = std.sys.command("/bin/cp")
+        copy.args = ["-c", "$root/kept", "$root/native/clone"]
+        let _ = std.sys.Process.run(copy)?
+        let paths: Vec<str> = ["$root/unavailable", "$root/native"]
+        let expected = frees_of(paths)
+        assert expected < (1 << 20)
+        // One worker ensures only the first root sees the simulated error.
+        let fault = BulkFault { err: std.os.ENOTSUP, track_calls: true, first_only: true }
+        let actual = estimate_paths_hooked(
+            paths, std.sync.Atomic.new(0u64), 0, std.sync.Atomic.new(0u64), true, PrunedTree {}, fault,
+        )
+        assert actual == expected
+        assert fault.calls.load(.Relaxed) >= 2
+    }
+}
+
 priv fn selroots_ref_selected_ancestor(selected: Set<str>, path: str) -> bool {
     for i in 0..path.len() {
         if path.byte(i) != '/' { continue }

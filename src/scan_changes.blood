@@ -123,7 +123,7 @@ priv fn read_one(root: str, stale: Stale, rules: Rules, state: std.sync.Mutex<Wa
         }
     }
     if cancelled.load(.Relaxed) { return Fresh { ix: stale.ix } }
-    let .Some(listing) = read_listing_with(listing_path, .Scan, buffers, cancelled) else {
+    let .Some(listing) = read_listing_with(listing_path, .Scan, buffers, cancelled, rules.bulk_fallback, rules.bulk_fault) else {
         return if cancelled.load(.Relaxed) { Fresh { ix: stale.ix } } else { gone }
     }
     if cancelled.load(.Relaxed) { return Fresh { ix: stale.ix } }
@@ -172,12 +172,15 @@ priv fn read_one(root: str, stale: Stale, rules: Rules, state: std.sync.Mutex<Wa
     result
 }
 
-pub fn read_folders(root: str, stale: Vec<Stale>, hardlinks: Vec<Inode>,
-                    cancelled: std.sync.Atomic<bool> = std.sync.Atomic.new(false), local_refresh: bool = false) -> FoldersRead
+priv fn read_folders_impl(root: str, stale: Vec<Stale>, hardlinks: Vec<Inode>,
+                          cancelled: std.sync.Atomic<bool>, local_refresh: bool,
+                          bulk_fault: BulkFault = BulkFault {}) -> FoldersRead
     needs { ScanSys, Platform, std.tasks.Tasks } {
     if cancelled.load(.Acquire) { return FoldersRead {} }
     disable_cloud_downloads()
     let rules = scan_rules(root)
+    rules.bulk_fault.err = bulk_fault.err
+    rules.bulk_fault.track_calls = bulk_fault.track_calls
     let walk = WalkState {}
     for id in hardlinks { let _ = walk.hardlinks.insert(id) }
     let state = std.sync.Mutex.new(move walk)
@@ -195,7 +198,16 @@ pub fn read_folders(root: str, stale: Vec<Stale>, hardlinks: Vec<Inode>,
     if cancelled.load(.Acquire) { return FoldersRead {} }
     let hardlink_dirs: Vec<str> = []
     for path in w.hardlink_dirs.items_view() { hardlink_dirs.push(path.clone()) }
+    if bulk_fault.track_calls {
+        let _ = bulk_fault.calls.fetch_add(rules.bulk_fault.calls.load(.Relaxed), .Relaxed)
+    }
     FoldersRead { fresh, errors: p.errors, unreadable: p.unreadable, hardlink_dirs }
+}
+
+pub fn read_folders(root: str, stale: Vec<Stale>, hardlinks: Vec<Inode>,
+                    cancelled: std.sync.Atomic<bool> = std.sync.Atomic.new(false), local_refresh: bool = false) -> FoldersRead
+    needs { ScanSys, Platform, std.tasks.Tasks } {
+    read_folders_impl(root, stale, hardlinks, cancelled, local_refresh)
 }
 
 pub fn read_changes(root: str, stale: Vec<Stale>,

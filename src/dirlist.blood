@@ -1018,12 +1018,27 @@ priv fn decode_selected_reclaim_chunk(fd: std.os.DirFd, raw: [u8], count: u64,
     true
 }
 
+priv struct BulkFault {
+    err: i32 = 0,
+    track_calls: bool = false,
+    first_only: bool = false,
+    calls: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64),
+}
+
+priv fn call_scan_bulk(fd: i32, mut attrs: ScanAttrs, mut buf: [u8], flags: u64, fault: BulkFault) -> i32
+    needs { ScanSys } fails { std.os.Errno } {
+    let prior = if fault.track_calls || fault.first_only { fault.calls.fetch_add(1, .Relaxed) } else { 0 }
+    if fault.err != 0 && (!fault.first_only || prior == 0) { fail std.os.Errno { code: fault.err } }
+    ScanSys.bulk(fd, mut attrs, mut buf, flags)?
+}
+
 // Enumerate a dense parent directory via getattrlistbulk and account only the
 // selected non-directory entries. Directories, missing names, and unsupported
 // volumes remain unmatched so the caller falls back to reclaim_root.
 priv fn list_selected_reclaim(fd: std.os.DirFd, wanted: Map<str, u64>, target_count: u64,
                               mut data: std.bytes.Bytes, token: std.sync.Atomic<u64>, expected: u64,
-                              bulk_clones: std.sync.Atomic<bool>) -> SelectedBulk
+                              bulk_clones: std.sync.Atomic<bool>,
+                              bulk_fault: BulkFault = BulkFault {}) -> SelectedBulk
     needs { std.os.Libc, ScanSys } {
     let out = SelectedBulk { matched: Vec.filled(target_count, false) }
     let ext: u32 = if bulk_clones.load(.Relaxed) { 0x1300 } else { 0x200 }
@@ -1035,7 +1050,7 @@ priv fn list_selected_reclaim(fd: std.os.DirFd, wanted: Map<str, u64>, target_co
             attrs.extended = 0x1300
         }
         let buf = data.slice_mut(0, BULK_BUF_SIZE)
-        let n = ScanSys.bulk(fd.raw_fd(), mut attrs, mut buf, 0x20) catch {
+        let n = call_scan_bulk(fd.raw_fd(), mut attrs, mut buf, 0x20, bulk_fault) catch {
             std.os.Errno { code } => {
                 if code == std.os.EINTR { continue }
                 break
@@ -1052,9 +1067,21 @@ priv fn list_selected_reclaim(fd: std.os.DirFd, wanted: Map<str, u64>, target_co
 @derive(Copy, Eq)
 priv enum ListingMode { Outline, ProjectScan, Scan, Totals, Sharing, Verify, Reclaim, ReclaimMarkers }
 
+priv fn is_excluded_project_dir(name: str) -> bool {
+    (name.starts_with(".") && name != ".git") || name == "Library" ||
+        name == "Applications" || is_bundle(name)
+}
+
 priv fn list_directory_reclaim(fd: std.os.DirFd, mode: ListingMode, mut data: std.bytes.Bytes,
-                               token: std.sync.Atomic<u64>, expected: u64, bulk_clones: std.sync.Atomic<bool>, dir_path: str = "") -> Listing
+                               token: std.sync.Atomic<u64>, expected: u64, bulk_clones: std.sync.Atomic<bool>,
+                               dir_path: str = "",
+                               bulk_fallback: std.sync.Atomic<bool> = std.sync.Atomic.new(false),
+                               bulk_fault: BulkFault = BulkFault {}) -> Listing
     needs { std.os.Libc, ScanSys } fails { std.os.Errno } {
+    if token.load(.Relaxed) != expected { return Listing {} }
+    if bulk_fallback.load(.Relaxed) {
+        return list_directory_fallback(fd, mode, Set.new(), dir_path, token, expected, std.sync.Atomic.new(false), false)?
+    }
     let listing = Listing {}
     let reclaim = mode == .Reclaim || mode == .ReclaimMarkers
     // Request bulk clone IDs/refcounts only after a clone is encountered.
@@ -1068,11 +1095,12 @@ priv fn list_directory_reclaim(fd: std.os.DirFd, mode: ListingMode, mut data: st
             attrs.extended = 0x1300
         }
         let buf = data.slice_mut(0, BULK_BUF_SIZE)
-        let n = ScanSys.bulk(fd.raw_fd(), mut attrs, mut buf, 0x20) catch {
+        let n = call_scan_bulk(fd.raw_fd(), mut attrs, mut buf, 0x20, bulk_fault) catch {
             std.os.Errno { code } => {
                 if code == std.os.EINTR { continue }
                 if !got_chunk && bulk_unsupported(code) {
-                    return list_directory_fallback(fd, mode, Set.new(), dir_path, token, expected)?
+                    bulk_fallback.store(true, .Relaxed)
+                    return list_directory_fallback(fd, mode, Set.new(), dir_path, token, expected, std.sync.Atomic.new(false), true)?
                 }
                 fail std.os.Errno { code }
             },
@@ -1084,24 +1112,19 @@ priv fn list_directory_reclaim(fd: std.os.DirFd, mode: ListingMode, mut data: st
     listing
 }
 
-priv fn list_directory_fallback(fd: std.os.DirFd, mode: ListingMode, finding_names: Set<str>, dir_path: str,
-                                token: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64), expected: u64 = 0,
-                                cancelled: std.sync.Atomic<bool> = std.sync.Atomic.new(false)) -> Listing
-    needs { std.os.Libc } fails { std.os.Errno } {
+priv fn list_directory_fallback_entries(fd: std.os.DirFd, move raw_entries: Vec<std.sys.DirEntry>,
+                                        mode: ListingMode, finding_names: Set<str>, dir_path: str,
+                                        token: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64), expected: u64 = 0,
+                                        cancelled: std.sync.Atomic<bool> = std.sync.Atomic.new(false)) -> Listing
+    needs { std.os.Libc } {
     let out = Listing {}
     if mode == .Verify { out.uncertain = true }
-    let raw_entries = try {
-        let fresh = fd.open_dir_at_nofollow(".")?
-        defer std.os.DirFd.close_quiet(move fresh)
-        fresh.list_dir()?
-    } catch {
-        std.os.Errno { .. } => fd.list_dir()?,
-    }
     if mode == .Scan || mode == .Verify || mode == .Sharing { out.entries.reserve(raw_entries.len()) }
     for de in move raw_entries {
         if token.load(.Relaxed) != expected { return out }
         if cancelled.load(.Relaxed) { return out }
-        if mode == .Outline && de.kind != .Dir { continue }
+        if mode == .Outline && de.kind != .Dir && de.kind != .Other { continue }
+        if mode == .ProjectScan && de.kind == .Dir && is_excluded_project_dir(de.name) { continue }
         if de.kind == .Dir && is_excluded_mount_dir(dir_path, de.name) {
             out.entries.push(ScanEntry {
                 name: move de.name,
@@ -1138,8 +1161,7 @@ priv fn list_directory_fallback(fd: std.os.DirFd, mode: ListingMode, finding_nam
                 if nlink > 1 { out.hardlink_inodes.push(Inode { dev: std.sys.stat_dev(st), ino: std.sys.stat_ino(st) }) }
                 continue
             }
-            if (de.name.starts_with(".") && de.name != ".git") || de.name == "Library" ||
-                de.name == "Applications" || is_bundle(de.name) { continue }
+            if is_excluded_project_dir(de.name) { continue }
         }
         if mode == .ReclaimMarkers && !dir { mark_project_file(de.name, 0, de.name.len(), mut out) }
         if mode == .Totals && !dir && nlink == 1 {
@@ -1169,20 +1191,47 @@ priv fn list_directory_fallback(fd: std.os.DirFd, mode: ListingMode, finding_nam
     out
 }
 
+priv fn list_directory_fallback(fd: std.os.DirFd, mode: ListingMode, finding_names: Set<str>, dir_path: str,
+                                token: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64), expected: u64 = 0,
+                                cancelled: std.sync.Atomic<bool> = std.sync.Atomic.new(false),
+                                cursor_touched: bool = true) -> Listing
+    needs { std.os.Libc } fails { std.os.Errno } {
+    // std.os.DirFd.list_dir borrows `fd` without closing it; reopen "." only
+    // when getattrlistbulk may have already moved `fd`'s directory cursor.
+    let raw_entries = if cursor_touched {
+        try {
+            let fresh = fd.open_dir_at_nofollow(".")?
+            defer std.os.DirFd.close_quiet(move fresh)
+            fresh.list_dir()?
+        } catch {
+            std.os.Errno { .. } => fd.list_dir()?,
+        }
+    } else {
+        fd.list_dir()?
+    }
+    list_directory_fallback_entries(fd, move raw_entries, mode, finding_names, dir_path, token, expected, cancelled)
+}
+
 priv fn list_directory_impl(fd: std.os.DirFd, mode: ListingMode, mut data: std.bytes.Bytes,
                             finding_names: Set<str>, dir_path: str, simulated_bulk_err: i32,
-                            cancelled: std.sync.Atomic<bool> = std.sync.Atomic.new(false)) -> Listing
+                            cancelled: std.sync.Atomic<bool> = std.sync.Atomic.new(false),
+                            bulk_fallback: std.sync.Atomic<bool> = std.sync.Atomic.new(false),
+                            bulk_fault: BulkFault = BulkFault {}) -> Listing
     needs { std.os.Libc, ScanSys } fails { std.os.Errno } {
     if simulated_bulk_err != 0 {
         if bulk_unsupported(simulated_bulk_err) {
-            return list_directory_fallback(fd, mode, finding_names, dir_path, std.sync.Atomic.new(0u64), 0, cancelled)?
+            bulk_fallback.store(true, .Relaxed)
+            return list_directory_fallback(fd, mode, finding_names, dir_path, std.sync.Atomic.new(0u64), 0, cancelled, true)?
         }
         fail std.os.Errno { code: simulated_bulk_err }
     }
     if mode == .Reclaim || mode == .ReclaimMarkers {
         let token = std.sync.Atomic.new(0u64)
         let bulk_clones = std.sync.Atomic.new(false)
-        return list_directory_reclaim(fd, mode, mut data, token, 0, bulk_clones, dir_path)?
+        return list_directory_reclaim(fd, mode, mut data, token, 0, bulk_clones, dir_path, bulk_fallback, bulk_fault)?
+    }
+    if bulk_fallback.load(.Relaxed) {
+        return list_directory_fallback(fd, mode, finding_names, dir_path, std.sync.Atomic.new(0u64), 0, cancelled, false)?
     }
     let listing = Listing {}
     // The outline only needs directory names, devices, mount status and
@@ -1199,11 +1248,12 @@ priv fn list_directory_impl(fd: std.os.DirFd, mode: ListingMode, mut data: std.b
     loop {
         if cancelled.load(.Relaxed) { break }
         let buf = data.slice_mut(0, BULK_BUF_SIZE)
-        let n = ScanSys.bulk(fd.raw_fd(), mut attrs, mut buf, flags) catch {
+        let n = call_scan_bulk(fd.raw_fd(), mut attrs, mut buf, flags, bulk_fault) catch {
             std.os.Errno { code } => {
                 if code == std.os.EINTR { continue }
                 if !got_chunk && bulk_unsupported(code) {
-                    return list_directory_fallback(fd, mode, finding_names, dir_path, std.sync.Atomic.new(0u64), 0, cancelled)?
+                    bulk_fallback.store(true, .Relaxed)
+                    return list_directory_fallback(fd, mode, finding_names, dir_path, std.sync.Atomic.new(0u64), 0, cancelled, true)?
                 }
                 fail std.os.Errno { code }
             },
@@ -1217,37 +1267,48 @@ priv fn list_directory_impl(fd: std.os.DirFd, mode: ListingMode, mut data: std.b
 
 priv fn list_directory(fd: std.os.DirFd, mode: ListingMode, mut data: std.bytes.Bytes,
                        finding_names: Set<str> = Set.new(), dir_path: str = "",
-                       cancelled: std.sync.Atomic<bool> = std.sync.Atomic.new(false)) -> Listing
+                       cancelled: std.sync.Atomic<bool> = std.sync.Atomic.new(false),
+                       bulk_fallback: std.sync.Atomic<bool> = std.sync.Atomic.new(false),
+                       bulk_fault: BulkFault = BulkFault {}) -> Listing
     needs { std.os.Libc, ScanSys } fails { std.os.Errno } {
-    list_directory_impl(fd, mode, mut data, finding_names, dir_path, 0, cancelled)?
+    list_directory_impl(fd, mode, mut data, finding_names, dir_path, 0, cancelled, bulk_fallback, bulk_fault)?
 }
 
 priv fn read_listing_reclaim(path: str, mode: ListingMode, token: std.sync.Atomic<u64>, expected: u64,
-                             bulk_clones: std.sync.Atomic<bool>, buffers: BufferPool) -> Option<Listing> needs { std.os.Libc, ScanSys } {
+                             bulk_clones: std.sync.Atomic<bool>, buffers: BufferPool,
+                             bulk_fault: BulkFault = BulkFault {}) -> Option<Listing>
+    needs { std.os.Libc, ScanSys } {
     if token.load(.Relaxed) != expected { return .None }
     let dir = std.os.DirFd.open_dir_nofollow(path) catch { std.os.Errno { .. } => return .None }
     defer std.os.DirFd.close_quiet(move dir)
     let data = buffer_pool_take(buffers)
-    let result = try list_directory_reclaim(dir, mode, mut data, token, expected, bulk_clones, path)
+    let result = try list_directory_reclaim(dir, mode, mut data, token, expected, bulk_clones, path, std.sync.Atomic.new(false), bulk_fault)
     buffer_pool_give(buffers, move data)
     result.ok()
 }
 
 priv fn read_listing_with(path: str, mode: ListingMode, buffers: BufferPool,
-                          cancelled: std.sync.Atomic<bool> = std.sync.Atomic.new(false)) -> Option<Listing>
+                          cancelled: std.sync.Atomic<bool> = std.sync.Atomic.new(false),
+                          bulk_fallback: std.sync.Atomic<bool> = std.sync.Atomic.new(false),
+                          bulk_fault: BulkFault = BulkFault {}) -> Option<Listing>
     needs { std.os.Libc, ScanSys } {
     let dir = std.os.DirFd.open_dir_nofollow(path) catch { std.os.Errno { .. } => return .None }
     defer std.os.DirFd.close_quiet(move dir)
     let data = buffer_pool_take(buffers)
-    let res = try list_directory(dir, mode, mut data, Set.new(), path, cancelled)
+    let res = try list_directory(dir, mode, mut data, Set.new(), path, cancelled, bulk_fallback, bulk_fault)
     buffer_pool_give(buffers, move data)
     res.ok()
 }
 
-priv fn read_listing(path: str, mode: ListingMode) -> Option<Listing> needs { std.os.Libc, ScanSys } {
+priv fn read_listing(path: str, mode: ListingMode,
+                     bulk_fallback: std.sync.Atomic<bool> = std.sync.Atomic.new(false),
+                     bulk_fault: BulkFault = BulkFault {}) -> Option<Listing>
+    needs { std.os.Libc, ScanSys } {
     let dir = std.os.DirFd.open_dir_nofollow(path) catch { std.os.Errno { .. } => return .None }
     defer std.os.DirFd.close_quiet(move dir)
     let data = std.bytes.Bytes.new()
-    let listing = list_directory(dir, mode, mut data, Set.new(), path) catch { std.os.Errno { .. } => return .None }
+    let listing = list_directory(dir, mode, mut data, Set.new(), path, std.sync.Atomic.new(false), bulk_fallback, bulk_fault) catch {
+        std.os.Errno { .. } => return .None,
+    }
     .Some(move listing)
 }
