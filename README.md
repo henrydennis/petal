@@ -419,8 +419,30 @@ the space released by removing test files, then detaches and removes the image.
 
 `bench/ab.sh` runs two builds alternately and compares their medians. It checks the file,
 node and byte counts before reporting a result. See [docs/PERFORMANCE.md](docs/PERFORMANCE.md)
-for the method and measurements. Node.js and npm are only used for
-[release notes and version management](.changeset/README.md).
+for the method and measurements. Node.js runs the CI checks and npm manages
+[release notes and versions](.changeset/README.md). The app uses neither at runtime.
+
+### Continuous integration
+
+[CI](.github/workflows/ci.yml) uses [standard GitHub-hosted runners](https://docs.github.com/en/actions/reference/runners/github-hosted-runners#standard-github-hosted-runners-for-public-repositories),
+which are free for public repositories. A new revision supersedes older runs on the same PR or branch.
+
+1. **checks** runs on Ubuntu ARM64. It verifies version metadata, tests CI recovery,
+   checks and lints the Blood sources, and tests and evaluates the trainer.
+2. **test** runs on Apple silicon with macOS 15 after the Linux checks pass.
+   It runs the full release suite, builds an ad hoc disk image, and verifies the
+   packaged app and CLI. A green Linux check alone does not verify the Mac build.
+
+If GitHub fails to assign a Mac, [recovery](.github/workflows/retry-macos.yml)
+can requeue just that job on the current PR or `main`. It stops at four total
+attempts, including any fork approval attempt. Failed tests, manual cancellations
+and superseded commits are never automatically retried. If capacity is still
+unavailable, use **Re-run jobs** on the existing run when a Mac is available.
+
+PR jobs have read-only repository access. Recovery runs trusted code from the
+default branch and reads GitHub job metadata only. To check the retry rules
+locally, run `node --test .github/scripts/retry-macos.test.mjs`. When updating
+Blood, update both pinned checksums in [the installer](.github/scripts/install-blood.sh).
 
 ### Screenshots and video without Screen Recording permission
 

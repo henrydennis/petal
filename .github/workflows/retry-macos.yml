@@ -1,0 +1,34 @@
+name: Recover unassigned Mac jobs
+
+on:
+  workflow_run:
+    workflows: [CI]
+    types: [completed]
+
+permissions: {}
+
+jobs:
+  recover:
+    # A runner acquisition timeout fails the run but cancels the job.
+    # A manual cancellation or a superseded run must stay cancelled.
+    if: github.event.workflow_run.conclusion == 'failure' && github.event.workflow_run.path == '.github/workflows/ci.yml'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 3
+    concurrency: recover-mac-${{ github.event.workflow_run.id }}
+    permissions:
+      actions: write
+      checks: read
+      contents: read
+      pull-requests: read
+    steps:
+      # workflow_run uses the default branch for github.sha. Never run PR
+      # code or consume its artifacts or caches with this job's write token.
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          ref: ${{ github.sha }}
+          sparse-checkout: .github/scripts
+          persist-credentials: false
+      - name: Retry only a confirmed GitHub runner shortage
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: node .github/scripts/retry-macos.mjs

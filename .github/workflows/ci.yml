@@ -4,39 +4,57 @@ on:
   push:
     branches: [main]
   pull_request:
+  workflow_dispatch:
+
+# Keep the newest revision of each PR and main. An old retry must not
+# interrupt a newer run that already has a Mac.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.run_attempt == '1' }}
 
 permissions:
   contents: read
 
 jobs:
-  test:
-    runs-on: macos-15
+  checks:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v6
-      - name: Install the pinned Blood compiler and standard library
-        run: |
-          test "$(uname -m)" = arm64
-          version=$(awk -F'"' '/^[[:space:]]*toolchain:/ {print $2; exit}' package.blood)
-          archive="blood-$version-macos-arm64.tar.gz"
-          # Checksum from the immutable v0.0.19 release. Update with the toolchain pin.
-          checksum=7cbb55dae59d7224e2d1fb1c6a204a4d360105c258f7a8a0e463637ced922128
-          cd "$RUNNER_TEMP"
-          curl -fsSL --retry 3 "https://github.com/anomalyco/blood/releases/download/v$version/$archive" -o "$archive"
-          echo "$checksum  $archive" | shasum -a 256 -c -
-          mkdir blood
-          tar -xzf "$archive" -C blood
-          echo "$RUNNER_TEMP/blood" >> "$GITHUB_PATH"
-      - name: Fetch locked packages and check Petal
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - name: Check release metadata and CI recovery
         run: |
           node scripts/sync-version.mjs --check
-          blood --version
+          node --test .github/scripts/retry-macos.test.mjs
+          bash -n scripts/bundle.sh
+          bash -n scripts/verify-dmg.sh
+      - name: Install Blood for Linux
+        run: bash .github/scripts/install-blood.sh
+      - name: Check sources and test the trainer
+        run: |
           blood pkg fetch
           blood check src tools
           blood lint src tools
-      - name: Test the app, scanner and trainer
-        run: |
-          blood test --release
+          blood test --release tools/path-classifier
           blood run --release petal.trainer.main -- eval
+
+  test:
+    needs: checks
+    runs-on: macos-15
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - name: Install Blood for Apple silicon
+        run: bash .github/scripts/install-blood.sh
+      - name: Check and test Petal on macOS
+        run: |
+          blood pkg fetch
+          blood check src tools
+          blood lint src tools
+          blood test --release
       - name: Build and verify an ad hoc release bundle
         env:
           PETAL_BUILD_NUMBER: ${{ github.run_number }}
