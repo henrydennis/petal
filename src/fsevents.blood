@@ -27,6 +27,7 @@ priv struct WatchTarget {
     root: str
     canonical: str
     sink: std.sync.Sink<Reply>
+    wake_sink: Option<std.sync.Sink<u8>> = .None
     scratch: Vec<u8>
     seen: Set<str>
     ended: bool = false
@@ -78,6 +79,7 @@ priv fn dispatch_fsevents_batch(info: u64, num_events: u64, event_paths: u64, ev
                 if (flag & FSEVENTS_FLAG_ROOT_CHANGED) != 0 {
                     target.ended = true
                     let _ = target.sink.send(Reply { id: target.id, result: .Events { folders: [], lost: true } })
+                    if target.wake_sink is .Some(ws) { let _ = ws.send(1u8) }
                     return
                 }
                 if (flag & FSEVENTS_FLAG_LOST_MASK) != 0 {
@@ -137,6 +139,7 @@ priv fn dispatch_fsevents_batch(info: u64, num_events: u64, event_paths: u64, ev
         if use_set { target.seen.clear() }
         if lost || !folders.is_empty() || !files.is_empty() {
             let _ = target.sink.send(Reply { id: target.id, result: .Events { folders, files, lost } })
+            if target.wake_sink is .Some(ws) { let _ = ws.send(1u8) }
         }
     })
 }
@@ -158,11 +161,18 @@ priv linear struct DirWatch {
     // Hold one Sink for the watcher task's lifetime so releasing a retired
     // stream's shared Sink never closes w.updates between root switches.
     sink: std.sync.Sink<Reply>
+    wake_sink: std.sync.Sink<u8>
+}
+
+priv fn release_watch_target(move target: WatchTarget) {
+    let WatchTarget { id: _, root: _, canonical: _, sink, wake_sink, scratch: _, seen: _, ended: _ } = move target
+    std.sync.Sink.release(move sink)
+    if move wake_sink is .Some(ws) { std.sync.Sink.release(move ws) }
 }
 
 priv fn dir_watch_open(w: Worker) -> DirWatch needs { Darwin } {
     let queue = Darwin.queue_create(c"com.petal.fsevents", 0)
-    DirWatch { queue, stream: 0, box_id: 0, sink: w.updates.sink() }
+    DirWatch { queue, stream: 0, box_id: 0, sink: w.updates.sink(), wake_sink: w.wakes.sink() }
 }
 
 priv fn dir_watch_stop(mut dw: DirWatch) needs { Darwin } {
@@ -177,8 +187,7 @@ priv fn dir_watch_stop(mut dw: DirWatch) needs { Darwin } {
     }
     if dw.box_id != 0 {
         if std.hot.try_box_into_inner<WatchTarget>(dw.box_id) is .Some(target) {
-            let WatchTarget { id: _, root: _, canonical: _, sink, scratch: _, seen: _, ended: _ } = move target
-            std.sync.Sink.release(move sink)
+            release_watch_target(move target)
         }
         dw.box_id = 0
     }
@@ -211,14 +220,14 @@ priv fn dir_watch_start(mut dw: DirWatch, root: WatchRoot) -> bool needs { Platf
         root: strip_trailing_slashes(root.path),
         canonical: move canonical,
         sink: dw.sink.share(),
+        wake_sink: .Some(dw.wake_sink.share()),
         scratch: Vec.filled(4096, 0u8),
         seen: Set.new(),
     }
     let box_id = match std.hot.try_box_new_shared_with_key<WatchTarget>(move target, WATCH_TARGET_KEY) {
         .Ok(id) => id
         .Err(dropped) => {
-            let WatchTarget { id: _, root: _, canonical: _, sink, scratch: _, seen: _, ended: _ } = move dropped
-            std.sync.Sink.release(move sink)
+            release_watch_target(move dropped)
             return false
         }
     }
@@ -234,8 +243,7 @@ priv fn dir_watch_start(mut dw: DirWatch, root: WatchRoot) -> bool needs { Platf
     )
     if stream == 0 {
         if std.hot.try_box_into_inner<WatchTarget>(box_id) is .Some(t) {
-            let WatchTarget { id: _, root: _, canonical: _, sink, scratch: _, seen: _, ended: _ } = move t
-            std.sync.Sink.release(move sink)
+            release_watch_target(move t)
         }
         return false
     }
@@ -245,8 +253,7 @@ priv fn dir_watch_start(mut dw: DirWatch, root: WatchRoot) -> bool needs { Platf
         Darwin.queue_sync(dw.queue, 0, Darwin.fs_event_nop())
         Darwin.stream_release(stream)
         if std.hot.try_box_into_inner<WatchTarget>(box_id) is .Some(t) {
-            let WatchTarget { id: _, root: _, canonical: _, sink, scratch: _, seen: _, ended: _ } = move t
-            std.sync.Sink.release(move sink)
+            release_watch_target(move t)
         }
         return false
     }
@@ -261,6 +268,7 @@ priv fn dir_watch_close(move dw: DirWatch) needs { Darwin } {
         Darwin.queue_release(dw.queue)
         dw.queue = 0
     }
-    let DirWatch { queue: _, stream: _, box_id: _, sink } = move dw
+    let DirWatch { queue: _, stream: _, box_id: _, sink, wake_sink } = move dw
     std.sync.Sink.release(move sink)
+    std.sync.Sink.release(move wake_sink)
 }

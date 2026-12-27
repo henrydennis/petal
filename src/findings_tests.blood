@@ -730,3 +730,166 @@ test "FastTree FindingsIndex catalog_nodes matches fresh from_tree on wide dirs,
         assert got2.len() == 1 && want2.len() == 1 && got2[0].nodes == [dl]
     }
 }
+
+priv fn fi_fast_add_node(mut nodes: Vec<Node>, parent: u64, name: str, kind: Kind, size: u64) -> u64 {
+    let ix = nodes.len()
+    nodes[parent].children.push(ix)
+    nodes.push(Node { name: name.clone(), kind, size, parent: .Some(parent), items: if kind == .File { 1 } else { 0 } })
+    ix
+}
+
+priv fn fi_fast_propagate(mut nodes: Vec<Node>) {
+    let i = nodes.len()
+    while i > 1 {
+        i -= 1
+        if nodes[i].parent is .Some(p) {
+            nodes[p].size += nodes[i].size
+            nodes[p].items += nodes[i].items
+        }
+    }
+}
+
+priv fn fi_fast_assert_index_eq(tree: Tree, got: FindingsIndex, want: FindingsIndex) {
+    assert got.valid == want.valid
+    assert got.root_in_bundle == want.root_in_bundle
+    assert got.project_root_ok == want.project_root_ok
+    assert got.catalog_nodes.len() == want.catalog_nodes.len()
+    for i in 0..got.catalog_nodes.len() {
+        assert got.catalog_nodes[i] == want.catalog_nodes[i]
+    }
+    assert got.modules == want.modules
+    assert got.targets == want.targets
+    assert got.gits == want.gits
+    let gf = got.findings(tree, MIN_SIZE)
+    let wf = want.findings(tree, MIN_SIZE)
+    assert gf.len() == wf.len()
+    for i in 0..gf.len() {
+        assert gf[i].title == wf[i].title
+        assert gf[i].path == wf[i].path
+        assert gf[i].nodes == wf[i].nodes
+        assert gf[i].allocated == wf[i].allocated
+        assert gf[i].size == wf[i].size
+        assert gf[i].safety == wf[i].safety
+        assert gf[i].fix == wf[i].fix
+    }
+}
+
+test "FiFast tail-bounded is_bundle matches every extension boundary and long-name edge case" {
+    let exts: Vec<str> = [
+        "app", "xpc", "vst", "pkg", "kext", "dext", "vst3", "mpkg", "appex", "saver",
+        "bundle", "plugin", "driver", "prefpane", "framework", "fcpbundle", "component",
+        "aaxplugin", "xcarchive", "mdimporter", "qlgenerator", "musiclibrary",
+        "photoslibrary", "systemextension",
+    ]
+    let long_prefix = "very_long_component_name_without_any_dots_at_all_exceeding_sixteen_bytes_easily_1234567890"
+    for ext in exts {
+        assert is_bundle("a.$ext")
+        assert is_bundle("${long_prefix}.$ext")
+        assert is_bundle("multi.dot.prefix.$ext")
+        assert is_bundle("a..$ext")
+        assert !is_bundle(".$ext")
+        assert !is_bundle("$ext")
+        assert !is_bundle("a.${ext}s")
+        assert !is_bundle("a.${ext}n")
+        assert !is_bundle("a.$ext.e")
+        assert !is_bundle("a.$ext.me")
+        assert !is_bundle("a.$ext.")
+    }
+    assert is_bundle("X.SYSTEMEXTENSION")
+    assert is_bundle("Y.PhotosLibrary")
+    assert is_bundle("Z.MusicLibrary")
+    assert is_bundle("Q.QLGenerator")
+    assert !is_bundle(".systemextension")
+    assert !is_bundle("x.systemextensions")
+    assert !is_bundle("x.systemextensionn")
+    assert !is_bundle("${long_prefix}_ending_in_n")
+    assert !is_bundle("${long_prefix}_ending_in_e")
+    assert !is_bundle("${long_prefix}_ending_in_p")
+    assert !is_bundle("${long_prefix}.toolongextensionname")
+    assert !is_bundle("foo.app.e")
+    assert !is_bundle("foo.app.me")
+    assert !is_bundle("foo.app.")
+    assert !is_bundle("a.ap")
+    assert !is_bundle("")
+}
+
+test "FiFast dir-first FindingsIndex.build preserves exact project, non-Cargo target, git, and exclusion rules" {
+    provide { RealTime, Darwin, UserHome(""), std.sys.Host, std.os.Libc } {
+        let tmp = std.r#test.TempDir.with_prefix("petal-pr-fi-cold")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = project_fixture(tmp.path())?
+        defer close_fixture(root)
+        for rel in ["work/js_ok", "work/js_nolock", "work/rust_ok", "work/rust_ok/target/nested_js",
+                    "work/plain_target/target/inner_js", "work/plain_target/target/inner_rust",
+                    "work/dual", "work/App.app/Contents"] {
+            std.sys.Fs.make_dir_all("$root/$rel")?
+        }
+        let nodes: Vec<Node> = [Node { name: display_name(root), kind: .Dir, size: 0 }]
+        let work = fi_fast_add_node(mut nodes, 0, "work", .Dir, 0)
+
+        // Regular dir with many files and no node_modules/target -> markers ignored.
+        let plain = fi_fast_add_node(mut nodes, work, "plain_files", .Dir, 0)
+        let _ = fi_fast_add_node(mut nodes, plain, "package.json", .File, 100)
+        let _ = fi_fast_add_node(mut nodes, plain, "Cargo.toml", .File, 100)
+        let _ = fi_fast_add_node(mut nodes, plain, "yarn.lock", .File, 100)
+
+        // Valid JS project.
+        let js_ok = fi_fast_add_node(mut nodes, work, "js_ok", .Dir, 0)
+        let _ = fi_fast_add_node(mut nodes, js_ok, "package.json", .File, 100)
+        let _ = fi_fast_add_node(mut nodes, js_ok, "bun.lock", .File, 100)
+        let js_ok_nm = fi_fast_add_node(mut nodes, js_ok, "node_modules", .Dir, 0)
+        let _ = fi_fast_add_node(mut nodes, js_ok_nm, "a.js", .File, MIN_SIZE)
+        // Nested project inside node_modules must NOT be indexed.
+        let nm_nested = fi_fast_add_node(mut nodes, js_ok_nm, "nested", .Dir, 0)
+        let _ = fi_fast_add_node(mut nodes, nm_nested, ".git", .Dir, 0)
+
+        // JS project missing lockfile -> node_modules NOT indexed and NOT descended into.
+        let js_nl = fi_fast_add_node(mut nodes, work, "js_nolock", .Dir, 0)
+        let _ = fi_fast_add_node(mut nodes, js_nl, "package.json", .File, 100)
+        let js_nl_nm = fi_fast_add_node(mut nodes, js_nl, "node_modules", .Dir, 0)
+        let _ = fi_fast_add_node(mut nodes, js_nl_nm, ".git", .Dir, 0)
+
+        // Valid Cargo project -> target indexed, nested projects inside target NOT indexed.
+        let rust_ok = fi_fast_add_node(mut nodes, work, "rust_ok", .Dir, 0)
+        let _ = fi_fast_add_node(mut nodes, rust_ok, "Cargo.toml", .File, 100)
+        let rust_tgt = fi_fast_add_node(mut nodes, rust_ok, "target", .Dir, 0)
+        let _ = fi_fast_add_node(mut nodes, rust_tgt, "bin", .File, MIN_SIZE)
+        let hidden_nested = fi_fast_add_node(mut nodes, rust_tgt, "nested_js", .Dir, 0)
+        let _ = fi_fast_add_node(mut nodes, hidden_nested, "package.json", .File, 100)
+        let _ = fi_fast_add_node(mut nodes, hidden_nested, "yarn.lock", .File, 100)
+        let _ = fi_fast_add_node(mut nodes, hidden_nested, "node_modules", .Dir, MIN_SIZE)
+        let _ = fi_fast_add_node(mut nodes, hidden_nested, ".git", .Dir, 0)
+
+        // Non-Cargo "target" dir -> NOT added to targets, MUST descend and find inner JS + inner Rust + git!
+        let pt = fi_fast_add_node(mut nodes, work, "plain_target", .Dir, 0)
+        let pt_tgt = fi_fast_add_node(mut nodes, pt, "target", .Dir, 0)
+        let in_js = fi_fast_add_node(mut nodes, pt_tgt, "inner_js", .Dir, 0)
+        let _ = fi_fast_add_node(mut nodes, in_js, "package.json", .File, 100)
+        let _ = fi_fast_add_node(mut nodes, in_js, "pnpm-lock.yaml", .File, 100)
+        let in_js_nm = fi_fast_add_node(mut nodes, in_js, "node_modules", .Dir, MIN_SIZE)
+        let in_rust = fi_fast_add_node(mut nodes, pt_tgt, "inner_rust", .Dir, 0)
+        let _ = fi_fast_add_node(mut nodes, in_rust, "Cargo.toml", .File, 100)
+        let in_rust_tgt = fi_fast_add_node(mut nodes, in_rust, "target", .Dir, MIN_SIZE)
+        let in_git = fi_fast_add_node(mut nodes, in_rust, ".git", .Dir, 0)
+
+        // Dual JS + Rust dir.
+        let dual = fi_fast_add_node(mut nodes, work, "dual", .Dir, 0)
+        let _ = fi_fast_add_node(mut nodes, dual, "package.json", .File, 100)
+        let _ = fi_fast_add_node(mut nodes, dual, "package-lock.json", .File, 100)
+        let _ = fi_fast_add_node(mut nodes, dual, "Cargo.toml", .File, 100)
+        let dual_nm = fi_fast_add_node(mut nodes, dual, "node_modules", .Dir, MIN_SIZE)
+        let dual_tgt = fi_fast_add_node(mut nodes, dual, "target", .Dir, MIN_SIZE)
+
+        // Bundle exclusion.
+        let app = fi_fast_add_node(mut nodes, work, "App.app", .Dir, 0)
+        let contents = fi_fast_add_node(mut nodes, app, "Contents", .Dir, 0)
+        let _ = fi_fast_add_node(mut nodes, contents, ".git", .Dir, 0)
+
+        fi_fast_propagate(mut nodes)
+        let tree = Tree { root_path: root.clone(), nodes }
+        let idx = FindingsIndex.build(tree, Bases.for_root(root), "", Map.new())
+        assert idx.modules == [dual_nm, js_ok_nm, in_js_nm]
+        assert idx.targets == [dual_tgt, in_rust_tgt, rust_tgt]
+        assert idx.gits == [in_git]
+    }
+}

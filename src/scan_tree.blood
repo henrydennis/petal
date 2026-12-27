@@ -18,6 +18,7 @@ pub struct Tree {
     hardlinks: Vec<Inode> = [], snapshots: Vec<Snapshot> = [],
     purgeable: Option<u64> = .None,
     sorted: bool = false,
+    live_visible: Vec<u64> = [],
     dir_own: Map<u64, u64> = Map.new(),
     free_list: Vec<u64> = [],
     quarantine: Vec<u64> = [],
@@ -157,6 +158,23 @@ pub fn FolderLookup.find(mut lookup: FolderLookup, tree: Tree, path: str) -> Opt
     .Some(at)
 }
 
+priv fn folder_lookup_find_dir(mut lookup: FolderLookup, tree: Tree, path: str) -> Option<u64> {
+    if tree.nodes.is_empty() || tree.nodes[0].kind != Kind.Dir || !within_scan(tree.root_path, path) { return .None }
+    let at: u64 = 0
+    let i = tree.root_path.len()
+    let n = path.len()
+    while i < n {
+        while i < n && path.byte(i) == '/' { i += 1 }
+        let start = i
+        while i < n && path.byte(i) != '/' { i += 1 }
+        if start == i { break }
+        let name = path[start..i]
+        if name == "." { continue }
+        at = lookup.child_dir(tree, at, name) ?? return .None
+    }
+    .Some(at)
+}
+
 priv fn FolderLookup.find_nearest_dir(mut lookup: FolderLookup, tree: Tree, path: str) -> Option<u64> {
     if tree.nodes.is_empty() || tree.nodes[0].kind != Kind.Dir { return .None }
     let at: u64 = 0
@@ -217,8 +235,10 @@ pub fn FolderLookup.map_path(tree: Tree, path: str) -> Option<str> {
     .None
 }
 
-priv fn ascii_differs_only_in_case(a: str, b: str) -> bool {
-    if a.len() != b.len() { return false }
+// Compare two strings in a single pass:
+// 0 = not equal, 1 = exact equal, 2 = differs only in ASCII letter case.
+priv fn ascii_case_match(a: str, b: str) -> u8 {
+    if a.len() != b.len() { return 0 }
     let diff = false
     for i in 0..a.len() {
         let x = a.byte(i)
@@ -227,9 +247,9 @@ priv fn ascii_differs_only_in_case(a: str, b: str) -> bool {
         let lx = x | 32
         let ly = y | 32
         if lx == ly && lx >= 'a' && lx <= 'z' { diff = true; continue }
-        return false
+        return 0
     }
-    diff
+    if diff { 2 } else { 1 }
 }
 
 priv fn is_ascii_str(s: str) -> bool {
@@ -239,29 +259,183 @@ priv fn is_ascii_str(s: str) -> bool {
     true
 }
 
-// Return true if `name` cannot safely use a targeted file patch in `parent`:
+// Branchless case-folding 64-bit FNV-1a hash: if two strings are equal or
+// differ only in ASCII letter case, `(byte | 32)` matches at every byte.
+priv fn fold32_hash(s: str) -> u64 {
+    let h: u64 = 14695981039346656037
+    for i in 0..s.len() {
+        h = (h ^ (s.byte(i) | 32).to_u64()).wrapping_mul(1099511628211)
+    }
+    h
+}
+
+priv fn folder_lookup_known_dirs(lookup: FolderLookup, tree: Tree, parent: u64) -> Vec<str> {
+    let known_dirs: Vec<str> = []
+    if lookup.folders.get_view(parent) is .Some(index) {
+        for name in index.keys_view() { known_dirs.push(name.clone()) }
+        return known_dirs
+    }
+    for child in tree.nodes[parent].children {
+        if tree.nodes[child].kind == Kind.Dir { known_dirs.push(tree.nodes[child].name.clone()) }
+    }
+    known_dirs
+}
+
+// Classify a small batch of targeted file names (<= MAX_TARGETED_FILES) in a
+// single pass over `parent`'s children while also collecting `known_dirs`.
+// Return `needs_full = true` if any name cannot safely use a targeted patch:
 // - matches an existing directory or Other slice
 // - differs only in ASCII case from an existing sibling (guards single-event
 //   case-only renames on case-insensitive APFS)
 // - is a newly-appearing non-ASCII name (guards Unicode case-fold / NFC-NFD renames)
-pub fn FolderLookup.needs_full_refresh_for_file(lookup: FolderLookup, tree: Tree, parent: u64, name: str) -> bool {
+priv fn folder_lookup_classify_targeted(lookup: FolderLookup, tree: Tree, parent: u64, names: Vec<str>) -> (bool, Vec<str>) {
+    let k = names.len()
+    if k == 0 { return (false, folder_lookup_known_dirs(lookup, tree, parent)) }
+    if k > MAX_TARGETED_FILES { return (true, folder_lookup_known_dirs(lookup, tree, parent)) }
+    let has_dir_index = false
     if lookup.folders.get_view(parent) is .Some(index) {
-        if index.lookup_str(name).is_some() { return true }
-    }
-    let ascii = is_ascii_str(name)
-    let exact_file = false
-    for c in tree.nodes[parent].children {
-        let child = tree.nodes[c]
-        if child.name.len() == name.len() {
-            if child.name == name {
-                if child.kind != .File { return true }
-                exact_file = true
-            } else if ascii_differs_only_in_case(child.name, name) {
-                return true
+        has_dir_index = true
+        for name in names {
+            if index.lookup_str(name).is_some() {
+                return (true, folder_lookup_known_dirs(lookup, tree, parent))
             }
         }
     }
-    !ascii && !exact_file
+    let known_dirs: Vec<str> = []
+    let needs_full = false
+    if k == 1 {
+        let name = names[0]
+        let nlen = name.len()
+        let ascii = is_ascii_str(name)
+        let exact_file = false
+        let pm = nlen >> 1
+        let pp = if pm > 0 { pm - 1 } else { 0 }
+        let mid_fold: u8 = if nlen > 0 { name.byte(pm) | 32 } else { 0 }
+        let prev_fold: u8 = if nlen > 0 { name.byte(pp) | 32 } else { 0 }
+        let end_fold: u8 = if nlen > 0 { name.byte(nlen - 1) | 32 } else { 0 }
+        if has_dir_index {
+            for c in tree.nodes[parent].children {
+                let child = tree.nodes[c]
+                let cname = child.name
+                if cname.len() == nlen && (nlen == 0 ||
+                    ((cname.byte(pm) | 32) == mid_fold &&
+                     (cname.byte(pp) | 32) == prev_fold &&
+                     (cname.byte(nlen - 1) | 32) == end_fold)) {
+                    let m = ascii_case_match(cname, name)
+                    if m == 1 {
+                        if child.kind != .File { needs_full = true; break }
+                        exact_file = true
+                    } else if m == 2 {
+                        needs_full = true
+                        break
+                    }
+                }
+            }
+            if !needs_full && !ascii && !exact_file { needs_full = true }
+            return (needs_full, folder_lookup_known_dirs(lookup, tree, parent))
+        }
+        for c in tree.nodes[parent].children {
+            let child = tree.nodes[c]
+            if child.kind == Kind.Dir { known_dirs.push(child.name.clone()) }
+            if !needs_full {
+                let cname = child.name
+                if cname.len() == nlen && (nlen == 0 ||
+                    ((cname.byte(pm) | 32) == mid_fold &&
+                     (cname.byte(pp) | 32) == prev_fold &&
+                     (cname.byte(nlen - 1) | 32) == end_fold)) {
+                    let m = ascii_case_match(cname, name)
+                    if m == 1 {
+                        if child.kind != .File { needs_full = true }
+                        else { exact_file = true }
+                    } else if m == 2 {
+                        needs_full = true
+                    }
+                }
+            }
+        }
+        if !needs_full && !ascii && !exact_file { needs_full = true }
+        return (needs_full, known_dirs)
+    }
+    let target_lens: [u64; 16] = [0; 16]
+    let target_hashes: [u64; 16] = [0; 16]
+    let target_ascii: [bool; 16] = [false; 16]
+    let exact_file: [bool; 16] = [false; 16]
+    let len_mask: u64 = 0
+    let has_long = false
+    let mask_mid: u64 = 0
+    let mask_prev: u64 = 0
+    let mask_first: u64 = 0
+    let mask_last: u64 = 0
+    let bloom1: u64 = 0
+    let bloom2: u64 = 0
+    let bloom3: u64 = 0
+    for j in 0..k {
+        let nm = names[j]
+        let nl = nm.len()
+        let h = fold32_hash(nm)
+        target_lens[j] = nl
+        target_hashes[j] = h
+        target_ascii[j] = is_ascii_str(nm)
+        if nl < 64 { len_mask = len_mask | (1u64 << nl) } else { has_long = true }
+        if nl > 0 {
+            let pm = nl >> 1
+            let pp = if pm > 0 { pm - 1 } else { 0 }
+            mask_mid = mask_mid | (1u64 << ((nm.byte(pm) | 32) & 63))
+            mask_prev = mask_prev | (1u64 << ((nm.byte(pp) | 32) & 63))
+            mask_first = mask_first | (1u64 << ((nm.byte(0) | 32) & 63))
+            mask_last = mask_last | (1u64 << ((nm.byte(nl - 1) | 32) & 63))
+        }
+        bloom1 = bloom1 | (1u64 << (h & 63))
+        bloom2 = bloom2 | (1u64 << ((h >> 6) & 63))
+        bloom3 = bloom3 | (1u64 << ((h >> 12) & 63))
+    }
+    for c in tree.nodes[parent].children {
+        let child = tree.nodes[c]
+        if !has_dir_index && child.kind == Kind.Dir { known_dirs.push(child.name.clone()) }
+        if needs_full {
+            if has_dir_index { break }
+            continue
+        }
+        let cname = child.name
+        let clen = cname.len()
+        if clen < 64 {
+            if (len_mask & (1u64 << clen)) == 0 { continue }
+        } else if !has_long { continue }
+        if clen > 0 {
+            let pm = clen >> 1
+            if (mask_mid & (1u64 << ((cname.byte(pm) | 32) & 63))) == 0 { continue }
+            let pp = if pm > 0 { pm - 1 } else { 0 }
+            if (mask_prev & (1u64 << ((cname.byte(pp) | 32) & 63))) == 0 { continue }
+            if (mask_first & (1u64 << ((cname.byte(0) | 32) & 63))) == 0 { continue }
+            if (mask_last & (1u64 << ((cname.byte(clen - 1) | 32) & 63))) == 0 { continue }
+        }
+        let h = fold32_hash(cname)
+        if (bloom1 & (1u64 << (h & 63))) == 0 { continue }
+        if (bloom2 & (1u64 << ((h >> 6) & 63))) == 0 { continue }
+        if (bloom3 & (1u64 << ((h >> 12) & 63))) == 0 { continue }
+        for j in 0..k {
+            if target_hashes[j] == h && target_lens[j] == clen {
+                let m = ascii_case_match(cname, names[j])
+                if m == 1 {
+                    if child.kind != .File { needs_full = true; break }
+                    exact_file[j] = true
+                } else if m == 2 {
+                    needs_full = true
+                    break
+                }
+            }
+        }
+    }
+    if !needs_full {
+        for j in 0..k {
+            if !target_ascii[j] && !exact_file[j] {
+                needs_full = true
+                break
+            }
+        }
+    }
+    if has_dir_index { known_dirs = folder_lookup_known_dirs(lookup, tree, parent) }
+    (needs_full, known_dirs)
 }
 
 /// FSEvents reports /Users even when the tree lives on the Data volume.
@@ -493,13 +667,6 @@ priv fn sort_by_size_desc(nodes: Vec<Node>, mut list: Vec<u64>) {
     }
 }
 
-priv fn child_order(nodes: Vec<Node>, a: u64, b: u64) -> Ordering {
-    let tail_a = nodes[a].kind == Kind.Other && is_remainder(nodes[a].name)
-    let tail_b = nodes[b].kind == Kind.Other && is_remainder(nodes[b].name)
-    if tail_a != tail_b { return if tail_a { .Greater } else { .Less } }
-    nodes[b].size.cmp(nodes[a].size)
-}
-
 pub fn sort_children(mut nodes: Vec<Node>, ix: u64) {
     if nodes[ix].children.len() < 2 { return }
     let children = std.mem.take(mut nodes[ix].children)
@@ -526,8 +693,8 @@ pub fn sort_children(mut nodes: Vec<Node>, ix: u64) {
     nodes[ix].children = move children
 }
 
-// Apply size changes immediately, but restore sibling order only once per
-// parent at the end of a refresh or a multi-item Trash operation.
+// Apply size changes immediately. Defer sibling order until the batch
+// ends or an intervening targeted update needs sorted input.
 priv struct TreeEdits {
     reorder: Set<u64> = Set.new(), detached: Set<u64> = Set.new(),
 }
@@ -611,12 +778,14 @@ priv fn detach_node(mut edits: TreeEdits, mut nodes: Vec<Node>, ix: u64, mut fre
     adjust_parents(mut edits, mut nodes, grandparent, size, items, 0, 0)
 }
 
+priv fn discard_detached_children(mut nodes: Vec<Node>, ix: u64) {
+    let kept = std.mem.take(mut nodes[ix].children)
+    kept.retain { c => nodes[c].parent == .Some(ix) }
+    nodes[ix].children = move kept
+}
+
 priv fn finish_edits(edits: TreeEdits, mut nodes: Vec<Node>) {
-    for ix in edits.detached.items_view() {
-        let kept = std.mem.take(mut nodes[ix].children)
-        kept.retain { c => nodes[c].parent == .Some(ix) }
-        nodes[ix].children = move kept
-    }
+    for ix in edits.detached.items_view() { discard_detached_children(mut nodes, ix) }
     for ix in edits.reorder.items_view() { sort_children(mut nodes, ix) }
 }
 

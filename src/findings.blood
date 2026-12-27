@@ -218,15 +218,24 @@ priv fn eq_ascii_lower(s: str, start: u64, lower: str) -> bool {
 }
 
 pub fn is_bundle(name: str) -> bool {
-    let i = name.len()
+    let n = name.len()
+    if n < 5 { return false }
+    // Every macOS bundle extension ends with one of these 11 ASCII characters.
+    match std.text.ascii_lower(name.byte(n - 1)) {
+        'p' | 'c' | 't' | 'g' | '3' | 'x' | 'r' | 'e' | 'n' | 'k' | 'y' => (),
+        _ => return false,
+    }
+    // Longest extension is "systemextension" (15 bytes); dot must be at index >= 1.
+    let floor: u64 = if n > 16 { n - 16 } else { 1 }
+    let i = n - 1
     let dot: u64 = 0
-    while i > 0 {
+    while i > floor {
         i -= 1
         if name.byte(i) == '.' { dot = i; break }
     }
     if dot == 0 { return false }
     let start = dot + 1
-    let len = name.len() - start
+    let len = n - start
     if len < 3 || len > 15 { return false }
     let first = std.text.ascii_lower(name.byte(start))
     match len {
@@ -273,7 +282,14 @@ pub fn is_bundle(name: str) -> bool {
 }
 
 priv fn path_in_bundle(path: str) -> bool {
-    for name in path.split("/") { if is_bundle(name) { return true } }
+    let i: u64 = 0
+    let n = path.len()
+    while i < n {
+        let start = i
+        while i < n && path.byte(i) != '/' { i += 1 }
+        if i > start && is_bundle(path[start..i]) { return true }
+        i += 1
+    }
     false
 }
 
@@ -417,6 +433,7 @@ pub struct FindingsIndex {
     root: str = ""
     home: str = ""
     root_in_bundle: bool = false
+    project_root_ok: bool = false
     bases: Bases = Bases {}
     catalog_nodes: Vec<Option<(u64, str)>> = []
     catalog_names: Set<str> = Set.new()
@@ -424,6 +441,323 @@ pub struct FindingsIndex {
     targets: Vec<u64> = []
     gits: Vec<u64> = []
     owner_cache: Map<u64, bool> = Map.new()
+}
+
+priv fn fi_vec_contains(xs: Vec<u64>, target: u64) -> bool {
+    for v in xs {
+        if v == target { return true }
+    }
+    false
+}
+
+priv fn fi_vec_remove(mut xs: Vec<u64>, val: u64) -> bool {
+    let before = xs.len()
+    xs.retain { v => v != val }
+    xs.len() != before
+}
+
+priv fn fi_sort_dedup_by_path(tree: Tree, mut xs: Vec<u64>) {
+    if xs.len() <= 1 { return }
+    let keyed: Vec<(str, u64)> = Vec.with_capacity(xs.len())
+    for ix in xs { keyed.push((tree.path_of(ix), ix)) }
+    keyed.sort_by { a, b =>
+        let c = a.0.cmp(b.0)
+        if c != .Equal { c } else { a.1.cmp(b.1) }
+    }
+    xs.clear()
+    for pair in move keyed {
+        if xs.is_empty() || xs[xs.len() - 1] != pair.1 {
+            xs.push(pair.1)
+        }
+    }
+}
+
+priv fn fi_insert_by_path(tree: Tree, mut xs: Vec<u64>, val: u64) -> bool {
+    if fi_vec_contains(xs, val) { return false }
+    xs.push(val)
+    fi_sort_dedup_by_path(tree, mut xs)
+    true
+}
+
+priv fn dir_markers(tree: Tree, ix: u64, need_nm: bool, need_target: bool) -> (bool, bool, bool) {
+    let has_cargo = false
+    let has_package = false
+    let has_lock = false
+    if need_nm && need_target {
+        for child in tree.nodes[ix].children {
+            if tree.nodes[child].kind != .File { continue }
+            match project_marker(tree.nodes[child].name) {
+                .Cargo => { has_cargo = true },
+                .Package => { has_package = true },
+                .Lock => { has_lock = true },
+                .Other => (),
+            }
+            if has_cargo && has_package && has_lock { break }
+        }
+    } else if need_target {
+        for child in tree.nodes[ix].children {
+            if tree.nodes[child].kind != .File { continue }
+            if tree.nodes[child].name == "Cargo.toml" {
+                has_cargo = true
+                break
+            }
+        }
+    } else if need_nm {
+        for child in tree.nodes[ix].children {
+            if tree.nodes[child].kind != .File { continue }
+            match project_marker(tree.nodes[child].name) {
+                .Package => { has_package = true },
+                .Lock => { has_lock = true },
+                .Cargo | .Other => (),
+            }
+            if has_package && has_lock { break }
+        }
+    }
+    (has_cargo, has_package, has_lock)
+}
+
+priv fn is_project_visitable(tree: Tree, bases: Bases, project_root_ok: bool, ix: u64,
+                             mut owner_cache: Map<u64, bool>) -> bool needs { Platform } {
+    if !project_root_ok || !tree.is_attached(ix) { return false }
+    let target_parents: Vec<u64> = []
+    let at = ix
+    while at != 0 {
+        if tree.nodes[at].kind != .Dir { return false }
+        let .Some(parent) = tree.nodes[at].parent else { return false }
+        match tree.nodes[at].name {
+            "node_modules" | ".git" => return false,
+            "target" => target_parents.push(parent),
+            name => {
+                if excluded_area(name) { return false }
+                if name == "System" && off_limits(bases, tree.path_of(at)) { return false }
+            },
+        }
+        at = parent
+    }
+    for parent in target_parents {
+        let (has_cargo, _, _) = dir_markers(tree, parent, false, true)
+        if has_cargo && project_dir_owned(tree, parent, mut owner_cache) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn FindingsIndex.prune_detached(mut idx: FindingsIndex, tree: Tree) {
+    idx.modules.retain { ix => tree.is_attached(ix) }
+    idx.targets.retain { ix => tree.is_attached(ix) }
+    idx.gits.retain { ix => tree.is_attached(ix) }
+    if !idx.owner_cache.is_empty() {
+        let dead: Vec<u64> = []
+        for k in idx.owner_cache.keys_view() {
+            if !tree.is_attached(k) { dead.push(k) }
+        }
+        for k in dead { let _ = idx.owner_cache.remove(k) }
+    }
+}
+
+priv fn FindingsIndex.scan_subtrees(mut idx: FindingsIndex, tree: Tree, roots: Vec<u64>) needs { Platform } {
+    let stack: Vec<u64> = []
+    if roots.len() == 1 {
+        if tree.is_attached(roots[0]) { stack.push(roots[0]) }
+    } else if roots.len() > 1 {
+        let root_set: Set<u64> = Set.with_capacity(roots.len())
+        for r in roots {
+            if tree.is_attached(r) { let _ = root_set.insert(r) }
+        }
+        for r in root_set.items_view() {
+            let covered = false
+            let at = tree.nodes[r].parent
+            while at is .Some(p) {
+                if root_set.contains(p) { covered = true; break }
+                at = tree.nodes[p].parent
+            }
+            if !covered { stack.push(r) }
+        }
+    }
+    let old_m = idx.modules.len()
+    let old_t = idx.targets.len()
+    let old_g = idx.gits.len()
+    // Descending into a dependency or build tree would count nested projects twice.
+    // Check directory children first so file markers are only inspected in the
+    // tiny fraction of directories that actually hold `node_modules` or `target`.
+    while (try stack.pop()).ok() is .Some(ix) {
+        let nm_ix: Option<u64> = .None
+        let target_ix: Option<u64> = .None
+        for child in tree.nodes[ix].children {
+            if tree.nodes[child].kind != .Dir { continue }
+            match tree.nodes[child].name {
+                "node_modules" => { nm_ix = .Some(child) },
+                "target" => { target_ix = .Some(child) },
+                ".git" => { idx.gits.push(child) },
+                name => {
+                    if !excluded_area(name) && !(name == "System" && off_limits(idx.bases, tree.path_of(child))) {
+                        stack.push(child)
+                    }
+                },
+            }
+        }
+        if nm_ix.is_none() && target_ix.is_none() { continue }
+        let (has_cargo, has_package, has_lock) = dir_markers(tree, ix, nm_ix.is_some(), target_ix.is_some())
+        let want_nm = nm_ix.is_some() && has_package && has_lock
+        let want_target = target_ix.is_some() && has_cargo
+        let owned = if want_nm || want_target {
+            project_dir_owned(tree, ix, mut idx.owner_cache)
+        } else { false }
+        if want_nm && owned {
+            if nm_ix is .Some(child) { idx.modules.push(child) }
+        }
+        if target_ix is .Some(child) {
+            if want_target && owned { idx.targets.push(child) } else { stack.push(child) }
+        }
+    }
+    if idx.modules.len() != old_m { fi_sort_dedup_by_path(tree, mut idx.modules) }
+    if idx.targets.len() != old_t { fi_sort_dedup_by_path(tree, mut idx.targets) }
+    if idx.gits.len() != old_g { fi_sort_dedup_by_path(tree, mut idx.gits) }
+}
+
+priv fn FindingsIndex.refresh_dir_shallow(mut idx: FindingsIndex, tree: Tree, ix: u64,
+                                          mut scan_roots: Vec<u64>) needs { Platform } {
+    let nm_ix: Option<u64> = .None
+    let target_ix: Option<u64> = .None
+    for child in tree.nodes[ix].children {
+        if tree.nodes[child].kind != .Dir { continue }
+        match tree.nodes[child].name {
+            "node_modules" => { nm_ix = .Some(child) },
+            "target" => { target_ix = .Some(child) },
+            ".git" => { let _ = fi_insert_by_path(tree, mut idx.gits, child) },
+            _ => (),
+        }
+    }
+    if nm_ix.is_none() && target_ix.is_none() { return }
+    let (has_cargo, has_package, has_lock) = dir_markers(tree, ix, nm_ix.is_some(), target_ix.is_some())
+    let want_nm = nm_ix.is_some() && has_package && has_lock
+    let want_target = target_ix.is_some() && has_cargo
+    let owned = if want_nm || want_target {
+        project_dir_owned(tree, ix, mut idx.owner_cache)
+    } else { false }
+    if nm_ix is .Some(child) {
+        if want_nm && owned {
+            let _ = fi_insert_by_path(tree, mut idx.modules, child)
+        } else {
+            let _ = fi_vec_remove(mut idx.modules, child)
+        }
+    }
+    if target_ix is .Some(child) {
+        if want_target && owned {
+            if fi_insert_by_path(tree, mut idx.targets, child) {
+                idx.modules.retain { m => !tree.is_ancestor_or_self(child, m) }
+                idx.targets.retain { t => t == child || !tree.is_ancestor_or_self(child, t) }
+                idx.gits.retain { g => !tree.is_ancestor_or_self(child, g) }
+            }
+        } else if fi_vec_remove(mut idx.targets, child) {
+            scan_roots.push(child)
+        }
+    }
+}
+
+priv fn FindingsIndex.refresh_catalog(mut idx: FindingsIndex, tree: Tree, changed_paths: Vec<str>) {
+    let categories = catalog()
+    while idx.catalog_nodes.len() < categories.len() { idx.catalog_nodes.push(.None) }
+    let lookup = FolderLookup { batch: true }
+    for i in 0..categories.len() {
+        let need = false
+        if idx.catalog_nodes[i] is .Some((ix, path)) {
+            if tree.is_attached(ix) && tree.path_of(ix) == path { continue }
+            idx.catalog_nodes[i] = .None
+            need = true
+        }
+        let .Some(cat_path) = idx.bases.locate(categories[i]) else { continue }
+        if !need && !changed_paths.is_empty() {
+            for cp in changed_paths {
+                if at_or_under(cat_path, cp) { need = true; break }
+            }
+        }
+        if !need { continue }
+        if lookup.find(tree, cat_path) is .Some(ix) &&
+            !is_bundle(tree.nodes[ix].name) && !is_inside_bundle(tree, ix) {
+            idx.catalog_nodes[i] = .Some((ix, move cat_path))
+        }
+    }
+}
+
+priv fn fi_apply_trash(mut idx: FindingsIndex, tree: Tree, marker_parents: Set<u64>) needs { Platform } {
+    if tree.nodes.is_empty() || idx.root_in_bundle { return }
+    for entry in mut idx.catalog_nodes {
+        if entry is .Some((ix, _)) && !tree.is_attached(ix) {
+            entry = .None
+        }
+    }
+    idx.prune_detached(tree)
+    if marker_parents.is_empty() || !idx.project_root_ok { return }
+    let scan_roots: Vec<u64> = []
+    for p in marker_parents.items_view() {
+        let _ = idx.owner_cache.remove(p)
+        if !tree.is_attached(p) { continue }
+        if is_project_visitable(tree, idx.bases, idx.project_root_ok, p, mut idx.owner_cache) {
+            idx.refresh_dir_shallow(tree, p, mut scan_roots)
+        }
+    }
+    if !scan_roots.is_empty() { idx.scan_subtrees(tree, scan_roots) }
+}
+
+priv fn fi_apply_splice(mut idx: FindingsIndex, tree: Tree, delta: StructuralDelta) needs { Platform } {
+    if tree.nodes.is_empty() || idx.root_in_bundle { return }
+    idx.prune_detached(tree)
+    let changed_paths: Vec<str> = []
+    for ix in delta.recursive_dirs {
+        if tree.is_attached(ix) { changed_paths.push(tree.path_of(ix)) }
+    }
+    for ix in delta.new_dirs {
+        if tree.is_attached(ix) { changed_paths.push(tree.path_of(ix)) }
+    }
+    for ix in delta.new_catalog_files {
+        if tree.is_attached(ix) { changed_paths.push(tree.path_of(ix)) }
+    }
+    idx.refresh_catalog(tree, changed_paths)
+    if !idx.project_root_ok { return }
+    let scan_roots: Vec<u64> = []
+    let visitable_cache: Map<u64, bool> = Map.new()
+    if !delta.shallow_dirs.is_empty() {
+        let seen: Set<u64> = Set.with_capacity(delta.shallow_dirs.len())
+        for ix in delta.shallow_dirs {
+            if !seen.insert(ix) || !tree.is_attached(ix) { continue }
+            let ok = is_project_visitable(tree, idx.bases, idx.project_root_ok, ix, mut idx.owner_cache)
+            visitable_cache.insert(ix, ok)
+            if ok { idx.refresh_dir_shallow(tree, ix, mut scan_roots) }
+        }
+    }
+    for ix in delta.recursive_dirs {
+        if !tree.is_attached(ix) { continue }
+        let ok = if visitable_cache.lookup(ix) is .Some(v) { v } else {
+            let v = is_project_visitable(tree, idx.bases, idx.project_root_ok, ix, mut idx.owner_cache)
+            visitable_cache.insert(ix, v)
+            v
+        }
+        if ok { scan_roots.push(ix) }
+    }
+    for child in delta.new_dirs {
+        if !tree.is_attached(child) || tree.nodes[child].kind != .Dir { continue }
+        let .Some(parent) = tree.nodes[child].parent else { continue }
+        let ok = if visitable_cache.lookup(parent) is .Some(v) { v } else {
+            let v = is_project_visitable(tree, idx.bases, idx.project_root_ok, parent, mut idx.owner_cache)
+            visitable_cache.insert(parent, v)
+            v
+        }
+        if !ok { continue }
+        match tree.nodes[child].name {
+            "node_modules" | ".git" => (),
+            "target" => {
+                if !fi_vec_contains(idx.targets, child) { scan_roots.push(child) }
+            },
+            name => {
+                if !excluded_area(name) && !(name == "System" && off_limits(idx.bases, tree.path_of(child))) {
+                    scan_roots.push(child)
+                }
+            },
+        }
+    }
+    if !scan_roots.is_empty() { idx.scan_subtrees(tree, scan_roots) }
 }
 
 pub fn FindingsIndex.build(tree: Tree, bases: Bases, home: str, move owner_cache: Map<u64, bool>) -> FindingsIndex needs { Platform } {
@@ -447,60 +781,13 @@ pub fn FindingsIndex.build(tree: Tree, bases: Bases, home: str, move owner_cache
         } else { .None }
         catalog_nodes.push(move entry)
     }
-    let modules: Vec<u64> = []
-    let targets: Vec<u64> = []
-    let gits: Vec<u64> = []
-    let stack: Vec<u64> = []
-    if project_root_allowed(tree, bases) { stack.push(0) }
-    // Descending into a dependency or build tree would count nested projects twice.
-    while (try stack.pop()).ok() is .Some(ix) {
-        let nm_ix: Option<u64> = .None
-        let target_ix: Option<u64> = .None
-        let has_cargo = false
-        let has_package = false
-        let has_lock = false
-        for child in tree.nodes[ix].children {
-            let node = tree.nodes[child]
-            if node.kind == .File {
-                // Once both project types are known, only directories can
-                // affect the index. We still need every nested project.
-                if has_cargo && has_package && has_lock { continue }
-                match project_marker(node.name) {
-                    .Cargo => { has_cargo = true },
-                    .Package => { has_package = true },
-                    .Lock => { has_lock = true },
-                    .Other => (),
-                }
-                continue
-            }
-            if node.kind != .Dir { continue }
-            match node.name {
-                "node_modules" => { nm_ix = .Some(child) },
-                "target" => { target_ix = .Some(child) },
-                ".git" => { gits.push(child) },
-                name => {
-                    if !excluded_area(name) && !(name == "System" && off_limits(bases, tree.path_of(child))) {
-                        stack.push(child)
-                    }
-                },
-            }
-        }
-        let want_nm = nm_ix.is_some() && has_package && has_lock
-        let want_target = target_ix.is_some() && has_cargo
-        let owned = if want_nm || want_target {
-            project_dir_owned(tree, ix, mut owner_cache)
-        } else { false }
-        if want_nm && owned {
-            if nm_ix is .Some(child) { modules.push(child) }
-        }
-        if target_ix is .Some(child) {
-            if want_target && owned { targets.push(child) } else { stack.push(child) }
-        }
-    }
-    FindingsIndex {
+    let project_root_ok = project_root_allowed(tree, bases)
+    let index = FindingsIndex {
         valid: true, root: tree.root_path.clone(), home: home.clone(), root_in_bundle: false,
-        bases: bases.clone(), catalog_nodes, catalog_names, modules, targets, gits, owner_cache
+        project_root_ok, bases: bases.clone(), catalog_nodes, catalog_names, owner_cache
     }
+    if project_root_ok { index.scan_subtrees(tree, [0]) }
+    index
 }
 
 pub fn FindingsIndex.findings(idx: FindingsIndex, tree: Tree, min_size: u64 = MIN_SIZE) -> Vec<Finding> {

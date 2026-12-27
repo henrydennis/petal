@@ -70,6 +70,7 @@ pub struct Session {
     root: str = ""
     resolved_root: str = ""
     root_in_bundle: bool = false
+    root_bundle_path: str = ""
     scanning: bool = false
     tree: Tree = Tree {}
     findings: Vec<Finding> = []
@@ -287,6 +288,10 @@ pub fn Session.finish(mut s: Session, move tree: Tree, move findings: Vec<Findin
                       move index: FindingsIndex = FindingsIndex {}) {
     if tree.nodes.is_empty() { s.stop(); s.notice = "Couldn’t read this folder."; return }
     s.tree = move tree
+    if !s.root_in_bundle && path_in_bundle(std.path.parent(s.tree.root_path) ?? "") {
+        s.root_in_bundle = true
+    }
+    s.root_bundle_path = s.tree.root_path.clone()
     s.scanning = false
     s.done.clear()
     s.settled.clear()
@@ -379,16 +384,7 @@ priv fn same_finding_labels(a: Vec<Finding>, b: Vec<Finding>) -> bool {
     true
 }
 
-priv fn Session.update_findings(mut s: Session, structural: bool, reuse_cache: bool) needs { Platform } {
-    let home = home_path()
-    let index_valid = s.findings_index.valid && s.findings_index.root == s.tree.root_path && s.findings_index.home == home
-    if structural || !index_valid {
-        let bases = if index_valid { s.findings_index.bases.clone() } else { bases_with_home(s.tree.root_path, home) }
-        let cache: Map<u64, bool> = if reuse_cache && index_valid {
-            std.mem.take(mut s.findings_index.owner_cache)
-        } else { Map.new() }
-        s.findings_index = FindingsIndex.build(s.tree, bases, home, move cache)
-    }
+priv fn Session.finalize_findings(mut s: Session, index_valid: bool) {
     let found = s.findings_index.findings(s.tree, MIN_SIZE)
     for f in mut found {
         if !f.pending { continue }
@@ -430,6 +426,45 @@ priv fn Session.update_findings(mut s: Session, structural: bool, reuse_cache: b
     } else { false }
 }
 
+priv fn Session.update_findings(mut s: Session, structural: bool, reuse_cache: bool) needs { Platform } {
+    let home = home_path()
+    let index_valid = s.findings_index.valid && s.findings_index.root == s.tree.root_path && s.findings_index.home == home
+    if structural || !index_valid {
+        let bases = if index_valid { s.findings_index.bases.clone() } else { bases_with_home(s.tree.root_path, home) }
+        let cache: Map<u64, bool> = if reuse_cache && index_valid {
+            std.mem.take(mut s.findings_index.owner_cache)
+        } else { Map.new() }
+        s.findings_index = FindingsIndex.build(s.tree, bases, home, move cache)
+    }
+    s.finalize_findings(index_valid)
+}
+
+priv fn Session.update_findings_splice(mut s: Session, summary: ChangeSummary, delta: StructuralDelta) needs { Platform } {
+    let home = home_path()
+    let index_valid = s.findings_index.valid && s.findings_index.root == s.tree.root_path && s.findings_index.home == home
+    if !index_valid || (summary.structural && delta.full_rebuild) {
+        let bases = if index_valid { s.findings_index.bases.clone() } else { bases_with_home(s.tree.root_path, home) }
+        let cache: Map<u64, bool> = if index_valid {
+            std.mem.take(mut s.findings_index.owner_cache)
+        } else { Map.new() }
+        s.findings_index = FindingsIndex.build(s.tree, bases, home, move cache)
+    } else if summary.structural {
+        fi_apply_splice(mut s.findings_index, s.tree, delta)
+    }
+    s.finalize_findings(index_valid)
+}
+
+priv fn session_update_findings_trash(mut s: Session, marker_parents: Set<u64>) needs { Platform } {
+    let home = home_path()
+    let index_valid = s.findings_index.valid && s.findings_index.root == s.tree.root_path && s.findings_index.home == home
+    if !index_valid {
+        s.rebuild_findings()
+        return
+    }
+    fi_apply_trash(mut s.findings_index, s.tree, marker_parents)
+    s.finalize_findings(true)
+}
+
 pub fn Session.rebuild_findings(mut s: Session) needs { Platform } {
     s.update_findings(true, false)
 }
@@ -456,7 +491,9 @@ priv fn covered_by_fallback_admin(fallback: Set<str>, dir: str, has_root: bool,
 // must never replace privileged results with an unprivileged, empty listing.
 pub fn Session.refresh(mut s: Session, w: Worker, now: u64) {
     let full_folders: Set<u64> = Set.with_capacity(s.changes.len())
-    let targeted: Map<u64, Vec<str>> = Map.new()
+    let targeted_slot: Map<u64, u64> = Map.new()
+    let targeted_dirs: Vec<u64> = []
+    let targeted_files: Vec<Vec<str>> = []
     let total = s.changes.len() + s.file_changes.len() + s.admin_paths.len()
     let lookup = FolderLookup { batch: total >= 8 }
     let admin_nodes: Set<u64> = Set.new()
@@ -478,6 +515,11 @@ pub fn Session.refresh(mut s: Session, w: Worker, now: u64) {
         let .Some(ix) = lookup.changed_folder(s.tree, path) else { continue }
         let _ = full_folders.insert(ix)
     }
+    // Group file events by parent folder first (caching the last resolved parent)
+    // so bursts > MAX_TARGETED_FILES promote to full_folders with 0 child scans.
+    let last_parent_path: str = ""
+    let has_last_parent = false
+    let last_parent_ix: Option<u64> = .None
     for path in s.file_changes.items_view() {
         let .Some(mapped) = FolderLookup.map_path(s.tree, path) else { continue }
         let parent_path = std.path.parent(mapped) catch { NotFound { .. } => {
@@ -492,29 +534,44 @@ pub fn Session.refresh(mut s: Session, w: Worker, now: u64) {
             if lookup.changed_folder(s.tree, path) is .Some(ix) { let _ = full_folders.insert(ix) }
             continue
         }
-        let parent_ix = match lookup.find(s.tree, parent_path) {
-            .Some(ix) if s.tree.nodes[ix].kind == Kind.Dir => ix
-            _ => {
-                if lookup.changed_folder(s.tree, parent_path) is .Some(ix) { let _ = full_folders.insert(ix) }
-                continue
+        let parent_ix: u64 = if has_last_parent && parent_path == last_parent_path {
+            match last_parent_ix {
+                .Some(ix) => ix
+                .None => continue
+            }
+        } else {
+            let resolved = folder_lookup_find_dir(mut lookup, s.tree, parent_path)
+            last_parent_path = parent_path.clone()
+            has_last_parent = true
+            last_parent_ix = resolved
+            match resolved {
+                .Some(ix) => ix
+                .None => {
+                    if lookup.changed_folder(s.tree, parent_path) is .Some(ix) { let _ = full_folders.insert(ix) }
+                    continue
+                }
             }
         }
         if full_folders.contains(parent_ix) { continue }
-        if s.tree.hardlink_dirs.contains(parent_ix) || s.tree.dir_own.contains(parent_ix) ||
-            lookup.needs_full_refresh_for_file(s.tree, parent_ix, name) {
+        if s.tree.hardlink_dirs.contains(parent_ix) || s.tree.dir_own.contains(parent_ix) {
             let _ = full_folders.insert(parent_ix)
-            let _ = targeted.remove(parent_ix)
             continue
         }
-        let list = targeted.remove(parent_ix) ?? []
-        if !list.contains(name) {
-            if list.len() >= MAX_TARGETED_FILES {
-                let _ = full_folders.insert(parent_ix)
-                continue
+        if targeted_slot.lookup(parent_ix) is .Some(slot) {
+            if !targeted_files[slot].contains(name) {
+                if targeted_files[slot].len() >= MAX_TARGETED_FILES {
+                    let _ = full_folders.insert(parent_ix)
+                    targeted_files[slot].clear()
+                } else {
+                    targeted_files[slot].push(move name)
+                }
             }
-            list.push(move name)
+        } else {
+            let slot = targeted_dirs.len()
+            targeted_slot.insert(parent_ix, slot)
+            targeted_dirs.push(parent_ix)
+            targeted_files.push([move name])
         }
-        targeted.insert(parent_ix, move list)
     }
     let invalidate = false
     let stale: Vec<Stale> = []
@@ -525,9 +582,10 @@ pub fn Session.refresh(mut s: Session, w: Worker, now: u64) {
             invalidate = true
             continue
         }
-        stale.push(stale_with_path(s.tree, ix, false, move dir))
+        stale.push(Stale { ix, path: move dir, recursive: false, known_dirs: folder_lookup_known_dirs(lookup, s.tree, ix) })
     }
-    for ix in targeted.keys_view() {
+    for slot in 0..targeted_dirs.len() {
+        let ix = targeted_dirs[slot]
         if full_folders.contains(ix) { continue }
         if !admin_nodes.is_empty() && covered_by_member(s.tree, admin_nodes, ix) { invalidate = true; continue }
         let dir = s.tree.path_of(ix)
@@ -535,8 +593,13 @@ pub fn Session.refresh(mut s: Session, w: Worker, now: u64) {
             invalidate = true
             continue
         }
-        if targeted.lookup(ix) is .Some(files) {
-            stale.push(s.tree.stale_files(ix, files.clone(), move dir))
+        let files = std.mem.take(mut targeted_files[slot])
+        if files.is_empty() { continue }
+        let (needs_full, known_dirs) = folder_lookup_classify_targeted(lookup, s.tree, ix, files)
+        if needs_full {
+            stale.push(Stale { ix, path: move dir, recursive: false, known_dirs })
+        } else {
+            stale.push(Stale { ix, path: move dir, recursive: false, known_dirs, files })
         }
     }
     if invalidate { s.mark_out_of_date() }
@@ -651,7 +714,7 @@ pub fn Session.splice(mut s: Session, move read: FoldersRead, volumes: Option<St
             }
         }
     }
-    let summary = apply_changes_detailed(mut s.tree, move read.fresh, s.findings_index.catalog_names)
+    let (summary, delta) = apply_changes_with_delta(mut s.tree, move read.fresh, s.findings_index.catalog_names)
     record_hardlink_dirs(mut s.tree, read.hardlink_dirs)
     if volumes is .Some(current) { refresh_volume_slices(mut s.tree, current) }
     if summary.changed == 0 && volumes.is_none() { return }
@@ -678,10 +741,19 @@ pub fn Session.splice(mut s: Session, move read: FoldersRead, volumes: Option<St
     // A new folder, project marker or size threshold can introduce a finding
     // even when no previously visible finding intersects the changed paths.
     // A detached ID may later be reused for an unrelated project.
-    if !s.findings_index.owner_cache.is_empty() {
-        for dead in s.tree.quarantine { let _ = s.findings_index.owner_cache.remove(dead) }
+    let cache_len = s.findings_index.owner_cache.len()
+    if cache_len > 0 && !s.tree.quarantine.is_empty() {
+        if s.tree.quarantine.len() <= cache_len {
+            for dead in s.tree.quarantine { let _ = s.findings_index.owner_cache.remove(dead) }
+        } else {
+            let dead_cached: Vec<u64> = []
+            for ix in s.findings_index.owner_cache.keys_view() {
+                if !s.tree.is_attached(ix) { dead_cached.push(ix) }
+            }
+            for ix in dead_cached { let _ = s.findings_index.owner_cache.remove(ix) }
+        }
     }
-    if summary.changed > 0 { s.update_findings(summary.structural, true) }
+    if summary.changed > 0 { s.update_findings_splice(summary, delta) }
     s.revision += 1
 }
 
@@ -800,6 +872,14 @@ pub fn Session.receive(mut s: Session, w: Worker, move result: Update, now: u64)
     }
 }
 
+// Polling and the native window timer must agree on when a paused estimate
+// can run. An in-flight job or an admin operation will wake us on completion.
+pub fn Session.deferred_estimate_at(s: Session) -> Option<u64> {
+    if s.estimate_due || !s.estimate_pace.dirty || s.estimating || s.collector.is_empty() ||
+        s.trashing || s.admin_reading || s.deleting_snapshots { return .None }
+    .Some(s.estimate_pace.wake_at())
+}
+
 pub fn Session.poll(mut s: Session, worker: Worker) -> bool needs { Platform, std.sys.Env } {
     let now = now_ms()
     let changed = false
@@ -868,8 +948,7 @@ pub fn Session.poll(mut s: Session, worker: Worker) -> bool needs { Platform, st
             changed = true
         }
     }
-    if !s.estimate_due && s.estimate_pace.dirty && !s.estimating && !s.collector.is_empty()
-        && !s.trashing && !s.admin_reading && !s.deleting_snapshots && now >= s.estimate_pace.wake_at() {
+    if s.deferred_estimate_at() is .Some(deadline) && now >= deadline {
         s.estimate_pace.dirty = false
         s.collector_version += 1
         s.estimate_due = true
