@@ -218,7 +218,7 @@ pub fn scan_with_bases(root: str, bases: Bases, progress: std.sync.Mutex<Progres
     if !result.hardlink_dirs.is_empty() {
         let lookup = FolderLookup { batch: result.hardlink_dirs.len() >= 8 }
         for path in result.hardlink_dirs.items_view() {
-            if lookup.find(tree, path) is .Some(ix) { let _ = tree.hardlink_dirs.insert(ix) }
+            if folder_lookup_find_dir(mut lookup, tree, path) is .Some(ix) { let _ = tree.hardlink_dirs.insert(ix) }
         }
     }
     tree

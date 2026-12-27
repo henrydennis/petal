@@ -1081,3 +1081,56 @@ test "FreesFast cli_findings shares bulk_clones across projects and batches git 
         }
     }
 }
+
+priv fn dir_lookup_findings_add(mut nodes: Vec<Node>, parent: u64, name: str, kind: Kind, size: u64) -> u64 {
+    let ix = nodes.len()
+    nodes[parent].children.push(ix)
+    nodes.push(Node { name: name.clone(), kind, size, parent: .Some(parent), items: if kind == .File { 1 } else { 0 } })
+    ix
+}
+
+test "DirLookup FindingsIndex.build uses dir-only lookup with batched non-dir fallback for Docker.raw and file leaves" {
+    provide { RealTime, Darwin, UserHome("/dl-home"), std.sys.Host, std.os.Libc } {
+        // Wide home (> 4096 files):
+        // - Downloads is a regular .File (matched via fused project-walk non-dir fallback!)
+        // - .cargo/registry is a .Dir (matched in O(1) via folder_lookup_find_dir)
+        // - Docker.raw is a .File inside a wide excluded data/ dir (matched via post-walk single-pass fallback)
+        // - All other catalog entries are missing
+        let nodes: Vec<Node> = [Node { name: "dl-home", kind: .Dir, size: 0 }]
+        let dl_file = dir_lookup_findings_add(mut nodes, 0, "Downloads", .File, MIN_SIZE + 8192)
+        let cargo = dir_lookup_findings_add(mut nodes, 0, ".cargo", .Dir, MIN_SIZE + 4096)
+        let reg = dir_lookup_findings_add(mut nodes, cargo, "registry", .Dir, MIN_SIZE + 4096)
+        let lib = dir_lookup_findings_add(mut nodes, 0, "Library", .Dir, MIN_SIZE + 16384)
+        let containers = dir_lookup_findings_add(mut nodes, lib, "Containers", .Dir, MIN_SIZE + 16384)
+        let ddir = dir_lookup_findings_add(mut nodes, containers, "com.docker.docker", .Dir, MIN_SIZE + 16384)
+        let d1 = dir_lookup_findings_add(mut nodes, ddir, "Data", .Dir, MIN_SIZE + 16384)
+        let vms = dir_lookup_findings_add(mut nodes, d1, "vms", .Dir, MIN_SIZE + 16384)
+        let v0 = dir_lookup_findings_add(mut nodes, vms, "0", .Dir, MIN_SIZE + 16384)
+        let ddata = dir_lookup_findings_add(mut nodes, v0, "data", .Dir, MIN_SIZE + 16384)
+        for i in 0..4200 {
+            let _ = dir_lookup_findings_add(mut nodes, 0, "home_f_$i", .File, 1024)
+            let _ = dir_lookup_findings_add(mut nodes, ddata, "aux_f_$i", .File, 1024)
+        }
+        let docker_raw = dir_lookup_findings_add(mut nodes, ddata, "Docker.raw", .File, MIN_SIZE + 16384)
+        let tree = Tree { root_path: "/dl-home", nodes }
+        let bases = Bases { home: .Some("/dl-home") }
+        let idx = FindingsIndex.build(tree, bases, "/dl-home", Map.new())
+        let found = idx.findings(tree, MIN_SIZE)
+        let fresh = from_tree_min(tree, bases, MIN_SIZE)
+        assert found.len() == 3 && fresh.len() == 3
+        assert found[0].title == "Docker disk image" && found[0].nodes == [docker_raw]
+        assert found[1].title == "Downloads" && found[1].nodes == [dl_file]
+        assert found[2].title == "Cargo registry" && found[2].nodes == [reg]
+        for i in 0..3 {
+            assert found[i].title == fresh[i].title && found[i].nodes == fresh[i].nodes && found[i].size == fresh[i].size
+        }
+
+        // Root path itself matching a dir-only catalog entry (/dl-home/Downloads).
+        let root_dl = Tree { root_path: "/dl-home/Downloads", nodes: [
+            Node { name: "Downloads", kind: .Dir, size: MIN_SIZE + 1024, children: [1], items: 1 },
+            Node { name: "installer.dmg", kind: .File, size: MIN_SIZE + 1024, parent: .Some(0), items: 1 },
+        ] }
+        let root_found = from_tree_min(root_dl, Bases { home: .Some("/dl-home") }, MIN_SIZE)
+        assert root_found.len() == 1 && root_found[0].title == "Downloads" && root_found[0].nodes == [0]
+    }
+}

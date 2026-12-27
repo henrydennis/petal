@@ -474,6 +474,49 @@ pub struct FindingsIndex {
     owner_cache: Map<u64, bool> = Map.new()
 }
 
+priv struct PendingCatalog {
+    cat_ix: u64
+    path: str
+    leaf: str
+}
+
+priv fn pending_catalog_masks(items: Vec<PendingCatalog>) -> (u64, bool, u64, u64) {
+    let len_mask: u64 = 0
+    let has_long = false
+    let first_mask: u64 = 0
+    let last_mask: u64 = 0
+    for item in items {
+        let nl = item.leaf.len()
+        if nl < 64 { len_mask = len_mask | (1u64 << nl) } else { has_long = true }
+        if nl > 0 {
+            first_mask = first_mask | (1u64 << (item.leaf.byte(0) & 63))
+            last_mask = last_mask | (1u64 << (item.leaf.byte(nl - 1) & 63))
+        }
+    }
+    (len_mask, has_long, first_mask, last_mask)
+}
+
+priv fn match_pending_catalog_child(tree: Tree, child: u64, name: str, items: Vec<PendingCatalog>,
+                                    first_mask: u64, last_mask: u64,
+                                    mut catalog_nodes: Vec<Option<(u64, str)>>, remaining: u64) -> u64 {
+    let nl = name.len()
+    if nl > 0 {
+        if (first_mask & (1u64 << (name.byte(0) & 63))) == 0 { return remaining }
+        if (last_mask & (1u64 << (name.byte(nl - 1) & 63))) == 0 { return remaining }
+    }
+    let left = remaining
+    for item in items {
+        if catalog_nodes[item.cat_ix].is_none() && name == item.leaf {
+            if !is_bundle(name) && !is_inside_bundle(tree, child) {
+                catalog_nodes[item.cat_ix] = .Some((child, item.path.clone()))
+                left -= 1
+                if left == 0 { break }
+            }
+        }
+    }
+    left
+}
+
 priv fn fi_vec_contains(xs: Vec<u64>, target: u64) -> bool {
     for v in xs {
         if v == target { return true }
@@ -588,6 +631,12 @@ priv fn FindingsIndex.prune_detached(mut idx: FindingsIndex, tree: Tree) {
 }
 
 priv fn FindingsIndex.scan_subtrees(mut idx: FindingsIndex, tree: Tree, roots: Vec<u64>) needs { Platform } {
+    let pending: Map<u64, Vec<PendingCatalog>> = Map.new()
+    idx.scan_projects(tree, roots, mut pending)
+}
+
+priv fn FindingsIndex.scan_projects(mut idx: FindingsIndex, tree: Tree, roots: Vec<u64>,
+                                     mut pending: Map<u64, Vec<PendingCatalog>>) needs { Platform } {
     let stack: Vec<u64> = []
     if roots.len() == 1 {
         if tree.is_attached(roots[0]) { stack.push(roots[0]) }
@@ -615,8 +664,21 @@ priv fn FindingsIndex.scan_subtrees(mut idx: FindingsIndex, tree: Tree, roots: V
     while (try stack.pop()).ok() is .Some(ix) {
         let nm_ix: Option<u64> = .None
         let target_ix: Option<u64> = .None
+        let items: Vec<PendingCatalog> = if pending.is_empty() { [] } else { pending.remove(ix) ?? [] }
+        let left = items.len()
+        let (lengths, long, first, last) = if left > 0 { pending_catalog_masks(items) }
+            else { (0u64, false, 0u64, 0u64) }
         for child in tree.nodes[ix].children {
-            if tree.nodes[child].kind != .Dir { continue }
+            if tree.nodes[child].kind != .Dir {
+                if left > 0 {
+                    let name = tree.nodes[child].name
+                    let n = name.len()
+                    if (n < 64 && (lengths & (1u64 << n)) != 0) || (n >= 64 && long) {
+                        left = match_pending_catalog_child(tree, child, name, items, first, last, mut idx.catalog_nodes, left)
+                    }
+                }
+                continue
+            }
             match tree.nodes[child].name {
                 "node_modules" => { nm_ix = .Some(child) },
                 "target" => { target_ix = .Some(child) },
@@ -798,26 +860,61 @@ pub fn FindingsIndex.build(tree: Tree, bases: Bases, home: str, move owner_cache
     }
     let lookup = FolderLookup { batch: true }
     let categories = catalog()
-    let catalog_nodes: Vec<Option<(u64, str)>> = Vec.with_capacity(categories.len())
+    let catalog_nodes: Vec<Option<(u64, str)>> = Vec.filled(categories.len(), .None)
     // Catalog entries can be regular files. Record even absent targets
     // so creation and slot reuse invalidate the index on the next patch.
+    // Resolve directories first in O(1) via folder_lookup_find_dir, then batch
+    // any non-dir misses by existing parent dir for a single pass (fused into
+    // the project walk below when that parent is visited).
     let catalog_names: Set<str> = Set.new()
-    for c in categories {
-        let entry: Option<(u64, str)> = if bases.locate(c) is .Some(path) {
-            if (try std.path.file_name(path)).ok() is .Some(leaf) { let _ = catalog_names.insert(move leaf) }
-            if lookup.find(tree, path) is .Some(ix) &&
-                !is_bundle(tree.nodes[ix].name) && !is_inside_bundle(tree, ix) {
-                .Some((ix, move path))
-            } else { .None }
-        } else { .None }
-        catalog_nodes.push(move entry)
+    let pending: Map<u64, Vec<PendingCatalog>> = Map.new()
+    for cat_ix in 0..categories.len() {
+        let .Some(path) = bases.locate(categories[cat_ix]) else { continue }
+        if (try std.path.file_name(path)).ok() is .Some(leaf) {
+            let _ = catalog_names.insert(leaf.clone())
+            if folder_lookup_find_dir(mut lookup, tree, path) is .Some(ix) {
+                if !is_bundle(tree.nodes[ix].name) && !is_inside_bundle(tree, ix) {
+                    catalog_nodes[cat_ix] = .Some((ix, move path))
+                }
+            } else if path == tree.root_path && !tree.nodes.is_empty() {
+                if !is_bundle(tree.nodes[0].name) && !is_inside_bundle(tree, 0) {
+                    catalog_nodes[cat_ix] = .Some((0, move path))
+                }
+            } else if (try std.path.parent(path)).ok() is .Some(parent_path) {
+                if folder_lookup_find_dir(mut lookup, tree, parent_path) is .Some(parent_ix) {
+                    let item = PendingCatalog { cat_ix, path: move path, leaf: move leaf }
+                    let items = pending.remove(parent_ix) ?? []
+                    items.push(move item)
+                    pending.insert(parent_ix, move items)
+                }
+            }
+        } else if lookup.find(tree, path) is .Some(ix) {
+            if !is_bundle(tree.nodes[ix].name) && !is_inside_bundle(tree, ix) {
+                catalog_nodes[cat_ix] = .Some((ix, move path))
+            }
+        }
     }
     let project_root_ok = project_root_allowed(tree, bases)
     let index = FindingsIndex {
         valid: true, root: tree.root_path.clone(), home: home.clone(), root_in_bundle: false,
         project_root_ok, bases: bases.clone(), catalog_nodes, catalog_names, owner_cache
     }
-    if project_root_ok { index.scan_subtrees(tree, [0]) }
+    if project_root_ok { index.scan_projects(tree, [0], mut pending) }
+    // Catalog files can also be in locations excluded from project discovery.
+    for parent in pending.keys_view() {
+        let .Some(items) = pending.get_view(parent) else { continue }
+        let (lengths, long, first, last) = pending_catalog_masks(items)
+        let left = items.len()
+        for child in tree.nodes[parent].children {
+            if tree.nodes[child].kind == .Dir { continue }
+            let name = tree.nodes[child].name
+            let n = name.len()
+            if (n < 64 && (lengths & (1u64 << n)) != 0) || (n >= 64 && long) {
+                left = match_pending_catalog_child(tree, child, name, items, first, last, mut index.catalog_nodes, left)
+                if left == 0 { break }
+            }
+        }
+    }
     index
 }
 
