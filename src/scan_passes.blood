@@ -37,7 +37,7 @@ priv fn hotspot(root: str, path: str, category: u64, shared: bool, rules: Rules,
         depth += 1
         paths.push(at.clone())
         if depth <= LIVE_DEPTH && live != NO_LIVE {
-            live = progress.with { mut p => live_hotspot_node(mut p, at, live, depth > 2) }
+            live = progress.with { mut p => live_hotspot_node(mut p, at, live) }
             live_ancestors.push(live)
         }
     }
@@ -213,7 +213,7 @@ pub fn scan_with_bases(root: str, bases: Bases, progress: std.sync.Mutex<Progres
     }
     let tree = Tree { root_path: root.clone(), nodes: batch.nodes, errors, cloud_only, unreadable, hardlinks, sorted: true,
                       dir_own: batch.dir_own, folded_folders: rules.folded_folders.load(.Relaxed),
-                      wide_folders: rules.wide_folders.load(.Relaxed) }
+                      wide_folders: rules.wide_folders.load(.Relaxed), has_exclusive_tracked: true }
     if !result.hardlink_dirs.is_empty() {
         let lookup = FolderLookup { batch: result.hardlink_dirs.len() >= 8 }
         for path in result.hardlink_dirs.items_view() {
@@ -221,6 +221,32 @@ pub fn scan_with_bases(root: str, bases: Bases, progress: std.sync.Mutex<Progres
         }
     }
     tree
+}
+
+// A scan of a remote mount can still use its item count. Avoid a second
+// synchronous capacity request to a slow or disconnected file server.
+priv fn scan_mount_info(root: str, info: MountInfo) -> (Option<u64>, bool) {
+    if nul_text(info.mount) != root { return (.None, false) }
+    (.Some(info.files.saturating_sub(info.files_free)), mount_is_local(info))
+}
+
+priv fn scan_with_purgeable(scan_root: str, purge_root: str, progress: std.sync.Mutex<Progress>,
+                            cancelled: std.sync.Atomic<bool>, mode: ScanMode,
+                            want_purgeable: bool) -> (Tree, Option<u64>)
+    needs { ScanSys, Platform, std.tasks.Tasks } {
+    if want_purgeable && std.tasks.Tasks.width() > 1 {
+        return scope {
+            let pur = fork {
+                if cancelled.load(.Relaxed) { Option<u64>.None } else { purgeable(purge_root) }
+            }
+            let tree = scan_with_bases(scan_root, Bases.for_root(scan_root), progress, cancelled, mode)
+            let bytes = std.tasks.Task.join_ok(move pur)
+            (move tree, bytes)
+        }
+    }
+    let tree = scan_with_bases(scan_root, Bases.for_root(scan_root), progress, cancelled, mode)
+    let bytes = if want_purgeable && !cancelled.load(.Relaxed) { purgeable(purge_root) } else { Option<u64>.None }
+    (move tree, bytes)
 }
 
 pub fn scan_progress(root: str, progress: std.sync.Mutex<Progress>, cancelled: std.sync.Atomic<bool>,
@@ -235,19 +261,18 @@ pub fn scan_progress(root: str, progress: std.sync.Mutex<Progress>, cancelled: s
                 p.layout = .Some(layout.clone())
                 p.expected_items = expected
             }
-            let tree = scan_with_bases(layout.data_root, Bases.for_root(layout.data_root), progress, cancelled, mode)
+            let (tree, pur) = scan_with_purgeable(layout.data_root, root, progress, cancelled, mode, want_purgeable)
             add_volume_slices(mut tree, layout)
-            if want_purgeable { tree.purgeable = purgeable(root) }
+            if want_purgeable && !cancelled.load(.Relaxed) { tree.purgeable = pur }
             return tree
         }
     }
-    let whole = volume_used(root).is_some()
-    if whole {
-        let expected = volume_items(root)
-        progress.with { mut p => p.expected_items = expected }
-    }
-    let tree = scan_with_bases(root, Bases.for_root(root), progress, cancelled, mode)
-    if whole && want_purgeable { tree.purgeable = purgeable(root) }
+    let (expected, local_volume) = if mount_info(root) is .Some(info) {
+        scan_mount_info(root, info)
+    } else { (Option<u64>.None, false) }
+    if expected.is_some() { progress.with { mut p => p.expected_items = expected } }
+    let (tree, pur) = scan_with_purgeable(root, root, progress, cancelled, mode, local_volume && want_purgeable)
+    if local_volume && want_purgeable && !cancelled.load(.Relaxed) { tree.purgeable = pur }
     tree
 }
 

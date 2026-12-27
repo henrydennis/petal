@@ -65,22 +65,57 @@ priv struct ReclaimPlan {
     pruned: PrunedTree = PrunedTree {}
 }
 
+priv fn has_replacement_char(name: str) -> bool {
+    let n = name.len()
+    if n < 3 { return false }
+    let i: u64 = 0
+    while i + 2 < n {
+        if name.byte(i) == 0xEF && name.byte(i + 1) == 0xBF && name.byte(i + 2) == 0xBD {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
 priv fn nodes_exclusive(tree: Tree, nodes: Vec<u64>) -> bool {
     if nodes.is_empty() { return false }
+    if nodes.len() < 8 {
+        for ix in nodes {
+            if ix >= tree.nodes.len() || !tree.nodes[ix].exclusive || !tree.is_attached(ix) { return false }
+        }
+        return true
+    }
+    let attached: Set<u64> = Set.new()
+    let trail: Vec<u64> = []
     for ix in nodes {
-        if ix >= tree.nodes.len() || !tree.is_attached(ix) || !tree.nodes[ix].exclusive { return false }
+        if ix >= tree.nodes.len() || !tree.nodes[ix].exclusive { return false }
+        if ix == 0 || attached.contains(ix) { continue }
+        trail.clear()
+        let at = ix
+        loop {
+            if at == 0 || attached.contains(at) { break }
+            if at >= tree.nodes.len() { return false }
+            trail.push(at)
+            at = tree.nodes[at].parent ?? return false
+        }
+        for n in trail { let _ = attached.insert(n) }
     }
     true
 }
 
 priv fn add_pruned_root(mut pruned: PrunedTree, tree: Tree, root_ix: u64) -> Option<u64> {
+    let tracked = tree.has_exclusive_tracked
+    if tracked && !tree.nodes[root_ix].has_exclusive { return .None }
     let order: Vec<u64> = [root_ix]
     let pos: u64 = 0
     while pos < order.len() {
         let ix = order[pos]
         pos += 1
         for c in tree.nodes[ix].children {
-            if tree.nodes[c].kind == .Dir && !tree.nodes[c].exclusive && !tree.nodes[c].name.contains("\u{fffd}") {
+            let child = tree.nodes[c]
+            if child.kind == .Dir && !child.exclusive && (!tracked || child.has_exclusive) &&
+                !has_replacement_char(child.name) {
                 order.push(c)
             }
         }
@@ -90,13 +125,19 @@ priv fn add_pruned_root(mut pruned: PrunedTree, tree: Tree, root_ix: u64) -> Opt
     while k > 0 {
         k -= 1
         let ix = order[k]
+        let has_children = !dir_id.is_empty()
         let pd = PrunedDir {}
         for c in tree.nodes[ix].children {
-            if tree.nodes[c].kind != .Dir || tree.nodes[c].name.contains("\u{fffd}") { continue }
-            if tree.nodes[c].exclusive {
-                pd.exclusive.insert(tree.nodes[c].name.clone(), tree.nodes[c].size)
-            } else if dir_id.lookup(c) is .Some(child_di) {
-                pd.children.insert(tree.nodes[c].name.clone(), child_di)
+            let child = tree.nodes[c]
+            if child.kind != .Dir { continue }
+            if child.exclusive {
+                if !has_replacement_char(child.name) {
+                    pd.exclusive.insert(child.name.clone(), child.size)
+                }
+            } else if has_children {
+                if dir_id.lookup(c) is .Some(child_di) {
+                    pd.children.insert(child.name.clone(), child_di)
+                }
             }
         }
         if !pd.exclusive.is_empty() || !pd.children.is_empty() {

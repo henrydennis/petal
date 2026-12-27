@@ -550,6 +550,205 @@ test "shared catalog hotspots skip extended queries while exclusive grouped find
     }
 }
 
+priv fn hex_plan_pruned_eq(a: PrunedTree, ai: Option<u64>, b: PrunedTree, bi: Option<u64>) -> bool {
+    match (ai, bi) {
+        (.None, .None) => true
+        (.Some(x), .Some(y)) => {
+            let da = a.dirs[x]
+            let db = b.dirs[y]
+            if da.exclusive.len() != db.exclusive.len() || da.children.len() != db.children.len() { return false }
+            for k in da.exclusive.keys_view() {
+                if db.exclusive.lookup(k) != da.exclusive.lookup(k) { return false }
+            }
+            for k in da.children.keys_view() {
+                let .Some(ca) = da.children.lookup(k) else { return false }
+                let .Some(cb) = db.children.lookup(k) else { return false }
+                if !hex_plan_pruned_eq(a, .Some(ca), b, .Some(cb)) { return false }
+            }
+            true
+        }
+        _ => false
+    }
+}
+
+priv fn hex_plan_eq(a: ReclaimPlan, b: ReclaimPlan) -> bool {
+    if a.known_freed != b.known_freed || a.paths != b.paths { return false }
+    if a.pruned.roots.len() != b.pruned.roots.len() || a.pruned.dirs.len() != b.pruned.dirs.len() { return false }
+    for i in 0..a.pruned.roots.len() {
+        if !hex_plan_pruned_eq(a.pruned, a.pruned.roots[i], b.pruned, b.pruned.roots[i]) { return false }
+    }
+    true
+}
+
+priv fn hex_plan_compute_has_exclusive(mut tree: Tree) {
+    let i = tree.nodes.len()
+    while i > 0 {
+        i -= 1
+        if tree.nodes[i].kind != .Dir { continue }
+        let has_excl = false
+        for c in tree.nodes[i].children {
+            if tree.nodes[c].kind == .Dir && (tree.nodes[c].exclusive || tree.nodes[c].has_exclusive) {
+                has_excl = true
+                break
+            }
+        }
+        tree.nodes[i].has_exclusive = has_excl
+    }
+    tree.has_exclusive_tracked = true
+}
+
+test "HexPlan Node stays 88 bytes and has_replacement_char matches U+FFFD exactly" {
+    assert std.mem.size_of<Node>() == 88
+    let samples: Vec<str> = [
+        "", "a", "ab", "abc", "normal_file.txt", "café", "日本語", "🚀",
+        "\u{fffd}", "a\u{fffd}", "\u{fffd}b", "pre\u{fffd}post", "café\u{fffd}dir",
+    ]
+    for s in samples {
+        assert has_replacement_char(s) == s.contains("\u{fffd}")
+    }
+}
+
+test "HexPlan ReclaimPlan parity across tracked, untracked, mixed, deep, hand-built and patched trees" {
+    // 1. Hand-built tree without has_exclusive_tracked (safe fallback even when parent has_exclusive == false).
+    {
+        let nodes: Vec<Node> = [
+            Node { name: "root", kind: .Dir, size: 300, children: [1, 2] },
+            Node { name: "excl_dir", kind: .Dir, size: 200, exclusive: true, parent: .Some(0) },
+            Node { name: "mixed", kind: .Dir, size: 100, parent: .Some(0), children: [3] },
+            Node { name: "deep_excl", kind: .Dir, size: 100, exclusive: true, parent: .Some(2) },
+        ]
+        let hand = Tree { root_path: "/hand", nodes }
+        assert !hand.has_exclusive_tracked
+        let plan_hand = build_reclaim_plan(hand, [0], true)
+        assert plan_hand.pruned.dirs.len() == 2
+        let tracked = Tree { root_path: "/hand", nodes: hand.nodes.clone() }
+        hex_plan_compute_has_exclusive(mut tracked)
+        assert tracked.nodes[0].has_exclusive && tracked.nodes[2].has_exclusive && !tracked.nodes[1].has_exclusive
+        let plan_tracked = build_reclaim_plan(tracked, [0], true)
+        assert hex_plan_eq(plan_hand, plan_tracked)
+    }
+
+    // 2. 0% exclusive, 100% exclusive, 50% mixed + U+FFFD names + deep chain (depth 40).
+    for mode in [0u64, 1, 2] {
+        let nodes: Vec<Node> = [Node { name: "vol", kind: .Dir, size: 0 }]
+        let cur: u64 = 0
+        for d in 1..40 {
+            let ix = nodes.len()
+            let excl = mode == 1 || (mode == 2 && d >= 35)
+            nodes.push(Node { name: "d$d", kind: .Dir, size: 4096, exclusive: excl, parent: .Some(cur) })
+            nodes[cur].children.push(ix)
+            cur = ix
+        }
+        // Add sibling branches: clean non-excl, clean excl, lossy-named excl, lossy-named intermediate.
+        let b1 = nodes.len()
+        nodes.push(Node { name: "cloned_branch", kind: .Dir, size: 8192, exclusive: mode == 1, parent: .Some(0) })
+        nodes[0].children.push(b1)
+        let b1c = nodes.len()
+        nodes.push(Node { name: "inner", kind: .Dir, size: 8192, exclusive: mode == 1, parent: .Some(b1) })
+        nodes[b1].children.push(b1c)
+        let b2 = nodes.len()
+        nodes.push(Node { name: "bad\u{fffd}excl", kind: .Dir, size: 4096, exclusive: mode != 0, parent: .Some(0) })
+        nodes[0].children.push(b2)
+        let b3 = nodes.len()
+        nodes.push(Node { name: "bad\u{fffd}mid", kind: .Dir, size: 4096, exclusive: false, parent: .Some(0) })
+        nodes[0].children.push(b3)
+        let b3c = nodes.len()
+        nodes.push(Node { name: "hidden_excl", kind: .Dir, size: 4096, exclusive: mode != 0, parent: .Some(b3) })
+        nodes[b3].children.push(b3c)
+        if mode == 1 { nodes[0].exclusive = true }
+
+        let untracked = Tree { root_path: "/mix", nodes: nodes.clone(), has_exclusive_tracked: false }
+        let tracked = Tree { root_path: "/mix", nodes, has_exclusive_tracked: false }
+        hex_plan_compute_has_exclusive(mut tracked)
+        let queries: Vec<Vec<u64>> = [[0], [1], [b1], [b3], [1, b1, b2, b3]]
+        for query in queries {
+            let p_un = build_reclaim_plan(untracked, query.clone(), true)
+            let p_tr = build_reclaim_plan(tracked, query, true)
+            assert hex_plan_eq(p_un, p_tr)
+        }
+    }
+
+    // 3. Real scanned tree with APFS clones + refresh/patch + remove.
+    provide { RealTime, Darwin, UserHome(""), std.sys.Host, std.os.Libc, ScanSys, std.tasks.PoolTasks } {
+        let temp = std.r#test.TempDir.with_prefix("petal-hex-plan")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = temp.path()
+        scan_file("$root/a/excl_sub/f1", 32768)?
+        scan_file("$root/a/shared_sub/orig", 1 << 20)?
+        std.sys.Fs.make_dir_all("$root/b/cloned_only")?
+        let cp = std.sys.command("/bin/cp")
+        cp.args = ["-c", "$root/a/shared_sub/orig", "$root/b/cloned_only/copy"]
+        let _ = std.sys.Process.run(cp)?
+        let tree = scan(root)
+        assert tree.has_exclusive_tracked
+        let a_ix = tree.find("$root/a") ?? 0
+        let b_ix = tree.find("$root/b") ?? 0
+        assert a_ix != 0 && b_ix != 0
+        assert tree.nodes[0].has_exclusive && tree.nodes[a_ix].has_exclusive && !tree.nodes[b_ix].has_exclusive
+
+        let untracked = Tree { root_path: tree.root_path.clone(), nodes: tree.nodes.clone(), has_exclusive_tracked: false }
+        assert hex_plan_eq(build_reclaim_plan(tree, [0], true), build_reclaim_plan(untracked, [0], true))
+        assert hex_plan_eq(build_reclaim_plan(tree, [a_ix], true), build_reclaim_plan(untracked, [a_ix], true))
+        assert hex_plan_eq(build_reclaim_plan(tree, [b_ix], true), build_reclaim_plan(untracked, [b_ix], true))
+
+        // Patch `a` keeping `excl_sub` as known_dir -> has_exclusive stays accurate and matches untracked.
+        let fresh = Fresh {
+            ix: a_ix, own: 0,
+            nodes: [Node { name: "a", kind: .Dir, size: 0 }],
+            known_dirs: ["excl_sub", "shared_sub"],
+        }
+        let _ = apply_changes_detailed(mut tree, [move fresh])
+        assert tree.nodes[a_ix].has_exclusive && tree.nodes[0].has_exclusive
+        let untracked_after = Tree { root_path: tree.root_path.clone(), nodes: tree.nodes.clone(), has_exclusive_tracked: false }
+        assert hex_plan_eq(build_reclaim_plan(tree, [0], true), build_reclaim_plan(untracked_after, [0], true))
+
+        // Remove `excl_sub` -> conservative over-approximation still produces bit-exact ReclaimPlan.
+        let excl_ix = tree.find("$root/a/excl_sub") ?? 0
+        assert excl_ix != 0
+        tree.remove(excl_ix)
+        let untracked_rm = Tree { root_path: tree.root_path.clone(), nodes: tree.nodes.clone(), has_exclusive_tracked: false }
+        assert hex_plan_eq(build_reclaim_plan(tree, [0], true), build_reclaim_plan(untracked_rm, [0], true))
+    }
+}
+
+test "HexPlan nodes_exclusive handles small, large, detached and mixed batches" {
+    let nodes: Vec<Node> = [Node { name: "root", kind: .Dir, size: 100, exclusive: true }]
+    let cur: u64 = 0
+    for d in 1..20 {
+        let ix = nodes.len()
+        nodes.push(Node { name: "d$d", kind: .Dir, size: 100, exclusive: true, parent: .Some(cur) })
+        nodes[cur].children.push(ix)
+        cur = ix
+    }
+    let batch: Vec<u64> = []
+    for i in 0..16 {
+        let ix = nodes.len()
+        nodes.push(Node { name: "f$i", kind: .File, size: 4, exclusive: true, parent: .Some(cur) })
+        nodes[cur].children.push(ix)
+        batch.push(ix)
+    }
+    let detached = nodes.len()
+    nodes.push(Node { name: "ghost", kind: .File, size: 4, exclusive: true, parent: .None })
+    let non_excl = nodes.len()
+    nodes.push(Node { name: "shared", kind: .File, size: 4, exclusive: false, parent: .Some(cur) })
+    nodes[cur].children.push(non_excl)
+    let tree = Tree { root_path: "/ne", nodes }
+
+    assert !nodes_exclusive(tree, [])
+    assert nodes_exclusive(tree, [batch[0], batch[1]])
+    assert nodes_exclusive(tree, batch)
+    assert nodes_exclusive(tree, [0, batch[0], batch[1], batch[2], batch[3], batch[4], batch[5], batch[6], batch[7]])
+    let with_detached = batch.clone()
+    with_detached.push(detached)
+    assert !nodes_exclusive(tree, with_detached)
+    let with_non_excl = batch.clone()
+    with_non_excl.push(non_excl)
+    assert !nodes_exclusive(tree, with_non_excl)
+    let with_oob = batch
+    with_oob.push(9999)
+    assert !nodes_exclusive(tree, with_oob)
+}
+
 priv fn frees_fast_cp_clone(src: str, dst: str) needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
     let cp = std.sys.command("/bin/cp")
     cp.args = ["-c", src.clone(), dst.clone()]

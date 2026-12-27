@@ -41,12 +41,16 @@ pub struct Worker {
     estimates: std.sync.Channel<Work>
     surveys: std.sync.Channel<Work>
     updates: std.sync.Channel<Reply>
+    wakes: std.sync.Channel<u8>
     disposals: std.sync.Channel<Tree>
     selection: std.sync.Atomic<u64>
     progress: std.sync.Mutex<Progress>
     cancelled: std.sync.Atomic<bool>
     generation: std.sync.Atomic<u64>
     active: std.sync.Atomic<u64>
+    wake_armed: std.sync.Atomic<bool>
+    wake_pending: std.sync.Atomic<bool>
+    wake_fd: std.sync.Mutex<i32>
 }
 
 pub fn Worker.new() -> Worker {
@@ -56,12 +60,59 @@ pub fn Worker.new() -> Worker {
         estimates: std.sync.Channel.new(0),
         surveys: std.sync.Channel.new(0),
         updates: std.sync.Channel.new(0),
+        wakes: std.sync.Channel.new(0),
         disposals: std.sync.Channel.new(0),
         selection: std.sync.Atomic.new(0),
         progress: std.sync.Mutex.new(Progress {}),
         cancelled: std.sync.Atomic.new(false),
         generation: std.sync.Atomic.new(0),
-        active: std.sync.Atomic.new(0)
+        active: std.sync.Atomic.new(0),
+        wake_armed: std.sync.Atomic.new(false),
+        wake_pending: std.sync.Atomic.new(false),
+        wake_fd: std.sync.Mutex.new(-1i32)
+    }
+}
+
+fn Worker.attach_wake_fd(w: Worker, fd: i32) {
+    w.wake_fd.with { mut cur => cur = fd }
+    w.wake_pending.store(false, .SeqCst)
+    w.wake_armed.store(fd >= 0i32, .Release)
+}
+
+fn Worker.detach_wake_fd(w: Worker) needs { Darwin } {
+    w.wake_armed.store(false, .Release)
+    let old = w.wake_fd.with { mut cur => std.mem.replace(mut cur, -1i32) }
+    w.wake_pending.store(false, .SeqCst)
+    if old >= 0i32 { let _ = Darwin.close(old) }
+}
+
+fn Worker.clear_wake(w: Worker) {
+    w.wake_pending.store(false, .SeqCst)
+}
+
+fn Worker.has_wake(w: Worker) -> bool {
+    w.wake_pending.load(.SeqCst)
+}
+
+fn pump_wakes(w: Worker) needs { std.os.Libc } {
+    let byte: [u8; 1] = [1u8]
+    loop {
+        let _ = w.wakes.recv() ?? break
+        while w.wakes.try_recv() is .Ok(_) {}
+        w.wake_fd.with { fd =>
+            if fd >= 0i32 {
+                loop {
+                    let _ = std.os.Libc.write(fd, byte) catch {
+                        std.os.Errno { code } => {
+                            if code == std.os.EINTR { continue }
+                            // A full nonblocking pipe already has a pending wake.
+                            break
+                        }
+                    }
+                    break
+                }
+            }
+        }
     }
 }
 
@@ -74,18 +125,21 @@ pub fn Worker.shutdown(w: Worker) {
     w.estimates.close()
     w.requests.close()
     w.updates.close()
+    w.wakes.close()
     w.disposals.close()
 }
 
 pub fn Worker.release(move w: Worker) {
-    let Worker { roots, requests, estimates, surveys, updates, disposals, progress, selection: _, cancelled: _, generation: _, active: _ } = move w
+    let Worker { roots, requests, estimates, surveys, updates, wakes, disposals, progress, selection: _, cancelled: _, generation: _, active: _, wake_armed: _, wake_pending: _, wake_fd } = move w
     std.sync.Channel.release(move roots)
     std.sync.Channel.release(move requests)
     std.sync.Channel.release(move estimates)
     std.sync.Channel.release(move surveys)
     std.sync.Channel.release(move updates)
+    std.sync.Channel.release(move wakes)
     std.sync.Channel.release(move disposals)
     let _ = std.sync.Mutex.into_inner(move progress)
+    let _ = std.sync.Mutex.into_inner(move wake_fd)
 }
 
 // Offload dropping multi-thousand-node trees so freeing millions of node names
@@ -109,6 +163,9 @@ pub fn Worker.submit(w: Worker, id: u64, move action: Operation) {
 
 pub fn Worker.send_update(w: Worker, id: u64, move result: Update) {
     let _ = w.updates.send(Reply { id, result })
+    if w.wake_armed.load(.Acquire) && !w.wake_pending.swap(true, .SeqCst) {
+        let _ = w.wakes.send(1u8)
+    }
 }
 
 pub fn Worker.perform(w: Worker, id: u64, move action: Operation) -> Update needs { AdminServices, TrashSys } {
@@ -162,11 +219,13 @@ pub fn Worker.perform(w: Worker, id: u64, move action: Operation) -> Update need
         .Trash(items) => .Trashed(trash_batch(items))
         .Volumes => .Volumes(startup_volumes())
         .DiskPurgeable { paths } => {
-            let entries: Vec<(str, Option<u64>)> = []
-            for path in paths {
-                if w.generation.load(.Acquire) != id { break }
-                entries.push((path.clone(), purgeable(path)))
+            if paths.is_empty() || w.generation.load(.Acquire) != id {
+                return .DiskPurgeable { entries: [] }
             }
+            let values = purgeable_batch(paths, w.generation, id)
+            if w.generation.load(.Acquire) != id { return .DiskPurgeable { entries: [] } }
+            let entries = Vec.with_capacity<(str, Option<u64>)>(paths.len())
+            for i in 0..paths.len() { entries.push((paths[i].clone(), values[i])) }
             .DiskPurgeable { entries }
         }
     }
@@ -319,6 +378,7 @@ pub fn run_app(initial: Option<str>) -> u8 needs { UiServices, AdminServices, Tr
         let estimates = fork { process_requests(w, .Estimates) }
         let surveys = fork { process_surveys(w) }
         let events = fork { watch_roots(w) }
+        let waker = fork { pump_wakes(w) }
         let disposer = fork { dispose_trees(w) }
         let code = run_app_loop(initial, w)
         start_clock()
@@ -327,6 +387,7 @@ pub fn run_app(initial: Option<str>) -> u8 needs { UiServices, AdminServices, Tr
         std.tasks.Task.join_ok(move surveys)
         std.tasks.Task.join_ok(move estimates)
         std.tasks.Task.join_ok(move scanner)
+        std.tasks.Task.join_ok(move waker)
         std.tasks.Task.join_ok(move disposer)
         code
     }

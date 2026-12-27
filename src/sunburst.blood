@@ -41,9 +41,22 @@ priv fn divide_sector(t: Tree, parent: u64, depth: u64, limit: u64, start: f32, 
     if parent_size == 0 { return }
     let child_count = t.nodes[parent].children.len()
     let unit = (end - start).to_f64() / parent_size.to_f64()
+    // Live trees partition non-zero children into [0..live_vis) and trailing
+    // zero-sized live dirs into [live_vis..live_tail), followed only by any
+    // pinned .Other volume slices at root. Skip the zero range in O(1).
+    let live_vis = if !t.sorted && parent < t.live_visible.len() {
+        std.num.min(t.live_visible[parent], child_count)
+    } else { child_count }
+    let live_tail = child_count
+    if live_vis < child_count && parent == 0 {
+        while live_tail > live_vis && t.nodes[t.nodes[0].children[live_tail - 1]].kind == .Other {
+            live_tail -= 1
+        }
+    }
     let bytes: u64 = 0
     let i: u64 = 0
     while i < child_count {
+        if i == live_vis && live_vis < live_tail && live_tail == child_count { break }
         let first = t.nodes[parent].children[i]
         let child_size = t.nodes[first].size
         let child_kind = t.nodes[first].kind
@@ -75,6 +88,10 @@ priv fn divide_sector(t: Tree, parent: u64, depth: u64, limit: u64, start: f32, 
             // Only merge consecutive small entries. Live scans are in arrival
             // order, and the pending APFS slice is always pinned to the end.
             while i < child_count {
+                if i == live_vis && live_vis < live_tail {
+                    i = live_tail
+                    continue
+                }
                 let size = t.nodes[t.nodes[parent].children[i]].size
                 if size.to_f64() * unit >= MIN_TURNS { break }
                 bytes += size
@@ -98,19 +115,108 @@ priv fn divide_sector(t: Tree, parent: u64, depth: u64, limit: u64, start: f32, 
     }
 }
 
+priv fn is_pinned_remainder(t: Tree, parent: u64, ix: u64) -> bool {
+    parent == 0 && t.nodes[ix].kind == .Other && is_remainder(t.nodes[ix].name)
+}
+
+// Sum sibling sizes strictly before `child` in `parent.children`.
+// For sorted trees, binary search locates `child`'s equal-size run [lo, hi)
+// in O(log C) and sums from whichever end of `parent.children` is shorter.
+priv fn child_offset_bytes(t: Tree, parent: u64, child: u64) -> u64 {
+    let children = t.nodes[parent].children
+    let n = children.len()
+    if !t.sorted || n <= 64 {
+        let before: u64 = 0
+        for sibling in children {
+            if sibling == child { break }
+            before += t.nodes[sibling].size
+        }
+        return before
+    }
+    let parent_size = t.nodes[parent].size
+    let own = if t.dir_own.is_empty() { 0 } else { t.dir_own.lookup(parent) ?? 0 }
+    let tail_start = n
+    let tail_bytes: u64 = 0
+    if parent == 0 {
+        while tail_start > 0 {
+            let c_ix = children[tail_start - 1]
+            if t.nodes[c_ix].kind != .Other || !is_remainder(t.nodes[c_ix].name) { break }
+            tail_bytes += t.nodes[c_ix].size
+            tail_start -= 1
+        }
+    }
+    if is_pinned_remainder(t, parent, child) {
+        let suffix: u64 = 0
+        let idx = n
+        while idx > tail_start {
+            idx -= 1
+            let c_ix = children[idx]
+            suffix += t.nodes[c_ix].size
+            if c_ix == child {
+                let known = own + suffix
+                if parent_size >= known { return parent_size - known }
+                break
+            }
+        }
+        let before: u64 = 0
+        for sibling in children {
+            if sibling == child { break }
+            before += t.nodes[sibling].size
+        }
+        return before
+    }
+    let target = t.nodes[child].size
+    let lo: u64 = 0
+    let hi_b = tail_start
+    while lo < hi_b {
+        let mid = lo + (hi_b - lo) / 2
+        if t.nodes[children[mid]].size > target { lo = mid + 1 } else { hi_b = mid }
+    }
+    let hi = lo
+    let hi_e = tail_start
+    while hi < hi_e {
+        let mid = hi + (hi_e - hi) / 2
+        if t.nodes[children[mid]].size >= target { hi = mid + 1 } else { hi_e = mid }
+    }
+    let pos = tail_start
+    let l = lo
+    let r = hi
+    while l < r {
+        if children[l] == child { pos = l; break }
+        r -= 1
+        if children[r] == child { pos = r; break }
+        l += 1
+    }
+    if pos < tail_start {
+        let prefix_count = lo
+        let suffix_count = tail_start - hi
+        if suffix_count < prefix_count {
+            let suffix = (hi - pos) * target + tail_bytes + own
+            for j in hi..tail_start { suffix += t.nodes[children[j]].size }
+            if parent_size >= suffix { return parent_size - suffix }
+        }
+        let before = (pos - lo) * target
+        for j in 0..lo { before += t.nodes[children[j]].size }
+        return before
+    }
+    let before: u64 = 0
+    for sibling in children {
+        if sibling == child { break }
+        before += t.nodes[sibling].size
+    }
+    before
+}
+
 priv fn frame_tail(t: Tree, chain: Vec<u64>, start: u64, x0: f64, span0: f64, depth: f32) -> Option<Frame> {
     let x = x0
     let span = span0
     let i = start
     while i + 1 < chain.len() {
-        let parent = t.nodes[chain[i]]
+        let parent_ix = chain[i]
+        let parent = t.nodes[parent_ix]
         if parent.size == 0 { return .None }
         let child = chain[i + 1]
-        let before: u64 = 0
-        for sibling in parent.children {
-            if sibling == child { break }
-            before += t.nodes[sibling].size
-        }
+        let before = child_offset_bytes(t, parent_ix, child)
         x += span * before.to_f64() / parent.size.to_f64()
         span *= t.nodes[child].size.to_f64() / parent.size.to_f64()
         i += 1

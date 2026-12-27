@@ -558,7 +558,7 @@ test "FreesFast Data volume mount exclusions align across admits, admits_bytes, 
         device: 10, data_device: 20,
         spare: std.sync.Atomic.new(1u64), bulk_spare: std.sync.Atomic.new(1u64),
     }
-    let cli = CliRules { device: 10, data_device: 20, spare: std.sync.Atomic.new(1u64) }
+    let cli = CliRules { device: 10, data_device: 20, workers: 2, spare: std.sync.Atomic.new(1u64) }
     let excluded: Vec<str> = [
         "/dev", "/Volumes", "/System/Volumes", "/net", "/home",
         "/System/Volumes/Data/dev", "/System/Volumes/Data/Volumes",

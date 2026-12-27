@@ -496,7 +496,10 @@ test "off-UI trash fallback preserves partial Finder moves and keeps failures in
             TrashItem { ix: 3, path: "$root/manager_fail" },
         ]
         let manager_calls: Vec<str> = []
-        let reply = trash_fallback_with(items, "Finder error") { path, is_dir =>
+        let ids: Vec<Option<Inode>> = []
+        for item in items { ids.push(trash_identity(item.path)) }
+        let outcome = FinderOutcome { reason: "Finder error", retryable: true }
+        let reply = trash_fallback_with(items, ids, outcome) { path, is_dir =>
             assert !is_dir
             manager_calls.push(path.clone())
             path.ends_with("manager_ok")
@@ -597,7 +600,8 @@ test "pending trash rejects a redirected parent before any notification arrives"
         assert trash_parent_matches(selected, mut checked)
         std.sys.Fs.rename("$root/original", "$root/saved")?
         std.sys.Fs.symlink("$root/other", "$root/original")?
-        let reply = trash_fallback_with([TrashItem { ix, path: selected }], "Finder error") { _, _ =>
+        let outcome = FinderOutcome { reason: "Finder error", retryable: true }
+        let reply = trash_fallback_with([TrashItem { ix, path: selected }], [.None], outcome) { _, _ =>
             assert false
             false
         }
@@ -1382,4 +1386,415 @@ test "BgPace Session.poll returns false with zero redraws while waiting on surve
               AppKit, objc.Runtime, objc.ArcRuntime, objc.TryRuntime, objc.DarwinArc, objc.DarwinAutoreleasePool } {
         BgPaceRunNoRedraws(w, clock)
     }
+}
+
+test "can_collect reuses cached root bundle check on dot-containing roots and rejects bundle interiors" {
+    // 1. Dot-containing ordinary root (after finish): cached root_bundle_path avoids reparsing and allows collection.
+    let dot_tree = Tree { root_path: "/Users/dev.user/v1.2/project", nodes: [
+        Node { name: "project", kind: .Dir, size: 8192, children: [1, 2], items: 2 },
+        Node { name: "main.blood", kind: .File, size: 4096, parent: .Some(0), items: 1 },
+        Node { name: "Helper.app", kind: .Dir, size: 4096, parent: .Some(0), children: [3], items: 1 },
+        Node { name: "Info.plist", kind: .File, size: 4096, parent: .Some(2), items: 1 },
+    ] }
+    let s1 = Session { root: "/Users/dev.user/v1.2/project" }
+    s1.finish(move dot_tree, [], 100)
+    assert !s1.root_in_bundle && s1.root_bundle_path == "/Users/dev.user/v1.2/project"
+    assert s1.can_collect(1) && s1.can_collect(2) && !s1.can_collect(3)
+
+    // Mutating tree.root_path into a bundle interior invalidates the cached path check.
+    s1.tree.root_path = "/Users/dev.user/Editor.app/Contents/Resources"
+    assert !s1.can_collect(1)
+
+    // 2. Root already inside a bundle (via finish): sets root_in_bundle = true.
+    let bundle_tree = Tree { root_path: "/Users/dev.user/Editor.app/Contents/MacOS", nodes: [
+        Node { name: "MacOS", kind: .Dir, size: 4096, children: [1], items: 1 },
+        Node { name: "binary", kind: .File, size: 4096, parent: .Some(0), items: 1 },
+    ] }
+    let s2 = Session { root: "/Users/dev.user/Editor.app/Contents/MacOS" }
+    s2.finish(move bundle_tree, [], 200)
+    assert s2.root_in_bundle && !s2.can_collect(1)
+
+    // 3. Synthetic Session without finish still rejects bundle-interior root_path.
+    let s3 = Session { root: "/tmp/App.app/Contents", tree: Tree { root_path: "/tmp/App.app/Contents", nodes: [
+        Node { name: "Contents", kind: .Dir, size: 4096, children: [1], items: 1 },
+        Node { name: "Info.plist", kind: .File, size: 4096, parent: .Some(0), items: 1 },
+    ] } }
+    assert !s3.can_collect(1)
+}
+
+test "splice quarantine owner_cache cleanup evicts detached entries in both small and large quarantine paths" {
+    provide { RealTime, Darwin, UserHome("/qhome"), std.sys.Host, std.os.Libc } {
+        // Branch A: quarantine.len() <= owner_cache.len() (1 detached dir, 6 cached dirs).
+        let nodes_a: Vec<Node> = [Node { name: "root", kind: .Dir, size: 0 }]
+        let cache_a: Map<u64, bool> = Map.new()
+        for i in 0..6 {
+            let ix = nodes_a.len()
+            nodes_a[0].children.push(ix)
+            nodes_a.push(Node { name: "d$i", kind: .Dir, size: 0, parent: .Some(0) })
+            cache_a.insert(ix, true)
+        }
+        let sa = Session { root: "/qroot", tree: Tree { root_path: "/qroot", nodes: nodes_a } }
+        sa.findings_index = FindingsIndex { valid: true, root: "/qroot", home: "/qhome", owner_cache: move cache_a }
+        sa.splice(FoldersRead { fresh: [Fresh { ix: 1, gone: true }] }, .None)
+        assert sa.tree.quarantine.len() == 1
+        assert sa.findings_index.owner_cache.lookup(1).is_none()
+        for ix in 2..=6 { assert sa.findings_index.owner_cache.lookup(ix) == .Some(true) }
+
+        // Branch B: quarantine.len() > owner_cache.len() (120 quarantined nodes, 5 cached dirs where 2 are detached).
+        let nodes_b: Vec<Node> = [
+            Node { name: "root", kind: .Dir, size: 0, children: [1] },
+            Node { name: "drop", kind: .Dir, size: 0, parent: .Some(0) },
+        ]
+        let cache_b: Map<u64, bool> = Map.new()
+        cache_b.insert(1, true)
+        // Nested dir inside drop (will also be detached & quarantined).
+        let nested_ix = nodes_b.len()
+        nodes_b[1].children.push(nested_ix)
+        nodes_b.push(Node { name: "nested", kind: .Dir, size: 0, parent: .Some(1) })
+        cache_b.insert(nested_ix, true)
+        for i in 0..118 {
+            let fx = nodes_b.len()
+            nodes_b[1].children.push(fx)
+            nodes_b.push(Node { name: "f$i", kind: .File, size: 0, parent: .Some(1), items: 1 })
+        }
+        let kept_ids: Vec<u64> = []
+        for i in 0..3 {
+            let kx = nodes_b.len()
+            nodes_b[0].children.push(kx)
+            nodes_b.push(Node { name: "keep$i", kind: .Dir, size: 0, parent: .Some(0) })
+            cache_b.insert(kx, true)
+            kept_ids.push(kx)
+        }
+        let sb = Session { root: "/qroot", tree: Tree { root_path: "/qroot", nodes: nodes_b } }
+        sb.findings_index = FindingsIndex { valid: true, root: "/qroot", home: "/qhome", owner_cache: move cache_b }
+        sb.splice(FoldersRead { fresh: [Fresh { ix: 1, gone: true }] }, .None)
+        assert sb.tree.quarantine.len() == 120
+        assert sb.findings_index.owner_cache.lookup(1).is_none()
+        assert sb.findings_index.owner_cache.lookup(nested_ix).is_none()
+        for kx in kept_ids { assert sb.findings_index.owner_cache.lookup(kx) == .Some(true) }
+    }
+}
+
+priv fn fi_fast_assert_session_parity(s: Session) needs { Platform } {
+    let home = home_path()
+    let fresh = FindingsIndex.build(s.tree, bases_with_home(s.tree.root_path, home), home, Map.new())
+    fi_fast_assert_index_eq(s.tree, s.findings_index, fresh)
+    let expected = fresh.findings(s.tree, MIN_SIZE)
+    assert s.findings.len() == expected.len()
+    for i in 0..expected.len() {
+        assert s.findings[i].title == expected[i].title
+        assert s.findings[i].path == expected[i].path
+        assert s.findings[i].nodes == expected[i].nodes
+        assert s.findings[i].allocated == expected[i].allocated
+        assert s.findings[i].safety == expected[i].safety
+        assert s.findings[i].fix == expected[i].fix
+    }
+}
+
+priv fn fi_fast_trash_nodes(mut s: Session, ids: Vec<u64>, failed: Vec<u64> = []) needs { Platform } {
+    s.collector = ids.clone()
+    s.rebuild_collector_index()
+    s.trashing = true
+    s.trash_result(TrashReply { failed: failed.clone() })
+}
+
+test "FiFast Session.trash_result incremental FindingsIndex has exact parity across every Trash case" {
+    provide { RealTime, Darwin, std.sys.Host, std.os.Libc } {
+        let tmp = std.r#test.TempDir.with_prefix("petal-pr-fi-trash")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = project_fixture(tmp.path())?
+        defer close_fixture(root)
+        for rel in ["work/js_dual_lock", "work/js_pkg", "work/rust_nested",
+                    "work/rust_nested/target/inner_js", "work/rust_direct", "work/git_repo",
+                    "work/nested_parent/sub_proj", "work/App.app/Contents"] {
+            std.sys.Fs.make_dir_all("$root/$rel")?
+        }
+
+        provide { UserHome(root.clone()) } {
+            let nodes: Vec<Node> = [Node { name: display_name(root), kind: .Dir, size: 0 }]
+
+            // Catalog folder: Downloads + regular file inside.
+            let dl = fi_fast_add_node(mut nodes, 0, "Downloads", .Dir, 0)
+            let dl_keep = fi_fast_add_node(mut nodes, dl, "keep.dmg", .File, MIN_SIZE)
+            let dl_drop = fi_fast_add_node(mut nodes, dl, "drop.dmg", .File, 4096)
+
+            // Catalog file: Docker.raw.
+            let lib = fi_fast_add_node(mut nodes, 0, "Library", .Dir, 0)
+            let cont = fi_fast_add_node(mut nodes, lib, "Containers", .Dir, 0)
+            let dock = fi_fast_add_node(mut nodes, cont, "com.docker.docker", .Dir, 0)
+            let ddata0 = fi_fast_add_node(mut nodes, dock, "Data", .Dir, 0)
+            let vms = fi_fast_add_node(mut nodes, ddata0, "vms", .Dir, 0)
+            let v0 = fi_fast_add_node(mut nodes, vms, "0", .Dir, 0)
+            let ddata = fi_fast_add_node(mut nodes, v0, "data", .Dir, 0)
+            let docker_raw = fi_fast_add_node(mut nodes, ddata, "Docker.raw", .File, MIN_SIZE + 1024)
+
+            let work = fi_fast_add_node(mut nodes, 0, "work", .Dir, 0)
+
+            // 1. JS project with TWO lockfiles (trashing one keeps node_modules; trashing second removes it).
+            let js_dual = fi_fast_add_node(mut nodes, work, "js_dual_lock", .Dir, 0)
+            let _ = fi_fast_add_node(mut nodes, js_dual, "package.json", .File, 1024)
+            let lock1 = fi_fast_add_node(mut nodes, js_dual, "yarn.lock", .File, 2048)
+            let lock2 = fi_fast_add_node(mut nodes, js_dual, "pnpm-lock.yaml", .File, 2048)
+            let js_dual_nm = fi_fast_add_node(mut nodes, js_dual, "node_modules", .Dir, 0)
+            let _ = fi_fast_add_node(mut nodes, js_dual_nm, "lib.js", .File, MIN_SIZE)
+
+            // 2. JS project where package.json is trashed.
+            let js_pkg = fi_fast_add_node(mut nodes, work, "js_pkg", .Dir, 0)
+            let pkg_file = fi_fast_add_node(mut nodes, js_pkg, "package.json", .File, 1024)
+            let _ = fi_fast_add_node(mut nodes, js_pkg, "bun.lock", .File, 1024)
+            let js_pkg_nm = fi_fast_add_node(mut nodes, js_pkg, "node_modules", .Dir, 0)
+            let _ = fi_fast_add_node(mut nodes, js_pkg_nm, "dep.js", .File, MIN_SIZE)
+
+            // 3. Rust project whose target/ hides a nested JS project AND a nested .git repo!
+            // Trashing Cargo.toml must remove target/ AND expose the nested findings inside target/.
+            let rn = fi_fast_add_node(mut nodes, work, "rust_nested", .Dir, 0)
+            let rn_cargo = fi_fast_add_node(mut nodes, rn, "Cargo.toml", .File, 1024)
+            let rn_tgt = fi_fast_add_node(mut nodes, rn, "target", .Dir, 0)
+            let _ = fi_fast_add_node(mut nodes, rn_tgt, "artifact.o", .File, MIN_SIZE)
+            let inner_js = fi_fast_add_node(mut nodes, rn_tgt, "inner_js", .Dir, 0)
+            let _ = fi_fast_add_node(mut nodes, inner_js, "package.json", .File, 512)
+            let _ = fi_fast_add_node(mut nodes, inner_js, "yarn.lock", .File, 512)
+            let inner_js_nm = fi_fast_add_node(mut nodes, inner_js, "node_modules", .Dir, 0)
+            let _ = fi_fast_add_node(mut nodes, inner_js_nm, "mod.js", .File, MIN_SIZE)
+            let inner_git = fi_fast_add_node(mut nodes, inner_js, ".git", .Dir, 0)
+            let inner_objs = fi_fast_add_node(mut nodes, inner_git, "objects", .Dir, 0)
+            let inner_ab = fi_fast_add_node(mut nodes, inner_objs, "ab", .Dir, 0)
+            let _ = fi_fast_add_node(mut nodes, inner_ab, "deadbeef", .File, MIN_SIZE)
+
+            // 4. Rust project where target/ itself is trashed.
+            let rd = fi_fast_add_node(mut nodes, work, "rust_direct", .Dir, 0)
+            let _ = fi_fast_add_node(mut nodes, rd, "Cargo.toml", .File, 1024)
+            let rd_tgt = fi_fast_add_node(mut nodes, rd, "target", .Dir, 0)
+            let _ = fi_fast_add_node(mut nodes, rd_tgt, "bin", .File, MIN_SIZE)
+
+            // 5. Git repo: trash loose object first, then .git dir.
+            let gr = fi_fast_add_node(mut nodes, work, "git_repo", .Dir, 0)
+            let gr_git = fi_fast_add_node(mut nodes, gr, ".git", .Dir, 0)
+            let gr_objs = fi_fast_add_node(mut nodes, gr_git, "objects", .Dir, 0)
+            let gr_cd = fi_fast_add_node(mut nodes, gr_objs, "cd", .Dir, 0)
+            let gr_loose = fi_fast_add_node(mut nodes, gr_cd, "012345", .File, MIN_SIZE)
+
+            // 6. Nested project parent folder trashed as a whole.
+            let np = fi_fast_add_node(mut nodes, work, "nested_parent", .Dir, 0)
+            let sp = fi_fast_add_node(mut nodes, np, "sub_proj", .Dir, 0)
+            let _ = fi_fast_add_node(mut nodes, sp, "package.json", .File, 512)
+            let _ = fi_fast_add_node(mut nodes, sp, "package-lock.json", .File, 512)
+            let sp_nm = fi_fast_add_node(mut nodes, sp, "node_modules", .Dir, 0)
+            let _ = fi_fast_add_node(mut nodes, sp_nm, "a.js", .File, MIN_SIZE)
+
+            // 7. Bundle containing node_modules.
+            let app = fi_fast_add_node(mut nodes, work, "App.app", .Dir, 0)
+            let app_c = fi_fast_add_node(mut nodes, app, "Contents", .Dir, 0)
+            let _ = fi_fast_add_node(mut nodes, app_c, "node_modules", .Dir, MIN_SIZE)
+
+            fi_fast_propagate(mut nodes)
+            let s = Session { root: root.clone(), tree: Tree { root_path: root.clone(), nodes } }
+            s.rebuild_findings()
+            fi_fast_assert_session_parity(s)
+
+            // Case 1: regular file inside Downloads (with partial failure for dl_keep).
+            fi_fast_trash_nodes(mut s, [dl_drop, dl_keep], [dl_keep])
+            assert s.collector == [dl_keep]
+            fi_fast_assert_session_parity(s)
+
+            // Case 2: trash first of two lockfiles -> js_dual_nm stays indexed.
+            fi_fast_trash_nodes(mut s, [lock1])
+            assert s.findings_index.modules.contains(js_dual_nm)
+            fi_fast_assert_session_parity(s)
+
+            // Case 3: trash second lockfile -> js_dual_nm removed, owner_cache cleared for js_dual.
+            fi_fast_trash_nodes(mut s, [lock2])
+            assert !s.findings_index.modules.contains(js_dual_nm)
+            assert s.findings_index.owner_cache.lookup(js_dual).is_none()
+            fi_fast_assert_session_parity(s)
+
+            // Case 4: trash package.json -> js_pkg_nm removed, owner_cache cleared for js_pkg.
+            fi_fast_trash_nodes(mut s, [pkg_file])
+            assert !s.findings_index.modules.contains(js_pkg_nm)
+            assert s.findings_index.owner_cache.lookup(js_pkg).is_none()
+            fi_fast_assert_session_parity(s)
+
+            // Case 5: trash Cargo.toml -> rn_tgt removed AND inner_js_nm + inner_git DISCOVERED!
+            assert !s.findings_index.modules.contains(inner_js_nm)
+            assert !s.findings_index.gits.contains(inner_git)
+            fi_fast_trash_nodes(mut s, [rn_cargo])
+            assert !s.findings_index.targets.contains(rn_tgt)
+            assert s.findings_index.modules.contains(inner_js_nm)
+            assert s.findings_index.gits.contains(inner_git)
+            fi_fast_assert_session_parity(s)
+
+            // Case 6: trash target/ directly.
+            fi_fast_trash_nodes(mut s, [rd_tgt])
+            assert !s.findings_index.targets.contains(rd_tgt)
+            fi_fast_assert_session_parity(s)
+
+            // Case 7: trash loose git object, then .git dir.
+            fi_fast_trash_nodes(mut s, [gr_loose])
+            fi_fast_assert_session_parity(s)
+            fi_fast_trash_nodes(mut s, [gr_git])
+            assert !s.findings_index.gits.contains(gr_git)
+            fi_fast_assert_session_parity(s)
+
+            // Case 8: trash bundle, nested project parent, Docker.raw, and Downloads.
+            fi_fast_trash_nodes(mut s, [app])
+            fi_fast_assert_session_parity(s)
+            fi_fast_trash_nodes(mut s, [np])
+            assert !s.findings_index.modules.contains(sp_nm)
+            assert s.findings_index.owner_cache.lookup(sp).is_none()
+            fi_fast_assert_session_parity(s)
+            fi_fast_trash_nodes(mut s, [docker_raw])
+            fi_fast_assert_session_parity(s)
+            fi_fast_trash_nodes(mut s, [dl])
+            fi_fast_assert_session_parity(s)
+
+            // Case 9: root-is-project (ix == 0) marker trash.
+            let rtmp = std.r#test.TempDir.with_prefix("petal-pr-fi-trash-root")?
+            defer std.r#test.TempDir.close_quiet(move rtmp)
+            let rroot = project_fixture(rtmp.path())?
+            defer close_fixture(rroot)
+            let rnodes: Vec<Node> = [Node { name: display_name(rroot), kind: .Dir, size: 0 }]
+            let rpkg = fi_fast_add_node(mut rnodes, 0, "package.json", .File, 512)
+            let _ = fi_fast_add_node(mut rnodes, 0, "yarn.lock", .File, 512)
+            let rnm = fi_fast_add_node(mut rnodes, 0, "node_modules", .Dir, 0)
+            let _ = fi_fast_add_node(mut rnodes, rnm, "x.js", .File, MIN_SIZE)
+            fi_fast_propagate(mut rnodes)
+            let rs = Session { root: rroot.clone(), tree: Tree { root_path: rroot.clone(), nodes: rnodes } }
+            rs.rebuild_findings()
+            assert rs.findings_index.modules == [rnm]
+            fi_fast_trash_nodes(mut rs, [rpkg])
+            assert rs.findings_index.modules.is_empty()
+            fi_fast_assert_session_parity(rs)
+        }
+    }
+}
+
+priv fn hex_plan_deep_collect_tree() -> (Tree, Vec<u64>, Vec<u64>, u64, u64, u64, u64) {
+    let nodes: Vec<Node> = [Node { name: "root", kind: .Dir, size: 1_000_000 }]
+    // Build a depth-100 clean spine: 0 -> 1 -> ... -> 99
+    let cur: u64 = 0
+    for d in 1..100 {
+        let ix = nodes.len()
+        nodes.push(Node { name: "lvl_$d", kind: .Dir, size: 500_000, parent: .Some(cur) })
+        nodes[cur].children.push(ix)
+        cur = ix
+    }
+    let deep_dir = cur
+    let valid_leaves: Vec<u64> = []
+    for i in 0..120 {
+        let ix = nodes.len()
+        nodes.push(Node { name: "cache_$i.bin", kind: .File, size: 4096, parent: .Some(deep_dir), items: 1 })
+        nodes[deep_dir].children.push(ix)
+        valid_leaves.push(ix)
+    }
+    // Bundle at depth 100 (collectable itself) + items strictly inside bundle (NOT collectable).
+    let bundle_ix = nodes.len()
+    nodes.push(Node { name: "Tool.app", kind: .Dir, size: 8192, parent: .Some(deep_dir) })
+    nodes[deep_dir].children.push(bundle_ix)
+    let bundle_child = nodes.len()
+    nodes.push(Node { name: "Contents", kind: .Dir, size: 8192, parent: .Some(bundle_ix) })
+    nodes[bundle_ix].children.push(bundle_child)
+    let bundle_deep = nodes.len()
+    nodes.push(Node { name: "bin", kind: .File, size: 8192, parent: .Some(bundle_child), items: 1 })
+    nodes[bundle_child].children.push(bundle_deep)
+
+    // Non-collectable branch off level 80.
+    let nc_dir = nodes.len()
+    nodes.push(Node { name: "managed", kind: .Dir, size: 4096, parent: .Some(80) })
+    nodes[80].children.push(nc_dir)
+    let nc_child = nodes.len()
+    nodes.push(Node { name: "sub", kind: .Dir, size: 4096, parent: .Some(nc_dir) })
+    nodes[nc_dir].children.push(nc_child)
+    let nc_leaf = nodes.len()
+    nodes.push(Node { name: "blob", kind: .File, size: 4096, parent: .Some(nc_child), items: 1 })
+    nodes[nc_child].children.push(nc_leaf)
+
+    // Lossy/invalid name ancestor and invalid leaf names.
+    let bad_dir = nodes.len()
+    nodes.push(Node { name: "bad\u{fffd}dir", kind: .Dir, size: 4096, parent: .Some(90) })
+    nodes[90].children.push(bad_dir)
+    let bad_dir_leaf = nodes.len()
+    nodes.push(Node { name: "good.txt", kind: .File, size: 4096, parent: .Some(bad_dir), items: 1 })
+    nodes[bad_dir].children.push(bad_dir_leaf)
+    let bad_leaf = nodes.len()
+    nodes.push(Node { name: "a/b", kind: .File, size: 4096, parent: .Some(deep_dir), items: 1 })
+    nodes[deep_dir].children.push(bad_leaf)
+
+    // Detached node and .Other slice.
+    let detached = nodes.len()
+    nodes.push(Node { name: "orphan", kind: .File, size: 4096, parent: .None, items: 1 })
+    let other_ix = nodes.len()
+    nodes.push(Node { name: "Other", kind: .Other, size: 4096, parent: .Some(0) })
+    nodes[0].children.push(other_ix)
+
+    let mixed: Vec<u64> = [
+        0, other_ix, detached, bad_leaf, bad_dir_leaf, nc_leaf, nc_dir,
+        bundle_deep, bundle_child, bundle_ix, bundle_child, bundle_ix,
+    ]
+    for leaf in valid_leaves { mixed.push(leaf) }
+    let tree = Tree { root_path: "/tmp/hex-deep", nodes, sorted: true }
+    (move tree, move mixed, move valid_leaves, deep_dir, nc_dir, bundle_ix, bundle_deep)
+}
+
+test "HexPlan memoized collect_finding and undo_collector match can_collect exactly on deep-100 trees" {
+    let (tree, mixed, valid_leaves, deep_dir, nc_dir, bundle_ix, bundle_deep) = hex_plan_deep_collect_tree()
+
+    // Reference session using single-item collect().
+    let ref_s = Session {
+        root: "/tmp/hex-deep",
+        tree: Tree { root_path: tree.root_path.clone(), nodes: tree.nodes.clone(), sorted: true },
+    }
+    let _ = ref_s.non_collectable.insert(nc_dir)
+    for ix in mixed { ref_s.collect(ix) }
+
+    // Batch session using memoized collect_finding().
+    let batch_s = Session {
+        root: "/tmp/hex-deep",
+        tree: Tree { root_path: tree.root_path.clone(), nodes: tree.nodes.clone(), sorted: true },
+    }
+    let _ = batch_s.non_collectable.insert(nc_dir)
+    batch_s.findings.push(Finding {
+        title: "Mixed Deep", blurb: "", safety: .Safe, fix: .Trash, nodes: mixed.clone(),
+        allocated: 1_000_000, size: 1_000_000, pending: false,
+    })
+    batch_s.collect_finding(0)
+    assert batch_s.collector == ref_s.collector
+    assert batch_s.collector_set.contains(bundle_ix)
+    assert !batch_s.collector_set.contains(bundle_deep)
+    assert batch_s.collector.len() == valid_leaves.len() + 1
+
+    // Superseding parent added after descendants clears uncovered cache and collapses descendants.
+    let super_nodes = valid_leaves.clone()
+    super_nodes.push(deep_dir)
+    super_nodes.push(valid_leaves[0])
+    batch_s.empty_collector()
+    batch_s.findings.push(Finding {
+        title: "Supersede", blurb: "", safety: .Safe, fix: .Trash, nodes: super_nodes,
+        allocated: 500_000, size: 500_000, pending: false,
+    })
+    batch_s.collect_finding(1)
+    assert batch_s.collector == [deep_dir]
+
+    // undo_collector parity: valid deep batch succeeds; single invalid/bundle-child rejects whole undo; empty prior succeeds.
+    let a = Petal { session: Session { root: "/tmp/hex-deep", tree, revision: 3 }, now: 1000 }
+    let _ = a.session.non_collectable.insert(nc_dir)
+    let ok_prior = valid_leaves.clone()
+    ok_prior.push(bundle_ix)
+    a.save_undo(ok_prior.clone())
+    a.undo_collector()
+    assert a.session.collector == ok_prior
+
+    // Adding bundle_deep invalidates the undo and leaves collector unchanged.
+    let bad_prior = ok_prior.clone()
+    bad_prior.push(bundle_deep)
+    a.session.empty_collector()
+    a.save_undo(bad_prior)
+    a.undo_collector()
+    assert a.session.collector.is_empty()
+
+    // Empty prior restores empty collector cleanly even if root_in_bundle were true.
+    a.session.collect(bundle_ix)
+    assert a.session.collector == [bundle_ix]
+    a.save_undo([])
+    a.undo_collector()
+    assert a.session.collector.is_empty()
 }

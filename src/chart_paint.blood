@@ -243,19 +243,29 @@ priv fn sanitize_chart_label(label: str) -> str {
     label.replace("\n", " ").replace("\r", " ").replace("\t", " ")
 }
 
-priv fn chart_line(mut v: ui.View<UiMsg>, key: str, x: f32, y: f32, w: f32, h: f32,
-                   label: str, pt: f32, bold: bool, ink: ui.Color) {
-    if w < pt { return }
-    let fitted = if has_line_control(label) {
-        let clean = sanitize_chart_label(label)
-        fit_text(mut v, clean, font(pt, bold), w)
-    } else {
-        fit_text(mut v, label, font(pt, bold), w)
-    }
-    draw_text(mut v, key, x, y, w, h, fitted, pt, bold, ink, .Left)
+priv fn fits_exact(mut v: ui.View<UiMsg>, label: str, face: ui.Font, width: f32) -> bool {
+    if width <= 0.0 || label.is_empty() { return false }
+    let pt = face.effective_pt()
+    let bold = face.face == ui.FACE_SEMIBOLD || face.face == ui.FACE_BOLD
+    if max_text_width(label, pt, bold) is .Some(ub) && ub <= width { return true }
+    if min_text_width(label, pt) > width { return false }
+    v.measure_text(label, face) <= width
 }
 
-priv fn tile_label(mut v: ui.View<UiMsg>, s: Session, i: u64, m: ChartMark, t: Tint) {
+priv fn paint_chart_line(mut v: ui.View<UiMsg>, x: f32, y: f32, w: f32, h: f32,
+                         label: str, pt: f32, bold: bool, ink: ui.Color) {
+    if w < pt || h <= 0.0 || label.is_empty() { return }
+    let face = ui.Font.aligned(pt, if bold { ui.FACE_SEMIBOLD } else { ui.FACE_REGULAR }, .Left)
+    let fitted = if has_line_control(label) {
+        let clean = sanitize_chart_label(label)
+        fit_text(mut v, clean, face, w)
+    } else {
+        fit_text(mut v, label, face, w)
+    }
+    let _ = v.paint_text(fitted, ui.PaintText { at: ui.Rect.new(x, y, w, h), color: ink, font: face, trim_cap: true })
+}
+
+priv fn tile_label(mut v: ui.View<UiMsg>, s: Session, m: ChartMark, t: Tint) {
     let .Some(hit) = m.hit else { return }
     let f = m.at
     let w = f.x1 - f.x0 - 14.0
@@ -272,8 +282,13 @@ priv fn tile_label(mut v: ui.View<UiMsg>, s: Session, i: u64, m: ChartMark, t: T
     }
     let ink = if light_background(t.rgb()) { ui.Color.from_rgb(0x141414, 0.85 * t.alpha) }
         else { ui.Color.from_rgb(0xffffff, 0.92 * t.alpha) }
-    chart_line(mut v, "name-$i", f.x0 + 7.0, f.y0 + 3.0, w, 15.0, name, 12.5, true, ink)
-    if h >= 34.0 && w >= v.measure_text(detail, font(11.5, false)) { chart_line(mut v, "size-$i", f.x0 + 7.0, f.y0 + 18.0, w, 14.0, detail, 11.5, false, ink) }
+    paint_chart_line(mut v, f.x0 + 7.0, f.y0 + 3.0, w, 15.0, name, 12.5, true, ink)
+    let detail_face = ui.Font.aligned(11.5, ui.FACE_REGULAR, .Left)
+    if h >= 34.0 && fits_exact(mut v, detail, detail_face, w) {
+        let _ = v.paint_text(detail, ui.PaintText {
+            at: ui.Rect.new(f.x0 + 7.0, f.y0 + 18.0, w, 14.0), color: ink, font: detail_face, trim_cap: true
+        })
+    }
 }
 
 priv fn paint_boxes(mut v: ui.View<UiMsg>, c: Chart, s: Session, colors: Vec<Tint>, hub: u32, p: Palette) {
@@ -282,7 +297,7 @@ priv fn paint_boxes(mut v: ui.View<UiMsg>, c: Chart, s: Session, colors: Vec<Tin
     let width = bar.x1 - bar.x0
     let height = bar.y1 - bar.y0
     mark(mut v, bar.x0, bar.y0, width, height - 0.6, hub, 4.0)
-    // Paint marks belong to the parent and must precede text child nodes.
+    // Paint marks (paint_rect + paint_text) belong to the parent and must precede child nodes.
     for i in 0..c.marks.len() {
         let f = c.marks[i].at
         let gap: f32 = if tiled { 0.0 } else { 0.6 }
@@ -296,10 +311,10 @@ priv fn paint_boxes(mut v: ui.View<UiMsg>, c: Chart, s: Session, colors: Vec<Tin
     if height >= 14.0 && c.focus < s.tree.nodes.len() {
         let folder = s.tree.nodes[c.focus]
         let name_w = std.num.min(width - 100.0, v.measure_text(folder.name, font(12.5, true)) + 3.0)
-        chart_line(mut v, "focus-name", 24.0, bar.y0, name_w, height, folder.name, 12.5, true, ui_rgb(p.text))
-        chart_line(mut v, "focus-size", 30.0 + name_w, bar.y0, 88.0, height, format_size(folder.size), 12.0, false, ui_rgb(p.text))
+        paint_chart_line(mut v, 24.0, bar.y0, name_w, height, folder.name, 12.5, true, ui_rgb(p.text))
+        paint_chart_line(mut v, 30.0 + name_w, bar.y0, 88.0, height, format_size(folder.size), 12.0, false, ui_rgb(p.text))
     }
-    for i in 0..c.marks.len() { tile_label(mut v, s, i, c.marks[i], colors[i]) }
+    for i in 0..c.marks.len() { tile_label(mut v, s, c.marks[i], colors[i]) }
 }
 
 pub fn paint_chart(mut v: ui.View<UiMsg>, c: Chart, s: Session, hover: Option<ChartHit>, legend: Option<FileKind>, p: Palette, bg: u32) {

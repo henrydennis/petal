@@ -511,7 +511,7 @@ test "targeted file refresh matches fresh scan across create, grow, shrink, dele
 
         // Modify (grow) 1 file: keeps node ID, updates ancestors, stays sorted.
         scan_file("$root/wide/f_10.bin", 65536)?
-        let r1 = read_changes(root, [tree.stale_files(wide, ["f_10.bin"])])
+        let r1 = read_changes(root, [stale_files(tree, wide, ["f_10.bin"])])
         assert r1.fresh.len() == 1 && r1.fresh[0].targeted
         let d1 = std.json.decode<FoldersRead>(std.json.encode(r1))?
         assert apply_changes_detailed(mut tree, move d1.fresh).changed == 1
@@ -520,7 +520,7 @@ test "targeted file refresh matches fresh scan across create, grow, shrink, dele
 
         // Shrink the same file.
         scan_file("$root/wide/f_10.bin", 512)?
-        let r2 = read_changes(root, [tree.stale_files(wide, ["f_10.bin"])])
+        let r2 = read_changes(root, [stale_files(tree, wide, ["f_10.bin"])])
         assert r2.fresh.len() == 1 && r2.fresh[0].targeted
         assert apply_changes_detailed(mut tree, move r2.fresh).changed == 1
         assert tree.find("$root/wide/f_10.bin") == .Some(f10)
@@ -531,7 +531,7 @@ test "targeted file refresh matches fresh scan across create, grow, shrink, dele
         std.os.symlink("$root/wide/sub", "$root/wide/link_to_sub")?
         std.sys.Fs.remove("$root/wide/f_20.bin")?
         std.sys.Fs.rename("$root/wide/f_30.bin", "$root/wide/f_30_renamed.bin")?
-        let r3 = read_changes(root, [tree.stale_files(wide, [
+        let r3 = read_changes(root, [stale_files(tree, wide, [
             "added.bin", "link_to_sub", "f_20.bin", "f_30.bin", "f_30_renamed.bin", "never_existed.bin"
         ])])
         assert r3.fresh.len() == 1 && r3.fresh[0].targeted
@@ -555,7 +555,7 @@ test "targeted refresh falls back cleanly for dirs, bursts, hardlinks, case rena
         // 1. File replaced by directory -> fallback to full listing.
         std.sys.Fs.remove("$root/dir/replace_me")?
         scan_file("$root/dir/replace_me/inside.bin", 16384)?
-        let r_dir = read_changes(root, [tree.stale_files(dir, ["replace_me"])])
+        let r_dir = read_changes(root, [stale_files(tree, dir, ["replace_me"])])
         assert r_dir.fresh.len() == 1 && !r_dir.fresh[0].targeted
         assert apply_changes_detailed(mut tree, move r_dir.fresh).changed == 1
         assert fingerprint(tree) == fingerprint(scan(root))
@@ -588,7 +588,7 @@ test "targeted refresh falls back cleanly for dirs, bursts, hardlinks, case rena
         let .Ok(req_burst) = w.requests.try_recv() else { assert false; return }
         let .Refresh { stale: stale_burst, .. } = req_burst.action else { assert false; return }
         assert stale_burst.len() == 1 && stale_burst[0].files.is_empty()
-        let r_burst = read_changes(root, [s.tree.stale_files(dir, move burst)])
+        let r_burst = read_changes(root, [stale_files(s.tree, dir, move burst)])
         assert r_burst.fresh.len() == 1 && !r_burst.fresh[0].targeted
         assert apply_changes_detailed(mut s.tree, move r_burst.fresh).changed == 1
         assert fingerprint(s.tree) == fingerprint(scan(root))
@@ -596,7 +596,7 @@ test "targeted refresh falls back cleanly for dirs, bursts, hardlinks, case rena
         // 4. Hardlink created -> read_targeted sees nlink > 1, falls back, records hardlink_dirs;
         //    then deleting the counted link triggers Session.refresh fallback so sibling gets counted.
         std.os.link_bytes("$root/dir/f_0.bin", "$root/dir/f_0_link.bin")?
-        let r_hl = read_changes(root, [s.tree.stale_files(dir, ["f_0_link.bin"])])
+        let r_hl = read_changes(root, [stale_files(s.tree, dir, ["f_0_link.bin"])])
         assert r_hl.fresh.len() == 1 && !r_hl.fresh[0].targeted
         assert apply_changes_detailed(mut s.tree, move r_hl.fresh).changed == 1
         assert s.tree.hardlink_dirs.contains(dir)
@@ -616,14 +616,14 @@ test "targeted refresh falls back cleanly for dirs, bursts, hardlinks, case rena
 
         // 5. Case-only rename on case-insensitive APFS falls back cleanly.
         std.sys.Fs.rename("$root/dir/CaseFile.txt", "$root/dir/casefile.txt")?
-        let r_case = read_changes(root, [s.tree.stale_files(dir, ["CaseFile.txt", "casefile.txt"])])
+        let r_case = read_changes(root, [stale_files(s.tree, dir, ["CaseFile.txt", "casefile.txt"])])
         assert r_case.fresh.len() == 1 && !r_case.fresh[0].targeted
         assert apply_changes_detailed(mut s.tree, move r_case.fresh).changed == 1
         assert fingerprint(s.tree) == fingerprint(scan(root))
 
         // 6. Disappeared parent dir -> gone: true.
         std.sys.Fs.remove_tree("$root/dir")?
-        let r_gone = read_changes(root, [s.tree.stale_files(dir, ["f_1.bin"])])
+        let r_gone = read_changes(root, [stale_files(s.tree, dir, ["f_1.bin"])])
         assert r_gone.fresh.len() == 1 && r_gone.fresh[0].gone
         assert apply_changes_detailed(mut s.tree, move r_gone.fresh).changed == 1
         assert fingerprint(s.tree) == fingerprint(scan(root))
@@ -1120,5 +1120,615 @@ test "catalog file reuse under an ordinary category never reports an unrelated f
         assert s.tree.nodes[slot].name == "unrelated"
         assert s.findings.is_empty()
         assert_findings_match(s)
+    }
+}
+
+priv fn wide_ref_child_order(nodes: Vec<Node>, a: u64, b: u64) -> Ordering {
+    let tail_a = nodes[a].kind == Kind.Other && is_remainder(nodes[a].name)
+    let tail_b = nodes[b].kind == Kind.Other && is_remainder(nodes[b].name)
+    if tail_a != tail_b { return if tail_a { .Greater } else { .Less } }
+    nodes[b].size.cmp(nodes[a].size)
+}
+
+priv fn wide_ref_seq_patch_targeted(mut tree: Tree, ix: u64, move files: Vec<FilePatch>) {
+    if files.is_empty() { return }
+    tree.nodes[ix].exclusive = false
+    let deduped: Vec<FilePatch> = if files.len() <= 1 { move files } else {
+        let seen: Map<str, u64> = Map.new()
+        let out: Vec<FilePatch> = []
+        for p in move files {
+            if seen.lookup_str(p.name) is .Some(pos) { out[pos] = move p }
+            else {
+                let pos = out.len()
+                seen.insert(p.name.clone(), pos)
+                out.push(move p)
+            }
+        }
+        out
+    }
+    let matched: Vec<Option<u64>> = Vec.filled(deduped.len(), .None)
+    for i in 0..deduped.len() {
+        for c in tree.nodes[ix].children {
+            if tree.nodes[c].name == deduped[i].name { matched[i] = .Some(c); break }
+        }
+    }
+    let newly_freed: Vec<u64> = []
+    let idx: u64 = 0
+    for p in move deduped {
+        let existing = matched[idx]
+        idx += 1
+        if existing is .Some(c) {
+            if tree.nodes[c].parent != .Some(ix) || tree.nodes[c].kind != Kind.File { continue }
+            if !p.present {
+                tree.nodes[ix].size = tree.nodes[ix].size.saturating_sub(tree.nodes[c].size)
+                tree.nodes[ix].items = tree.nodes[ix].items.saturating_sub(tree.nodes[c].items)
+                let ch = std.mem.take(mut tree.nodes[ix].children)
+                let len = ch.len()
+                let pos = len
+                for i in 0..len { if ch[i] == c { pos = i; break } }
+                if pos < len {
+                    for i in pos + 1..len { ch[i - 1] = ch[i] }
+                    let _ = ch.pop() ?? 0
+                }
+                tree.nodes[ix].children = move ch
+                reclaim_subtree(mut tree.nodes, c, mut newly_freed, mut tree.hardlink_dirs, mut tree.dir_own)
+            } else {
+                tree.nodes[c].exclusive = false
+                let prev = tree.nodes[c].size
+                if prev != p.size {
+                    tree.nodes[ix].size = tree.nodes[ix].size.saturating_sub(prev) + p.size
+                    tree.nodes[c].size = p.size
+                    let ch = std.mem.take(mut tree.nodes[ix].children)
+                    let len = ch.len()
+                    let pos = len
+                    for i in 0..len { if ch[i] == c { pos = i; break } }
+                    if pos < len {
+                        while pos > 0 && wide_ref_child_order(tree.nodes, ch[pos - 1], c) == .Greater {
+                            ch[pos] = ch[pos - 1]
+                            pos -= 1
+                        }
+                        while pos + 1 < len && wide_ref_child_order(tree.nodes, c, ch[pos + 1]) == .Greater {
+                            ch[pos] = ch[pos + 1]
+                            pos += 1
+                        }
+                        ch[pos] = c
+                    }
+                    tree.nodes[ix].children = move ch
+                }
+            }
+        } else if p.present {
+            let node = Node { name: p.name, size: p.size, kind: .File, parent: .Some(ix), items: 1 }
+            let c = alloc_node(mut tree.nodes, mut tree.free_list, move node)
+            tree.nodes[ix].size += p.size
+            tree.nodes[ix].items += 1
+            let ch = std.mem.take(mut tree.nodes[ix].children)
+            let lo: u64 = 0
+            let hi = ch.len()
+            while lo < hi {
+                let mid = lo + (hi - lo) / 2
+                if wide_ref_child_order(tree.nodes, ch[mid], c) == .Greater { hi = mid } else { lo = mid + 1 }
+            }
+            ch.push(c)
+            let i = ch.len() - 1
+            while i > lo { ch[i] = ch[i - 1]; i -= 1 }
+            ch[lo] = c
+            tree.nodes[ix].children = move ch
+        }
+    }
+}
+
+priv fn wide_ref_assert_patch_exact(base: Tree, ix: u64, patches: Vec<FilePatch>) {
+    let got = base.clone()
+    let want = base.clone()
+    let freed: Vec<u64> = []
+    let delta = StructuralDelta {}
+    patch_targeted(mut got, ix, patches.clone(), mut freed, Set.new(), mut delta)
+    wide_ref_seq_patch_targeted(mut want, ix, patches.clone())
+    assert got.nodes[ix].children == want.nodes[ix].children
+    assert got.nodes[ix].size == want.nodes[ix].size
+    assert got.nodes[ix].items == want.nodes[ix].items
+    for c in got.nodes[ix].children {
+        assert got.nodes[c].name == want.nodes[c].name
+        assert got.nodes[c].size == want.nodes[c].size
+        assert got.nodes[c].kind == want.nodes[c].kind
+    }
+}
+
+test "wide targeted patch matches sequential reference bit-exact across ties, remainders, adds, deletes, grows and shrinks" {
+    // Root tree with tied file sizes, a subdir, a non-remainder .Other ("macOS"), and two trailing remainder slices.
+    let root_nodes: Vec<Node> = [Node { name: "Startup", kind: .Dir, size: 0, items: 0 }]
+    let total: u64 = 0
+    let file_sizes: Vec<u64> = [500, 400, 400, 300, 300, 300, 200, 200, 100, 100, 50, 10]
+    for i in 0..file_sizes.len() {
+        let c = root_nodes.len()
+        root_nodes[0].children.push(c)
+        root_nodes.push(Node { name: "f_$i.bin", kind: .File, size: file_sizes[i], parent: .Some(0), items: 1 })
+        total += file_sizes[i]
+    }
+    let dir_c = root_nodes.len()
+    root_nodes[0].children.push(dir_c)
+    root_nodes.push(Node { name: "subdir", kind: .Dir, size: 250, parent: .Some(0), items: 1 })
+    total += 250
+    let sys_c = root_nodes.len()
+    root_nodes[0].children.push(sys_c)
+    root_nodes.push(Node { name: "macOS", kind: .Other, size: 350, parent: .Some(0), items: 0 })
+    total += 350
+    let rem1 = root_nodes.len()
+    root_nodes[0].children.push(rem1)
+    root_nodes.push(Node { name: NOT_READABLE.clone(), kind: .Other, size: 9999, parent: .Some(0), items: 0 })
+    total += 9999
+    let rem2 = root_nodes.len()
+    root_nodes[0].children.push(rem2)
+    root_nodes.push(Node { name: SNAPSHOTS_AND_UNREADABLE.clone(), kind: .Other, size: 7777, parent: .Some(0), items: 0 })
+    total += 7777
+    root_nodes[0].size = total
+    root_nodes[0].items = file_sizes.len() + 1
+    sort_children(mut root_nodes, 0)
+    let root_tree = Tree { root_path: "/Data", nodes: root_nodes }
+
+    // 1. Single-file fast paths at root with remainders: grow to tie, shrink to tie, delete, add, unchanged, missing, non-file.
+    wide_ref_assert_patch_exact(root_tree, 0, [FilePatch { name: "f_11.bin", present: true, size: 300 }])
+    wide_ref_assert_patch_exact(root_tree, 0, [FilePatch { name: "f_0.bin", present: true, size: 300 }])
+    wide_ref_assert_patch_exact(root_tree, 0, [FilePatch { name: "f_0.bin", present: true, size: 0 }])
+    wide_ref_assert_patch_exact(root_tree, 0, [FilePatch { name: "f_11.bin", present: true, size: 99999 }])
+    wide_ref_assert_patch_exact(root_tree, 0, [FilePatch { name: "f_4.bin", present: false }])
+    wide_ref_assert_patch_exact(root_tree, 0, [FilePatch { name: "new_tie.bin", present: true, size: 300 }])
+    wide_ref_assert_patch_exact(root_tree, 0, [FilePatch { name: "new_zero.bin", present: true, size: 0 }])
+    wide_ref_assert_patch_exact(root_tree, 0, [FilePatch { name: "f_3.bin", present: true, size: 300 }])
+    wide_ref_assert_patch_exact(root_tree, 0, [FilePatch { name: "absent.bin", present: false }])
+    wide_ref_assert_patch_exact(root_tree, 0, [FilePatch { name: "subdir", present: true, size: 999 }])
+    wide_ref_assert_patch_exact(root_tree, 0, [FilePatch { name: NOT_READABLE.clone(), present: false }])
+
+    // 2. Multi-file tie-breaking stress: grow-before-shrink, shrink-before-grow, double-shrink, double-grow, add+grow+shrink on exact same size!
+    wide_ref_assert_patch_exact(root_tree, 0, [
+        FilePatch { name: "f_11.bin", present: true, size: 300 },
+        FilePatch { name: "f_0.bin", present: true, size: 300 },
+        FilePatch { name: "f_1.bin", present: true, size: 300 },
+        FilePatch { name: "f_10.bin", present: true, size: 300 },
+        FilePatch { name: "added_a.bin", present: true, size: 300 },
+        FilePatch { name: "f_4.bin", present: false },
+        FilePatch { name: "added_b.bin", present: true, size: 300 },
+        FilePatch { name: "f_2.bin", present: true, size: 300 },
+    ])
+    wide_ref_assert_patch_exact(root_tree, 0, [
+        FilePatch { name: "f_0.bin", present: true, size: 300 },
+        FilePatch { name: "f_11.bin", present: true, size: 300 },
+        FilePatch { name: "f_1.bin", present: true, size: 200 },
+        FilePatch { name: "f_10.bin", present: true, size: 200 },
+        FilePatch { name: "f_6.bin", present: false },
+        FilePatch { name: "f_7.bin", present: false },
+        FilePatch { name: "added_c.bin", present: true, size: 200 },
+        FilePatch { name: "f_11.bin", present: true, size: 200 }, // duplicate name overrides earlier patch
+    ])
+
+    // 3. Randomized multi-op stress (K = 1..20) on a 256-file non-root dir with ties and duplicates.
+    let sub_nodes: Vec<Node> = [
+        Node { name: "root", kind: .Dir, size: 0, children: [1], items: 256 },
+        Node { name: "wide", kind: .Dir, size: 0, parent: .Some(0), items: 256 },
+    ]
+    let sub_tot: u64 = 0
+    for i in 0..256 {
+        let c = sub_nodes.len()
+        let sz = ((256 - i) / 8) * 4096
+        sub_tot += sz
+        sub_nodes[1].children.push(c)
+        sub_nodes.push(Node { name: "item_$i.dat", kind: .File, size: sz, parent: .Some(1), items: 1 })
+    }
+    sub_nodes[0].size = sub_tot
+    sub_nodes[1].size = sub_tot
+    let seed: u64 = 0x10AE_F00D_7777_1234
+    let cur_got = Tree { root_path: "/sub", nodes: sub_nodes.clone() }
+    let cur_want = Tree { root_path: "/sub", nodes: sub_nodes }
+    for round in 0..40 {
+        let k = 1 + (lcg_next(mut seed) % 20)
+        let batch: Vec<FilePatch> = []
+        for j in 0..k {
+            let pick = lcg_next(mut seed) % 280
+            let name = if pick < 256 { "item_$pick.dat" } else { "extra_${round}_${j}.dat" }
+            let op = lcg_next(mut seed) % 5
+            if op == 0 {
+                batch.push(FilePatch { name, present: false })
+            } else {
+                let sz = (lcg_next(mut seed) % 36) * 4096
+                batch.push(FilePatch { name, present: true, size: sz })
+            }
+        }
+        let freed: Vec<u64> = []
+        let delta = StructuralDelta {}
+        patch_targeted(mut cur_got, 1, batch.clone(), mut freed, Set.new(), mut delta)
+        wide_ref_seq_patch_targeted(mut cur_want, 1, batch)
+        assert cur_got.nodes[1].children == cur_want.nodes[1].children
+        assert cur_got.nodes[1].size == cur_want.nodes[1].size
+        assert cur_got.nodes[1].items == cur_want.nodes[1].items
+    }
+}
+
+test "wide targeted parent patches respect earlier child edits in the same batch" {
+    let base = Tree { root_path: "/mixed", nodes: [
+        Node { name: "mixed", kind: .Dir, children: [1, 2, 3, 4], size: 330, items: 4 },
+        Node { name: "a", kind: .File, parent: .Some(0), size: 100, items: 1 },
+        Node { name: "b", kind: .Dir, parent: .Some(0), children: [5], size: 90, items: 1 },
+        Node { name: "c", kind: .File, parent: .Some(0), size: 80, items: 1 },
+        Node { name: "d", kind: .File, parent: .Some(0), size: 60, items: 1 },
+        Node { name: "inside", kind: .File, parent: .Some(2), size: 90, items: 1 },
+    ] }
+    let child = Fresh { ix: 2, targeted: true, files: [
+        FilePatch { name: "inside", present: true, size: 10 },
+    ] }
+    let grow = FilePatch { name: "d", present: true, size: 80 }
+    let shrink = FilePatch { name: "a", present: true, size: 80 }
+    let add = FilePatch { name: "e", present: true, size: 80 }
+    let batches: Vec<Vec<FilePatch>> = [
+        [grow.clone()], [shrink.clone()], [add.clone()], [grow.clone(), add.clone()], [shrink, grow, add],
+    ]
+    for earlier in [child, Fresh { ix: 2, gone: true }] {
+        for batch in batches {
+            let parent = Fresh { ix: 0, targeted: true, files: batch.clone() }
+            let together = base.clone()
+            let split = base.clone()
+            let _ = apply_changes_detailed(mut together, [earlier.clone(), parent.clone()])
+            let _ = apply_changes_detailed(mut split, [earlier.clone()])
+            let _ = apply_changes_detailed(mut split, [parent.clone()])
+            assert together.nodes[0].children == split.nodes[0].children
+            assert together.nodes[0].size == split.nodes[0].size
+            assert together.nodes[0].items == split.nodes[0].items
+        }
+    }
+}
+
+priv fn wide_ref_make_session(n_files: u64) -> Session {
+    let nodes: Vec<Node> = Vec.with_capacity(n_files + 8)
+    nodes.push(Node { name: "root", kind: .Dir, size: 0, children: [1], items: n_files })
+    nodes.push(Node { name: "wide", kind: .Dir, size: 0, parent: .Some(0), items: n_files })
+    let tot: u64 = 0
+    for i in 0..n_files {
+        let c = nodes.len()
+        let sz = (n_files - i) * 4096
+        tot += sz
+        nodes[1].children.push(c)
+        nodes.push(Node { name: "f_$i.bin", kind: .File, size: sz, parent: .Some(1), items: 1 })
+    }
+    // Add two subdirs, an ASCII mixed-case file, and an existing Unicode file.
+    for extra in [("sub_a", Kind.Dir), ("sub_b", Kind.Dir), ("Report.PDF", Kind.File), ("café.txt", Kind.File)] {
+        let c = nodes.len()
+        nodes[1].children.push(c)
+        nodes.push(Node { name: extra.0.clone(), kind: extra.1, size: 4096, parent: .Some(1), items: 1 })
+        tot += 4096
+    }
+    nodes[0].size = tot
+    nodes[1].size = tot
+    Session { root: "/wroot", tree: Tree { root_path: "/wroot", nodes } }
+}
+
+test "wide Session.refresh coalescing handles K=1, 16, 17, 100 and subdir, case, unicode, hardlink, dir_own, admin escalations" {
+    provide { RealTime, Darwin, UserHome("/wroot"), std.sys.Host, std.os.Libc } {
+        let w = Worker.new()
+        defer Worker.release(move w)
+        defer w.shutdown()
+
+        // 1. K = 1 targeted file.
+        let s = wide_ref_make_session(2000)
+        let _ = s.file_changes.insert("/wroot/wide/f_42.bin")
+        s.refresh(w, 1000)
+        let .Ok(r1) = w.requests.try_recv() else { assert false; return }
+        let .Refresh { stale: st1, .. } = r1.action else { assert false; return }
+        assert st1.len() == 1 && st1[0].ix == 1 && st1[0].files == ["f_42.bin"]
+        assert st1[0].known_dirs.len() == 2 && st1[0].known_dirs.contains("sub_a") && st1[0].known_dirs.contains("sub_b")
+
+        // 2. K = 16 unique files (including an existing Unicode file) -> stays targeted!
+        s.refreshing = false
+        for i in 0..15 { let _ = s.file_changes.insert("/wroot/wide/f_$i.bin") }
+        let _ = s.file_changes.insert("/wroot/wide/café.txt")
+        s.refresh(w, 2000)
+        let .Ok(r16) = w.requests.try_recv() else { assert false; return }
+        let .Refresh { stale: st16, .. } = r16.action else { assert false; return }
+        assert st16.len() == 1 && st16[0].ix == 1 && st16[0].files.len() == 16
+        assert st16[0].known_dirs.len() == 2
+
+        // 3. K = 17 and K = 100 unique files -> promoted to full refresh (files.is_empty()).
+        for burst_k in [17u64, 100] {
+            s.refreshing = false
+            for i in 0..burst_k { let _ = s.file_changes.insert("/wroot/wide/f_$i.bin") }
+            s.refresh(w, 3000 + burst_k)
+            let .Ok(rb) = w.requests.try_recv() else { assert false; return }
+            let .Refresh { stale: stb, .. } = rb.action else { assert false; return }
+            assert stb.len() == 1 && stb[0].ix == 1 && stb[0].files.is_empty()
+            assert stb[0].known_dirs.len() == 2
+        }
+
+        // 4. Existing subdir among 16 files -> escalated to full refresh.
+        s.refreshing = false
+        for i in 0..15 { let _ = s.file_changes.insert("/wroot/wide/f_$i.bin") }
+        let _ = s.file_changes.insert("/wroot/wide/sub_a")
+        s.refresh(w, 4000)
+        let .Ok(rdir) = w.requests.try_recv() else { assert false; return }
+        let .Refresh { stale: stdir, .. } = rdir.action else { assert false; return }
+        assert stdir.len() == 1 && stdir[0].ix == 1 && stdir[0].files.is_empty()
+
+        // 5. Case-only collision ("report.pdf" vs "Report.PDF") among 16 files -> escalated to full refresh.
+        s.refreshing = false
+        for i in 0..15 { let _ = s.file_changes.insert("/wroot/wide/f_$i.bin") }
+        let _ = s.file_changes.insert("/wroot/wide/report.pdf")
+        s.refresh(w, 5000)
+        let .Ok(rcase) = w.requests.try_recv() else { assert false; return }
+        let .Refresh { stale: stcase, .. } = rcase.action else { assert false; return }
+        assert stcase.len() == 1 && stcase[0].ix == 1 && stcase[0].files.is_empty()
+
+        // 6. Newly appearing non-ASCII filename ("naïve.txt") -> escalated to full refresh.
+        s.refreshing = false
+        let _ = s.file_changes.insert("/wroot/wide/f_0.bin")
+        let _ = s.file_changes.insert("/wroot/wide/naïve.txt")
+        s.refresh(w, 6000)
+        let .Ok(runi) = w.requests.try_recv() else { assert false; return }
+        let .Refresh { stale: stuni, .. } = runi.action else { assert false; return }
+        assert stuni.len() == 1 && stuni[0].ix == 1 && stuni[0].files.is_empty()
+
+        // 7. Missing parent (new subdir) repeated twice exercises negative parent cache -> refreshes parent dir (ix=1).
+        s.refreshing = false
+        let _ = s.file_changes.insert("/wroot/wide/brand_new_dir/a.txt")
+        let _ = s.file_changes.insert("/wroot/wide/brand_new_dir/b.txt")
+        s.refresh(w, 7000)
+        let .Ok(rmiss) = w.requests.try_recv() else { assert false; return }
+        let .Refresh { stale: stmiss, .. } = rmiss.action else { assert false; return }
+        assert stmiss.len() == 1 && stmiss[0].ix == 1 && stmiss[0].files.is_empty()
+
+        // 8. dir_own and hardlink_dirs force full refresh.
+        s.refreshing = false
+        s.tree.dir_own.insert(1, 4096)
+        let _ = s.file_changes.insert("/wroot/wide/f_1.bin")
+        s.refresh(w, 8000)
+        let .Ok(rown) = w.requests.try_recv() else { assert false; return }
+        let .Refresh { stale: stown, .. } = rown.action else { assert false; return }
+        assert stown.len() == 1 && stown[0].files.is_empty()
+        let _ = s.tree.dir_own.remove(1)
+
+        s.refreshing = false
+        let _ = s.tree.hardlink_dirs.insert(1)
+        let _ = s.file_changes.insert("/wroot/wide/f_1.bin")
+        s.refresh(w, 9000)
+        let .Ok(rhl) = w.requests.try_recv() else { assert false; return }
+        let .Refresh { stale: sthl, .. } = rhl.action else { assert false; return }
+        assert sthl.len() == 1 && sthl[0].files.is_empty()
+        let _ = s.tree.hardlink_dirs.remove(1)
+
+        // 9. Project marker targeted patch sets structural = true.
+        let sum_marker = apply_changes_detailed(mut s.tree, [Fresh { ix: 1, targeted: true, files: [
+            FilePatch { name: "package.json", present: true, size: 512 },
+        ] }])
+        assert sum_marker.changed == 1 && sum_marker.structural
+
+        // 10. Admin-protected targeted folder is skipped and marks session out_of_date.
+        s.refreshing = false
+        s.out_of_date = false
+        s.admin_paths = ["/wroot/wide"]
+        let _ = s.file_changes.insert("/wroot/wide/f_1.bin")
+        s.refresh(w, 10000)
+        assert s.out_of_date && !s.refreshing && w.requests.try_recv().is_err()
+    }
+}
+
+test "FiFast Session.splice incremental FindingsIndex has exact parity across excluded, marker, target, bundle, catalog, and batch cases" {
+    provide { RealTime, Darwin, std.sys.Host, std.os.Libc } {
+        let tmp = std.r#test.TempDir.with_prefix("petal-pr-fi-splice")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = project_fixture(tmp.path())?
+        defer close_fixture(root)
+        for rel in ["work/proj_js", "work/proj_rust", "work/proj_rust/target/nested_js",
+                    "work/renamed_proj", "work/batch_rust", "work/batch_rust/target/sub",
+                    "Library/Caches/Homebrew"] {
+            std.sys.Fs.make_dir_all("$root/$rel")?
+        }
+
+        provide { UserHome(root.clone()) } {
+            let nodes: Vec<Node> = [Node { name: display_name(root), kind: .Dir, size: 0 }]
+            let lib = fi_fast_add_node(mut nodes, 0, "Library", .Dir, 0)
+            let caches = fi_fast_add_node(mut nodes, lib, "Caches", .Dir, 0)
+            let _ = fi_fast_add_node(mut nodes, caches, "base.bin", .File, MIN_SIZE)
+            let apps = fi_fast_add_node(mut nodes, 0, "Applications", .Dir, 0)
+            let hidden = fi_fast_add_node(mut nodes, 0, ".hidden", .Dir, 0)
+            let work = fi_fast_add_node(mut nodes, 0, "work", .Dir, 0)
+
+            // JS project starting with package.json + yarn.lock but NO node_modules yet.
+            let proj_js = fi_fast_add_node(mut nodes, work, "proj_js", .Dir, 0)
+            let _ = fi_fast_add_node(mut nodes, proj_js, "package.json", .File, 512)
+            let _ = fi_fast_add_node(mut nodes, proj_js, "yarn.lock", .File, 512)
+
+            // Rust dir starting with target/ containing nested JS + nested .git, NO Cargo.toml yet.
+            let proj_rust = fi_fast_add_node(mut nodes, work, "proj_rust", .Dir, 0)
+            let pr_tgt = fi_fast_add_node(mut nodes, proj_rust, "target", .Dir, 0)
+            let _ = fi_fast_add_node(mut nodes, pr_tgt, "artifact.o", .File, MIN_SIZE)
+            let njs = fi_fast_add_node(mut nodes, pr_tgt, "nested_js", .Dir, 0)
+            let _ = fi_fast_add_node(mut nodes, njs, "package.json", .File, 512)
+            let _ = fi_fast_add_node(mut nodes, njs, "bun.lock", .File, 512)
+            let njs_nm = fi_fast_add_node(mut nodes, njs, "node_modules", .Dir, 0)
+            let _ = fi_fast_add_node(mut nodes, njs_nm, "a.js", .File, MIN_SIZE)
+            let njs_git = fi_fast_add_node(mut nodes, njs, ".git", .Dir, 0)
+            let njs_objs = fi_fast_add_node(mut nodes, njs_git, "objects", .Dir, 0)
+            let njs_aa = fi_fast_add_node(mut nodes, njs_objs, "aa", .Dir, 0)
+            let _ = fi_fast_add_node(mut nodes, njs_aa, "1234", .File, MIN_SIZE)
+
+            // Batch test dir: has target/sub, no Cargo.toml yet.
+            let batch_rust = fi_fast_add_node(mut nodes, work, "batch_rust", .Dir, 0)
+            let br_tgt = fi_fast_add_node(mut nodes, batch_rust, "target", .Dir, 0)
+            let br_sub = fi_fast_add_node(mut nodes, br_tgt, "sub", .Dir, 0)
+
+            fi_fast_propagate(mut nodes)
+            let s = Session { root: root.clone(), tree: Tree { root_path: root.clone(), nodes } }
+            s.rebuild_findings()
+            fi_fast_assert_session_parity(s)
+
+            // 1. Subdir created inside excluded areas (Library/Caches, Applications, .hidden)
+            //    including a fake project inside Library/Caches AND a real catalog subdir Homebrew.
+            s.splice(FoldersRead { fresh: [
+                Fresh { ix: caches, nodes: [
+                    Node { name: "Caches", kind: .Dir, size: 0 },
+                    Node { name: "base.bin", kind: .File, size: MIN_SIZE, parent: .Some(0), items: 1 },
+                    Node { name: "Homebrew", kind: .Dir, size: 0, parent: .Some(0) },
+                    Node { name: "bottle.tar", kind: .File, size: MIN_SIZE, parent: .Some(2), items: 1 },
+                    Node { name: "fake_proj", kind: .Dir, size: 0, parent: .Some(0) },
+                    Node { name: ".git", kind: .Dir, size: 0, parent: .Some(4) },
+                ] },
+                Fresh { ix: apps, nodes: [
+                    Node { name: "Applications", kind: .Dir, size: 0 },
+                    Node { name: "sub", kind: .Dir, size: 0, parent: .Some(0) },
+                    Node { name: ".git", kind: .Dir, size: 0, parent: .Some(1) },
+                ] },
+                Fresh { ix: hidden, nodes: [
+                    Node { name: ".hidden", kind: .Dir, size: 0 },
+                    Node { name: "sub", kind: .Dir, size: 0, parent: .Some(0) },
+                    Node { name: ".git", kind: .Dir, size: 0, parent: .Some(1) },
+                ] },
+            ] }, .None)
+            fi_fast_assert_session_parity(s)
+
+            // 2. Create node_modules & .git in proj_js where package.json + yarn.lock already exist.
+            s.splice(FoldersRead { fresh: [Fresh { ix: proj_js, nodes: [
+                Node { name: "proj_js", kind: .Dir, size: 0 },
+                Node { name: "package.json", kind: .File, size: 512, parent: .Some(0), items: 1 },
+                Node { name: "yarn.lock", kind: .File, size: 512, parent: .Some(0), items: 1 },
+                Node { name: "node_modules", kind: .Dir, size: 0, parent: .Some(0) },
+                Node { name: "pkg.js", kind: .File, size: MIN_SIZE, parent: .Some(3), items: 1 },
+                Node { name: ".git", kind: .Dir, size: 0, parent: .Some(0) },
+                Node { name: "objects", kind: .Dir, size: 0, parent: .Some(5) },
+                Node { name: "ab", kind: .Dir, size: 0, parent: .Some(6) },
+                Node { name: "obj1", kind: .File, size: MIN_SIZE, parent: .Some(7), items: 1 },
+            ] }] }, .None)
+            let js_nm_ix = s.tree.find("$root/work/proj_js/node_modules") ?? 0
+            let js_git_ix = s.tree.find("$root/work/proj_js/.git") ?? 0
+            assert s.findings_index.modules.contains(js_nm_ix)
+            assert s.findings_index.gits.contains(js_git_ix)
+            fi_fast_assert_session_parity(s)
+
+            // 3. Subdir created inside indexed node_modules & .git -> skipped cleanly.
+            s.splice(FoldersRead { fresh: [
+                Fresh { ix: js_nm_ix, nodes: [
+                    Node { name: "node_modules", kind: .Dir, size: 0 },
+                    Node { name: "pkg.js", kind: .File, size: MIN_SIZE, parent: .Some(0), items: 1 },
+                    Node { name: "inner", kind: .Dir, size: 0, parent: .Some(0) },
+                    Node { name: ".git", kind: .Dir, size: 0, parent: .Some(2) },
+                ] },
+            ] }, .None)
+            fi_fast_assert_session_parity(s)
+
+            // 4. Add Cargo.toml via targeted patch to proj_rust -> hides nested_js node_modules & .git, adds pr_tgt!
+            assert s.findings_index.modules.contains(njs_nm)
+            assert s.findings_index.gits.contains(njs_git)
+            assert !s.findings_index.targets.contains(pr_tgt)
+            s.splice(FoldersRead { fresh: [Fresh { ix: proj_rust, targeted: true, files: [
+                FilePatch { name: "Cargo.toml", present: true, size: 512 },
+            ] }] }, .None)
+            assert s.findings_index.targets.contains(pr_tgt)
+            assert !s.findings_index.modules.contains(njs_nm)
+            assert !s.findings_index.gits.contains(njs_git)
+            fi_fast_assert_session_parity(s)
+
+            // 5. Remove Cargo.toml via targeted patch -> removes pr_tgt, re-exposes nested_js node_modules & .git!
+            s.splice(FoldersRead { fresh: [Fresh { ix: proj_rust, targeted: true, files: [
+                FilePatch { name: "Cargo.toml", present: false },
+            ] }] }, .None)
+            assert !s.findings_index.targets.contains(pr_tgt)
+            assert s.findings_index.modules.contains(njs_nm)
+            assert s.findings_index.gits.contains(njs_git)
+            fi_fast_assert_session_parity(s)
+
+            // 6. Add Cargo.toml via full patch (with known_dirs: ["target"]) -> hides nested again.
+            s.splice(FoldersRead { fresh: [Fresh { ix: proj_rust, known_dirs: ["target"], nodes: [
+                Node { name: "proj_rust", kind: .Dir, size: 0 },
+                Node { name: "Cargo.toml", kind: .File, size: 512, parent: .Some(0), items: 1 },
+            ] }] }, .None)
+            assert s.findings_index.targets.contains(pr_tgt)
+            assert !s.findings_index.modules.contains(njs_nm)
+            fi_fast_assert_session_parity(s)
+
+            // 7. Create a .app bundle inside work/ containing node_modules & .git + a renamed_proj folder with .git.
+            s.splice(FoldersRead { fresh: [Fresh { ix: work, known_dirs: ["proj_js", "proj_rust", "batch_rust"], nodes: [
+                Node { name: "work", kind: .Dir, size: 0 },
+                Node { name: "Release.app", kind: .Dir, size: 0, parent: .Some(0) },
+                Node { name: "Contents", kind: .Dir, size: 0, parent: .Some(1) },
+                Node { name: ".git", kind: .Dir, size: 0, parent: .Some(2) },
+                Node { name: "renamed_proj", kind: .Dir, size: 0, parent: .Some(0) },
+                Node { name: "package.json", kind: .File, size: 256, parent: .Some(4), items: 1 },
+                Node { name: "pnpm-lock.yaml", kind: .File, size: 256, parent: .Some(4), items: 1 },
+                Node { name: "node_modules", kind: .Dir, size: 0, parent: .Some(4) },
+                Node { name: "big.js", kind: .File, size: MIN_SIZE, parent: .Some(7), items: 1 },
+                Node { name: "empty_sub", kind: .Dir, size: 0, parent: .Some(0) },
+            ] }] }, .None)
+            let ren_nm = s.tree.find("$root/work/renamed_proj/node_modules") ?? 0
+            assert ren_nm != 0 && s.findings_index.modules.contains(ren_nm)
+            fi_fast_assert_session_parity(s)
+
+            // 8. Delete Release.app and empty_sub + remove package.json from proj_js via targeted patch.
+            s.splice(FoldersRead { fresh: [
+                Fresh { ix: work, known_dirs: ["proj_js", "proj_rust", "batch_rust", "renamed_proj"], nodes: [
+                    Node { name: "work", kind: .Dir, size: 0 },
+                ] },
+                Fresh { ix: proj_js, targeted: true, files: [
+                    FilePatch { name: "package.json", present: false },
+                ] },
+            ] }, .None)
+            assert !s.findings_index.modules.contains(js_nm_ix)
+            fi_fast_assert_session_parity(s)
+
+            // 9. Multi-Fresh batch where child (batch_rust/target/sub) adds .git AND parent (batch_rust)
+            //    adds Cargo.toml in the SAME batch (child listed BEFORE parent!).
+            s.splice(FoldersRead { fresh: [
+                Fresh { ix: br_sub, nodes: [
+                    Node { name: "sub", kind: .Dir, size: 0 },
+                    Node { name: ".git", kind: .Dir, size: 0, parent: .Some(0) },
+                ] },
+                Fresh { ix: batch_rust, targeted: true, files: [
+                    FilePatch { name: "Cargo.toml", present: true, size: 256 },
+                ] },
+            ] }, .None)
+            assert s.findings_index.targets.contains(br_tgt)
+            let br_sub_git = s.tree.find("$root/work/batch_rust/target/sub/.git") ?? 0
+            assert br_sub_git != 0 && !s.findings_index.gits.contains(br_sub_git)
+            fi_fast_assert_session_parity(s)
+
+            // 10. Recursive replacement of a non-root project folder (renamed_proj).
+            let ren_ix = s.tree.find("$root/work/renamed_proj") ?? 0
+            s.splice(FoldersRead { fresh: [Fresh { ix: ren_ix, recursive: true, nodes: [
+                Node { name: "renamed_proj", kind: .Dir, size: 0 },
+                Node { name: "Cargo.toml", kind: .File, size: 256, parent: .Some(0), items: 1 },
+                Node { name: "target", kind: .Dir, size: 0, parent: .Some(0) },
+                Node { name: "out.o", kind: .File, size: MIN_SIZE, parent: .Some(2), items: 1 },
+            ] }] }, .None)
+            assert !s.findings_index.modules.contains(ren_nm)
+            let ren_tgt = s.tree.find("$root/work/renamed_proj/target") ?? 0
+            assert ren_tgt != 0 && s.findings_index.targets.contains(ren_tgt)
+            fi_fast_assert_session_parity(s)
+
+            // 11. Gone on Homebrew catalog dir and gone on proj_js/.git.
+            let hb_ix = s.tree.find("$root/Library/Caches/Homebrew") ?? 0
+            s.splice(FoldersRead { fresh: [
+                Fresh { ix: hb_ix, gone: true },
+                Fresh { ix: js_git_ix, gone: true },
+            ] }, .None)
+            assert !s.findings_index.gits.contains(js_git_ix)
+            fi_fast_assert_session_parity(s)
+
+            // 12. Root-is-project (ix == 0) structural splices (add/remove Cargo.toml + new target).
+            let rtmp = std.r#test.TempDir.with_prefix("petal-pr-fi-splice-root")?
+            defer std.r#test.TempDir.close_quiet(move rtmp)
+            let rroot = project_fixture(rtmp.path())?
+            defer close_fixture(rroot)
+            let rs = Session { root: rroot.clone(), tree: Tree { root_path: rroot.clone(), nodes: [
+                Node { name: display_name(rroot), kind: .Dir, size: 0 },
+            ] } }
+            rs.rebuild_findings()
+            rs.splice(FoldersRead { fresh: [Fresh { ix: 0, nodes: [
+                Node { name: display_name(rroot), kind: .Dir, size: 0 },
+                Node { name: "Cargo.toml", kind: .File, size: 128, parent: .Some(0), items: 1 },
+                Node { name: "target", kind: .Dir, size: 0, parent: .Some(0) },
+                Node { name: "bin", kind: .File, size: MIN_SIZE, parent: .Some(2), items: 1 },
+            ] }] }, .None)
+            assert rs.findings_index.targets.len() == 1
+            fi_fast_assert_session_parity(rs)
+            rs.splice(FoldersRead { fresh: [Fresh { ix: 0, targeted: true, files: [
+                FilePatch { name: "Cargo.toml", present: false },
+            ] }] }, .None)
+            assert rs.findings_index.targets.is_empty()
+            fi_fast_assert_session_parity(rs)
+        }
     }
 }
