@@ -5,6 +5,15 @@ pub struct TrashReply { failed: Vec<u64> = [], reason: str = "" }
 
 priv const FINDER_CHUNK_SIZE: u64 = 500
 
+// Only complete batches are acknowledged. A cancelled or ambiguous send must
+// never cause another move through the fallback API.
+@derive(std.Json)
+priv struct FinderOutcome {
+    completed: u64 = 0
+    reason: str = ""
+    retryable: bool = false
+}
+
 priv fn has_js_special_byte(text: str) -> bool {
     for i in 0..text.len() {
         let b = text.byte(i)
@@ -49,9 +58,9 @@ priv fn push_js_string(mut out: std.bytes.Bytes, text: str) {
 // POSIX paths, chunked into bounded `core`/`delo` Apple Events whose `furl`
 // descriptors match `POSIX file` without following symlinks or hitting
 // AppleScript's O(N^2) parser and -2706 stack overflow.
-priv fn finder_script_with_chunk(paths: Vec<str>, chunk_size: u64) -> str {
+priv fn finder_script_with_chunk(paths: Vec<str>, chunk_size: u64, ids: Vec<Option<Inode>> = []) -> str {
     let step = if chunk_size == 0 { FINDER_CHUNK_SIZE } else { chunk_size }
-    let cap: u64 = 1024
+    let cap: u64 = 2600 + ids.len() * 28
     for path in paths { cap += path.len() + 4 }
     let out = std.bytes.Bytes.with_capacity(cap)
     out.push_str("(() => {\nObjC.import(\"Foundation\");\nconst paths = [")
@@ -61,7 +70,49 @@ priv fn finder_script_with_chunk(paths: Vec<str>, chunk_size: u64) -> str {
     }
     out.push_str("];\nif (paths.length === 0) return;\nconst AED = $.NSAppleEventDescriptor;\nconst NSURL = $.NSURL;\nconst target = AED.descriptorWithBundleIdentifier(\"com.apple.finder\");\nconst step = ")
     out.push_str("$step")
-    out.push_str(";\nfor (let i = 0; i < paths.length; i += step) {\n  const end = i + step < paths.length ? i + step : paths.length;\n  const list = AED.listDescriptor;\n  for (let j = i; j < end; j++) {\n    list.insertDescriptorAtIndex(AED.descriptorWithFileURL(NSURL.fileURLWithPathIsDirectory(paths[j], false)), 0);\n  }\n  const event = AED.appleEventWithEventClassEventIDTargetDescriptorReturnIDTransactionID(0x636f7265, 0x64656c6f, target, -1, 0);\n  event.setParamDescriptorForKeyword(list, 0x2d2d2d2d);\n  const err = $();\n  const reply = event.sendEventWithOptionsTimeoutError($.NSAppleEventSendDefaultOptions, 120.0, err);\n  if (reply.isNil()) {\n    throw (!err.isNil() && !err.localizedDescription.isNil()) ? err.localizedDescription.js : \"Finder could not move the selection.\";\n  }\n  const errn = reply.paramDescriptorForKeyword(0x6572726e);\n  if (!errn.isNil() && Number(errn.int32Value) !== 0) {\n    const errs = reply.paramDescriptorForKeyword(0x65727273);\n    throw (!errs.isNil() && !errs.stringValue.isNil()) ? errs.stringValue.js : (\"Finder error \" + errn.int32Value);\n  }\n}\n})();\n")
+    out.push_str(";\n")
+    out.push_str("const failure = (completed, code, reason) => JSON.stringify({\n")
+    out.push_str("  completed, reason, retryable: code !== -128 && code !== 3072 && code !== -1712 && code !== 0\n")
+    out.push_str("});\n")
+    // The previous Finder operation may have kept us waiting for minutes.
+    // Preserve all 64 inode bits as decimal text when crossing into JS.
+    out.push_str("const ids = [")
+    for i in 0..ids.len() {
+        if i > 0 { out.push_byte(0x2cu8) }
+        if ids[i] is .Some(id) { out.push_str("\"${id.dev}:${id.ino}\"") }
+        else { out.push_str("null") }
+    }
+    out.push_str("];\nconst files = $.NSFileManager.defaultManager;\nconst dev = $.NSFileSystemNumber, ino = $.NSFileSystemFileNumber;\n")
+    out.push_str("for (let i = 0; i < paths.length; i += step) {\n")
+    out.push_str("  const end = Math.min(i + step, paths.length);\n")
+    out.push_str("  const list = AED.listDescriptor;\n")
+    out.push_str("  for (let j = i; j < end; j++) {\n")
+    out.push_str("    if (ids.length) {\n")
+    out.push_str("      const attrs = files.attributesOfItemAtPathError(paths[j], $());\n")
+    out.push_str("      if (attrs.isNil() || ids[j] !== attrs.objectForKey(dev).stringValue.js + \":\" + attrs.objectForKey(ino).stringValue.js) {\n")
+    out.push_str("        return failure(i, 0, \"The selection changed. Rescan before moving it to the Trash.\");\n")
+    out.push_str("      }\n")
+    out.push_str("    }\n")
+    out.push_str("    list.insertDescriptorAtIndex(AED.descriptorWithFileURL(NSURL.fileURLWithPathIsDirectory(paths[j], false)), 0);\n")
+    out.push_str("  }\n")
+    out.push_str("  const event = AED.appleEventWithEventClassEventIDTargetDescriptorReturnIDTransactionID(0x636f7265, 0x64656c6f, target, -1, 0);\n")
+    out.push_str("  event.setParamDescriptorForKeyword(list, 0x2d2d2d2d);\n")
+    out.push_str("  const err = $();\n")
+    out.push_str("  const reply = event.sendEventWithOptionsTimeoutError($.NSAppleEventSendDefaultOptions, 120.0, err);\n")
+    out.push_str("  if (reply.isNil()) {\n")
+    out.push_str("    if (err.isNil()) return failure(i, 0, \"Finder could not move the selection.\");\n")
+    out.push_str("    const message = err.localizedDescription.isNil() ? \"Finder could not move the selection.\" : err.localizedDescription.js;\n")
+    out.push_str("    return failure(i, Number(err.code), message);\n")
+    out.push_str("  }\n")
+    out.push_str("  const errn = reply.paramDescriptorForKeyword(0x6572726e);\n")
+    out.push_str("  if (!errn.isNil() && Number(errn.int32Value) !== 0) {\n")
+    out.push_str("    const errs = reply.paramDescriptorForKeyword(0x65727273);\n")
+    out.push_str("    const message = (!errs.isNil() && !errs.stringValue.isNil()) ? errs.stringValue.js : (\"Finder error \" + errn.int32Value);\n")
+    out.push_str("    return failure(i, Number(errn.int32Value), message);\n")
+    out.push_str("  }\n")
+    out.push_str("}\n")
+    out.push_str("return JSON.stringify({completed: paths.length, reason: \"\", retryable: false});\n")
+    out.push_str("})();\n")
     std.bytes.Bytes.into_str(move out) ?? ""
 }
 
@@ -69,16 +120,28 @@ priv fn finder_script(paths: Vec<str>) -> str {
     finder_script_with_chunk(paths, FINDER_CHUNK_SIZE)
 }
 
-priv fn via_finder(paths: Vec<str>) -> str needs { std.sys.Process } {
-    if paths.is_empty() { return "" }
+priv fn finder_outcome(result: str, total: u64) -> FinderOutcome {
+    if (try std.json.decode<FinderOutcome>(result)).ok() is .Some(reply) {
+        if reply.completed == total && reply.reason.is_empty() { return reply }
+        if reply.completed < total && reply.completed % FINDER_CHUNK_SIZE == 0 && !reply.reason.is_empty() {
+            return reply
+        }
+    }
+    FinderOutcome { reason: "Finder did not confirm the move. Review the selection before trying again." }
+}
+
+priv fn via_finder(paths: Vec<str>, ids: Vec<Option<Inode>>) -> FinderOutcome needs { std.sys.Process } {
+    if paths.is_empty() { return FinderOutcome {} }
+    if ids.len() != paths.len() {
+        return FinderOutcome { reason: "The selection changed. Rescan before moving it to the Trash." }
+    }
     let cmd = std.sys.command("/usr/bin/osascript")
     cmd.args = ["-l", "JavaScript", "-"]
-    let child = std.sys.spawn_stdin(cmd) ?? return "Couldn’t start Finder automation."
-    let written = try child.write_all(finder_script(paths))
-    let out = std.sys.PipeChild.close(move child) ?? return "Couldn’t get a reply from Finder."
-    if written.is_ok() && out.status == .Code(0) { return "" }
-    if out.stderr.trim().is_empty() { return "Finder could not move the selection." }
-    out.stderr.trim()
+    let child = std.sys.spawn_stdin(cmd) ?? return FinderOutcome { reason: "Couldn’t start Finder automation.", retryable: true }
+    let written = try child.write_all(finder_script_with_chunk(paths, FINDER_CHUNK_SIZE, ids))
+    let out = std.sys.PipeChild.close(move child) ?? return FinderOutcome { reason: "Couldn’t get a reply from Finder." }
+    if written.is_ok() && out.status == .Code(0) { return finder_outcome(out.stdout.trim(), paths.len()) }
+    FinderOutcome { reason: "Finder did not confirm the move. Review the selection before trying again." }
 }
 
 pub bundle DialogServices = { AppKit, objc.AutoreleasePool, objc.Runtime, objc.ObjcArc }
@@ -146,12 +209,22 @@ priv fn trash_parent_matches(path: str, mut checked: Set<str>) -> bool needs { s
     true
 }
 
-priv fn trash_fallback_with(items: Vec<TrashItem>, finder_error: str, trash_one: |str, bool| -> bool from { trash_one }) -> TrashReply
-    needs { std.sys.Fs } {
+// Capture the leaf itself, including symlinks, without resolving its target.
+priv fn trash_identity(path: str) -> Option<Inode> needs { std.os.Libc } {
+    let st = std.os.lstat(path) ?? return .None
+    .Some(Inode { dev: std.sys.stat_dev(st), ino: std.sys.stat_ino(st) })
+}
+
+// A later failed batch cannot authorize moving a new file at an earlier
+// pathname. A failing batch can itself have moved some of its items.
+priv fn trash_fallback_with(items: Vec<TrashItem>, ids: Vec<Option<Inode>>, outcome: FinderOutcome,
+                            trash_one: |str, bool| -> bool from { trash_one }) -> TrashReply
+    needs { std.sys.Fs, std.os.Libc } {
     let failed: Vec<u64> = []
     let reason = ""
     let checked: Set<str> = Set.new()
-    for item in items {
+    for i in outcome.completed..items.len() {
+        let item = items[i]
         if !trash_parent_matches(item.path, mut checked) {
             failed.push(item.ix)
             reason = "The parent folder changed. Rescan before moving the selection."
@@ -160,9 +233,15 @@ priv fn trash_fallback_with(items: Vec<TrashItem>, finder_error: str, trash_one:
         match item_presence(item.path) {
             .Ok(.Gone) => {}
             .Ok(kind) => {
-                if !trash_one(item.path, kind == .Dir) {
+                if !outcome.retryable {
                     failed.push(item.ix)
-                    reason = "Finder and macOS couldn’t move ${item.path}. $finder_error"
+                    reason = outcome.reason.clone()
+                } else if i >= ids.len() || ids[i].is_none() || trash_identity(item.path) != ids[i] {
+                    failed.push(item.ix)
+                    reason = "The selection changed. Rescan before moving it to the Trash."
+                } else if !trash_one(item.path, kind == .Dir) {
+                    failed.push(item.ix)
+                    reason = "Finder and macOS couldn’t move ${item.path}. ${outcome.reason}"
                 }
             }
             .Err(error) => {
@@ -174,11 +253,11 @@ priv fn trash_fallback_with(items: Vec<TrashItem>, finder_error: str, trash_one:
     TrashReply { failed, reason }
 }
 
-// Run Finder automation first; if Finder fails or is denied, fall back to a
-// worker-local NSFileManager instance off the UI thread so large batches never
-// stall the interface.
-priv fn trash_batch(items: Vec<TrashItem>) -> TrashReply needs { std.sys.Process, std.sys.Fs, Darwin, TrashSys } {
+// Run Finder first. A confirmed failure can fall back to a worker-local
+// NSFileManager for the still-present, unchanged items.
+priv fn trash_batch(items: Vec<TrashItem>) -> TrashReply needs { std.sys.Process, std.sys.Fs, std.os.Libc, Darwin, TrashSys } {
     let paths: Vec<str> = []
+    let ids: Vec<Option<Inode>> = Vec.with_capacity(items.len())
     let checked: Set<str> = Set.new()
     for item in items {
         if !trash_parent_matches(item.path, mut checked) {
@@ -186,21 +265,24 @@ priv fn trash_batch(items: Vec<TrashItem>) -> TrashReply needs { std.sys.Process
             for old in items { failed.push(old.ix) }
             return TrashReply { failed, reason: "The parent folder changed. Rescan before moving the selection." }
         }
+        ids.push(trash_identity(item.path))
         paths.push(item.path.clone())
     }
-    let finder_error = via_finder(paths)
-    if finder_error.is_empty() { return TrashReply {} }
+    let outcome = via_finder(paths, ids)
+    if outcome.reason.is_empty() { return TrashReply {} }
+    if !outcome.retryable {
+        return trash_fallback_with(items, ids, outcome) { _, _ => false }
+    }
     let sel_new = TrashSys.sel_register(c"new")
     let sel_release = TrashSys.sel_register(c"release")
     let sel_trash = TrashSys.sel_register(c"trashItemAtURL:resultingItemURL:error:")
     let manager = TrashSys.create(TrashSys.file_class(), sel_new)
     if manager == 0 {
-        let failed: Vec<u64> = []
-        for item in items { failed.push(item.ix) }
-        return TrashReply { failed, reason: finder_error }
+        outcome.retryable = false
+        return trash_fallback_with(items, ids, outcome) { _, _ => false }
     }
     defer TrashSys.send_void(manager, sel_release)
-    trash_fallback_with(items, finder_error) { path, is_dir =>
+    trash_fallback_with(items, ids, outcome) { path, is_dir =>
         trash_url_with(manager, sel_trash, path, is_dir)
     }
 }
@@ -211,10 +293,12 @@ priv struct TrashJxaDryResult { chunks: Vec<u64>, urls: Vec<str> }
 priv fn trash_jxa_run_dry(script: str, reply_expr: str, tail_expr: str) -> (bool, str, str) needs { std.sys.Process } {
     let needle = "const reply = event.sendEventWithOptionsTimeoutError($.NSAppleEventSendDefaultOptions, 120.0, err);"
     assert script.contains(needle)
+    let success = "return JSON.stringify({completed: paths.length, reason: \"\", retryable: false});"
+    assert script.contains(success)
     let patched = script
         .replace("(() => {\n", "(() => {\nconst __chunks = []; const __urls = [];\n")
         .replace(needle, reply_expr)
-        .replace("})();\n", "$tail_expr\n})();\n")
+        .replace(success, if tail_expr.is_empty() { success.clone() } else { tail_expr.clone() })
     let cmd = std.sys.command("/usr/bin/osascript")
     cmd.args = ["-l", "JavaScript", "-"]
     let child = std.sys.spawn_stdin(cmd) ?? return (false, "", "spawn failed")
@@ -245,7 +329,9 @@ test "Finder JXA literals escape quotes, backslashes, controls, and JS line sepa
 test "Finder JXA parses special paths, preserves symlinks, and chunks 10,000 items cleanly" {
     provide { std.sys.Host } {
         // Empty input returns immediately without invoking osascript.
-        assert via_finder([]) == ""
+        assert via_finder([], []).reason.is_empty()
+        let mismatch = via_finder(["/fictional"], [])
+        assert !mismatch.retryable && mismatch.reason.contains("changed")
 
         let tmp = std.r#test.TempDir.with_prefix("petal-pr-jxa-sym")?
         defer std.r#test.TempDir.close_quiet(move tmp)
@@ -308,28 +394,39 @@ test "Finder JXA propagates transport failures and Apple Event errn replies" {
     provide { std.sys.Host } {
         let script = finder_script(["/tmp/a", "/tmp/b"])
         // Transport failure: reply is nil, err is nil -> fallback error message.
-        let (ok_nil, _, err_nil) = trash_jxa_run_dry(script, "const reply = $();", "")
-        assert !ok_nil && err_nil.contains("Finder could not move the selection.")
+        let (ok_nil, out_nil, _) = trash_jxa_run_dry(script, "const reply = $();", "")
+        let transport = finder_outcome(out_nil, 2)
+        assert ok_nil && !transport.retryable && transport.reason.contains("Finder could not move the selection.")
 
         // Finder reply with non-zero errn and errs string.
         let err_with_msg = "const reply = AED.recordDescriptor; reply.setParamDescriptorForKeyword(AED.descriptorWithInt32(-1728), 0x6572726e); reply.setParamDescriptorForKeyword(AED.descriptorWithString(\"Finder got an error: Can't get file.\"), 0x65727273);"
-        let (ok_msg, _, stderr_msg) = trash_jxa_run_dry(script, err_with_msg, "")
-        assert !ok_msg && stderr_msg.contains("Finder got an error: Can't get file.")
+        let (ok_msg, out_msg, _) = trash_jxa_run_dry(script, err_with_msg, "")
+        let missing = finder_outcome(out_msg, 2)
+        assert ok_msg && missing.retryable && missing.reason.contains("Finder got an error: Can't get file.")
 
         // Finder reply with non-zero errn and no errs string.
         let err_code_only = "const reply = AED.recordDescriptor; reply.setParamDescriptorForKeyword(AED.descriptorWithInt32(-5000), 0x6572726e);"
-        let (ok_code, _, stderr_code) = trash_jxa_run_dry(script, err_code_only, "")
-        assert !ok_code && stderr_code.contains("Finder error -5000")
+        let (ok_code, out_code, _) = trash_jxa_run_dry(script, err_code_only, "")
+        assert ok_code && finder_outcome(out_code, 2).reason.contains("Finder error -5000")
 
         // Finder reply with errn == 0 succeeds cleanly.
         let ok_zero = "const reply = AED.recordDescriptor; reply.setParamDescriptorForKeyword(AED.descriptorWithInt32(0), 0x6572726e);"
-        let (ok_z, _, stderr_z) = trash_jxa_run_dry(script, ok_zero, "")
+        let (ok_z, out_z, stderr_z) = trash_jxa_run_dry(script, ok_zero, "")
         assert ok_z && stderr_z.is_empty()
+        assert finder_outcome(out_z, 2).completed == 2
+        for code in [-128i64, -1712, 3072] {
+            let rejected = err_code_only.replace("-5000", "$code")
+            let (ok, output, _) = trash_jxa_run_dry(script, rejected, "")
+            let result = finder_outcome(output, 2)
+            assert ok && !result.retryable && !result.reason.is_empty() && result.completed == 0
+        }
+        assert !finder_outcome("", 2).retryable && !finder_outcome("{}", 2).reason.is_empty()
+        assert !finder_outcome(out_z, 3).reason.is_empty()
     }
 }
 
 test "Finder chunked partial failure skips already-trashed items in fallback" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.os.Libc } {
         let tmp = std.r#test.TempDir.with_prefix("petal-pr-jxa-partial")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let root = std.sys.Fs.resolve(tmp.path()) ?? tmp.path()
@@ -342,13 +439,41 @@ test "Finder chunked partial failure skips already-trashed items in fallback" {
             if i >= 500 { std.sys.write_text(p, "still here")? }
             items.push(TrashItem { ix: i + 1, path: p })
         }
+        let ids: Vec<Option<Inode>> = []
+        let paths: Vec<str> = []
+        for item in items {
+            ids.push(trash_identity(item.path))
+            paths.push(item.path.clone())
+        }
+        let partial = "const reply = AED.recordDescriptor; if (i > 0) reply.setParamDescriptorForKeyword(AED.descriptorWithInt32(-8060), 0x6572726e);"
+        let (ok, out, _) = trash_jxa_run_dry(finder_script(paths), partial, "")
+        let outcome = finder_outcome(out, items.len())
+        assert ok && outcome.retryable && outcome.completed == 500
+
+        // Another process may recreate the pathname after the first batch.
+        // A failed second batch must never retry this unrelated replacement.
+        std.sys.write_text("$root/item_0", "new unrelated file")?
         let fallback_seen: Vec<str> = []
-        let reply = trash_fallback_with(items, "Finder error -8060") { path, is_dir =>
+        let reply = trash_fallback_with(items, ids, outcome) { path, is_dir =>
             assert !is_dir
             fallback_seen.push(path.clone())
             !path.ends_with("item_503")
         }
-        assert fallback_seen.len() == 5
+        assert fallback_seen.len() == 5 && !fallback_seen.contains("$root/item_0")
+        // The failing chunk can also partially succeed. Simulate moving one
+        // original elsewhere before a new file appears under its former name.
+        std.os.rename("$root/item_501", "$root/elsewhere")?
+        std.sys.write_text("$root/item_501", "replacement")?
+        let attempts: u64 = 0
+        let checked = trash_fallback_with(items, ids, outcome) { path, _ =>
+            assert !path.ends_with("item_501")
+            attempts += 1
+            true
+        }
+        assert checked.failed == [502] && attempts == 4
+        let stop = FinderOutcome { completed: 500, reason: "Cancelled" }
+        let cancelled = trash_fallback_with(items, ids, stop) { _, _ => assert false; false }
+        assert cancelled.failed.len() == 5
         assert reply.failed == [504]
         assert reply.reason.contains("item_503") && reply.reason.contains("Finder error -8060")
     }
@@ -361,5 +486,40 @@ test "missing files are distinguished from items still awaiting Trash" {
         assert item_presence("/here") == .Ok(.File)
         assert item_presence("/dir") == .Ok(.Dir)
         assert item_presence("/gone") == .Ok(.Gone)
+    }
+}
+
+test "Finder refuses an unrelated file in a later batch before sending" {
+    provide { std.sys.Host, std.os.Libc } {
+        let tmp = std.r#test.TempDir.with_prefix("petal-jxa-late")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = std.sys.Fs.resolve(tmp.path()) ?? tmp.path()
+        let leaf = "$root/leaf"
+        let link = "$root/link"
+        std.sys.write_text(leaf, "original")?
+        std.sys.Fs.symlink(leaf, link)?
+        let paths: Vec<str> = []
+        let ids: Vec<Option<Inode>> = []
+        for i in 0..FINDER_CHUNK_SIZE {
+            let p = "$root/early_$i"
+            std.sys.write_text(p, "ok")?
+            ids.push(trash_identity(p))
+            paths.push(p)
+        }
+        paths.push(link.clone())
+        ids.push(trash_identity(link))
+        let script = finder_script_with_chunk(paths, FINDER_CHUNK_SIZE, ids)
+        let ack = "const reply = AED.recordDescriptor;"
+        let (ok, result, _) = trash_jxa_run_dry(script, ack, "")
+        assert ok && finder_outcome(result, paths.len()).completed == paths.len()
+        std.os.rename(link, "$root/elsewhere")?
+        let (absent, missing, _) = trash_jxa_run_dry(script, ack, "")
+        let partial = finder_outcome(missing, paths.len())
+        assert absent && partial.completed == FINDER_CHUNK_SIZE && !partial.retryable
+        std.sys.write_text(link, "unrelated")?
+        let initial_only = "if (i > 0) throw 'late batch sent'; const reply = AED.recordDescriptor;"
+        let (checked, failure, _) = trash_jxa_run_dry(script, initial_only, "")
+        let stop = finder_outcome(failure, paths.len())
+        assert checked && !stop.retryable && stop.completed == FINDER_CHUNK_SIZE && stop.reason.contains("changed")
     }
 }
