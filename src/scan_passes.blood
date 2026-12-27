@@ -167,13 +167,15 @@ priv fn prescan_catalog(root: str, bases: Bases, rules: Rules, state: std.sync.M
     saved
 }
 
-pub fn scan_with_bases(root: str, bases: Bases, progress: std.sync.Mutex<Progress>,
-                       cancelled: std.sync.Atomic<bool>, mode: ScanMode = .Live) -> Tree
+priv fn scan_with_options(root: str, bases: Bases, progress: std.sync.Mutex<Progress>,
+                          cancelled: std.sync.Atomic<bool>, mode: ScanMode = .Live,
+                          skip_empty: bool = true) -> (Tree, u64)
     needs { ScanSys, Platform, std.tasks.Tasks } {
     disable_cloud_downloads()
     let started = now_ms()
     let rules = scan_rules(root)
     rules.mode = mode
+    rules.skip_empty = skip_empty
     if mode is .Report(depth) { rules.file_depth = depth }
     if mode == .Findings { rules.finding_names = finding_filenames() }
     let state = std.sync.Mutex.new(WalkState {})
@@ -221,6 +223,13 @@ pub fn scan_with_bases(root: str, bases: Bases, progress: std.sync.Mutex<Progres
             if folder_lookup_find_dir(mut lookup, tree, path) is .Some(ix) { let _ = tree.hardlink_dirs.insert(ix) }
         }
     }
+    (move tree, rules.empty_skipped.load(.Relaxed))
+}
+
+pub fn scan_with_bases(root: str, bases: Bases, progress: std.sync.Mutex<Progress>,
+                       cancelled: std.sync.Atomic<bool>, mode: ScanMode = .Live) -> Tree
+    needs { ScanSys, Platform, std.tasks.Tasks } {
+    let (tree, _) = scan_with_options(root, bases, progress, cancelled, mode, true)
     tree
 }
 
