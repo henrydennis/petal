@@ -58,7 +58,122 @@ priv fn poll_coalesced_inputs(
     true
 }
 
+priv fn apply_window_resize(mut a: Petal, w: f32, h: f32) {
+    a.width = w
+    a.height = h
+    if a.nav.layout != .Orbit { a.scroll = std.num.min(a.scroll, a.scroll_max()) }
+    if a.nav.page == .Findings { a.nav.findings_scroll = std.num.min(a.nav.findings_scroll, a.findings_max()) }
+    a.nav.collector_scroll = std.num.min(a.nav.collector_scroll, a.collector_max())
+}
+
+priv const IDLE_WAIT_MS: u64 = 3_600_000
+
+priv fn clamp_deadline(wait: u64, now: u64, deadline: u64) -> u64 {
+    if deadline <= now { return 0 }
+    std.num.min(wait, deadline - now)
+}
+
+// Compute the exact sleep duration until the next pending UI timer or active
+// work item. When truly idle (no animations, scan, search, or pending timers),
+// park in the native OS event loop (0 Hz wakeups) until input or a worker
+// wakeup event arrives.
+priv fn next_wait_ms(a: Petal, scene: ui.Scene<UiMsg>, active: bool, wake_pending: bool, now: u64) -> u64 {
+    if wake_pending || a.searching() || !a.messages.is_empty() || a.disks_due { return 0 }
+    let s = a.session
+    if !s.root.is_empty() && !s.scanning && (s.trash_due || s.surveys_due
+        || (s.admin_due && !s.refreshing)
+        || (s.estimate_due && !s.trashing && !s.admin_reading && !s.deleting_snapshots)) {
+        return 0
+    }
+    if active || scene.wants_frame_now() || a.needs_frame() { return 12 }
+    if s.scanning { return 30 }
+
+    let wait = IDLE_WAIT_MS
+    if scene.next_deadline_ns() is .Some(due_ns) {
+        if due_ns <= scene.now_ns { return 0 }
+        let rem_ms = (due_ns - scene.now_ns + 999_999) / 1_000_000
+        wait = std.num.min(wait, std.num.max(1, rem_ms))
+    }
+    if a.tip.is_some() && a.now < a.tip_at {
+        wait = clamp_deadline(wait, now, a.tip_at)
+    }
+    if a.now < a.banner_until {
+        wait = clamp_deadline(wait, now, a.banner_until)
+    }
+    if !a.notice.is_empty() && a.notice_until < std.u64.MAX {
+        wait = clamp_deadline(wait, now, a.notice_until)
+    }
+    if a.nav.undo is .Some(undo) {
+        wait = clamp_deadline(wait, now, undo.until)
+    }
+    if !s.root.is_empty() {
+        if s.survey_wake_at > 0 { wait = clamp_deadline(wait, now, s.survey_wake_at) }
+        if s.deferred_estimate_at() is .Some(at) { wait = clamp_deadline(wait, now, at) }
+    }
+    if !s.root.is_empty() && !s.refreshing && !s.admin_reading && !s.trashing && !s.deleting_snapshots {
+        if !s.changes.is_empty() || !s.file_changes.is_empty() {
+            wait = clamp_deadline(wait, now, s.last_refresh + 1000)
+        }
+        if !s.reload_at.is_empty() {
+            wait = clamp_deadline(wait, now, s.reload_at[s.reload_at.len() - 1])
+        }
+    }
+    if a.access == .Missing && (s.root.is_empty() || a.nav.panel == .ScanInfo) {
+        wait = clamp_deadline(wait, now, a.checked_at + 1500)
+    }
+    wait
+}
+
+priv fn configure_wake_fd(fd: i32) -> bool needs { std.os.Libc } {
+    let flags = std.os.Libc.fcntl(fd, std.os.F_GETFL, 0) ?? return false
+    let _ = std.os.Libc.fcntl(fd, std.os.F_SETFL, flags | std.os.O_NONBLOCK) ?? return false
+    let _ = std.os.Libc.fcntl(fd, std.os.F_SETFD, std.os.FD_CLOEXEC) ?? return false
+    true
+}
+
+priv fn open_wake_pipe() -> Option<(i32, i32)> needs { Darwin, std.os.Libc } {
+    let fds: [i32; 2] = [-1i32, -1i32]
+    if Darwin.pipe(mut fds) != 0 || fds[0] < 0i32 || fds[1] < 0i32 { return .None }
+    // A blocking read would hang the UI while draining an empty pipe.
+    if !configure_wake_fd(fds[0]) || !configure_wake_fd(fds[1]) {
+        let _ = Darwin.close(fds[0])
+        let _ = Darwin.close(fds[1])
+        return .None
+    }
+    .Some((fds[0], fds[1]))
+}
+
+priv fn drain_wake_pipe(fd: i32) needs { std.os.Libc } {
+    let buf: [u8; 64] = [0u8; 64]
+    loop {
+        let got = std.os.Libc.read(fd, mut buf) catch {
+            std.os.Errno { code } => {
+                if code == std.os.EINTR { continue }
+                return
+            }
+        }
+        if got <= 0 { break }
+    }
+}
+
 priv fn interactive(mut a: Petal, worker: Worker, mut sh: ui.Window, mut scene: ui.Scene<UiMsg>) needs { UiServices } {
+    let wake_read: i32 = -1i32
+    let fd_wake: Option<ui.FdWake> = .None
+    if open_wake_pipe() is .Some((rfd, wfd)) {
+        if sh.watch_fd(rfd, 0u32) is .Some(fw) {
+            wake_read = rfd
+            fd_wake = .Some(move fw)
+            worker.attach_wake_fd(wfd)
+        } else {
+            let _ = Darwin.close(rfd)
+            let _ = Darwin.close(wfd)
+        }
+    }
+    defer {
+        worker.detach_wake_fd()
+        if move fd_wake is .Some(fw) { fw.close() }
+        if wake_read >= 0i32 { let _ = Darwin.close(wake_read) }
+    }
     let menu = AppKit.create(AppKit.array_class(), selector(c"new"))
     defer objc.release(move menu)
     objc.with_autorelease_pool() {
@@ -71,6 +186,9 @@ priv fn interactive(mut a: Petal, worker: Worker, mut sh: ui.Window, mut scene: 
     loop {
         let alive = poll_coalesced_inputs(wait, mut events.items.slice_mut(0, 32), mut sh, mut scene, mut a, mut pointer_down)
         if !alive { break }
+        worker.clear_wake()
+        if wake_read >= 0i32 { drain_wake_pipe(wake_read) }
+        let armed = if fd_wake is .Some(fw) { fw.rearm() } else { false }
         let search_was_open = a.nav.panel == .Search
         let old_mode = a.mode
         let old_layout = a.nav.layout
@@ -79,11 +197,7 @@ priv fn interactive(mut a: Petal, worker: Worker, mut sh: ui.Window, mut scene: 
         let size = scene.slab.v.vp()
         let resized = a.width != size.w || a.height != size.h
         if resized && size.w >= 860.0 && size.h >= 560.0 {
-            a.width = size.w
-            a.height = size.h
-            if a.nav.layout != .Orbit { a.scroll = std.num.min(a.scroll, a.scroll_max()) }
-            a.nav.findings_scroll = std.num.min(a.nav.findings_scroll, a.findings_max())
-            a.nav.collector_scroll = std.num.min(a.nav.collector_scroll, a.collector_max())
+            apply_window_resize(mut a, size.w, size.h)
         }
         let changed = objc.with_autorelease_pool() {
             loop {
@@ -111,10 +225,8 @@ priv fn interactive(mut a: Petal, worker: Worker, mut sh: ui.Window, mut scene: 
         if !(frame is .Idle) || sh.has_pending_submit() || sh.needs_active_disarm(active) {
             let _ = sh.present(mut scene, frame, active)
         }
-        wait = if a.searching() { 0 } else if changed || active { 12 } else if a.session.scanning { 30 } else { 120 }
-        if a.tip.is_some() && a.now < a.tip_at {
-            wait = std.num.min(wait, std.num.max(1, a.tip_at - a.now))
-        }
+        wait = next_wait_ms(a, scene, active, worker.has_wake(), now_ms())
+        if !armed { wait = std.num.min(wait, 120) }
     }
 }
 
@@ -277,4 +389,134 @@ test "coalesce_host_events preserves drag-threshold crossings and scroll directi
         offset = std.num.clamp(offset + dy, 0.0, 100.0)
     }
     assert offset == 15.0
+}
+
+test "gui_fast next_wait_ms computes exact timer deadlines and parks idle windows at 0 Hz" {
+    let scene = ui.Scene.open<UiMsg>(64, 1240.0, 800.0)
+    scene.pending = .Idle
+
+    // Truly idle Explore window with FDA granted parks for IDLE_WAIT_MS (0 Hz).
+    let a = Petal {
+        session: Session { root: "/sample", tree: Tree { root_path: "/sample", nodes: [Node { name: "sample", kind: .Dir, size: 100 }] } },
+        access: .Granted,
+        now: 10_000,
+        checked_at: 10_000,
+    }
+    assert next_wait_ms(a, scene, false, false, 10_000) == IDLE_WAIT_MS
+
+    // Pending wake or queued message returns 0 immediately.
+    assert next_wait_ms(a, scene, false, true, 10_000) == 0
+    a.messages.push(.Idle)
+    assert next_wait_ms(a, scene, false, false, 10_000) == 0
+    a.messages.clear()
+
+    // Active animation -> 12ms; active scan -> 30ms.
+    assert next_wait_ms(a, scene, true, false, 10_000) == 12
+    a.session.scanning = true
+    assert next_wait_ms(a, scene, false, false, 10_000) == 30
+    a.session.scanning = false
+
+    // Banner, notice, undo, tooltip, FSEvents refresh, and reload_at tighten exact deadlines.
+    a.banner_until = 14_500
+    assert next_wait_ms(a, scene, false, false, 10_000) == 4_500
+    a.notice = "Copied path"
+    a.notice_until = 12_000
+    assert next_wait_ms(a, scene, false, false, 10_000) == 2_000
+    a.tip = .Some((.Up, 10.0, 10.0))
+    a.tip_at = 10_350
+    assert next_wait_ms(a, scene, false, false, 10_000) == 350
+    a.tip = .None
+    a.banner_until = 0
+    a.notice = "Couldn’t copy"
+    a.notice_until = std.u64.MAX
+    assert next_wait_ms(a, scene, false, false, 10_000) == IDLE_WAIT_MS
+    a.notice = ""
+
+    let _ = a.session.changes.insert("/sample/dir")
+    a.session.last_refresh = 9_600
+    assert next_wait_ms(a, scene, false, false, 10_000) == 600
+    a.session.changes.clear()
+    a.session.reload_at = [15_000, 11_200]
+    assert next_wait_ms(a, scene, false, false, 10_000) == 1_200
+    a.session.reload_at.clear()
+
+    // A background recheck can be the only remaining source of work.
+    // Sleeping until new input would strand its pending estimate.
+    a.session.survey_wake_at = 17_200
+    assert next_wait_ms(a, scene, false, false, 10_000) == 7_200
+    a.session.collector = [0]
+    a.session.estimate_pace = SurveyPace { dirty: true, last_edit: 9_500, last_done: 7_000, next_at: 67_000 }
+    assert next_wait_ms(a, scene, false, false, 10_000) == 4_500
+    assert next_wait_ms(a, scene, false, false, 14_500) == 0
+    a.session.estimating = true
+    assert next_wait_ms(a, scene, false, false, 14_500) == 2_700
+    a.session.estimating = false
+    a.session.admin_reading = true
+    assert next_wait_ms(a, scene, false, false, 14_500) == 2_700
+    a.session.admin_reading = false
+    a.session.estimate_pace = SurveyPace {}
+    a.session.collector.clear()
+    assert next_wait_ms(a, scene, false, false, 17_200) == 0
+    a.session.survey_wake_at = 0
+    assert next_wait_ms(a, scene, false, false, 17_200) == IDLE_WAIT_MS
+
+    // Missing FDA does not spin on Explore, but polls at 1500ms on Start page and ScanInfo.
+    a.access = .Missing
+    a.checked_at = 9_500
+    assert next_wait_ms(a, scene, false, false, 10_000) == IDLE_WAIT_MS
+    a.nav.panel = .ScanInfo
+    assert next_wait_ms(a, scene, false, false, 10_000) == 1_000
+    a.nav.panel = .Closed
+    a.session.root = ""
+    assert next_wait_ms(a, scene, false, false, 10_000) == 1_000
+    a.access = .Granted
+    assert next_wait_ms(a, scene, false, false, 10_000) == IDLE_WAIT_MS
+}
+
+test "gui_fast worker update wakes blocked poll_window immediately via self-pipe FdWake" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, Darwin, ui.WindowHost } {
+        let sh = ui.Window.open(400.0, 300.0, "gui-fast-wake", .Light, .Headless {})
+        if !sh.is_open() { return }
+        defer sh.close()
+        // Switch headless shell into custom blocking-poll mode and drain the setup event.
+        assert sh.post_event(ui.engine.EV_MOVE, 0u32, 16, 16)
+        let evs = Vec.filled(8, ui.engine.HostEvent { kind: 0, mods: 0, a: 0, b: 0, t_ns: 0 })
+        let _ = sh.poll(0, mut evs.items.slice_mut(0, 8))
+
+        let .Some((rfd, wfd)) = open_wake_pipe() else { assert false; return }
+        let .Some(fw) = sh.watch_fd(rfd, 0u32) else {
+            let _ = Darwin.close(rfd)
+            let _ = Darwin.close(wfd)
+            assert false
+            return
+        }
+        let w = Worker.new()
+        w.attach_wake_fd(wfd)
+        let woke_ms: u64 = 9999
+        let got_reply = false
+        scope {
+            let waker = fork { pump_wakes(w) }
+            let producer = fork {
+                std.sys.Clock.sleep(std.time.millis(30))
+                w.send_update(1, .Estimate { version: 7, bytes: 42 })
+            }
+            let t0 = std.sys.Clock.now()
+            let _ = sh.poll(2000, mut evs.items.slice_mut(0, 8))
+            woke_ms = (std.sys.Clock.now() - t0) / 1_000_000
+            drain_wake_pipe(rfd)
+            assert fw.rearm()
+            if w.updates.try_recv() is .Ok(r) {
+                got_reply = r.id == 1 && r.result is .Estimate { version: 7, bytes: 42 }
+            }
+            std.tasks.Task.join_ok(move producer)
+            w.detach_wake_fd()
+            w.shutdown()
+            std.tasks.Task.join_ok(move waker)
+        }
+        fw.close()
+        let _ = Darwin.close(rfd)
+        Worker.release(move w)
+        assert got_reply
+        assert woke_ms < 500
+    }
 }

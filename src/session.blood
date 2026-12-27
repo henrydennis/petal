@@ -64,19 +64,6 @@ priv struct PendingTrash {
 @derive(Copy)
 priv struct SurveyTrack { seq: u64, stale: bool }
 
-priv struct CollectorBytesCache {
-    valid: bool = false
-    bytes: u64 = 0
-    generation: u64 = 0
-    revision: u64 = 0
-    version: u64 = 0
-    len: u64 = 0
-    nodes_len: u64 = 0
-    root_size: u64 = 0
-    head: u64 = 0
-    tail: u64 = 0
-}
-
 // All mutations of the visible tree and the Collector happen here, on the UI
 // thread. The scanner publishes progress snapshots, then transfers the tree.
 pub struct Session {
@@ -128,7 +115,6 @@ pub struct Session {
     admin_paths: Vec<str> = []
     asked: Vec<Stale> = []
     collector_version: u64 = 0
-    collector_bytes_cache: CollectorBytesCache = CollectorBytesCache {}
     estimate_due: bool = false
     surveys_due: bool = false
     // One walk per finding. A monotonic seq rejects replies from detached IDs.
@@ -342,7 +328,6 @@ pub fn Session.finish(mut s: Session, move tree: Tree, move findings: Vec<Findin
     }
     s.surveys_due = true
     s.revision += 1
-    refresh_collected_size(mut s)
 }
 
 pub fn Session.sync_findings(mut s: Session) {
@@ -399,16 +384,7 @@ priv fn same_finding_labels(a: Vec<Finding>, b: Vec<Finding>) -> bool {
     true
 }
 
-priv fn Session.update_findings(mut s: Session, structural: bool, reuse_cache: bool) needs { Platform } {
-    let home = home_path()
-    let index_valid = s.findings_index.valid && s.findings_index.root == s.tree.root_path && s.findings_index.home == home
-    if structural || !index_valid {
-        let bases = if index_valid { s.findings_index.bases.clone() } else { bases_with_home(s.tree.root_path, home) }
-        let cache: Map<u64, bool> = if reuse_cache && index_valid {
-            std.mem.take(mut s.findings_index.owner_cache)
-        } else { Map.new() }
-        s.findings_index = FindingsIndex.build(s.tree, bases, home, move cache)
-    }
+priv fn Session.finalize_findings(mut s: Session, index_valid: bool) {
     let found = s.findings_index.findings(s.tree, MIN_SIZE)
     for f in mut found {
         if !f.pending { continue }
@@ -448,6 +424,45 @@ priv fn Session.update_findings(mut s: Session, structural: bool, reuse_cache: b
     s.surveys_due = for f in s.findings {
         if f.pending && !f.nodes.is_empty() && s.surveying.lookup(f.nodes[0]).is_none() { break true }
     } else { false }
+}
+
+priv fn Session.update_findings(mut s: Session, structural: bool, reuse_cache: bool) needs { Platform } {
+    let home = home_path()
+    let index_valid = s.findings_index.valid && s.findings_index.root == s.tree.root_path && s.findings_index.home == home
+    if structural || !index_valid {
+        let bases = if index_valid { s.findings_index.bases.clone() } else { bases_with_home(s.tree.root_path, home) }
+        let cache: Map<u64, bool> = if reuse_cache && index_valid {
+            std.mem.take(mut s.findings_index.owner_cache)
+        } else { Map.new() }
+        s.findings_index = FindingsIndex.build(s.tree, bases, home, move cache)
+    }
+    s.finalize_findings(index_valid)
+}
+
+priv fn Session.update_findings_splice(mut s: Session, summary: ChangeSummary, delta: StructuralDelta) needs { Platform } {
+    let home = home_path()
+    let index_valid = s.findings_index.valid && s.findings_index.root == s.tree.root_path && s.findings_index.home == home
+    if !index_valid || (summary.structural && delta.full_rebuild) {
+        let bases = if index_valid { s.findings_index.bases.clone() } else { bases_with_home(s.tree.root_path, home) }
+        let cache: Map<u64, bool> = if index_valid {
+            std.mem.take(mut s.findings_index.owner_cache)
+        } else { Map.new() }
+        s.findings_index = FindingsIndex.build(s.tree, bases, home, move cache)
+    } else if summary.structural {
+        fi_apply_splice(mut s.findings_index, s.tree, delta)
+    }
+    s.finalize_findings(index_valid)
+}
+
+priv fn session_update_findings_trash(mut s: Session, marker_parents: Set<u64>) needs { Platform } {
+    let home = home_path()
+    let index_valid = s.findings_index.valid && s.findings_index.root == s.tree.root_path && s.findings_index.home == home
+    if !index_valid {
+        s.rebuild_findings()
+        return
+    }
+    fi_apply_trash(mut s.findings_index, s.tree, marker_parents)
+    s.finalize_findings(true)
 }
 
 pub fn Session.rebuild_findings(mut s: Session) needs { Platform } {
@@ -631,20 +646,17 @@ priv fn Session.background_selection_changed(mut s: Session, detached: bool, now
 
 pub fn Session.splice(mut s: Session, move read: FoldersRead, volumes: Option<StartupVolumes>) needs { Platform } {
     let now = now_ms()
-    let cache_was_valid = collected_size_cache_matches(s)
     let chain = s.tree.ancestry(s.focus)
     let old_path = s.tree.path_of(s.focus)
     // Replacing a clone with an independent copy can leave both the node ID
     // and allocation unchanged. Only reuse savings outside the read folders.
     let affected: Set<u64> = Set.new()
     let listed: Set<u64> = Set.new()
-    let has_recursive = false
     for change in read.fresh {
         if !s.tree.is_attached(change.ix) { continue }
         // The root cannot be detached. A failed read retains its old
         // descendants for navigation, but none can prove current savings.
         if change.ix == 0 && change.gone { s.mark_out_of_date() }
-        if change.recursive { has_recursive = true }
         if change.gone || change.recursive {
             let _ = s.findings_index.owner_cache.remove(change.ix)
         }
@@ -702,7 +714,7 @@ pub fn Session.splice(mut s: Session, move read: FoldersRead, volumes: Option<St
             }
         }
     }
-    let summary = apply_changes_detailed(mut s.tree, move read.fresh, s.findings_index.catalog_names)
+    let (summary, delta) = apply_changes_with_delta(mut s.tree, move read.fresh, s.findings_index.catalog_names)
     record_hardlink_dirs(mut s.tree, read.hardlink_dirs)
     if volumes is .Some(current) { refresh_volume_slices(mut s.tree, current) }
     if summary.changed == 0 && volumes.is_none() { return }
@@ -741,16 +753,8 @@ pub fn Session.splice(mut s: Session, move read: FoldersRead, volumes: Option<St
             for ix in dead_cached { let _ = s.findings_index.owner_cache.remove(ix) }
         }
     }
-    if summary.changed > 0 { s.update_findings(summary.structural, true) }
+    if summary.changed > 0 { s.update_findings_splice(summary, delta) }
     s.revision += 1
-    if cache_was_valid && !selection_changed && !has_recursive && s.collector.len() == before && volumes.is_none() {
-        s.collector_bytes_cache.revision = s.revision
-        s.collector_bytes_cache.version = s.collector_version
-        s.collector_bytes_cache.nodes_len = s.tree.nodes.len()
-        s.collector_bytes_cache.root_size = if s.tree.nodes.is_empty() { 0 } else { s.tree.nodes[0].size }
-    } else {
-        refresh_collected_size(mut s)
-    }
 }
 
 pub fn Session.receive(mut s: Session, w: Worker, move result: Update, now: u64)
@@ -837,7 +841,6 @@ pub fn Session.receive(mut s: Session, w: Worker, move result: Update, now: u64)
                 s.finding_order += 1
                 if s.collector_frees.is_none() && s.surveyed_collector_frees() is .Some(reclaim) {
                     s.collector_version += 1
-                    sync_collected_size_epoch(mut s)
                     s.collector_frees = .Some(reclaim)
                     s.collector_preview = .None
                     s.estimate_due = false
@@ -861,13 +864,20 @@ pub fn Session.receive(mut s: Session, w: Worker, move result: Update, now: u64)
                 if volumes.has_purgeable { s.purgeable_at = .Some(now) }
                 refresh_volume_slices(mut s.tree, volumes)
                 s.revision += 1
-                refresh_collected_size(mut s)
             }
         }
         .DiskPurgeable { entries } => {
             s.disk_purgeable = .Some(entries)
         }
     }
+}
+
+// Polling and the native window timer must agree on when a paused estimate
+// can run. An in-flight job or an admin operation will wake us on completion.
+pub fn Session.deferred_estimate_at(s: Session) -> Option<u64> {
+    if s.estimate_due || !s.estimate_pace.dirty || s.estimating || s.collector.is_empty() ||
+        s.trashing || s.admin_reading || s.deleting_snapshots { return .None }
+    .Some(s.estimate_pace.wake_at())
 }
 
 pub fn Session.poll(mut s: Session, worker: Worker) -> bool needs { Platform, std.sys.Env } {
@@ -913,7 +923,6 @@ pub fn Session.poll(mut s: Session, worker: Worker) -> bool needs { Platform, st
         if items is .Some(batch) {
             // Cancel any in-flight savings estimate before moving items to Trash.
             s.collector_version += 1
-            sync_collected_size_epoch(mut s)
             s.estimate_due = false
             s.estimating = false
             s.estimate_pace = SurveyPace {}
@@ -927,7 +936,6 @@ pub fn Session.poll(mut s: Session, worker: Worker) -> bool needs { Platform, st
     if s.admin_due && !s.refreshing {
         if !s.collector.is_empty() && s.collector_frees.is_none() {
             s.collector_version += 1
-            sync_collected_size_epoch(mut s)
             s.estimate_due = false
             s.estimating = false
             s.estimate_pace = SurveyPace {}
@@ -940,11 +948,9 @@ pub fn Session.poll(mut s: Session, worker: Worker) -> bool needs { Platform, st
             changed = true
         }
     }
-    if !s.estimate_due && s.estimate_pace.dirty && !s.estimating && !s.collector.is_empty()
-        && !s.trashing && !s.admin_reading && !s.deleting_snapshots && now >= s.estimate_pace.wake_at() {
+    if s.deferred_estimate_at() is .Some(deadline) && now >= deadline {
         s.estimate_pace.dirty = false
         s.collector_version += 1
-        sync_collected_size_epoch(mut s)
         s.estimate_due = true
     }
     if s.estimate_due && !s.trashing && !s.admin_reading && !s.deleting_snapshots {

@@ -75,7 +75,6 @@ pub fn Session.admin_result(mut s: Session, move reply: AdminReply, current: Opt
             if volumes.has_purgeable { s.purgeable_at = .Some(now) }
             refresh_volume_slices(mut s.tree, volumes)
             s.revision += 1
-            refresh_collected_size(mut s)
         }
         let freed = before.saturating_sub(s.tree.nodes[0].size)
         s.notice = if !reply.error.is_empty() { "Couldn’t delete all snapshots: ${reply.error}" }

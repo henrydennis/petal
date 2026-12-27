@@ -7,10 +7,10 @@ pub fn Session.collector_estimate_text(s: Session) -> str {
     "Calculating reclaimable space…"
 }
 
-pub fn Petal.shared_bytes(a: Petal) -> u64 {
+pub fn Petal.shared_bytes(a: Petal, selected: Option<u64> = .None) -> u64 {
     let .Some(frees) = a.session.collector_frees else { return 0 }
     if a.session.trashing { return 0 }
-    let size = a.session.collected_size()
+    let size = selected ?? a.session.collected_size()
     let shared = size.saturating_sub(frees)
     if shared > size / 100 { shared } else { 0 }
 }
@@ -19,13 +19,13 @@ priv fn Petal.collector_item(a: Petal, mut v: ui.View<UiMsg>, ix: u64, width: f3
     let p = a.ink()
     let s = a.session
     let n = s.tree.nodes[ix]
-    let path = fit_path(mut v, a.shorten(s.shown_path(ix)), width - 277.0)
+    let path = fit_path(mut v, a.shorten(s.shown_path(ix)), width - 280.0)
     v.stack("item-$ix", ui.Box.fixed(width, COLLECTOR_ROW)) { mut v =>
         mark(mut v, 52.0, COLLECTOR_ROW - 1.0, width - 52.0, 1.0, p.line, 0.0)
         hot_area(mut v, "details", 0.0, 3.0, width - 225.0, 60.0, p.base, p.panel, .Panel(.Details(ix)))
         glyph(mut v, "glyph", 7.0, 17.0, 32.0, item_symbol(n), 23.0, 0x588bf3)
         caption(mut v, "name", 53.0, 9.0, width - 280.0, 24.0, n.name, 15.0, true, p.text, .Left)
-        caption(mut v, "path", 53.0, 33.0, width - 280.0, 22.0, path, 12.0, false, p.dim, .Left)
+        draw_text(mut v, "path", 53.0, 33.0, width - 280.0, 22.0, path, 12.0, false, ui_rgb(p.dim), .Left)
         caption(mut v, "size", width - 225.0, 0.0, 92.0, COLLECTOR_ROW, format_size(n.size), 14.0, true, p.second, .Right)
         icon_button(mut v, "reveal", width - 113.0, 17.0, "arrow.up.right.square", .Reveal(ix), p, p.base, p.dim, .Reveal)
         icon_button(mut v, "copy", width - 75.0, 17.0, "doc.on.doc", .CopyPath(ix), p, p.base, p.dim, .Path)
@@ -76,8 +76,9 @@ pub fn Petal.collector(a: Petal, mut v: ui.View<UiMsg>) needs { TipQuery } {
             _ => .Pass
         }
     }
-    let total = format_size(s.collected_size())
-    let shared = a.shared_bytes()
+    let size = collector_display_size(a)
+    let total = format_size(size)
+    let shared = a.shared_bytes(.Some(size))
     let estimate = s.collector_estimate_text()
     let note = if shared > 0 { "$total selected   ·   ${format_size(shared)} shared with other files" }
         else { "$total selected   ·   Empty the Trash in Finder to free space." }

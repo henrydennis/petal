@@ -23,6 +23,8 @@ priv struct RingMesh {
     counts: Vec<u64> = []
 }
 
+priv const KIND_CACHE_LIMIT: u64 = 8192
+
 priv struct KindEntry {
     revision: u64
     focus_epoch: u64
@@ -141,7 +143,7 @@ priv fn Chart.layout(mut c: Chart, s: Session, same_gen: bool, same_tree: bool, 
     let focus_path = if c.focus < s.tree.nodes.len() { s.tree.path_of(c.focus) } else { "" }
     let same_focus = old_focus_path == focus_path
     if !same_focus { c.kind_focus_epoch += 1 }
-    if !same_gen || (!same_tree && !same_focus) || c.kind_cache.len() > 8192 {
+    if !same_gen || (!same_tree && !same_focus) || c.kind_cache.len() > KIND_CACHE_LIMIT {
         c.kind_cache.clear()
     }
     let tiled = c.mode == .Treemap
@@ -179,7 +181,9 @@ priv fn Chart.layout(mut c: Chart, s: Session, same_gen: bool, same_tree: bool, 
             } else {
                 let hit: Option<FileKind> = .None
                 let needs_update = false
+                let may_store = c.kind_cache.len() < KIND_CACHE_LIMIT
                 if c.kind_cache.get_view(ix) is .Some(entry) {
+                    may_store = true
                     if same_focus && entry.focus_epoch == epoch && entry.kind == seg.kind && entry.rel == rel {
                         hit = .Some(entry.file_kind)
                     } else if same_tree && entry.revision == rev && entry.kind == seg.kind {
@@ -205,9 +209,11 @@ priv fn Chart.layout(mut c: Chart, s: Session, same_gen: bool, same_tree: bool, 
                     } else {
                         classify(join_rel(focus_path, rel), seg.kind == .File)
                     }
-                    c.kind_cache.insert(ix, KindEntry {
-                        revision: rev, focus_epoch: epoch, kind: seg.kind, file_kind: computed, rel: rel.clone()
-                    })
+                    if may_store {
+                        c.kind_cache.insert(ix, KindEntry {
+                            revision: rev, focus_epoch: epoch, kind: seg.kind, file_kind: computed, rel: rel.clone()
+                        })
+                    }
                     computed
                 }
             }

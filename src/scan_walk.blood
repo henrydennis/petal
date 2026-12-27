@@ -14,6 +14,8 @@ priv struct Rules {
     files_per_dir: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64),
     wide_folders: std.sync.Atomic<bool> = std.sync.Atomic.new(false),
     bulk_spare: std.sync.Atomic<u64>,
+    workers: u64 = SCAN_WORKERS_MAX,
+    full_pool: bool = true,
     active_hotspots: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64),
     files: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64),
     bytes: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64),
@@ -74,7 +76,7 @@ priv fn flush_live(mut accum: LiveAccum, rules: Rules, progress: std.sync.Mutex<
     }
 }
 
-priv fn scan_rules(root: str) -> Rules needs { std.os.Libc, std.sys.Fs, std.tasks.Tasks } {
+priv fn scan_rules(root: str) -> Rules needs { ScanSys, std.os.Libc, std.sys.Fs, std.tasks.Tasks } {
     let device = try {
         let st = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(root))?
         st.dev
@@ -83,8 +85,9 @@ priv fn scan_rules(root: str) -> Rules needs { std.os.Libc, std.sys.Fs, std.task
     if root == "/" {
         if metadata("/System/Volumes/Data") is .Some(st) { data_device = st.id.dev }
     }
-    let bulk = std.num.min(3, std.tasks.Tasks.width().saturating_sub(SCAN_WORKERS))
-    Rules { device, data_device, spare: scan_slots(), bulk_spare: std.sync.Atomic.new(bulk) }
+    let cap = scan_capacity()
+    Rules { device, data_device, workers: cap.workers, full_pool: cap.full_pool,
+            spare: scan_slots(cap.workers), bulk_spare: std.sync.Atomic.new(cap.bulk) }
 }
 
 priv fn admits(rules: Rules, path: str, dev: u64) -> bool {
@@ -197,19 +200,23 @@ priv fn record_failure(progress: std.sync.Mutex<Progress>, path: str, whole: boo
 
 priv fn finish_folder(mut nodes: Vec<Node>, ix: u64, own: u64, folded: u64 = 0, own_ok: bool = false) {
     let exclusive = own_ok
+    let has_exclusive = false
     let size = own
     let items = folded
     let previous = std.u64.MAX
     let ordered = true
     for c in nodes[ix].children {
-        if !nodes[c].exclusive { exclusive = false }
-        let next = nodes[c].size
-        if next > previous || nodes[c].kind == .Other { ordered = false }
+        let child = nodes[c]
+        if !child.exclusive { exclusive = false }
+        if child.kind == .Dir && (child.exclusive || child.has_exclusive) { has_exclusive = true }
+        let next = child.size
+        if next > previous || child.kind == .Other { ordered = false }
         previous = next
         size += next
-        items += nodes[c].items
+        items += child.items
     }
     nodes[ix].exclusive = exclusive
+    nodes[ix].has_exclusive = has_exclusive
     nodes[ix].size = size
     nodes[ix].items = items
     if !ordered { sort_children(mut nodes, ix) }
@@ -509,12 +516,13 @@ priv fn fold_totals_dir(mut buffer: std.bytes.Bytes, dir: std.os.DirFd, mut path
             next += 1
             continue
         }
+        let count = dynamic_chunk(group, remaining, rules.workers, bulk)
         let par = fold_totals_parallel(path_buf.view_of(), dir, listing.entries, all_dirs, dir_indices,
-                                       next, remaining, group, bulk, rules, state, progress, cancelled, buffers, targets)
+                                       next, count, group, bulk, rules, state, progress, cancelled, buffers, targets)
         bytes += par.bytes
         files += par.files
         folders += par.folders
-        break
+        next += count
     }
     TotalsResult { bytes, files, folders }
 }
@@ -530,6 +538,7 @@ priv fn graft_into(mut nodes: Vec<Node>, slot_ix: u64, move batch: Vec<Node>) {
     let root_children = std.mem.take(mut batch[0].children)
     for c in mut root_children { c += offset }
     nodes[slot_ix].exclusive = batch[0].exclusive
+    nodes[slot_ix].has_exclusive = batch[0].has_exclusive
     nodes[slot_ix].size = root_size
     nodes[slot_ix].items = root_items
     nodes[slot_ix].children = move root_children
@@ -552,6 +561,7 @@ priv fn deliver_hotspot(tree: std.sync.Mutex<ScanTree>, h_idx: u64, move batch: 
         if build.pending_slots.remove(h_idx) is .Some(slot_ix) {
             let size = batch.nodes[0].size
             let items = batch.nodes[0].items
+            let child_has_excl = batch.nodes[0].exclusive || batch.nodes[0].has_exclusive
             let offset = build.nodes.len() - 1
             batch.dir_own.for_each { k, v =>
                 build.dir_own.insert(if k == 0 { slot_ix } else { k + offset }, v)
@@ -562,6 +572,7 @@ priv fn deliver_hotspot(tree: std.sync.Mutex<ScanTree>, h_idx: u64, move batch: 
                 if !build.finished_ancestors.contains(p) { break }
                 build.nodes[p].size += size
                 build.nodes[p].items += items
+                if child_has_excl { build.nodes[p].has_exclusive = true }
                 if size > 0 && build.nodes[p].children.len() > 1 {
                     sort_children(mut build.nodes, p)
                 }
@@ -721,9 +732,16 @@ priv fn walk_open(tree: std.sync.Mutex<ScanTree>, mut buffer: std.bytes.Bytes, d
                 sync_counters(mut p, rules)
                 if want_cur { set_current(mut p, job.path) }
                 if need_child_live {
-                    let index_child = child_depth <= 2
+                    let check_index = job.depth == 0 || p.pending_children.contains(job.live)
+                    if !check_index {
+                        let n = subdirs.len()
+                        p.pending_parts.reserve(n)
+                        p.live_parents.reserve(n)
+                        p.hotspot_root.reserve(n)
+                        p.added.reserve(n)
+                    }
                     for sub in mut subdirs {
-                        sub.live = live_node(mut p, sub.path, .Some(job.live), index_child)
+                        sub.live = live_walk_child(mut p, sub.path, sub.name, job.live, check_index)
                     }
                 }
                 live_record(mut p, job.live, bytes + job.own, files, leaf)
@@ -765,6 +783,7 @@ priv fn walk_open(tree: std.sync.Mutex<ScanTree>, mut buffer: std.bytes.Bytes, d
             build.nodes[ix].size = job.own + bytes
             build.nodes[ix].items = files
             build.nodes[ix].exclusive = dir_exclusive && !cancelled.load(.Relaxed)
+            build.nodes[ix].has_exclusive = false
             if own > 0 && !(rules.mode is .Report(_)) { build.dir_own.insert(ix, own) }
             if !ordered { sort_children(mut build.nodes, ix) }
         }
@@ -817,7 +836,8 @@ priv fn walk_open(tree: std.sync.Mutex<ScanTree>, mut buffer: std.bytes.Bytes, d
                 next += 1
                 continue
             }
-            std.tasks.for_n_unordered(remaining, group.workers) { i =>
+            let count = dynamic_chunk(group, remaining, rules.workers, bulk)
+            std.tasks.for_n_unordered(count, group.workers) { i =>
                 defer {
                     if bulk { finish_job(group, rules.bulk_spare) }
                     else { finish_job(group, rules.spare) }
@@ -828,16 +848,15 @@ priv fn walk_open(tree: std.sync.Mutex<ScanTree>, mut buffer: std.bytes.Bytes, d
                 flush_live(mut sub_accum, rules, progress, "", false)
                 buffer_pool_give(buffers, move data)
             }
-            break
+            next += count
         }
     } else {
-        // Cap top-level fanout to 2 workers when priority hotspots exist so
-        // 3 spare slots stay free in rules.spare for large hotspots (like
-        // Library/Caches or Downloads) and large subtrees to parallelize
-        // internally while non-hotspot branches start concurrently with no barrier.
+        // Reserve slots for large branches to parallelize internally while
+        // priority hotspots and ordinary folders can start together.
         rules.active_hotspots.store(h_count, .Release)
         let total = h_count + subdirs.len()
-        let group = scan_group(rules.spare, std.num.min(total, 2))
+        let top_cap = std.num.max(2, rules.workers / 3)
+        let group = scan_group(rules.spare, std.num.min(total, top_cap))
         if group.workers == 1 {
             for idx in 0..total {
                 if cancelled.load(.Relaxed) { break }
