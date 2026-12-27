@@ -104,14 +104,96 @@ pub fn Session.selection_changed(mut s: Session) {
     }
 }
 
+priv struct AncestorMemo {
+    inside: Set<u64> = Set.new()
+    outside: Set<u64> = Set.new()
+    trail: Vec<u64> = []
+    has_last: bool = false
+    last_parent: u64 = 0
+    last_result: bool = false
+}
+
+priv struct CoveredMemo {
+    covered: Set<u64> = Set.new()
+    uncovered: Set<u64> = Set.new()
+    trail: Vec<u64> = []
+    has_last: bool = false
+    last_parent: u64 = 0
+    last_result: bool = false
+}
+
+priv fn is_ancestor_or_self_cached(tree: Tree, ancestor: u64,
+                                    mut memo: AncestorMemo, ix: u64) -> bool {
+    if ix >= tree.nodes.len() { return false }
+    if ix == ancestor { return true }
+    let .Some(parent) = tree.nodes[ix].parent else { return false }
+    if memo.has_last && memo.last_parent == parent { return memo.last_result }
+    if parent >= tree.nodes.len() { return false }
+    if parent == ancestor {
+        memo.has_last = true
+        memo.last_parent = parent
+        memo.last_result = true
+        return true
+    }
+    let has_in = !memo.inside.is_empty()
+    let has_out = !memo.outside.is_empty()
+    let cache_parent = tree.nodes[parent].children.len() > 1
+    if cache_parent {
+        if has_in && memo.inside.contains(parent) {
+            memo.has_last = true
+            memo.last_parent = parent
+            memo.last_result = true
+            return true
+        }
+        if has_out && memo.outside.contains(parent) {
+            memo.has_last = true
+            memo.last_parent = parent
+            memo.last_result = false
+            return false
+        }
+    }
+    memo.trail.clear()
+    if cache_parent { memo.trail.push(parent) }
+    let hit = false
+    let cur = tree.nodes[parent].parent
+    while cur is .Some(at) && at < tree.nodes.len() {
+        if at == ancestor { hit = true; break }
+        if tree.nodes[at].children.len() > 1 {
+            if has_in && memo.inside.contains(at) { hit = true; break }
+            if has_out && memo.outside.contains(at) { break }
+            memo.trail.push(at)
+        }
+        cur = tree.nodes[at].parent
+    }
+    if hit {
+        for n in memo.trail { let _ = memo.inside.insert(n) }
+    } else {
+        for n in memo.trail { let _ = memo.outside.insert(n) }
+    }
+    memo.has_last = true
+    memo.last_parent = parent
+    memo.last_result = hit
+    hit
+}
+
 pub fn Session.collect(mut s: Session, ix: u64) {
     if !s.can_collect(ix) || s.is_collected(ix) { return }
     if s.collected_ancestors.contains(ix) {
-        s.collector.retain { member =>
-            if s.tree.is_ancestor_or_self(ix, member) {
-                let _ = s.collector_set.remove(member)
-                false
-            } else { true }
+        if s.collector.len() <= 16 {
+            s.collector.retain { member =>
+                if s.tree.is_ancestor_or_self(ix, member) {
+                    let _ = s.collector_set.remove(member)
+                    false
+                } else { true }
+            }
+        } else {
+            let memo = AncestorMemo {}
+            s.collector.retain { member =>
+                if is_ancestor_or_self_cached(s.tree, ix, mut memo, member) {
+                    let _ = s.collector_set.remove(member)
+                    false
+                } else { true }
+            }
         }
     }
     s.collector.push(ix)
@@ -132,27 +214,87 @@ priv fn covered_by_member(tree: Tree, members: Set<u64>, ix: u64) -> bool {
     false
 }
 
-priv fn covered_by_member_cached(tree: Tree, members: Set<u64>, mut uncovered: Set<u64>,
-                                 mut trail: Vec<u64>, ix: u64) -> bool {
-    if members.is_empty() { return false }
-    if members.contains(ix) { return true }
-    let .Some(parent) = tree.nodes[ix].parent else { return false }
-    if uncovered.contains(parent) { return false }
-    trail.clear()
-    let at = parent
-    while at < tree.nodes.len() {
-        if uncovered.contains(at) { break }
-        if members.contains(at) { return true }
-        trail.push(at)
-        at = tree.nodes[at].parent ?? break
+priv fn covered_by_member_cached(tree: Tree, members: Set<u64>,
+                                 mut memo: CoveredMemo, ix: u64) -> bool {
+    if members.is_empty() || ix >= tree.nodes.len() { return false }
+    if tree.nodes[ix].parent is .Some(parent) {
+        if memo.has_last && memo.last_parent == parent {
+            return if memo.last_result { true } else { members.contains(ix) }
+        }
+        if members.contains(ix) { return true }
+        if parent >= tree.nodes.len() { return false }
+        let has_cov = !memo.covered.is_empty()
+        let has_uncov = !memo.uncovered.is_empty()
+        let cache_parent = tree.nodes[parent].children.len() > 1
+        if cache_parent && has_cov && memo.covered.contains(parent) {
+            memo.has_last = true
+            memo.last_parent = parent
+            memo.last_result = true
+            return true
+        }
+        if members.contains(parent) {
+            memo.has_last = true
+            memo.last_parent = parent
+            memo.last_result = true
+            return true
+        }
+        if cache_parent && has_uncov && memo.uncovered.contains(parent) {
+            memo.has_last = true
+            memo.last_parent = parent
+            memo.last_result = false
+            return false
+        }
+        memo.trail.clear()
+        if cache_parent { memo.trail.push(parent) }
+        let hit = false
+        let cur = tree.nodes[parent].parent
+        while cur is .Some(at) && at < tree.nodes.len() {
+            if members.contains(at) { hit = true; break }
+            if tree.nodes[at].children.len() > 1 {
+                if has_cov && memo.covered.contains(at) { hit = true; break }
+                if has_uncov && memo.uncovered.contains(at) { break }
+                memo.trail.push(at)
+            }
+            cur = tree.nodes[at].parent
+        }
+        if hit {
+            for n in memo.trail { let _ = memo.covered.insert(n) }
+        } else {
+            for n in memo.trail { let _ = memo.uncovered.insert(n) }
+        }
+        memo.has_last = true
+        memo.last_parent = parent
+        memo.last_result = hit
+        return hit
     }
-    for n in trail { let _ = uncovered.insert(n) }
-    false
+    members.contains(ix)
+}
+
+priv fn finding_collected_cached(s: Session, i: u64, mut memo: CoveredMemo) -> bool {
+    if i >= s.findings.len() || !s.findings[i].collectable() || s.findings[i].nodes.is_empty() { return false }
+    if s.collector_set.is_empty() { return false }
+    for ix in s.findings[i].nodes {
+        if !covered_by_member_cached(s.tree, s.collector_set, mut memo, ix) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn finding_collected_memo(s: Session, i: u64) -> bool {
+    let memo = CoveredMemo {}
+    for ix in s.findings[i].nodes {
+        if !covered_by_member_cached(s.tree, s.collector_set, mut memo, ix) {
+            return false
+        }
+    }
+    true
 }
 
 pub fn Session.finding_collected(s: Session, i: u64) -> bool {
     if i >= s.findings.len() || !s.findings[i].collectable() || s.findings[i].nodes.is_empty() { return false }
     if s.collector_set.is_empty() { return false }
+    if s.findings[i].nodes.len() > 16 { return finding_collected_memo(s, i) }
     for ix in s.findings[i].nodes {
         if !covered_by_member(s.tree, s.collector_set, ix) { return false }
     }
@@ -171,18 +313,20 @@ pub fn Session.collect_finding(mut s: Session, ix: u64) {
     let has_nc = !s.non_collectable.is_empty()
     let ok_ancestors: Set<u64> = Set.new()
     let bad_ancestors: Set<u64> = Set.new()
-    let uncovered: Set<u64> = Set.new()
+    let memo = CoveredMemo {}
     let trail: Vec<u64> = []
     let additions: Vec<u64> = []
     let supersede = false
     for node in nodes {
         if !can_collect_cached(s, node, has_nc, mut ok_ancestors, mut bad_ancestors, mut trail) ||
-            covered_by_member_cached(s.tree, s.collector_set, mut uncovered, mut trail, node) { continue }
+            covered_by_member_cached(s.tree, s.collector_set, mut memo, node) { continue }
         if s.collected_ancestors.contains(node) {
             supersede = true
-            uncovered.clear()
+            memo.uncovered.clear()
+            memo.has_last = false
         }
         let _ = s.collector_set.insert(node)
+        if memo.has_last && memo.last_parent == node { memo.has_last = false }
         s.mark_collected_ancestors(node)
         additions.push(node)
     }
@@ -191,12 +335,24 @@ pub fn Session.collect_finding(mut s: Session, ix: u64) {
     // A parent added later supersedes earlier descendants, just as it
     // would when collecting the same items individually.
     if supersede {
-        s.collector.retain { member =>
-            let .Some(parent) = s.tree.nodes[member].parent else { return true }
-            if covered_by_member(s.tree, s.collector_set, parent) {
-                let _ = s.collector_set.remove(member)
-                false
-            } else { true }
+        if s.collector.len() <= 16 {
+            s.collector.retain { member =>
+                let .Some(parent) = s.tree.nodes[member].parent else { return true }
+                if covered_by_member(s.tree, s.collector_set, parent) {
+                    let _ = s.collector_set.remove(member)
+                    false
+                } else { true }
+            }
+        } else {
+            memo.uncovered.clear()
+            memo.has_last = false
+            s.collector.retain { member =>
+                let .Some(parent) = s.tree.nodes[member].parent else { return true }
+                if covered_by_member_cached(s.tree, s.collector_set, mut memo, parent) {
+                    let _ = s.collector_set.remove(member)
+                    false
+                } else { true }
+            }
         }
     }
     s.selection_changed()
@@ -204,6 +360,7 @@ pub fn Session.collect_finding(mut s: Session, ix: u64) {
 
 pub fn Session.uncollect_finding(mut s: Session, ix: u64) {
     if s.trashing || ix >= s.findings.len() || !s.findings[ix].collectable() { return }
+    if s.collector.is_empty() && s.collector_set.is_empty() { return }
     let targets = Set.with_capacity<u64>(s.findings[ix].nodes.len())
     for node in s.findings[ix].nodes { let _ = targets.insert(node) }
     let before = s.collector.len()
@@ -215,11 +372,21 @@ pub fn Session.uncollect_finding(mut s: Session, ix: u64) {
     }
     // A folder selected via its parent remains selected. Keep the parent
     // and make that constraint visible to the user.
-    if before - s.collector.len() < targets.len() {
-        for node in s.findings[ix].nodes {
-            if s.is_collected(node) {
-                s.notice = "This item is inside a collected folder. Remove the folder from the Collector first."
-                break
+    if before - s.collector.len() < targets.len() && !s.collector_set.is_empty() {
+        if s.findings[ix].nodes.len() <= 16 {
+            for node in s.findings[ix].nodes {
+                if s.is_collected(node) {
+                    s.notice = "This item is inside a collected folder. Remove the folder from the Collector first."
+                    break
+                }
+            }
+        } else {
+            let memo = CoveredMemo {}
+            for node in s.findings[ix].nodes {
+                if covered_by_member_cached(s.tree, s.collector_set, mut memo, node) {
+                    s.notice = "This item is inside a collected folder. Remove the folder from the Collector first."
+                    break
+                }
             }
         }
     }
@@ -588,23 +755,68 @@ pub fn Session.trash_collector(mut s: Session) needs { Platform, DialogServices 
     }
 }
 
+priv fn build_focus_ancestors(tree: Tree, focus: u64) -> Set<u64> {
+    let ancestors: Set<u64> = Set.new()
+    let at = focus
+    while at < tree.nodes.len() {
+        if !ancestors.insert(at) { break }
+        let .Some(parent) = tree.nodes[at].parent else { break }
+        at = parent
+    }
+    ancestors
+}
+
 pub fn Session.trash_result(mut s: Session, reply: TrashReply) needs { Platform } {
     let failed_set = Set.with_capacity<u64>(reply.failed.len())
     for ix in reply.failed { let _ = failed_set.insert(ix) }
+    let has_failed = !failed_set.is_empty()
     let failed: Vec<u64> = []
     let removed: Vec<u64> = []
     let marker_parents: Set<u64> = Set.new()
-    for ix in s.collector {
-        if failed_set.contains(ix) {
-            failed.push(ix)
-            continue
+    if s.collector.len() <= 16 {
+        for ix in s.collector {
+            if has_failed && failed_set.contains(ix) {
+                failed.push(ix)
+                continue
+            }
+            if ix < s.tree.nodes.len() && s.tree.nodes[ix].kind == .File &&
+                project_marker(s.tree.nodes[ix].name) != .Other {
+                if s.tree.nodes[ix].parent is .Some(p) { let _ = marker_parents.insert(p) }
+            }
+            if s.tree.is_ancestor_or_self(ix, s.focus) { s.focus = s.tree.nodes[ix].parent ?? 0 }
+            removed.push(ix)
         }
-        if ix < s.tree.nodes.len() && s.tree.nodes[ix].kind == .File &&
-            project_marker(s.tree.nodes[ix].name) != .Other {
-            if s.tree.nodes[ix].parent is .Some(p) { let _ = marker_parents.insert(p) }
+    } else {
+        let focus_ancestors = build_focus_ancestors(s.tree, s.focus)
+        for ix in s.collector {
+            if has_failed && failed_set.contains(ix) {
+                failed.push(ix)
+                continue
+            }
+            if ix < s.tree.nodes.len() && s.tree.nodes[ix].kind == .File &&
+                project_marker(s.tree.nodes[ix].name) != .Other {
+                if s.tree.nodes[ix].parent is .Some(p) { let _ = marker_parents.insert(p) }
+            }
+            if !focus_ancestors.is_empty() && focus_ancestors.contains(ix) {
+                let prev = s.focus
+                let next = s.tree.nodes[ix].parent ?? 0
+                s.focus = next
+                if next != prev {
+                    if s.tree.nodes[ix].parent.is_some() {
+                        let at = prev
+                        while at < s.tree.nodes.len() {
+                            let _ = focus_ancestors.remove(at)
+                            if at == ix { break }
+                            let .Some(p) = s.tree.nodes[at].parent else { break }
+                            at = p
+                        }
+                    } else {
+                        focus_ancestors = build_focus_ancestors(s.tree, next)
+                    }
+                }
+            }
+            removed.push(ix)
         }
-        if s.tree.is_ancestor_or_self(ix, s.focus) { s.focus = s.tree.nodes[ix].parent ?? 0 }
-        removed.push(ix)
     }
     if !s.findings_index.git_loose.is_empty() && !removed.is_empty() {
         fi_evict_git_loose_ancestors(mut s.findings_index, s.tree, removed)

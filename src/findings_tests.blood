@@ -1616,6 +1616,58 @@ test "FiBatch single splice adding P/Cargo.toml and removing nested Q/Cargo.toml
     }
 }
 
+test "BulkFb cli_findings flips sticky bulk_fallback and matches APFS output with excluded dirs" {
+    provide { RealTime, Darwin, std.sys.Host, std.os.Libc, ScanSys, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("petal-bf-findings")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = project_fixture(tmp.path())?
+        defer close_fixture(root)
+
+        // Real projects (JS, Rust, Git) + hardlinks + catalog folder.
+        for i in 0..4 {
+            fixture_file(root, "work/js_$i/package.json")?
+            fixture_file(root, "work/js_$i/yarn.lock")?
+            scan_file("$root/work/js_$i/node_modules/pkg/index.js", 16384)?
+            fixture_file(root, "work/rs_$i/Cargo.toml")?
+            scan_file("$root/work/rs_$i/target/debug/bin_$i", 24576)?
+            scan_file("$root/work/repo_$i/.git/objects/aa/obj_$i", 16384)?
+            scan_file("$root/work/repo_$i/.git/objects/bb/obj_$i", 8192)?
+        }
+        scan_file("$root/work/js_0/node_modules/pkg/hl_a", 12288)?
+        std.os.link_bytes("$root/work/js_0/node_modules/pkg/hl_a", "$root/work/js_0/node_modules/pkg/hl_b")?
+        scan_file("$root/Downloads/archive.tar", 65536)?
+        scan_file("$root/Downloads/nested/item.bin", 16384)?
+
+        // Excluded directories that .ProjectScan must skip before fstatat.
+        for excl in [
+            ".cache/fake", ".vscode/ext", "Library/AppSupport/fake",
+            "Applications/App.app/Contents", "work/Editor.app/Contents",
+            "work/Helper.framework/Versions",
+        ] {
+            fixture_file(root, "$excl/package.json")?
+            fixture_file(root, "$excl/yarn.lock")?
+            scan_file("$root/$excl/node_modules/bad.js", 32768)?
+            fixture_file(root, "$excl/Cargo.toml")?
+            scan_file("$root/$excl/target/bad.bin", 32768)?
+        }
+
+        provide { UserHome(root.clone()) } {
+            let (ref_root, ref_resolved) = cli_findings(root, 1)
+            assert ref_resolved.len() == 4
+
+            let fault = BulkFault { err: std.os.ENOTSUP, track_calls: true }
+            let (fb_root, fb_resolved) = cli_findings(root, 1, true, fault)
+            assert fb_root == ref_root
+            assert fb_resolved.len() == ref_resolved.len()
+            assert findings_summary(fb_root, fb_resolved) == findings_summary(ref_root, ref_resolved)
+            assert findings_json(fb_root, fb_resolved) == findings_json(ref_root, ref_resolved)
+            // Phase 1 catalog targets flip sticky bulk_fallback immediately; Phase 2 project
+            // discovery + all nested dirs skip ScanSys.bulk completely.
+            assert fault.calls.load(.Relaxed) >= 1 && fault.calls.load(.Relaxed) <= 4
+        }
+    }
+}
+
 priv fn gitloose_add(mut nodes: Vec<Node>, parent: u64, name: str, kind: Kind, size: u64) -> u64 {
     let ix = nodes.len()
     nodes[parent].children.push(ix)

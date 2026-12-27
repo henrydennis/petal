@@ -169,13 +169,15 @@ priv fn prescan_catalog(root: str, bases: Bases, rules: Rules, state: std.sync.M
 
 priv fn scan_with_options(root: str, bases: Bases, progress: std.sync.Mutex<Progress>,
                           cancelled: std.sync.Atomic<bool>, mode: ScanMode = .Live,
-                          skip_empty: bool = true) -> (Tree, u64)
+                          skip_empty: bool = true, bulk_fault: BulkFault = BulkFault {}) -> (Tree, u64)
     needs { ScanSys, Platform, std.tasks.Tasks } {
     disable_cloud_downloads()
     let started = now_ms()
     let rules = scan_rules(root)
     rules.mode = mode
     rules.skip_empty = skip_empty
+    rules.bulk_fault.err = bulk_fault.err
+    rules.bulk_fault.track_calls = bulk_fault.track_calls
     if mode is .Report(depth) { rules.file_depth = depth }
     if mode == .Findings { rules.finding_names = finding_filenames() }
     let state = std.sync.Mutex.new(WalkState {})
@@ -222,6 +224,9 @@ priv fn scan_with_options(root: str, bases: Bases, progress: std.sync.Mutex<Prog
         for path in result.hardlink_dirs.items_view() {
             if folder_lookup_find_dir(mut lookup, tree, path) is .Some(ix) { let _ = tree.hardlink_dirs.insert(ix) }
         }
+    }
+    if bulk_fault.track_calls {
+        let _ = bulk_fault.calls.fetch_add(rules.bulk_fault.calls.load(.Relaxed), .Relaxed)
     }
     (move tree, rules.empty_skipped.load(.Relaxed))
 }
