@@ -146,13 +146,14 @@ priv struct WalkState {
 @derive(Copy)
 priv struct PendingLink { id: Inode, slot: u64, size: u64, live: u64 }
 
-priv struct WalkResult { nodes: Vec<Node>, dir_own: Map<u64, u64> = Map.new() }
+priv struct WalkResult { nodes: Vec<Node>, dir_own: Map<u64, u64> = Map.new(), dir_count: u64 = 0 }
 
 // Each branch of a scan writes directly into one flat tree. Allocate sibling
 // IDs in listing order before dispatch so equally sized entries stay stable.
 priv struct ScanTree {
     nodes: Vec<Node>, prescanned: Map<str, WalkResult> = Map.new(),
     dir_own: Map<u64, u64> = Map.new(),
+    dir_count: u64 = 0,
     hotspot_index: Map<str, u64> = Map.new(),
     hotspot_ancestor_paths: Set<str> = Set.new(),
     hotspot_ancestor_ixs: Set<u64> = Set.new(),
@@ -184,7 +185,9 @@ priv fn graft_nodes(mut nodes: Vec<Node>, parent: u64, move batch: Vec<Node>) {
 priv fn graft(mut build: ScanTree, parent: u64, move batch: WalkResult) {
     if batch.nodes.is_empty() { return }
     let base = build.nodes.len()
+    let root_dir: u64 = if batch.nodes[0].kind == .Dir { 1 } else { 0 }
     graft_nodes(mut build.nodes, parent, move batch.nodes)
+    build.dir_count += root_dir + batch.dir_count
     batch.dir_own.for_each { k, v => build.dir_own.insert(k + base, v) }
 }
 
@@ -227,6 +230,12 @@ priv fn new_folder(mut nodes: Vec<Node>, parent: Option<u64>, name: str, own: u6
     let ix = nodes.len()
     nodes.push(Node { name: name.clone(), size: own, kind: .Dir, parent })
     if parent is .Some(p) { nodes[p].children.push(ix) }
+    ix
+}
+
+priv fn add_folder(mut build: ScanTree, parent: u64, name: str, own: u64) -> u64 {
+    let ix = new_folder(mut build.nodes, .Some(parent), name, own)
+    build.dir_count += 1
     ix
 }
 
@@ -568,6 +577,7 @@ priv fn deliver_hotspot(tree: std.sync.Mutex<ScanTree>, h_idx: u64, move batch: 
                 build.dir_own.insert(if k == 0 { slot_ix } else { k + offset }, v)
             }
             graft_into(mut build.nodes, slot_ix, move batch.nodes)
+            build.dir_count += batch.dir_count
             let at = build.nodes[slot_ix].parent
             while at is .Some(p) {
                 if !build.finished_ancestors.contains(p) { break }
@@ -798,7 +808,7 @@ priv fn walk_open(tree: std.sync.Mutex<ScanTree>, mut buffer: std.bytes.Bytes, d
             if !build.hotspot_index.is_empty() {
                 if build.hotspot_index.lookup(sub.path) is .Some(h_idx) {
                     if h_count > 0 && priority_jobs[h_idx].depth == 1 {
-                        let slot = new_folder(mut build.nodes, .Some(ix), sub.name, sub.own)
+                        let slot = add_folder(mut build, ix, sub.name, sub.own)
                         priority_jobs[h_idx].ix = slot
                         priority_jobs[h_idx].own = sub.own
                         if !sub.own_exclusive { priority_jobs[h_idx].own_exclusive = false }
@@ -808,12 +818,12 @@ priv fn walk_open(tree: std.sync.Mutex<ScanTree>, mut buffer: std.bytes.Bytes, d
                         graft(mut build, ix, move saved)
                         continue
                     }
-                    let slot = new_folder(mut build.nodes, .Some(ix), sub.name, 0)
+                    let slot = add_folder(mut build, ix, sub.name, 0)
                     build.pending_slots.insert(h_idx, slot)
                     continue
                 }
             }
-            sub.ix = new_folder(mut build.nodes, .Some(ix), sub.name, sub.own)
+            sub.ix = add_folder(mut build, ix, sub.name, sub.own)
             if !build.hotspot_ancestor_paths.is_empty() && build.hotspot_ancestor_paths.contains(sub.path) {
                 let _ = build.hotspot_ancestor_ixs.insert(sub.ix)
             }
@@ -977,7 +987,7 @@ priv fn walk_batch(job: ScanJob, rules: Rules, state: std.sync.Mutex<WalkState>,
     flush_live(mut accum, rules, progress, "", false)
     buffer_pool_give(buffers, move buffer)
     let result = std.sync.Mutex.into_inner(move tree)
-    WalkResult { nodes: result.nodes, dir_own: result.dir_own }
+    WalkResult { nodes: result.nodes, dir_own: result.dir_own, dir_count: result.dir_count }
 }
 
 priv fn record_failed_path(rules: Rules, progress: std.sync.Mutex<Progress>, path: str) {

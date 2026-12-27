@@ -213,6 +213,7 @@ pub fn scan_with_bases(root: str, bases: Bases, progress: std.sync.Mutex<Progres
     }
     let tree = Tree { root_path: root.clone(), nodes: batch.nodes, errors, cloud_only, unreadable, hardlinks, sorted: true,
                       dir_own: batch.dir_own, folded_folders: rules.folded_folders.load(.Relaxed),
+                      dir_count: batch.dir_count, dir_count_tracked: true,
                       wide_folders: rules.wide_folders.load(.Relaxed), has_exclusive_tracked: true }
     if !result.hardlink_dirs.is_empty() {
         let lookup = FolderLookup { batch: result.hardlink_dirs.len() >= 8 }

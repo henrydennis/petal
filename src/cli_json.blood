@@ -22,7 +22,8 @@ priv struct ScanHeader {
     top: u64
 }
 
-priv fn folder_count(tree: Tree) -> u64 {
+priv fn folder_count_dfs(tree: Tree) -> u64 {
+    if tree.nodes.is_empty() { return tree.folded_folders }
     let dirs: Vec<u64> = [0]
     let count: u64 = 0
     while (try dirs.pop()).ok() is .Some(i) {
@@ -34,6 +35,11 @@ priv fn folder_count(tree: Tree) -> u64 {
         }
     }
     count + tree.folded_folders
+}
+
+priv fn folder_count(tree: Tree) -> u64 {
+    if tree.dir_count_tracked { return tree.dir_count + tree.folded_folders }
+    folder_count_dfs(tree)
 }
 
 // Write the tree once, extending the parent path in place. Emit whitespace

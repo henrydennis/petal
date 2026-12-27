@@ -325,7 +325,7 @@ priv fn patch_targeted(mut tree: Tree, ix: u64, move files: Vec<FilePatch>, mut 
                 tree.nodes[ix].size = tree.nodes[ix].size.saturating_sub(tree.nodes[c].size)
                 tree.nodes[ix].items = tree.nodes[ix].items.saturating_sub(tree.nodes[c].items)
                 remove_pos.push(pos)
-                reclaim_subtree(mut tree.nodes, c, mut newly_freed, mut tree.hardlink_dirs, mut tree.dir_own)
+                let _ = reclaim_subtree(mut tree.nodes, c, mut newly_freed, mut tree.hardlink_dirs, mut tree.dir_own)
             } else {
                 tree.nodes[c].exclusive = false
                 let prev = tree.nodes[c].size
@@ -618,7 +618,8 @@ priv fn patch(mut tree: Tree, move change: Fresh, owners: Map<Inode, (u64, str)>
             maybe_dead.push(c)
         } else {
             if tree.nodes[c].kind == Kind.Dir { structural = true }
-            reclaim_subtree(mut tree.nodes, c, mut newly_freed, mut tree.hardlink_dirs, mut tree.dir_own)
+            let removed_dirs = reclaim_subtree(mut tree.nodes, c, mut newly_freed, mut tree.hardlink_dirs, mut tree.dir_own)
+            if tree.dir_count_tracked { tree.dir_count = tree.dir_count.saturating_sub(removed_dirs) }
         }
     }
     // A scan appends parents before their children. Use a translation table
@@ -666,11 +667,13 @@ priv fn patch(mut tree: Tree, move change: Fresh, owners: Map<Inode, (u64, str)>
         if node.kind == Kind.Dir || (parent == ix && node.kind == Kind.File && structural_file(node.name, catalog_names)) {
             structural = true
         }
+        let is_dir = node.kind == Kind.Dir
         node.parent = .Some(parent)
         node.exclusive = false
         node.has_exclusive = false
         if !(preserve_subdirs && node.kind == Kind.Dir) { node.children.clear() }
         let child = alloc_node(mut tree.nodes, mut tree.free_list, move node)
+        if is_dir && tree.dir_count_tracked { tree.dir_count += 1 }
         if is_top_dir { delta.new_dirs.push(child) }
         if is_top_proj_dir || is_top_marker { need_shallow = true }
         if is_top_cat_file { delta.new_catalog_files.push(child) }
@@ -682,7 +685,7 @@ priv fn patch(mut tree: Tree, move change: Fresh, owners: Map<Inode, (u64, str)>
             let dead_name = tree.nodes[c].name
             if structural_file(dead_name, catalog_names) { structural = true }
             if !change.recursive && project_marker(dead_name) != .Other { need_shallow = true }
-            reclaim_subtree(mut tree.nodes, c, mut newly_freed, mut tree.hardlink_dirs, mut tree.dir_own)
+            let _ = reclaim_subtree(mut tree.nodes, c, mut newly_freed, mut tree.hardlink_dirs, mut tree.dir_own)
         }
     }
     if need_shallow { delta.shallow_dirs.push(ix) }
@@ -741,7 +744,8 @@ priv fn apply_changes_with_delta(mut tree: Tree, move fresh: Vec<Fresh>,
                 if tree.nodes[ix].kind == Kind.File && project_marker(tree.nodes[ix].name) != .Other {
                     if tree.nodes[ix].parent is .Some(p) { delta.shallow_dirs.push(p) }
                 }
-                detach_node(mut edits, mut tree.nodes, ix, mut newly_freed, mut tree.hardlink_dirs, mut tree.dir_own)
+                let removed_dirs = detach_node(mut edits, mut tree.nodes, ix, mut newly_freed, mut tree.hardlink_dirs, mut tree.dir_own)
+                if tree.dir_count_tracked { tree.dir_count = tree.dir_count.saturating_sub(removed_dirs) }
                 summary.changed += 1
                 summary.structural = true
             }

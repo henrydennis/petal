@@ -26,6 +26,8 @@ pub struct Tree {
     wide_folders: bool = false,
     has_exclusive_tracked: bool = false,
     folded_folders: u64 = 0,
+    dir_count: u64 = 0,
+    dir_count_tracked: bool = false,
 }
 
 pub fn Tree.ancestry(tree: Tree, ix: u64) -> Vec<u64> {
@@ -744,11 +746,13 @@ priv fn alloc_node(mut nodes: Vec<Node>, mut free_list: Vec<u64>, move node: Nod
 }
 
 priv fn reclaim_subtree(mut nodes: Vec<Node>, root: u64, mut freed: Vec<u64>,
-                        mut hardlink_dirs: Set<u64>, mut dir_own: Map<u64, u64>) {
+                        mut hardlink_dirs: Set<u64>, mut dir_own: Map<u64, u64>) -> u64 {
     // Most removed entries are leaves. Allocate a stack only for descendants.
     let stack: Vec<u64> = []
+    let removed_dirs: u64 = 0
     let ix = root
     while true {
+        if nodes[ix].kind == .Dir { removed_dirs += 1 }
         let children = std.mem.take(mut nodes[ix].children)
         for c in children {
             if nodes[c].parent == .Some(ix) { stack.push(c) }
@@ -759,23 +763,25 @@ priv fn reclaim_subtree(mut nodes: Vec<Node>, root: u64, mut freed: Vec<u64>,
         if ix != 0 { freed.push(ix) }
         ix = stack.pop() ?? break
     }
+    removed_dirs
 }
 
 priv fn detach_node(mut edits: TreeEdits, mut nodes: Vec<Node>, ix: u64, mut freed: Vec<u64>,
-                        mut hardlink_dirs: Set<u64>, mut dir_own: Map<u64, u64>) {
-    let .Some(parent) = nodes[ix].parent else { return }
+                        mut hardlink_dirs: Set<u64>, mut dir_own: Map<u64, u64>) -> u64 {
+    let .Some(parent) = nodes[ix].parent else { return 0 }
     let size = nodes[ix].size
     let items = nodes[ix].items
-    reclaim_subtree(mut nodes, ix, mut freed, mut hardlink_dirs, mut dir_own)
+    let removed_dirs = reclaim_subtree(mut nodes, ix, mut freed, mut hardlink_dirs, mut dir_own)
     let _ = edits.detached.insert(parent)
     clear_exclusive_ancestors(mut nodes, .Some(parent))
-    if size == 0 && items == 0 { return }
+    if size == 0 && items == 0 { return removed_dirs }
     // Retaining remaining siblings in parent preserves their existing sort order;
     // only parent's own ancestors need reordering because parent's size changed.
     nodes[parent].size = nodes[parent].size.saturating_sub(size)
     nodes[parent].items = nodes[parent].items.saturating_sub(items)
     let grandparent = nodes[parent].parent
     adjust_parents(mut edits, mut nodes, grandparent, size, items, 0, 0)
+    removed_dirs
 }
 
 priv fn discard_detached_children(mut nodes: Vec<Node>, ix: u64) {
@@ -796,7 +802,8 @@ pub fn Tree.remove(mut tree: Tree, ix: u64) {
     tree.nodes[parent].children = move kept
     let size = tree.nodes[ix].size
     let items = tree.nodes[ix].items
-    reclaim_subtree(mut tree.nodes, ix, mut tree.quarantine, mut tree.hardlink_dirs, mut tree.dir_own)
+    let removed_dirs = reclaim_subtree(mut tree.nodes, ix, mut tree.quarantine, mut tree.hardlink_dirs, mut tree.dir_own)
+    if tree.dir_count_tracked { tree.dir_count = tree.dir_count.saturating_sub(removed_dirs) }
     clear_exclusive_ancestors(mut tree.nodes, .Some(parent))
     if size == 0 && items == 0 { return }
     tree.nodes[parent].size = tree.nodes[parent].size.saturating_sub(size)
@@ -827,7 +834,8 @@ pub fn Tree.remove_all(mut tree: Tree, indices: Vec<u64>) {
         if tree.nodes[ix].kind == Kind.Dir { detached_dir = true }
         let size = tree.nodes[ix].size
         let items = tree.nodes[ix].items
-        reclaim_subtree(mut tree.nodes, ix, mut tree.quarantine, mut tree.hardlink_dirs, mut tree.dir_own)
+        let removed_dirs = reclaim_subtree(mut tree.nodes, ix, mut tree.quarantine, mut tree.hardlink_dirs, mut tree.dir_own)
+        if tree.dir_count_tracked { tree.dir_count = tree.dir_count.saturating_sub(removed_dirs) }
         if same_parent {
             cur_size += size
             cur_items += items
@@ -920,7 +928,8 @@ pub fn add_volume_slices(mut tree: Tree, layout: DiskLayout) {
     }
     for c in existing {
         if tree.nodes[c].parent.is_none() {
-            reclaim_subtree(mut tree.nodes, c, mut tree.quarantine, mut tree.hardlink_dirs, mut tree.dir_own)
+            let removed_dirs = reclaim_subtree(mut tree.nodes, c, mut tree.quarantine, mut tree.hardlink_dirs, mut tree.dir_own)
+            if tree.dir_count_tracked { tree.dir_count = tree.dir_count.saturating_sub(removed_dirs) }
         }
     }
     tree.nodes[0].name = layout.name.clone()
