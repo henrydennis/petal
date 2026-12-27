@@ -893,3 +893,114 @@ test "headless Metal cached ring_mesh has zero BGRA8 pixel diffs vs uncached acr
         assert_metal_zero_pixel_diff(mut sh, mut scene, n_bytes, fold, sf, .Some(.Node(1)), .None)
     }
 }
+
+priv fn nav_opt_assert_chart_kind_parity(c: Chart, s: Session, mode: ChartType, w: f32, h: f32) {
+    let cold = Chart {}
+    assert cold.update_focus(s, c.focus, mode, .Kind, w, h, 100)
+    assert c.parts.len() == cold.parts.len()
+    assert c.visible.len() == cold.visible.len()
+    for k in file_kinds() {
+        assert c.has_kind(k) == cold.has_kind(k)
+    }
+    for i in 0..c.parts.len() {
+        assert c.parts[i].sector.hit == cold.parts[i].sector.hit
+        assert c.parts[i].category == cold.parts[i].category
+        assert c.parts[i].tint.rgb() == cold.parts[i].tint.rgb()
+        if c.parts[i].sector.hit is .Node(ix) {
+            assert c.kind_of(ix) == cold.kind_of(ix)
+            if c.parts[i].sector.depth == 0 {
+                assert c.swatch(ix) == cold.swatch(ix)
+            }
+        }
+    }
+}
+
+test "NavOpt: revision-safe kind_cache preserves exact cold parity across rev+1, switches, renames, recycling, and zoom" {
+    let s = chart_example()
+    s.tree.root_path = "/Users/dev"
+    let c = Chart {}
+    assert c.update(s, .Sunburst, .Kind, 800.0, 720.0, 100)
+    assert c.kind_cache.len() == 9
+    nav_opt_assert_chart_kind_parity(c, s, .Sunburst, 800.0, 720.0)
+
+    // 1. Unrelated rev+1 refresh in Kind keeps kind_cache intact and matches cold.
+    s.revision += 1
+    assert c.update(s, .Sunburst, .Kind, 800.0, 720.0, 1100)
+    assert c.kind_cache.len() == 9
+    nav_opt_assert_chart_kind_parity(c, s, .Sunburst, 800.0, 720.0)
+
+    // 2. Switch Kind -> Folder -> rev+1 -> Kind keeps kind_cache warm and matches cold.
+    assert c.update(s, .Sunburst, .Folder, 800.0, 720.0, 2100)
+    s.revision += 1
+    assert c.update(s, .Sunburst, .Kind, 800.0, 720.0, 3100)
+    assert c.kind_cache.len() == 9
+    nav_opt_assert_chart_kind_parity(c, s, .Sunburst, 800.0, 720.0)
+
+    // 3. Switch Sunburst -> Treemap -> rev+1 -> Sunburst keeps deeper ring entries and matches cold.
+    assert c.update(s, .Treemap, .Kind, 800.0, 720.0, 4100)
+    assert c.kind_cache.len() == 9
+    s.revision += 1
+    assert c.update(s, .Sunburst, .Kind, 800.0, 720.0, 5100)
+    assert c.kind_cache.len() == 9
+    nav_opt_assert_chart_kind_parity(c, s, .Sunburst, 800.0, 720.0)
+
+    // 4. Rename intermediate ancestor folder (node 4) on rev+1: child node 7 keeps same ix/parent/name but rel changes!
+    s.tree.nodes[1].name = "Library"
+    s.tree.nodes[4].name = "Caches"
+    s.revision += 1
+    assert c.update(s, .Sunburst, .Kind, 800.0, 720.0, 6100)
+    nav_opt_assert_chart_kind_parity(c, s, .Sunburst, 800.0, 720.0)
+
+    // 5. Slot recycling & kind changes (.File -> .Dir -> .Other -> .File) on rev+1.
+    s.tree.nodes[7].name = "com.example.cache"
+    s.tree.nodes[7].kind = .Dir
+    s.revision += 1
+    assert c.update(s, .Sunburst, .Kind, 800.0, 720.0, 7100)
+    nav_opt_assert_chart_kind_parity(c, s, .Sunburst, 800.0, 720.0)
+    s.tree.nodes[7].kind = .Other
+    s.revision += 1
+    assert c.update(s, .Sunburst, .Kind, 800.0, 720.0, 8100)
+    assert c.kind_of(7) == .System
+    nav_opt_assert_chart_kind_parity(c, s, .Sunburst, 800.0, 720.0)
+    s.tree.nodes[7].name = "movie.mp4"
+    s.tree.nodes[7].kind = .File
+    s.revision += 1
+    assert c.update(s, .Sunburst, .Kind, 800.0, 720.0, 9100)
+    nav_opt_assert_chart_kind_parity(c, s, .Sunburst, 800.0, 720.0)
+
+    // 6. Hidden-node rename on rev+1 followed by same-revision zoom MUST NOT serve stale rev entry.
+    assert c.update(s, .Treemap, .Kind, 800.0, 720.0, 10100)
+    // Node 7 is hidden in Treemap; rename it and bump revision while in Treemap.
+    s.tree.nodes[7].name = "com.apple.Safari"
+    s.tree.nodes[7].kind = .Dir
+    s.revision += 1
+    assert c.update(s, .Treemap, .Kind, 800.0, 720.0, 11100)
+    // Now zoom into node 1 in Sunburst on the SAME revision!
+    s.focus = 1
+    assert c.update(s, .Sunburst, .Kind, 800.0, 720.0, 12100)
+    nav_opt_assert_chart_kind_parity(c, s, .Sunburst, 800.0, 720.0)
+
+    // 7. Follow-up rev+1 at zoomed focus matches cold; ancestor-above-focus rename clears cache.
+    s.revision += 1
+    assert c.update(s, .Sunburst, .Kind, 800.0, 720.0, 13100)
+    nav_opt_assert_chart_kind_parity(c, s, .Sunburst, 800.0, 720.0)
+    s.tree.root_path = "/Applications"
+    s.revision += 1
+    assert c.update(s, .Sunburst, .Kind, 800.0, 720.0, 14100)
+    nav_opt_assert_chart_kind_parity(c, s, .Sunburst, 800.0, 720.0)
+
+    // 8. New generation clears kind_cache; >8192 cap clears kind_cache cleanly.
+    for k in 100..8300 {
+        c.kind_cache.insert(k, KindEntry { revision: s.revision, focus_epoch: c.kind_focus_epoch, kind: .File, file_kind: .Media, rel: "x" })
+    }
+    assert c.kind_cache.len() > 8192
+    s.revision += 1
+    assert c.update(s, .Sunburst, .Kind, 800.0, 720.0, 15100)
+    assert c.kind_cache.len() <= 9
+    nav_opt_assert_chart_kind_parity(c, s, .Sunburst, 800.0, 720.0)
+
+    s.generation += 1
+    assert c.update(s, .Sunburst, .Kind, 800.0, 720.0, 16100)
+    assert c.kind_cache.len() <= 9
+    nav_opt_assert_chart_kind_parity(c, s, .Sunburst, 800.0, 720.0)
+}

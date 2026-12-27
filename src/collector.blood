@@ -34,6 +34,7 @@ priv fn Session.mark_collected_ancestors(mut s: Session, ix: u64) {
 pub fn Session.rebuild_collector_index(mut s: Session) {
     s.collector_set.clear()
     s.collected_ancestors.clear()
+    s.collector_bytes_cache.valid = false
     for member in s.collector {
         let _ = s.collector_set.insert(member)
         s.mark_collected_ancestors(member)
@@ -45,8 +46,60 @@ pub fn Session.is_collected(s: Session, ix: u64) -> bool {
     covered_by_member(s.tree, s.collector_set, ix)
 }
 
-pub fn Session.selection_changed(mut s: Session) {
-    s.collector_version += 1
+priv fn collected_size_cache_matches(s: Session) -> bool {
+    let c = s.collector_bytes_cache
+    let n = s.collector.len()
+    let nodes_len = s.tree.nodes.len()
+    let root_size = if nodes_len > 0 { s.tree.nodes[0].size } else { 0 }
+    c.valid
+        && s.collector_version > 0
+        && c.generation == s.generation
+        && c.revision == s.revision
+        && c.version == s.collector_version
+        && c.len == n
+        && c.nodes_len == nodes_len
+        && c.root_size == root_size
+        && (n == 0 || (c.head == s.collector[0] && c.tail == s.collector[n - 1]))
+}
+
+priv fn refresh_collected_size(mut s: Session) {
+    let n = s.collector.len()
+    let total: u64 = 0
+    for ix in s.collector { total += s.tree.nodes[ix].size }
+    let nodes_len = s.tree.nodes.len()
+    let root_size = if nodes_len > 0 { s.tree.nodes[0].size } else { 0 }
+    let head = if n > 0 { s.collector[0] } else { 0 }
+    let tail = if n > 0 { s.collector[n - 1] } else { 0 }
+    s.collector_bytes_cache = CollectorBytesCache {
+        valid: true,
+        bytes: total,
+        generation: s.generation,
+        revision: s.revision,
+        version: s.collector_version,
+        len: n,
+        nodes_len,
+        root_size,
+        head,
+        tail,
+    }
+}
+
+priv fn sync_collected_size_epoch(mut s: Session) {
+    let c = s.collector_bytes_cache
+    let n = s.collector.len()
+    let nodes_len = s.tree.nodes.len()
+    let root_size = if nodes_len > 0 { s.tree.nodes[0].size } else { 0 }
+    if c.valid && c.generation == s.generation && c.len == n && c.nodes_len == nodes_len
+        && (n == 0 || (c.head == s.collector[0] && c.tail == s.collector[n - 1])) {
+        s.collector_bytes_cache.revision = s.revision
+        s.collector_bytes_cache.version = s.collector_version
+        s.collector_bytes_cache.root_size = root_size
+    } else {
+        refresh_collected_size(mut s)
+    }
+}
+
+priv fn Session.finish_selection_changed(mut s: Session) {
     s.pending_trash = .None
     s.collector_preview = .None
     s.estimate_pace = SurveyPace {}
@@ -60,9 +113,17 @@ pub fn Session.selection_changed(mut s: Session) {
     }
 }
 
+pub fn Session.selection_changed(mut s: Session) {
+    s.collector_version += 1
+    refresh_collected_size(mut s)
+    s.finish_selection_changed()
+}
+
 pub fn Session.collect(mut s: Session, ix: u64) {
     if !s.can_collect(ix) || s.is_collected(ix) { return }
-    if s.collected_ancestors.contains(ix) {
+    let superseding = s.collected_ancestors.contains(ix)
+    let incremental = !superseding && collected_size_cache_matches(s)
+    if superseding {
         s.collector.retain { member =>
             if s.tree.is_ancestor_or_self(ix, member) {
                 let _ = s.collector_set.remove(member)
@@ -73,7 +134,18 @@ pub fn Session.collect(mut s: Session, ix: u64) {
     s.collector.push(ix)
     let _ = s.collector_set.insert(ix)
     s.mark_collected_ancestors(ix)
-    s.selection_changed()
+    if incremental {
+        s.collector_version += 1
+        let n = s.collector.len()
+        s.collector_bytes_cache.bytes += s.tree.nodes[ix].size
+        s.collector_bytes_cache.version = s.collector_version
+        s.collector_bytes_cache.len = n
+        if n == 1 { s.collector_bytes_cache.head = ix }
+        s.collector_bytes_cache.tail = ix
+        s.finish_selection_changed()
+    } else {
+        s.selection_changed()
+    }
 }
 
 // A grouped finding can contain thousands of disjoint projects. Look up
@@ -169,6 +241,8 @@ pub fn Session.empty_collector(mut s: Session) {
 }
 
 pub fn Session.collected_size(s: Session) -> u64 {
+    if s.collector.is_empty() { return 0 }
+    if collected_size_cache_matches(s) { return s.collector_bytes_cache.bytes }
     let total: u64 = 0
     for ix in s.collector { total += s.tree.nodes[ix].size }
     total
@@ -429,6 +503,7 @@ pub fn Session.trash_result(mut s: Session, reply: TrashReply) needs { Platform 
     s.survey_wake_at = 0
     s.rebuild_findings()
     s.revision += 1
+    sync_collected_size_epoch(mut s)
     s.notice = if !reply.reason.is_empty() { "Couldn’t move to Trash: ${reply.reason}" }
         else if moved == 1 { "Moved 1 item to the Trash." }
         else { "Moved $moved items to the Trash." }

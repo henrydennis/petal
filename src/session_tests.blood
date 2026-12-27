@@ -1470,3 +1470,114 @@ test "splice quarantine owner_cache cleanup evicts detached entries in both smal
         for kx in kept_ids { assert sb.findings_index.owner_cache.lookup(kx) == .Some(true) }
     }
 }
+
+priv fn nav_opt_naive_collected_size(s: Session) -> u64 {
+    let total: u64 = 0
+    for ix in s.collector { total += s.tree.nodes[ix].size }
+    total
+}
+
+priv fn nav_opt_collector_session() -> Session {
+    let nodes: Vec<Node> = [
+        Node { name: "root", kind: .Dir, size: 1000, children: [1, 2, 3], items: 5 },
+        Node { name: "work", kind: .Dir, size: 500, parent: .Some(0), children: [4, 5], items: 2 },
+        Node { name: "other", kind: .Dir, size: 300, parent: .Some(0), children: [6], items: 1 },
+        Node { name: "solo.bin", kind: .File, size: 200, parent: .Some(0), exclusive: true },
+        Node { name: "a.bin", kind: .File, size: 350, parent: .Some(1), exclusive: true },
+        Node { name: "b.bin", kind: .File, size: 150, parent: .Some(1), exclusive: true },
+        Node { name: "c.bin", kind: .File, size: 300, parent: .Some(2), exclusive: true },
+    ]
+    Session { root: "/nav-col", tree: Tree { root_path: "/nav-col", nodes }, generation: 1, revision: 1 }
+}
+
+test "NavOpt: cached Session.collected_size matches exact sum across mutations, splice, trash, and direct edits" {
+    provide { std.sys.Host, std.os.Libc, Darwin, RealTime, UserHome("/Users/navopt") } {
+        let s = nav_opt_collector_session()
+        assert s.collected_size() == 0
+
+        // Incremental single-item collect populates & updates O(1) cache.
+        s.collect(4)
+        assert collected_size_cache_matches(s) && s.collected_size() == 350
+        s.collect(5)
+        assert collected_size_cache_matches(s) && s.collected_size() == 500
+        s.collect(3)
+        assert collected_size_cache_matches(s) && s.collected_size() == 700
+
+        // Superseding parent collect recomputes cleanly and keeps cache warm.
+        s.collect(1)
+        assert s.collector == [3, 1] && collected_size_cache_matches(s) && s.collected_size() == 700
+
+        // Uncollect & empty_collector keep cache warm.
+        s.uncollect(3)
+        assert collected_size_cache_matches(s) && s.collected_size() == 500
+        s.empty_collector()
+        assert s.collected_size() == 0 && collected_size_cache_matches(s)
+
+        // Collect after empty_collector hits incremental fast-path properly (head/tail updated).
+        s.collect(4)
+        s.collect(3)
+        assert collected_size_cache_matches(s) && s.collected_size() == 550
+
+        // Unrelated splice (adding a file in dir 2) keeps O(1) cache valid across revision+1 and nodes_len change!
+        let fresh_unrelated = Fresh {
+            ix: 2,
+            nodes: [
+                Node { name: "other", kind: .Dir, size: 420, children: [1, 2], items: 2 },
+                Node { name: "c.bin", kind: .File, size: 300, parent: .Some(0) },
+                Node { name: "d.bin", kind: .File, size: 120, parent: .Some(0) },
+            ],
+        }
+        s.splice(FoldersRead { fresh: [fresh_unrelated] }, .None)
+        assert collected_size_cache_matches(s)
+        assert s.collected_size() == 550 && s.collected_size() == nav_opt_naive_collected_size(s)
+
+        // Related splice (modifying collected file 4's size inside dir 1) refreshes cache accurately.
+        let fresh_related = Fresh {
+            ix: 1,
+            nodes: [
+                Node { name: "work", kind: .Dir, size: 750, children: [1, 2], items: 2 },
+                Node { name: "a.bin", kind: .File, size: 600, parent: .Some(0) },
+                Node { name: "b.bin", kind: .File, size: 150, parent: .Some(0) },
+            ],
+        }
+        s.splice(FoldersRead { fresh: [fresh_related] }, .None)
+        assert collected_size_cache_matches(s)
+        assert s.collected_size() == 800 && s.collected_size() == nav_opt_naive_collected_size(s)
+
+        // Trash result with partial failure keeps cache warm after revision+=1.
+        s.trash_result(TrashReply { failed: [3] })
+        assert s.collector == [3] && collected_size_cache_matches(s)
+        assert s.collected_size() == 200 && s.collected_size() == nav_opt_naive_collected_size(s)
+
+        // Direct test mutations bypassing Session methods MUST NEVER return stale cached size!
+        s.collector.push(6)
+        assert !collected_size_cache_matches(s)
+        assert s.collected_size() == 500 && s.collected_size() == nav_opt_naive_collected_size(s)
+
+        s.selection_changed()
+        assert collected_size_cache_matches(s) && s.collected_size() == 500
+        // Swap head/tail in place without changing len.
+        s.collector[0] = 5
+        assert !collected_size_cache_matches(s)
+        assert s.collected_size() == 450 && s.collected_size() == nav_opt_naive_collected_size(s)
+
+        s.rebuild_collector_index()
+        assert !collected_size_cache_matches(s)
+        assert s.collected_size() == 450
+        s.selection_changed()
+        assert collected_size_cache_matches(s) && s.collected_size() == 450
+
+        // Direct revision / root_size / generation / collector_version bump invalidates cache safely.
+        s.revision += 1
+        assert !collected_size_cache_matches(s) && s.collected_size() == 450
+        s.selection_changed()
+        s.tree.nodes[0].size += 1
+        assert !collected_size_cache_matches(s) && s.collected_size() == 450
+        s.selection_changed()
+        s.collector_version += 1
+        assert !collected_size_cache_matches(s) && s.collected_size() == 450
+        s.selection_changed()
+        s.generation += 1
+        assert !collected_size_cache_matches(s) && s.collected_size() == 450
+    }
+}

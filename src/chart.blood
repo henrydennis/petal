@@ -23,6 +23,14 @@ priv struct RingMesh {
     counts: Vec<u64> = []
 }
 
+priv struct KindEntry {
+    revision: u64
+    focus_epoch: u64
+    kind: Kind
+    file_kind: FileKind
+    rel: str
+}
+
 @derive(Copy, Eq)
 priv enum Transition { Still, Reveal, Fold, Zoom, Reflow }
 
@@ -48,7 +56,8 @@ pub struct Chart {
     ring_mesh: RingMesh = RingMesh {}
     swatches: Map<u64, u32> = Map.new()
     category_parts: Map<u64, u64> = Map.new()
-    kind_cache: Map<u64, FileKind> = Map.new()
+    kind_cache: Map<u64, KindEntry> = Map.new()
+    kind_focus_epoch: u64 = 0
     focus_path: str = ""
     visible: Set<FileKind> = Set.new()
 }
@@ -125,39 +134,26 @@ priv fn join_rel(base: str, rel: str) -> str {
     "$base/$rel"
 }
 
-// Classification depends on the path and whether this is a file. Reuse cached
-// verdicts when the tree revision is unchanged or the node kept its path and kind.
-priv fn Chart.classification(c: Chart, s: Session, ix: u64, rel: str, kind: Kind,
-                             same_tree: bool, same_focus: bool, focus_path: str,
-                             focus_clf: Option<FocusClassifier>, node_stack: [u64; 6], depth: u64) -> FileKind {
-    if kind == .Other { return .System }
-    if same_tree && c.kind_cache.lookup(ix) is .Some(cached) { return cached }
-    if same_focus && c.category_parts.lookup(ix) is .Some(i) {
-        let old = c.parts[i]
-        if old.sector.kind == kind && old.key == rel && old.category is .Some(k) { return k }
-    }
-    if focus_clf is .Some(fc) {
-        if classify_with_focus(fc, s.tree, node_stack, depth + 1, kind == .File) is .Some(k) { return k }
-    }
-    classify(join_rel(focus_path, rel), kind == .File)
-}
-
-priv fn Chart.layout(mut c: Chart, s: Session, same_tree: bool, old_focus_path: str) -> Vec<Piece> {
+priv fn Chart.layout(mut c: Chart, s: Session, same_gen: bool, same_tree: bool, old_focus_path: str) -> Vec<Piece> {
     c.swatches.clear()
-    let category_parts: Map<u64, u64> = Map.new()
+    c.category_parts.clear()
     c.visible.clear()
-    if !same_tree { c.kind_cache.clear() }
+    let focus_path = if c.focus < s.tree.nodes.len() { s.tree.path_of(c.focus) } else { "" }
+    let same_focus = old_focus_path == focus_path
+    if !same_focus { c.kind_focus_epoch += 1 }
+    if !same_gen || (!same_tree && !same_focus) || c.kind_cache.len() > 8192 {
+        c.kind_cache.clear()
+    }
     let tiled = c.mode == .Treemap
     let share = scanned_share(s)
     let sectors = partition(s.tree, c.focus, c.levels)
     let area = tile_area(c.w, c.h)
     area.x1 = area.x0 + (area.x1 - area.x0) * share
     let tiles = if tiled { squarify(sectors, area) } else { [] }
-    let focus_path = if c.focus < s.tree.nodes.len() { s.tree.path_of(c.focus) } else { "" }
-    let same_focus = old_focus_path == focus_path
     let want_kind = !s.scanning && c.by == .Kind
     let want_safety = !s.scanning && c.by == .Safety && !s.labels.is_empty()
-    let focus_clf: Option<FocusClassifier> = if want_kind { focus_classifier(focus_path) } else { .None }
+    let focus_clf_ready = false
+    let focus_clf: Option<FocusClassifier> = .None
     let safety_stack: [Option<Safety>; 7] = [.None; 7]
     if want_safety && c.focus < s.tree.nodes.len() {
         safety_stack[0] = s.labels.of_safety(s.tree, c.focus)
@@ -166,6 +162,8 @@ priv fn Chart.layout(mut c: Chart, s: Session, same_tree: bool, old_focus_path: 
     let node_stack: [u64; 6] = [0; 6]
     let parts: Vec<Piece> = Vec.with_capacity(sectors.len())
     let group: u64 = 0
+    let epoch = c.kind_focus_epoch
+    let rev = s.revision
     for i in 0..sectors.len() {
         let seg = sectors[i]
         let d = seg.depth
@@ -176,9 +174,44 @@ priv fn Chart.layout(mut c: Chart, s: Session, same_tree: bool, old_focus_path: 
         if d < 6 { node_stack[d] = seg.first }
         let category: Option<FileKind> = .None
         if want_kind && seg.hit is .Node(ix) {
-            let kind = c.classification(s, ix, rel, seg.kind, same_tree, same_focus, focus_path, focus_clf, node_stack, d)
-            c.kind_cache.insert(ix, kind)
-            category_parts.insert(ix, i)
+            let kind: FileKind = if seg.kind == .Other {
+                .System
+            } else {
+                let hit: Option<FileKind> = .None
+                let needs_update = false
+                if c.kind_cache.get_view(ix) is .Some(entry) {
+                    if same_focus && entry.focus_epoch == epoch && entry.kind == seg.kind && entry.rel == rel {
+                        hit = .Some(entry.file_kind)
+                    } else if same_tree && entry.revision == rev && entry.kind == seg.kind {
+                        hit = .Some(entry.file_kind)
+                        needs_update = true
+                    }
+                }
+                if hit is .Some(cached) {
+                    if needs_update {
+                        c.kind_cache.insert(ix, KindEntry {
+                            revision: rev, focus_epoch: epoch, kind: seg.kind, file_kind: cached, rel: rel.clone()
+                        })
+                    }
+                    cached
+                } else {
+                    if !focus_clf_ready {
+                        focus_clf = focus_classifier(focus_path)
+                        focus_clf_ready = true
+                    }
+                    let computed = if focus_clf is .Some(fc) {
+                        classify_with_focus(fc, s.tree, node_stack, d + 1, seg.kind == .File)
+                            ?? classify(join_rel(focus_path, rel), seg.kind == .File)
+                    } else {
+                        classify(join_rel(focus_path, rel), seg.kind == .File)
+                    }
+                    c.kind_cache.insert(ix, KindEntry {
+                        revision: rev, focus_epoch: epoch, kind: seg.kind, file_kind: computed, rel: rel.clone()
+                    })
+                    computed
+                }
+            }
+            c.category_parts.insert(ix, i)
             let _ = c.visible.insert(kind)
             category = .Some(kind)
         }
@@ -201,14 +234,14 @@ priv fn Chart.layout(mut c: Chart, s: Session, same_tree: bool, old_focus_path: 
         let key = if seg.hit is .Small { "/small:$rel" } else { move rel }
         parts.push(Piece { key, sector: seg, tint, category, pending, group, pose: stationary(target), target })
     }
-    c.category_parts = move category_parts
     c.focus_path = move focus_path
     parts
 }
 
 priv fn Chart.retarget(mut c: Chart, s: Session, focus: u64, mode: ChartType, by: ColorBy, w: f32, h: f32, now: u64) {
-    let same_tree = c.generation == s.generation && c.revision == s.revision
-    let reset = c.generation != s.generation || mode != c.mode || c.edges.is_empty()
+    let same_gen = c.generation == s.generation
+    let same_tree = same_gen && c.revision == s.revision
+    let reset = !same_gen || mode != c.mode || c.edges.is_empty()
     let finish = !reset && c.scanning && !s.scanning && !c.parts.is_empty()
     let zoom = !reset && !finish && focus != c.focus && c.revision == s.revision
     let resized = c.w != w || c.h != h
@@ -223,7 +256,7 @@ priv fn Chart.retarget(mut c: Chart, s: Session, focus: u64, mode: ChartType, by
     c.levels = chart_levels(mode, w, h)
     c.w = w
     c.h = h
-    let next = c.layout(s, same_tree, old_focus_path)
+    let next = c.layout(s, same_gen, same_tree, old_focus_path)
     c.edges = projection_edges(mode, w, h, next)
     if reset || (c.parts.is_empty() && !next.is_empty()) {
         c.retiring.clear()

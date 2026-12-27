@@ -872,6 +872,118 @@ priv fn sync_row_position(rows: Vec<TreeRow>, selected: u64, hint: u64) -> u64 {
     0
 }
 
+priv fn has_expanded_descendant(tree: Tree, expanded: Set<u64>, ix: u64, n_children: u64) -> bool {
+    let exp_len = expanded.len()
+    if exp_len <= 1 { return false }
+    if exp_len > 64 && exp_len * 4 > n_children { return true }
+    for other in expanded.items_view() {
+        if other != ix && tree.is_ancestor_or_self(ix, other) { return true }
+    }
+    false
+}
+
+priv fn emit_branch_push(mut rows: Vec<TreeRow>, mut cache: SortCache, s: Session, parent: u64,
+                         depth: u64, group: u64, order: Sort, selected: u64) -> Option<u64> {
+    let children = s.tree.nodes[parent].children
+    let n = children.len()
+    if n == 0 { return .None }
+    let sub_sel: Option<u64> = .None
+    if n == 1 {
+        let ix = children[0]
+        if ix == selected { sub_sel = .Some(0) }
+        rows.push(TreeRow { ix, depth, group })
+        return sub_sel
+    }
+    if order == .Size {
+        for i in 0..n {
+            let ix = children[i]
+            if ix == selected { sub_sel = .Some(i) }
+            rows.push(TreeRow { ix, depth, group })
+        }
+        return sub_sel
+    }
+    if n >= SORT_CACHE_MIN_CHILDREN && n <= SORT_CACHE_MAX_ITEMS && s.tree.nodes.len() <= 0xFFFF_FFFF {
+        if cache.lookup(s, parent, order) is .Some(slot) {
+            let packed = cache.entries[slot].packed
+            for i in 0..packed.len() {
+                let ix = packed[i] >> 32
+                if ix == selected { sub_sel = .Some(i) }
+                rows.push(TreeRow { ix, depth, group })
+            }
+            return sub_sel
+        }
+        let positions = compute_sorted_positions(children, s.tree.nodes, order)
+        let packed: Vec<u64> = Vec.with_capacity(n)
+        for i in 0..n {
+            let pos = positions[i]
+            let ix = children[pos]
+            if ix == selected { sub_sel = .Some(i) }
+            rows.push(TreeRow { ix, depth, group })
+            packed.push((ix << 32) | pos)
+        }
+        cache.insert(s, parent, order, move packed)
+        return sub_sel
+    }
+    let positions = compute_sorted_positions(children, s.tree.nodes, order)
+    for i in 0..n {
+        let ix = children[positions[i]]
+        if ix == selected { sub_sel = .Some(i) }
+        rows.push(TreeRow { ix, depth, group })
+    }
+    sub_sel
+}
+
+priv fn emit_branch_at(mut rows: Vec<TreeRow>, mut cache: SortCache, s: Session, parent: u64,
+                       insert_at: u64, depth: u64, group: u64, order: Sort, selected: u64) -> Option<u64> {
+    let children = s.tree.nodes[parent].children
+    let n = children.len()
+    if n == 0 { return .None }
+    let sub_sel: Option<u64> = .None
+    if n == 1 {
+        let ix = children[0]
+        if ix == selected { sub_sel = .Some(0) }
+        rows[insert_at] = TreeRow { ix, depth, group }
+        return sub_sel
+    }
+    if order == .Size {
+        for i in 0..n {
+            let ix = children[i]
+            if ix == selected { sub_sel = .Some(i) }
+            rows[insert_at + i] = TreeRow { ix, depth, group }
+        }
+        return sub_sel
+    }
+    if n >= SORT_CACHE_MIN_CHILDREN && n <= SORT_CACHE_MAX_ITEMS && s.tree.nodes.len() <= 0xFFFF_FFFF {
+        if cache.lookup(s, parent, order) is .Some(slot) {
+            let packed = cache.entries[slot].packed
+            for i in 0..packed.len() {
+                let ix = packed[i] >> 32
+                if ix == selected { sub_sel = .Some(i) }
+                rows[insert_at + i] = TreeRow { ix, depth, group }
+            }
+            return sub_sel
+        }
+        let positions = compute_sorted_positions(children, s.tree.nodes, order)
+        let packed: Vec<u64> = Vec.with_capacity(n)
+        for i in 0..n {
+            let pos = positions[i]
+            let ix = children[pos]
+            if ix == selected { sub_sel = .Some(i) }
+            rows[insert_at + i] = TreeRow { ix, depth, group }
+            packed.push((ix << 32) | pos)
+        }
+        cache.insert(s, parent, order, move packed)
+        return sub_sel
+    }
+    let positions = compute_sorted_positions(children, s.tree.nodes, order)
+    for i in 0..n {
+        let ix = children[positions[i]]
+        if ix == selected { sub_sel = .Some(i) }
+        rows[insert_at + i] = TreeRow { ix, depth, group }
+    }
+    sub_sel
+}
+
 pub fn Petal.toggle_branch(mut a: Petal, ix: u64) {
     if !a.results() || !a.session.contains(ix) || a.session.tree.nodes[ix].children.is_empty() { return }
     let was_valid = a.nav.rows_key == .Some(current_rows_key(a))
@@ -917,29 +1029,55 @@ pub fn Petal.toggle_branch(mut a: Petal, ix: u64) {
             else { 0 }
         a.nav.position = sync_row_position(a.nav.rows, a.nav.selected, hint)
     } else {
-        let sub: Vec<TreeRow> = []
-        let pending: Vec<TreeRow> = []
         let order = a.nav.order
-        sub.reserve(a.session.tree.nodes[ix].children.len())
-        append_children(mut pending, mut a.nav.sort_cache, a.session, ix, row.depth + 1, row.group, order)
-        let sub_sel: Option<u64> = .None
-        loop {
-            let child = pending.pop() ?? break
-            if child.ix == a.nav.selected { sub_sel = .Some(sub.len()) }
-            sub.push(child)
-            if a.nav.expanded.contains(child.ix) {
-                append_children(mut pending, mut a.nav.sort_cache, a.session, child.ix, child.depth + 1, child.group, order)
-            }
-        }
-        let added = sub.len()
+        let n = a.session.tree.nodes[ix].children.len()
         let insert_at = pos + 1
-        if added > 0 {
-            let old_len = a.nav.rows.len()
-            let tail = old_len - insert_at
-            a.nav.rows.append_copy(sub)
-            if tail > 0 {
-                a.nav.rows.copy_within(insert_at + added, insert_at, tail)
-                a.nav.rows.items.copy_from_slice(insert_at, sub.items.slice(0, added), 0, added)
+        let old_len = a.nav.rows.len()
+        let tail = old_len - insert_at
+        let added: u64 = 0
+        let sub_sel: Option<u64> = .None
+        if !has_expanded_descendant(a.session.tree, a.nav.expanded, ix, n) {
+            added = n
+            if tail == 0 {
+                a.nav.rows.reserve(n)
+                sub_sel = emit_branch_push(mut a.nav.rows, mut a.nav.sort_cache, a.session, ix,
+                    row.depth + 1, row.group, order, a.nav.selected)
+            } else if tail <= n {
+                let saved: Vec<TreeRow> = Vec.with_capacity(tail)
+                saved.items.copy_from_slice(0, a.nav.rows.items.slice(insert_at, old_len), 0, tail)
+                a.nav.rows.truncate(insert_at)
+                a.nav.rows.reserve(n + tail)
+                sub_sel = emit_branch_push(mut a.nav.rows, mut a.nav.sort_cache, a.session, ix,
+                    row.depth + 1, row.group, order, a.nav.selected)
+                a.nav.rows.append_copy(saved)
+            } else {
+                a.nav.rows.reserve(n)
+                let blank = TreeRow { ix: 0, depth: 0, group: 0 }
+                for _ in 0..n { a.nav.rows.push(blank) }
+                a.nav.rows.copy_within(insert_at + n, insert_at, tail)
+                sub_sel = emit_branch_at(mut a.nav.rows, mut a.nav.sort_cache, a.session, ix,
+                    insert_at, row.depth + 1, row.group, order, a.nav.selected)
+            }
+        } else {
+            let sub: Vec<TreeRow> = []
+            let pending: Vec<TreeRow> = []
+            sub.reserve(n)
+            append_children(mut pending, mut a.nav.sort_cache, a.session, ix, row.depth + 1, row.group, order)
+            loop {
+                let child = pending.pop() ?? break
+                if child.ix == a.nav.selected { sub_sel = .Some(sub.len()) }
+                sub.push(child)
+                if a.nav.expanded.contains(child.ix) {
+                    append_children(mut pending, mut a.nav.sort_cache, a.session, child.ix, child.depth + 1, child.group, order)
+                }
+            }
+            added = sub.len()
+            if added > 0 {
+                a.nav.rows.append_copy(sub)
+                if tail > 0 {
+                    a.nav.rows.copy_within(insert_at + added, insert_at, tail)
+                    a.nav.rows.items.copy_from_slice(insert_at, sub.items.slice(0, added), 0, added)
+                }
             }
         }
         let hint = if sub_sel is .Some(offset) { insert_at + offset }
