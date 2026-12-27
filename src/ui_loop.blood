@@ -58,6 +58,14 @@ priv fn poll_coalesced_inputs(
     true
 }
 
+priv fn apply_window_resize(mut a: Petal, w: f32, h: f32) {
+    a.width = w
+    a.height = h
+    if a.nav.layout != .Orbit { a.scroll = std.num.min(a.scroll, a.scroll_max()) }
+    if a.nav.page == .Findings { a.nav.findings_scroll = std.num.min(a.nav.findings_scroll, a.findings_max()) }
+    a.nav.collector_scroll = std.num.min(a.nav.collector_scroll, a.collector_max())
+}
+
 priv fn interactive(mut a: Petal, worker: Worker, mut sh: ui.Window, mut scene: ui.Scene<UiMsg>) needs { UiServices } {
     let menu = AppKit.create(AppKit.array_class(), selector(c"new"))
     defer objc.release(move menu)
@@ -79,11 +87,7 @@ priv fn interactive(mut a: Petal, worker: Worker, mut sh: ui.Window, mut scene: 
         let size = scene.slab.v.vp()
         let resized = a.width != size.w || a.height != size.h
         if resized && size.w >= 860.0 && size.h >= 560.0 {
-            a.width = size.w
-            a.height = size.h
-            if a.nav.layout != .Orbit { a.scroll = std.num.min(a.scroll, a.scroll_max()) }
-            a.nav.findings_scroll = std.num.min(a.nav.findings_scroll, a.findings_max())
-            a.nav.collector_scroll = std.num.min(a.nav.collector_scroll, a.collector_max())
+            apply_window_resize(mut a, size.w, size.h)
         }
         let changed = objc.with_autorelease_pool() {
             loop {
