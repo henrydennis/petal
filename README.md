@@ -218,9 +218,10 @@ the command line with `petal ~/Library`.
 - Click a slice, label or row to select it. Double-click to open a folder or inspect a file.
   In **Split**, click the sunburst centre to open the selection. In **Orbit**, the centre takes
   you up a level. The top bar of the icicle and treemap also takes you up.
-- Use the sidebar for common locations and the breadcrumbs for enclosing folders. Back and
-  Forward return to previous locations, including a folder’s findings. **All disks** lets you
-  look at other volumes without closing the current results.
+- Use the sidebar for common locations and the breadcrumbs for enclosing folders. **All disks**
+  lets you look at other volumes without closing the current results.
+- **Back** and **Forward** return to previous locations, including a folder’s findings. Each
+  history holds up to 640 locations. Adding one more keeps the 512 most recent locations.
 - Expand a folder with its disclosure arrow. Sort by **Name**, **Size** or **Files** where shown.
   Sorting leaves the chart in place. In **Outline**, the inspector previews the selection.
 - Use the colour menu under the chart to switch between **Folder**, **File kind** and **Safety**.
