@@ -394,6 +394,12 @@ priv fn project_dir_owned(tree: Tree, ix: u64, mut owner_cache: Map<u64, bool>) 
     owned
 }
 
+// Production mutation paths (Session.splice, Session.trash_result, fi_apply_splice,
+// fi_apply_trash) explicitly evict touched ancestors from `git_loose`, so equal-total
+// internal swaps (e.g., moving bytes between `.git/objects/pack` and `.git/objects/ab`)
+// always invalidate. The `(git_size, git_items)` check is a secondary sanity guard for
+// size/item-changing direct Tree edits; callers that mutate a Tree directly with an
+// equal-total swap inside `.git` must evict `git` from `git_loose` (or rebuild).
 @derive(Copy, Eq)
 priv struct GitLooseEntry {
     loose: u64
@@ -962,10 +968,10 @@ priv fn FindingsIndex.scan_projects(mut idx: FindingsIndex, tree: Tree, roots: V
     let dummy: Vec<u64> = []
     fi_merge_by_path(tree, mut idx.modules, move new_modules, false, mut dummy)
     fi_merge_by_path(tree, mut idx.targets, move new_targets, false, mut dummy)
-    if !idx.git_loose.is_empty() {
-        for g in new_gits { let _ = idx.git_loose.remove(g) }
-    }
-    fi_merge_by_path(tree, mut idx.gits, move new_gits, false, mut dummy)
+    let newly_added_gits: Vec<u64> = []
+    let track_gits = !idx.git_loose.is_empty()
+    fi_merge_by_path(tree, mut idx.gits, move new_gits, track_gits, mut newly_added_gits)
+    for g in newly_added_gits { let _ = idx.git_loose.remove(g) }
 }
 
 priv struct FiShallowBatch {
@@ -1037,10 +1043,10 @@ priv fn fi_apply_shallow_batch(mut idx: FindingsIndex, tree: Tree, move batch: F
         }
     }
     let dummy: Vec<u64> = []
-    if !idx.git_loose.is_empty() {
-        for g in batch.add_gits { let _ = idx.git_loose.remove(g) }
-    }
-    fi_merge_by_path(tree, mut idx.gits, move batch.add_gits, false, mut dummy)
+    let newly_added_gits: Vec<u64> = []
+    let track_gits = !idx.git_loose.is_empty()
+    fi_merge_by_path(tree, mut idx.gits, move batch.add_gits, track_gits, mut newly_added_gits)
+    for g in newly_added_gits { let _ = idx.git_loose.remove(g) }
     fi_merge_by_path(tree, mut idx.modules, move batch.add_modules, false, mut dummy)
     let newly_added_targets: Vec<u64> = []
     fi_merge_by_path(tree, mut idx.targets, move batch.add_targets, true, mut newly_added_targets)

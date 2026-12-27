@@ -1706,7 +1706,9 @@ test "GitLoose cache matches cold findings across min_size thresholds, direct mu
             let fresh_low = from_tree_min(tree, bases, 1)
             gitloose_assert_findings_eq(warm_low, fresh_low)
 
-            // Defense-in-depth: direct tree mutation without Session.splice invalidates via (git_size, git_items).
+            // Defense-in-depth: direct size-changing tree mutation without Session.splice
+            // invalidates via `(git_size, git_items)`; an equal-total direct swap requires
+            // explicit ancestor eviction (production paths always evict ancestors explicitly).
             let tree_direct = tree.clone()
             let idx_direct = idx.clone()
             tree_direct.nodes[r0.ab].size += 8192
@@ -1719,6 +1721,20 @@ test "GitLoose cache matches cold findings across min_size thresholds, direct mu
                 loose: 25_008_192,
                 git_size: tree_direct.nodes[r0.git].size,
                 git_items: tree_direct.nodes[r0.git].items,
+            })
+            let direct_size = tree_direct.nodes[r0.git].size
+            let direct_items = tree_direct.nodes[r0.git].items
+            tree_direct.nodes[r0.ab].size += 4096
+            tree_direct.nodes[r0.pack].size -= 4096
+            assert tree_direct.nodes[r0.git].size == direct_size && tree_direct.nodes[r0.git].items == direct_items
+            fi_evict_git_loose_ancestors(mut idx_direct, tree_direct, [r0.ab])
+            let got_direct_swap = idx_direct.findings(tree_direct, MIN_SIZE)
+            let want_direct_swap = from_tree_min(tree_direct, bases, MIN_SIZE)
+            gitloose_assert_findings_eq(got_direct_swap, want_direct_swap)
+            assert idx_direct.git_loose.lookup(r0.git) == .Some(GitLooseEntry {
+                loose: 25_012_288,
+                git_size: direct_size,
+                git_items: direct_items,
             })
 
             // Session.splice unrelated edit in Downloads leaves all git_loose entries warm (verified via sentinel).
@@ -1940,5 +1956,58 @@ test "GitLoose pruning nested .git under newly qualifying Cargo targets evicts g
         assert idx.git_loose.lookup(nested_gits[7]).is_some()
         assert idx.git_loose.len() == 1
         fi_fast_assert_index_eq(tree, idx, FindingsIndex.build(tree, bases, "", owner_cache.clone()))
+    }
+}
+
+test "GitLoose shallow marker splice and trash preserve warm cache for unchanged sibling .git" {
+    provide { RealTime, Darwin, std.sys.Host, std.os.Libc } {
+        let tmp = std.r#test.TempDir.with_prefix("petal-pr-gitloose-shallow")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = project_fixture(tmp.path())?
+        defer close_fixture(root)
+        std.sys.Fs.make_dir_all("$root/work/r0")?
+        provide { UserHome(root.clone()) } {
+            let nodes: Vec<Node> = [Node { name: display_name(root), kind: .Dir, size: 0 }]
+            let work = gitloose_add(mut nodes, 0, "work", .Dir, 0)
+            let r0 = gitloose_add_repo(mut nodes, work, "r0", 20_000_000, 10_000_000, 10_000_000)
+            let tgt = gitloose_add(mut nodes, r0.repo, "target", .Dir, 0)
+            let _ = gitloose_add(mut nodes, tgt, "bin", .File, MIN_SIZE + 4096)
+            fi_fast_propagate(mut nodes)
+
+            let tree = Tree { root_path: root.clone(), nodes }
+            let bases = bases_with_home(root, root)
+            let idx = FindingsIndex.build(tree, bases, root, Map.new())
+            let f0 = idx.findings(tree, MIN_SIZE)
+            let s = Session { root: root.clone(), tree: move tree, findings_index: move idx, findings: move f0 }
+
+            let orig = s.findings_index.git_loose.lookup(r0.git) ?? GitLooseEntry { loose: 0, git_size: 0, git_items: 0 }
+            let sentinel = GitLooseEntry { loose: orig.loose + 99, git_size: orig.git_size, git_items: orig.git_items }
+            s.findings_index.git_loose.insert(r0.git, sentinel)
+
+            // Adding Cargo.toml beside unchanged r0/.git triggers shallow rediscovery of r0/.git,
+            // which must NOT evict its warm git_loose entry.
+            s.splice(FoldersRead {
+                fresh: [Fresh { ix: r0.repo, targeted: true, files: [FilePatch { name: "Cargo.toml", present: true, size: 256 }] }],
+            }, .None)
+            assert s.findings_index.targets.contains(tgt)
+            assert s.findings_index.gits.contains(r0.git)
+            assert s.findings_index.git_loose.lookup(r0.git) == .Some(sentinel)
+
+            // Trashing Cargo.toml beside unchanged r0/.git triggers fi_apply_trash shallow rediscovery,
+            // which must also preserve r0/.git's warm git_loose entry.
+            let cargo_ix = s.tree.find("$root/work/r0/Cargo.toml") ?? 0
+            assert cargo_ix != 0
+            s.collector = [cargo_ix]
+            s.rebuild_collector_index()
+            s.trash_result(TrashReply {})
+            assert !s.findings_index.targets.contains(tgt)
+            assert s.findings_index.gits.contains(r0.git)
+            assert s.findings_index.git_loose.lookup(r0.git) == .Some(sentinel)
+
+            // Restore sentinel and verify bit-exact parity with cold FindingsIndex.build.
+            s.findings_index.git_loose.insert(r0.git, orig)
+            s.findings = s.findings_index.findings(s.tree, MIN_SIZE)
+            gitloose_assert_session_parity(s, root)
+        }
     }
 }
