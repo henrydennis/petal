@@ -1,5 +1,12 @@
 # petal
 
+## 0.7.2
+
+### Patch Changes
+
+- 3671519: Live updates keep unreadable folders in the scan so you can retry them as administrator. The warning clears when Petal can read the folder again.
+- 7b09e98: When a pipe reader closes early, `petal scan`, `petal findings` and `petal help` now exit quietly with status 0. For other write failures, these commands identify stdout in the error message and exit with status 1.
+
 ## 0.7.1
 
 ### Patch Changes

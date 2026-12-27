@@ -1,6 +1,6 @@
 {
   "name": "petal",
-  "version": "0.7.1",
+  "version": "0.7.2",
   "private": true,
   "description": "Release notes and version management for the Petal macOS app.",
   "scripts": {
