@@ -79,91 +79,62 @@ priv fn ascii_verify_ci(hay: [u8], needle: [u8], first: u8, first_mask: u8, last
     false
 }
 
-// Case-insensitive ASCII substring search that scans directly past non-ASCII
-// UTF-8 bytes (>= 0x80). Valid when `needle` is lowercased ASCII without
-// 'i', 'k', 's': `first` and all needle bytes have bit 7 clear, so bytes >= 0x80
-// never match `(b | mask) == target`.
-priv fn ascii_contains_ci_utf8(hay: [u8], needle: [u8], first: u8, first_mask: u8, last: u8, last_mask: u8) -> bool {
-    let hlen = hay.len()
-    let nlen = needle.len()
-    if hlen < nlen { return false }
-    let limit = hlen - nlen + 1
-    let last_off = nlen - 1
-    if last_off == 0 {
-        let any: u8 = 0
-        let k: u64 = 0
-        while k < hlen {
-            let eq: u8 = if (hay[k] | first_mask) == first { 1 } else { 0 }
-            any = any | eq
-            k += 1
-        }
-        return any != 0
-    }
-    let tail = hay[last_off..hlen]
-    let any: u8 = 0
-    let k: u64 = 0
-    while k < limit {
-        let diff = ((hay[k] | first_mask) ^ first) | ((tail[k] | last_mask) ^ last)
-        let eq: u8 = if diff == 0 { 1 } else { 0 }
-        any = any | eq
-        k += 1
-    }
-    if any == 0 { return false }
-    if last_off == 1 { return true }
-    ascii_verify_ci(hay, needle, first, first_mask, last, last_mask, limit, last_off)
-}
-
-// Returns 1 on ASCII match, 0 on pure-ASCII non-match, -1 if non-ASCII byte seen.
+// Case-insensitive ASCII substring search over UTF-8 bytes.
+// Returns 1 on a direct ASCII match (even if non-ASCII bytes appear elsewhere
+// in `hay`, since ASCII bytes always lowercase to themselves in std.text.lower),
+// 0 on a pure-ASCII non-match, or -1 if no direct ASCII match was found and
+// `hay` contains a non-ASCII byte (>= 0x80).
+// Accumulates high bits branchlessly in the dual-endpoint scan so LLVM
+// auto-vectorizes the loop with SIMD.
 priv fn ascii_contains_ci(hay: [u8], needle: [u8], first: u8, first_mask: u8, last: u8, last_mask: u8) -> i8 {
     let hlen = hay.len()
     let nlen = needle.len()
     if hlen < nlen { return 0 }
     let limit = hlen - nlen + 1
     let last_off = nlen - 1
-    let i: u64 = 0
-    while i < limit {
-        let b = hay[i]
-        if b >= 0x80 { return -1 }
-        if (b | first_mask) == first {
-            if last_off == 0 { return 1 }
-            let lb = hay[i + last_off]
-            if (lb | last_mask) == last {
-                let matched = true
-                let j: u64 = 1
-                while j < last_off {
-                    let hb = hay[i + j]
-                    let nb = needle[j]
-                    if hb != nb {
-                        if hb >= 'A' && hb <= 'Z' && hb + 32 == nb {
-                            j += 1
-                            continue
-                        }
-                        matched = false
-                        break
-                    }
-                    j += 1
-                }
-                if matched { return 1 }
-            }
+    if last_off == 0 {
+        let any: u8 = 0
+        let hi: u8 = 0
+        let k: u64 = 0
+        while k < hlen {
+            let b = hay[k]
+            hi = hi | b
+            let eq: u8 = if (b | first_mask) == first { 1 } else { 0 }
+            any = any | eq
+            k += 1
         }
-        i += 1
+        if any != 0 { return 1 }
+        if (hi & 0x80) != 0 { return -1 }
+        return 0
     }
-    let seen: u8 = 0
-    while i < hlen {
-        seen = seen | hay[i]
-        i += 1
+    let tail = hay[last_off..hlen]
+    let any: u8 = 0
+    let hi: u8 = 0
+    let k: u64 = 0
+    while k < limit {
+        let b = hay[k]
+        let tb = tail[k]
+        hi = hi | b | tb
+        let diff = ((b | first_mask) ^ first) | ((tb | last_mask) ^ last)
+        let eq: u8 = if diff == 0 { 1 } else { 0 }
+        any = any | eq
+        k += 1
     }
-    if (seen & 0x80) != 0 { return -1 }
+    if any != 0 {
+        if last_off == 1 || ascii_verify_ci(hay, needle, first, first_mask, last, last_mask, limit, last_off) {
+            return 1
+        }
+    }
+    if (hi & 0x80) != 0 { return -1 }
+    if limit < last_off && has_non_ascii(hay[limit..last_off]) { return -1 }
     0
 }
 
 priv fn name_matches(name: str, needle: str, ascii: bool, ascii_direct: bool, first: u8, first_mask: u8, last: u8, last_mask: u8) -> bool {
-    if ascii_direct {
-        return ascii_contains_ci_utf8(name, needle, first, first_mask, last, last_mask)
-    }
     if ascii {
         let r = ascii_contains_ci(name, needle, first, first_mask, last, last_mask)
         if r >= 0 { return r == 1 }
+        if ascii_direct { return false }
     } else if !has_non_ascii(name) {
         // Every ASCII byte lowercases to ASCII, so a pure-ASCII filename can
         // never contain a needle with non-ASCII UTF-8 bytes.

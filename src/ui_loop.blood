@@ -98,6 +98,10 @@ priv fn next_wait_ms(a: Petal, scene: ui.Scene<UiMsg>, active: bool, wake_pendin
     if a.nav.undo is .Some(undo) {
         wait = clamp_deadline(wait, now, undo.until)
     }
+    if !s.root.is_empty() {
+        if s.survey_wake_at > 0 { wait = clamp_deadline(wait, now, s.survey_wake_at) }
+        if s.deferred_estimate_at() is .Some(at) { wait = clamp_deadline(wait, now, at) }
+    }
     if !s.root.is_empty() && !s.refreshing && !s.admin_reading && !s.trashing && !s.deleting_snapshots {
         if !s.changes.is_empty() || !s.file_changes.is_empty() {
             wait = clamp_deadline(wait, now, s.last_refresh + 1000)
@@ -112,25 +116,34 @@ priv fn next_wait_ms(a: Petal, scene: ui.Scene<UiMsg>, active: bool, wake_pendin
     wait
 }
 
-priv fn configure_wake_fd(fd: i32) needs { std.os.Libc } {
-    if (try std.os.Libc.fcntl(fd, std.os.F_GETFL, 0)).ok() is .Some(flags) {
-        let _ = std.os.Libc.fcntl(fd, std.os.F_SETFL, flags | std.os.O_NONBLOCK) catch { std.os.Errno { .. } => 0 }
-    }
-    let _ = std.os.Libc.fcntl(fd, std.os.F_SETFD, std.os.FD_CLOEXEC) catch { std.os.Errno { .. } => 0 }
+priv fn configure_wake_fd(fd: i32) -> bool needs { std.os.Libc } {
+    let flags = std.os.Libc.fcntl(fd, std.os.F_GETFL, 0) ?? return false
+    let _ = std.os.Libc.fcntl(fd, std.os.F_SETFL, flags | std.os.O_NONBLOCK) ?? return false
+    let _ = std.os.Libc.fcntl(fd, std.os.F_SETFD, std.os.FD_CLOEXEC) ?? return false
+    true
 }
 
 priv fn open_wake_pipe() -> Option<(i32, i32)> needs { Darwin, std.os.Libc } {
     let fds: [i32; 2] = [-1i32, -1i32]
     if Darwin.pipe(mut fds) != 0 || fds[0] < 0i32 || fds[1] < 0i32 { return .None }
-    configure_wake_fd(fds[0])
-    configure_wake_fd(fds[1])
+    // A blocking read would hang the UI while draining an empty pipe.
+    if !configure_wake_fd(fds[0]) || !configure_wake_fd(fds[1]) {
+        let _ = Darwin.close(fds[0])
+        let _ = Darwin.close(fds[1])
+        return .None
+    }
     .Some((fds[0], fds[1]))
 }
 
 priv fn drain_wake_pipe(fd: i32) needs { std.os.Libc } {
     let buf: [u8; 64] = [0u8; 64]
     loop {
-        let got = std.os.Libc.read(fd, mut buf) catch { std.os.Errno { .. } => 0 }
+        let got = std.os.Libc.read(fd, mut buf) catch {
+            std.os.Errno { code } => {
+                if code == std.os.EINTR { continue }
+                return
+            }
+        }
         if got <= 0 { break }
     }
 }
@@ -167,7 +180,7 @@ priv fn interactive(mut a: Petal, worker: Worker, mut sh: ui.Window, mut scene: 
         if !alive { break }
         worker.clear_wake()
         if wake_read >= 0i32 { drain_wake_pipe(wake_read) }
-        if fd_wake is .Some(fw) { let _ = fw.rearm() }
+        let armed = if fd_wake is .Some(fw) { fw.rearm() } else { false }
         let search_was_open = a.nav.panel == .Search
         let old_mode = a.mode
         let old_layout = a.nav.layout
@@ -209,7 +222,7 @@ priv fn interactive(mut a: Petal, worker: Worker, mut sh: ui.Window, mut scene: 
             let _ = sh.present(mut scene, frame, active)
         }
         wait = next_wait_ms(a, scene, active, worker.has_wake(), now_ms())
-        if fd_wake.is_none() { wait = std.num.min(wait, 120) }
+        if !armed { wait = std.num.min(wait, 120) }
     }
 }
 
@@ -422,6 +435,26 @@ test "gui_fast next_wait_ms computes exact timer deadlines and parks idle window
     a.session.reload_at = [15_000, 11_200]
     assert next_wait_ms(a, scene, false, false, 10_000) == 1_200
     a.session.reload_at.clear()
+
+    // A background recheck can be the only remaining source of work.
+    // Sleeping until new input would strand its pending estimate.
+    a.session.survey_wake_at = 17_200
+    assert next_wait_ms(a, scene, false, false, 10_000) == 7_200
+    a.session.collector = [0]
+    a.session.estimate_pace = SurveyPace { dirty: true, last_edit: 9_500, last_done: 7_000, next_at: 67_000 }
+    assert next_wait_ms(a, scene, false, false, 10_000) == 4_500
+    assert next_wait_ms(a, scene, false, false, 14_500) == 0
+    a.session.estimating = true
+    assert next_wait_ms(a, scene, false, false, 14_500) == 2_700
+    a.session.estimating = false
+    a.session.admin_reading = true
+    assert next_wait_ms(a, scene, false, false, 14_500) == 2_700
+    a.session.admin_reading = false
+    a.session.estimate_pace = SurveyPace {}
+    a.session.collector.clear()
+    assert next_wait_ms(a, scene, false, false, 17_200) == 0
+    a.session.survey_wake_at = 0
+    assert next_wait_ms(a, scene, false, false, 17_200) == IDLE_WAIT_MS
 
     // Missing FDA does not spin on Explore, but polls at 1500ms on Start page and ScanInfo.
     a.access = .Missing

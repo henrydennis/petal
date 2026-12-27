@@ -1405,3 +1405,159 @@ test "NavCache: select_item probes viewport and offscreen rows and Collapse find
     a.move_selection(.Collapse)
     assert a.nav.selected == 2 && a.nav.position == before_pos
 }
+
+priv fn search_neon_call(hay: str, needle: str) -> i8 {
+    let first = needle.byte(0)
+    let first_mask: u8 = if first >= 'a' && first <= 'z' { 0x20 } else { 0 }
+    let last = needle.byte(needle.len() - 1)
+    let last_mask: u8 = if last >= 'a' && last <= 'z' { 0x20 } else { 0 }
+    ascii_contains_ci(hay, needle, first, first_mask, last, last_mask)
+}
+
+priv fn search_neon_expected(s: Session, query: str) -> Vec<Match> {
+    let needle = std.text.lower(query.trim())
+    let hits: Vec<Match> = []
+    if needle.is_empty() { return hits }
+    for f in 0..s.findings.len() {
+        if std.text.lower(s.findings[f].title).contains(needle) { hits.push(.Finding(f)) }
+    }
+    for ix in 0..s.tree.nodes.len() {
+        let n = s.tree.nodes[ix]
+        if n.kind != .Other && (ix == 0 || n.parent.is_some()) && std.text.lower(n.name).contains(needle) && s.tree.is_attached(ix) {
+            hits.push(.Item(ix))
+        }
+    }
+    hits
+}
+
+test "SearchNeon: ascii_contains_ci contract across gap UTF-8, mixed matches, 1-char and >64B NEON lanes" {
+    // 1. Exact-length matches and shorter-than-needle non-matches.
+    assert search_neon_call("", "i") == 0
+    assert search_neon_call("sqli", "sqlite") == 0
+    assert search_neon_call("İ", "sqlite") == 0
+    assert search_neon_call("I", "i") == 1
+    assert search_neon_call("K", "k") == 1
+    assert search_neon_call("S", "s") == 1
+    assert search_neon_call("IS", "is") == 1
+    assert search_neon_call("SQLite", "sqlite") == 1
+    assert search_neon_call("DESKTOP", "desktop") == 1
+
+    // 2. Non-ASCII hidden strictly inside [limit, last_off) gap when hlen < 2*nlen - 1.
+    assert search_neon_call("sqlİte", "sqlite") == -1
+    assert search_neon_call("abcKdef", "abckdef") == -1
+    assert search_neon_call("abſcd", "abscd") == -1
+    assert search_neon_call("ab中cd", "abxcd") == -1
+    assert search_neon_call("ab🚀cd", "abxcd") == -1
+    // False-positive endpoints ('a'..'f') + non-ASCII inside the middle gap must still return -1.
+    assert search_neon_call("a0K0f", "abckdef") == -1
+    assert search_neon_call("s0İ0e", "sqlite") == -1
+    // Pure ASCII short non-match returns 0.
+    assert search_neon_call("sqlxte", "sqlite") == 0
+    assert search_neon_call("abxcd", "abkcd") == 0
+
+    // 3. Direct ASCII match with non-ASCII before, after, or surrounding returns 1 directly.
+    assert search_neon_call("İ_SQLite", "sqlite") == 1
+    assert search_neon_call("SQLite_İ", "sqlite") == 1
+    assert search_neon_call("K_Desktop_🚀", "desktop") == 1
+    assert search_neon_call("ſ_Images_日本語", "images") == 1
+    assert search_neon_call("日本語_I_🚀", "i") == 1
+    assert search_neon_call("🚀_K_日本語", "k") == 1
+    assert search_neon_call("İ_S_K", "s") == 1
+    assert search_neon_call("🚀_IS_K", "is") == 1
+
+    // 4. Non-match with non-ASCII before/inside/after returns -1 (triggers std.text.lower fallback).
+    assert search_neon_call("İ", "i") == -1
+    assert search_neon_call("K", "k") == -1
+    assert search_neon_call("ſ", "s") == -1
+    assert search_neon_call("aİb", "aib") == -1
+    assert search_neon_call("300K.txt", "300k") == -1
+    assert search_neon_call("日本語_nomatch", "sqlite") == -1
+    assert search_neon_call("nomatch_🚀", "sqlite") == -1
+
+    // 5. >64B strings exercising the 4x16B NEON loop, 8B epilogue, and scalar tail.
+    let pad64 = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    assert search_neon_call("${pad64}SQLite", "sqlite") == 1
+    assert search_neon_call("SQLite${pad64}", "sqlite") == 1
+    assert search_neon_call("${pad64}nomatch", "sqlite") == 0
+    assert search_neon_call("🚀${pad64}SQLite", "sqlite") == 1
+    assert search_neon_call("${pad64}SQLite🚀", "sqlite") == 1
+    assert search_neon_call("🚀${pad64}nomatch", "sqlite") == -1
+    assert search_neon_call("${pad64}nomatch🚀", "sqlite") == -1
+    assert search_neon_call("${pad64}aKz", "akz") == -1
+    assert search_neon_call("${pad64}I", "i") == 1
+    assert search_neon_call("${pad64}K", "k") == 1
+    assert search_neon_call("${pad64}S", "s") == 1
+    assert search_neon_call("${pad64}İ", "i") == -1
+    assert search_neon_call("${pad64}K", "k") == -1
+    assert search_neon_call("${pad64}ſ", "s") == -1
+    assert search_neon_call("${pad64}0", "i") == 0
+
+    // 6. Symbols adjacent to ASCII letters never cross-match.
+    assert search_neon_call("bracket[test]", "{test}") == 0
+    assert search_neon_call("foo@bar", "`bar") == 0
+}
+
+test "SearchNeon: full Search parity across ASCII, mixed UTF-8, Unicode folds, 1-char and >64B names" {
+    let pad = "0123456789_0123456789_0123456789_0123456789_0123456789_0123456789_"
+    let names: Vec<str> = [
+        // Exact-length & short ASCII
+        "i", "I", "k", "K", "s", "S", "is", "IS", "ki", "sk",
+        "sqlite", "SQLite", "IMAGES", "Desktop", "disk", "Swift", "Caches", "Library", "Documents",
+        "plain_01234", "README.md", "bracket[test]", "bracket{test}", "a@b", "a`b",
+        // Mixed ASCII + UTF-8: İ (U+0130), K (U+212A), ſ (U+017F), emoji, CJK before/inside/after
+        "İ", "K", "ſ",
+        "aİ", "aİb", "sqlİte", "İ_SQLite_log", "SQLite_İ_log", "pre_İ_SQLite_post",
+        "300K", "abcKdef", "a0K0f", "K_Desktop_app", "Desktop_K_app", "pre_K_disk_post",
+        "aſb", "abſcd", "long_ſ_file.txt", "ſ_Images_dir", "Images_ſ_dir",
+        "🚀_Swift_code", "Swift_🚀_code", "Swift_code_🚀", "sw🚀ft",
+        "日本語_Caches", "Caches_日本語", "日本語_Library_日本語", "ab中cd",
+        "🚀_日本語_Documents_İ_K_ſ",
+        "Café_README.md", "Café_nomatch.dat",
+        // Long (>64B) names hitting 4x16B NEON vector loop + 8B + scalar tail
+        "${pad}SQLite.db",
+        "SQLite_${pad}.db",
+        "${pad}nomatch_pure_ascii.bin",
+        "🚀_${pad}_Images.png",
+        "${pad}_Images_🚀.png",
+        "日本語_${pad}_300K.log",
+        "${pad}_aİb_tail.txt",
+        "${pad}_long_ſ_tail.txt",
+        "${pad}_nomatch_日本語.bin",
+        "${pad}_K",
+        "${pad}_K",
+    ]
+    let nodes: Vec<Node> = [Node { name: "SearchNeonRoot", size: 1000, kind: .Dir, children: [], items: names.len() }]
+    for i in 0..names.len() {
+        let ix = nodes.len()
+        nodes[0].children.push(ix)
+        nodes.push(Node { name: names[i].clone(), kind: .File, size: 1, parent: .Some(0) })
+    }
+    let s = Session { root: "/search-neon", tree: Tree { root_path: "/search-neon", nodes: move nodes }, generation: 1, revision: 1 }
+    s.findings.push(Finding {
+        title: "SQLite Cache — 日本語 🚀", blurb: "", safety: .Safe, size: 10, allocated: 10, nodes: [1], fix: .Trash
+    })
+    s.findings.push(Finding {
+        title: "300K Kelvin & aİb", blurb: "", safety: .Review, size: 10, allocated: 10, nodes: [2], fix: .Trash
+    })
+
+    let queries: Vec<str> = [
+        // 1-char needles (folding + non-folding)
+        "i", "I", "k", "K", "s", "S", "z", "a", "[", "{", "@", "`",
+        // 2-char needles
+        "is", "IS", "ki", "sk", "ai", "0k",
+        // Common English queries containing i/k/s
+        "sqlite", "SQLITE", "images", "desktop", "disk", "swift", "caches", "library", "documents",
+        "aib", "300k", "abckdef", "abscd", "long_s", "akz", "abxcd",
+        // Non-i/k/s ASCII queries (ascii_direct == true)
+        "readme", "plain", "caf", "nomatch", "code", "app", "log",
+        // Non-ASCII queries
+        "İ", "K", "ſ", "🚀", "日本語", "café", "中",
+    ]
+    for query in queries {
+        let q = Search {}
+        q.start(s, query)
+        let _ = q.advance(s)
+        let exp = search_neon_expected(s, query)
+        assert q.hits == exp
+    }
+}
