@@ -517,17 +517,57 @@ priv fn match_pending_catalog_child(tree: Tree, child: u64, name: str, items: Ve
     left
 }
 
-priv fn fi_vec_contains(xs: Vec<u64>, target: u64) -> bool {
-    for v in xs {
-        if v == target { return true }
+priv const FI_SMALL_BATCH: u64 = 4
+
+priv fn fi_lower_bound_path(tree: Tree, xs: Vec<u64>, target_path: str, val: u64, start: u64) -> u64 {
+    let lo = start
+    let hi = xs.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        let mid_ix = xs[mid]
+        if mid_ix == val { return mid }
+        let c = tree.path_of(mid_ix).cmp(target_path)
+        let less = if c != .Equal { c == .Less } else { mid_ix < val }
+        if less { lo = mid + 1 } else { hi = mid }
     }
-    false
+    lo
 }
 
-priv fn fi_vec_remove(mut xs: Vec<u64>, val: u64) -> bool {
-    let before = xs.len()
-    xs.retain { v => v != val }
-    xs.len() != before
+priv fn fi_lower_bound_str(tree: Tree, xs: Vec<u64>, prefix: str) -> u64 {
+    let lo: u64 = 0
+    let hi = xs.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if tree.path_of(xs[mid]).cmp(prefix) == .Less { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+
+priv fn fi_sorted_contains(tree: Tree, xs: Vec<u64>, val: u64) -> bool {
+    if xs.len() <= 32 {
+        for v in xs {
+            if v == val { return true }
+        }
+        return false
+    }
+    let val_path = tree.path_of(val)
+    let pos = fi_lower_bound_path(tree, xs, val_path, val, 0)
+    pos < xs.len() && xs[pos] == val
+}
+
+priv fn fi_sorted_remove_one(tree: Tree, mut xs: Vec<u64>, val: u64) -> bool {
+    if xs.is_empty() { return false }
+    let val_path = tree.path_of(val)
+    let pos = fi_lower_bound_path(tree, xs, val_path, val, 0)
+    if pos >= xs.len() || xs[pos] != val { return false }
+    let last = xs.len() - 1
+    let i = pos
+    while i < last {
+        xs[i] = xs[i + 1]
+        i += 1
+    }
+    xs.truncate(last)
+    true
 }
 
 priv fn fi_sort_dedup_by_path(tree: Tree, mut xs: Vec<u64>) {
@@ -547,10 +587,145 @@ priv fn fi_sort_dedup_by_path(tree: Tree, mut xs: Vec<u64>) {
 }
 
 priv fn fi_insert_by_path(tree: Tree, mut xs: Vec<u64>, val: u64) -> bool {
-    if fi_vec_contains(xs, val) { return false }
+    if xs.is_empty() {
+        xs.push(val)
+        return true
+    }
+    let val_path = tree.path_of(val)
+    let pos = fi_lower_bound_path(tree, xs, val_path, val, 0)
+    if pos < xs.len() && xs[pos] == val { return false }
     xs.push(val)
-    fi_sort_dedup_by_path(tree, mut xs)
+    let i = xs.len() - 1
+    while i > pos {
+        xs[i] = xs[i - 1]
+        i -= 1
+    }
+    xs[pos] = val
     true
+}
+
+priv fn fi_merge_by_path(tree: Tree, mut xs: Vec<u64>, move pending: Vec<u64>,
+                         track_added: bool, mut added: Vec<u64>) {
+    if pending.is_empty() { return }
+    if xs.is_empty() {
+        xs = move pending
+        fi_sort_dedup_by_path(tree, mut xs)
+        if track_added {
+            for ix in xs { added.push(ix) }
+        }
+        return
+    }
+    if pending.len() <= FI_SMALL_BATCH {
+        for val in pending {
+            if fi_insert_by_path(tree, mut xs, val) && track_added {
+                added.push(val)
+            }
+        }
+        return
+    }
+    if pending.len() * 16 >= xs.len() {
+        if track_added {
+            let seen: Set<u64> = Set.with_capacity(xs.len() + pending.len())
+            for ix in xs { let _ = seen.insert(ix) }
+            for val in pending {
+                if seen.insert(val) {
+                    xs.push(val)
+                    added.push(val)
+                }
+            }
+            if !added.is_empty() { fi_sort_dedup_by_path(tree, mut xs) }
+        } else {
+            xs.append_move(move pending)
+            fi_sort_dedup_by_path(tree, mut xs)
+        }
+        return
+    }
+    // Sort only the K newly-added entries by (path, ix), find their monotonic
+    // lower bounds in sorted `xs`, and merge in a single backward O(P + K) pass.
+    let keyed: Vec<(str, u64)> = Vec.with_capacity(pending.len())
+    for ix in pending { keyed.push((tree.path_of(ix), ix)) }
+    keyed.sort_by { a, b =>
+        let c = a.0.cmp(b.0)
+        if c != .Equal { c } else { a.1.cmp(b.1) }
+    }
+    let inserts: Vec<(u64, u64)> = Vec.with_capacity(keyed.len())
+    let lo: u64 = 0
+    let n = xs.len()
+    let prev_ix: u64 = 0
+    let has_prev = false
+    for pair in move keyed {
+        let val = pair.1
+        if has_prev && val == prev_ix { continue }
+        prev_ix = val
+        has_prev = true
+        let pos = fi_lower_bound_path(tree, xs, pair.0, val, lo)
+        if pos < n && xs[pos] == val {
+            lo = pos + 1
+            continue
+        }
+        inserts.push((pos, val))
+        if track_added { added.push(val) }
+        lo = pos
+    }
+    if inserts.is_empty() { return }
+    let m = inserts.len()
+    xs.reserve(m)
+    for _ in 0..m { xs.push(0) }
+    let read = n
+    let write = n + m
+    let k = m
+    while k > 0 {
+        k -= 1
+        let (pos, val) = inserts[k]
+        while read > pos {
+            read -= 1
+            write -= 1
+            xs[write] = xs[read]
+        }
+        write -= 1
+        xs[write] = val
+    }
+}
+
+priv fn fi_prune_sorted_descendants(tree: Tree, mut xs: Vec<u64>, ancestor: u64, prefix: str, keep_self: bool) {
+    if xs.is_empty() { return }
+    let lo = fi_lower_bound_str(tree, xs, prefix)
+    if lo >= xs.len() || !tree.path_of(xs[lo]).starts_with(prefix) { return }
+    let hi = lo + 1
+    while hi < xs.len() && tree.path_of(xs[hi]).starts_with(prefix) { hi += 1 }
+    let write = lo
+    for i in lo..hi {
+        let ix = xs[i]
+        if (keep_self && ix == ancestor) || !tree.is_ancestor_or_self(ancestor, ix) {
+            if write != i { xs[write] = ix }
+            write += 1
+        }
+    }
+    if write == hi { return }
+    for i in hi..xs.len() {
+        xs[write] = xs[i]
+        write += 1
+    }
+    xs.truncate(write)
+}
+
+priv fn fi_has_strict_ancestor_in(tree: Tree, ix: u64, ancestors: Set<u64>) -> bool {
+    let at = tree.nodes[ix].parent
+    while at is .Some(p) {
+        if ancestors.contains(p) { return true }
+        at = tree.nodes[p].parent
+    }
+    false
+}
+
+priv fn fi_covered_by_target(tree: Tree, targets: Vec<u64>, ix: u64) -> bool {
+    let at = ix
+    while at != 0 && at < tree.nodes.len() {
+        if tree.nodes[at].name == "target" && fi_sorted_contains(tree, targets, at) { return true }
+        let .Some(parent) = tree.nodes[at].parent else { break }
+        at = parent
+    }
+    false
 }
 
 priv fn dir_markers(tree: Tree, ix: u64, need_nm: bool, need_target: bool) -> (bool, bool, bool) {
@@ -655,9 +830,9 @@ priv fn FindingsIndex.scan_projects(mut idx: FindingsIndex, tree: Tree, roots: V
             if !covered { stack.push(r) }
         }
     }
-    let old_m = idx.modules.len()
-    let old_t = idx.targets.len()
-    let old_g = idx.gits.len()
+    let new_modules: Vec<u64> = []
+    let new_targets: Vec<u64> = []
+    let new_gits: Vec<u64> = []
     // Descending into a dependency or build tree would count nested projects twice.
     // Check directory children first so file markers are only inspected in the
     // tiny fraction of directories that actually hold `node_modules` or `target`.
@@ -682,7 +857,7 @@ priv fn FindingsIndex.scan_projects(mut idx: FindingsIndex, tree: Tree, roots: V
             match tree.nodes[child].name {
                 "node_modules" => { nm_ix = .Some(child) },
                 "target" => { target_ix = .Some(child) },
-                ".git" => { idx.gits.push(child) },
+                ".git" => { new_gits.push(child) },
                 name => {
                     if !excluded_area(name) && !(name == "System" && off_limits(idx.bases, tree.path_of(child))) {
                         stack.push(child)
@@ -698,19 +873,28 @@ priv fn FindingsIndex.scan_projects(mut idx: FindingsIndex, tree: Tree, roots: V
             project_dir_owned(tree, ix, mut idx.owner_cache)
         } else { false }
         if want_nm && owned {
-            if nm_ix is .Some(child) { idx.modules.push(child) }
+            if nm_ix is .Some(child) { new_modules.push(child) }
         }
         if target_ix is .Some(child) {
-            if want_target && owned { idx.targets.push(child) } else { stack.push(child) }
+            if want_target && owned { new_targets.push(child) } else { stack.push(child) }
         }
     }
-    if idx.modules.len() != old_m { fi_sort_dedup_by_path(tree, mut idx.modules) }
-    if idx.targets.len() != old_t { fi_sort_dedup_by_path(tree, mut idx.targets) }
-    if idx.gits.len() != old_g { fi_sort_dedup_by_path(tree, mut idx.gits) }
+    let dummy: Vec<u64> = []
+    fi_merge_by_path(tree, mut idx.modules, move new_modules, false, mut dummy)
+    fi_merge_by_path(tree, mut idx.targets, move new_targets, false, mut dummy)
+    fi_merge_by_path(tree, mut idx.gits, move new_gits, false, mut dummy)
 }
 
-priv fn FindingsIndex.refresh_dir_shallow(mut idx: FindingsIndex, tree: Tree, ix: u64,
-                                          mut scan_roots: Vec<u64>) needs { Platform } {
+priv struct FiShallowBatch {
+    add_modules: Vec<u64> = []
+    add_targets: Vec<u64> = []
+    add_gits: Vec<u64> = []
+    rem_modules: Vec<u64> = []
+    rem_targets: Vec<u64> = []
+}
+
+priv fn FindingsIndex.collect_dir_shallow(mut idx: FindingsIndex, tree: Tree, ix: u64,
+                                          mut batch: FiShallowBatch) needs { Platform } {
     let nm_ix: Option<u64> = .None
     let target_ix: Option<u64> = .None
     for child in tree.nodes[ix].children {
@@ -718,7 +902,7 @@ priv fn FindingsIndex.refresh_dir_shallow(mut idx: FindingsIndex, tree: Tree, ix
         match tree.nodes[child].name {
             "node_modules" => { nm_ix = .Some(child) },
             "target" => { target_ix = .Some(child) },
-            ".git" => { let _ = fi_insert_by_path(tree, mut idx.gits, child) },
+            ".git" => { batch.add_gits.push(child) },
             _ => (),
         }
     }
@@ -730,22 +914,68 @@ priv fn FindingsIndex.refresh_dir_shallow(mut idx: FindingsIndex, tree: Tree, ix
         project_dir_owned(tree, ix, mut idx.owner_cache)
     } else { false }
     if nm_ix is .Some(child) {
-        if want_nm && owned {
-            let _ = fi_insert_by_path(tree, mut idx.modules, child)
-        } else {
-            let _ = fi_vec_remove(mut idx.modules, child)
-        }
+        if want_nm && owned { batch.add_modules.push(child) } else { batch.rem_modules.push(child) }
     }
     if target_ix is .Some(child) {
-        if want_target && owned {
-            if fi_insert_by_path(tree, mut idx.targets, child) {
-                idx.modules.retain { m => !tree.is_ancestor_or_self(child, m) }
-                idx.targets.retain { t => t == child || !tree.is_ancestor_or_self(child, t) }
-                idx.gits.retain { g => !tree.is_ancestor_or_self(child, g) }
-            }
-        } else if fi_vec_remove(mut idx.targets, child) {
-            scan_roots.push(child)
+        if want_target && owned { batch.add_targets.push(child) } else { batch.rem_targets.push(child) }
+    }
+}
+
+priv fn fi_apply_shallow_batch(mut idx: FindingsIndex, tree: Tree, move batch: FiShallowBatch,
+                               mut scan_roots: Vec<u64>) {
+    if !batch.rem_modules.is_empty() && !idx.modules.is_empty() {
+        if batch.rem_modules.len() <= FI_SMALL_BATCH {
+            for val in batch.rem_modules { let _ = fi_sorted_remove_one(tree, mut idx.modules, val) }
+        } else {
+            let rem: Set<u64> = Set.with_capacity(batch.rem_modules.len())
+            for val in batch.rem_modules { let _ = rem.insert(val) }
+            idx.modules.retain { v => !rem.contains(v) }
         }
+    }
+    if !batch.rem_targets.is_empty() && !idx.targets.is_empty() {
+        if batch.rem_targets.len() <= FI_SMALL_BATCH {
+            for val in batch.rem_targets {
+                if fi_sorted_remove_one(tree, mut idx.targets, val) { scan_roots.push(val) }
+            }
+        } else {
+            let rem: Set<u64> = Set.with_capacity(batch.rem_targets.len())
+            for val in batch.rem_targets { let _ = rem.insert(val) }
+            let write: u64 = 0
+            for i in 0..idx.targets.len() {
+                let t = idx.targets[i]
+                if rem.contains(t) {
+                    scan_roots.push(t)
+                } else {
+                    if write != i { idx.targets[write] = t }
+                    write += 1
+                }
+            }
+            if write != idx.targets.len() { idx.targets.truncate(write) }
+        }
+    }
+    let dummy: Vec<u64> = []
+    fi_merge_by_path(tree, mut idx.gits, move batch.add_gits, false, mut dummy)
+    fi_merge_by_path(tree, mut idx.modules, move batch.add_modules, false, mut dummy)
+    let newly_added_targets: Vec<u64> = []
+    fi_merge_by_path(tree, mut idx.targets, move batch.add_targets, true, mut newly_added_targets)
+    if !newly_added_targets.is_empty() {
+        if newly_added_targets.len() <= FI_SMALL_BATCH {
+            for child in newly_added_targets {
+                let prefix = "${tree.path_of(child)}/"
+                fi_prune_sorted_descendants(tree, mut idx.modules, child, prefix, false)
+                fi_prune_sorted_descendants(tree, mut idx.targets, child, prefix, true)
+                fi_prune_sorted_descendants(tree, mut idx.gits, child, prefix, false)
+            }
+        } else {
+            let new_set: Set<u64> = Set.with_capacity(newly_added_targets.len())
+            for child in newly_added_targets { let _ = new_set.insert(child) }
+            idx.modules.retain { m => !fi_has_strict_ancestor_in(tree, m, new_set) }
+            idx.targets.retain { t => !fi_has_strict_ancestor_in(tree, t, new_set) }
+            idx.gits.retain { g => !fi_has_strict_ancestor_in(tree, g, new_set) }
+        }
+    }
+    if !scan_roots.is_empty() && !idx.targets.is_empty() {
+        scan_roots.retain { r => !fi_covered_by_target(tree, idx.targets, r) }
     }
 }
 
@@ -784,13 +1014,15 @@ priv fn fi_apply_trash(mut idx: FindingsIndex, tree: Tree, marker_parents: Set<u
     idx.prune_detached(tree)
     if marker_parents.is_empty() || !idx.project_root_ok { return }
     let scan_roots: Vec<u64> = []
+    let batch = FiShallowBatch {}
     for p in marker_parents.items_view() {
         let _ = idx.owner_cache.remove(p)
         if !tree.is_attached(p) { continue }
         if is_project_visitable(tree, idx.bases, idx.project_root_ok, p, mut idx.owner_cache) {
-            idx.refresh_dir_shallow(tree, p, mut scan_roots)
+            idx.collect_dir_shallow(tree, p, mut batch)
         }
     }
+    fi_apply_shallow_batch(mut idx, tree, move batch, mut scan_roots)
     if !scan_roots.is_empty() { idx.scan_subtrees(tree, scan_roots) }
 }
 
@@ -813,12 +1045,14 @@ priv fn fi_apply_splice(mut idx: FindingsIndex, tree: Tree, delta: StructuralDel
     let visitable_cache: Map<u64, bool> = Map.new()
     if !delta.shallow_dirs.is_empty() {
         let seen: Set<u64> = Set.with_capacity(delta.shallow_dirs.len())
+        let batch = FiShallowBatch {}
         for ix in delta.shallow_dirs {
             if !seen.insert(ix) || !tree.is_attached(ix) { continue }
             let ok = is_project_visitable(tree, idx.bases, idx.project_root_ok, ix, mut idx.owner_cache)
             visitable_cache.insert(ix, ok)
-            if ok { idx.refresh_dir_shallow(tree, ix, mut scan_roots) }
+            if ok { idx.collect_dir_shallow(tree, ix, mut batch) }
         }
+        fi_apply_shallow_batch(mut idx, tree, move batch, mut scan_roots)
     }
     for ix in delta.recursive_dirs {
         if !tree.is_attached(ix) { continue }
@@ -841,7 +1075,7 @@ priv fn fi_apply_splice(mut idx: FindingsIndex, tree: Tree, delta: StructuralDel
         match tree.nodes[child].name {
             "node_modules" | ".git" => (),
             "target" => {
-                if !fi_vec_contains(idx.targets, child) { scan_roots.push(child) }
+                if !fi_sorted_contains(tree, idx.targets, child) { scan_roots.push(child) }
             },
             name => {
                 if !excluded_area(name) && !(name == "System" && off_limits(idx.bases, tree.path_of(child))) {

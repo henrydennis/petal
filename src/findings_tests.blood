@@ -1134,3 +1134,482 @@ test "DirLookup FindingsIndex.build uses dir-only lookup with batched non-dir fa
         assert root_found.len() == 1 && root_found[0].title == "Downloads" && root_found[0].nodes == [0]
     }
 }
+
+priv fn fi_batch_add_node(mut nodes: Vec<Node>, parent: u64, name: str, kind: Kind, size: u64) -> u64 {
+    let ix = nodes.len()
+    nodes[parent].children.push(ix)
+    nodes.push(Node { name: name.clone(), kind, size, parent: .Some(parent), items: if kind == .File { 1 } else { 0 } })
+    ix
+}
+
+priv fn fi_batch_remove_child_by_name(mut tree: Tree, parent: u64, name: str) {
+    let found: Option<u64> = .None
+    for c in tree.nodes[parent].children {
+        if tree.nodes[c].name == name { found = .Some(c); break }
+    }
+    if found is .Some(ix) { tree.remove(ix) }
+}
+
+priv fn fi_batch_assert_merge_parity(tree: Tree, base: Vec<u64>, pending: Vec<u64>, track_added: bool) {
+    let got = base.clone()
+    let added: Vec<u64> = []
+    fi_merge_by_path(tree, mut got, pending.clone(), track_added, mut added)
+    let want = base.clone()
+    want.append_move(pending.clone())
+    fi_sort_dedup_by_path(tree, mut want)
+    assert got == want
+    if track_added {
+        let base_set: Set<u64> = Set.new()
+        for ix in base { let _ = base_set.insert(ix) }
+        let expected_new: Set<u64> = Set.new()
+        for ix in pending {
+            if !base_set.contains(ix) { let _ = expected_new.insert(ix) }
+        }
+        assert added.len() == expected_new.len()
+        let seen_added: Set<u64> = Set.new()
+        for ix in added {
+            assert expected_new.contains(ix)
+            assert seen_added.insert(ix)
+        }
+    }
+}
+
+test "FiBatch fi_merge_by_path, fi_sorted_contains and fi_sorted_remove_one match sort-dedup across all regimes" {
+    let nodes: Vec<Node> = [Node { name: "root", kind: .Dir, size: 0 }]
+    let work = fi_batch_add_node(mut nodes, 0, "work", .Dir, 0)
+    // Create 1200 named nodes with interleaved lexicographic names (including front "000_*" and end "zzz_*").
+    let all_ids: Vec<u64> = []
+    for i in 0..1000 {
+        let p = fi_batch_add_node(mut nodes, work, "p_${i}", .Dir, 0)
+        all_ids.push(fi_batch_add_node(mut nodes, p, "node_modules", .Dir, 4096))
+    }
+    let front_ids: Vec<u64> = []
+    let end_ids: Vec<u64> = []
+    let mid_ids: Vec<u64> = []
+    for i in 0..10 {
+        let pf = fi_batch_add_node(mut nodes, work, "000_front_${i}", .Dir, 0)
+        front_ids.push(fi_batch_add_node(mut nodes, pf, "node_modules", .Dir, 4096))
+        let pe = fi_batch_add_node(mut nodes, work, "zzz_end_${i}", .Dir, 0)
+        end_ids.push(fi_batch_add_node(mut nodes, pe, "node_modules", .Dir, 4096))
+        let pm = fi_batch_add_node(mut nodes, work, "p_500_mid_${i}", .Dir, 0)
+        mid_ids.push(fi_batch_add_node(mut nodes, pm, "node_modules", .Dir, 4096))
+    }
+    let tree = Tree { root_path: "/fibatch", nodes }
+
+    // 1. Empty base (cold build path) with duplicates and reverse order.
+    fi_batch_assert_merge_parity(tree, [], [end_ids[2], front_ids[1], end_ids[2], mid_ids[0], front_ids[1]], false)
+    fi_batch_assert_merge_parity(tree, [], [end_ids[2], front_ids[1], end_ids[2], mid_ids[0], front_ids[1]], true)
+
+    // Build sorted 1000-item base.
+    let base_large = all_ids.clone()
+    fi_sort_dedup_by_path(tree, mut base_large)
+
+    // 2. Small regime (K = 1, 2, 4) into 1000-item sorted base: front, middle, end, duplicates.
+    fi_batch_assert_merge_parity(tree, base_large, [front_ids[0]], true)
+    fi_batch_assert_merge_parity(tree, base_large, [end_ids[0]], true)
+    fi_batch_assert_merge_parity(tree, base_large, [base_large[500]], true)
+    fi_batch_assert_merge_parity(tree, base_large, [end_ids[1], front_ids[1]], false)
+    fi_batch_assert_merge_parity(tree, base_large, [mid_ids[2], base_large[0], front_ids[2], mid_ids[2]], true)
+
+    // 3. Medium regime (4 < K < P / 16: K = 5, 10, 50 into P = 1000): multi-inserts at same pos, front, end, duplicates.
+    let med5: Vec<u64> = [end_ids[3], front_ids[3], mid_ids[1], mid_ids[0], base_large[10]]
+    fi_batch_assert_merge_parity(tree, base_large, med5, true)
+    let med10: Vec<u64> = [
+        front_ids[4], front_ids[0], front_ids[2], mid_ids[4], mid_ids[2],
+        end_ids[4], end_ids[0], base_large[0], base_large[999], front_ids[0],
+    ]
+    fi_batch_assert_merge_parity(tree, base_large, med10, true)
+    fi_batch_assert_merge_parity(tree, base_large, med10, false)
+    let med50: Vec<u64> = []
+    for i in 0..10 {
+        med50.push(end_ids[9 - i])
+        med50.push(front_ids[9 - i])
+        med50.push(mid_ids[9 - i])
+        med50.push(base_large[i * 97])
+        med50.push(mid_ids[i])
+    }
+    fi_batch_assert_merge_parity(tree, base_large, med50, true)
+
+    // 4. Large-ratio regime (K * 16 >= P: K = 10 into P = 20, both all-duplicate and mixed).
+    let base_small: Vec<u64> = []
+    for i in 0..20 { base_small.push(all_ids[i]) }
+    fi_sort_dedup_by_path(tree, mut base_small)
+    fi_batch_assert_merge_parity(tree, base_small, med10, true)
+    fi_batch_assert_merge_parity(tree, base_small, med10, false)
+    let all_dups: Vec<u64> = []
+    for i in 0..10 { all_dups.push(base_small[i]) }
+    fi_batch_assert_merge_parity(tree, base_small, all_dups, true)
+
+    // 5. fi_sorted_contains and fi_sorted_remove_one on both small (<= 32) and large (> 32) lists.
+    assert fi_sorted_contains(tree, base_small, base_small[0])
+    assert fi_sorted_contains(tree, base_small, base_small[19])
+    assert !fi_sorted_contains(tree, base_small, front_ids[0])
+    assert fi_sorted_contains(tree, base_large, base_large[0])
+    assert fi_sorted_contains(tree, base_large, base_large[500])
+    assert fi_sorted_contains(tree, base_large, base_large[999])
+    assert !fi_sorted_contains(tree, base_large, front_ids[0])
+    assert !fi_sorted_contains(tree, base_large, end_ids[0])
+
+    let mut_large = base_large.clone()
+    assert !fi_sorted_remove_one(tree, mut mut_large, front_ids[0])
+    assert mut_large.len() == 1000
+    let first_id = mut_large[0]
+    let mid_id = mut_large[500]
+    let last_id = mut_large[999]
+    assert fi_sorted_remove_one(tree, mut mut_large, first_id)
+    assert fi_sorted_remove_one(tree, mut mut_large, mid_id)
+    assert fi_sorted_remove_one(tree, mut mut_large, last_id)
+    assert !fi_sorted_remove_one(tree, mut mut_large, mid_id)
+    assert mut_large.len() == 997
+    assert !fi_sorted_contains(tree, mut_large, first_id)
+    assert !fi_sorted_contains(tree, mut_large, mid_id)
+    assert !fi_sorted_contains(tree, mut_large, last_id)
+    // Verify remaining order matches fi_sort_dedup_by_path.
+    let check_sorted = mut_large.clone()
+    fi_sort_dedup_by_path(tree, mut check_sorted)
+    assert mut_large == check_sorted
+}
+
+test "FiBatch fi_apply_splice parity across K = 1, 2, 4, 5, 10, 50, 200 shallow inserts, duplicates, removals and gits" {
+    provide { RealTime, Darwin, UserHome(""), std.sys.Host, std.os.Libc } {
+        let tmp = std.r#test.TempDir.with_prefix("petal-fi-batch-splice")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = project_fixture(tmp.path())?
+        defer close_fixture(root)
+        std.sys.Fs.make_dir_all("$root/work")?
+
+        let nodes: Vec<Node> = [Node { name: display_name(root), kind: .Dir, size: 0 }]
+        let work = fi_batch_add_node(mut nodes, 0, "work", .Dir, 0)
+        let owner_cache: Map<u64, bool> = Map.new()
+
+        // 400 pre-existing active projects (modules + targets + gits).
+        let active_dirs: Vec<u64> = []
+        for p in 0..400 {
+            let d = fi_batch_add_node(mut nodes, work, "act_${p}", .Dir, 0)
+            let _ = fi_batch_add_node(mut nodes, d, "package.json", .File, 512)
+            let _ = fi_batch_add_node(mut nodes, d, "yarn.lock", .File, 512)
+            let nm = fi_batch_add_node(mut nodes, d, "node_modules", .Dir, 0)
+            let _ = fi_batch_add_node(mut nodes, nm, "a.js", .File, 200_000)
+            let _ = fi_batch_add_node(mut nodes, d, "Cargo.toml", .File, 512)
+            let _ = fi_batch_add_node(mut nodes, d, "target", .Dir, 200_000)
+            let g = fi_batch_add_node(mut nodes, d, ".git", .Dir, 0)
+            let objs = fi_batch_add_node(mut nodes, g, "objects", .Dir, 0)
+            let b0 = fi_batch_add_node(mut nodes, objs, "ab", .Dir, 0)
+            let _ = fi_batch_add_node(mut nodes, b0, "obj", .File, 100_000)
+            owner_cache.insert(d, true)
+            active_dirs.push(d)
+        }
+
+        // 272 inactive candidate projects (missing lockfile and Cargo.toml; no .git yet).
+        let cand_dirs: Vec<u64> = []
+        for c in 0..272 {
+            let d = fi_batch_add_node(mut nodes, work, "act_${c}_cand", .Dir, 0)
+            let _ = fi_batch_add_node(mut nodes, d, "package.json", .File, 512)
+            let nm = fi_batch_add_node(mut nodes, d, "node_modules", .Dir, 0)
+            let _ = fi_batch_add_node(mut nodes, nm, "b.js", .File, 200_000)
+            let _ = fi_batch_add_node(mut nodes, d, "target", .Dir, 200_000)
+            owner_cache.insert(d, true)
+            cand_dirs.push(d)
+        }
+
+        fi_fast_propagate(mut nodes)
+        let tree = Tree { root_path: root.clone(), nodes }
+        let bases = Bases.for_root(root)
+        let idx = FindingsIndex.build(tree, bases, "", owner_cache.clone())
+
+        // Activate candidates in batches of K = 1, 2, 4, 5, 10, 50, 200 (plus duplicate shallow_dirs).
+        let cursor: u64 = 0
+        for k in [1u64, 2, 4, 5, 10, 50, 200] {
+            let shallow: Vec<u64> = []
+            for j in 0..k {
+                let d = cand_dirs[cursor + j]
+                let _ = fi_batch_add_node(mut tree.nodes, d, "pnpm-lock.yaml", .File, 512)
+                let _ = fi_batch_add_node(mut tree.nodes, d, "Cargo.toml", .File, 512)
+                let g = fi_batch_add_node(mut tree.nodes, d, ".git", .Dir, 0)
+                let objs = fi_batch_add_node(mut tree.nodes, g, "objects", .Dir, 0)
+                let b0 = fi_batch_add_node(mut tree.nodes, objs, "cd", .Dir, 0)
+                let _ = fi_batch_add_node(mut tree.nodes, b0, "obj", .File, 100_000)
+                shallow.push(d)
+                // Also test intra-batch duplicate shallow dir and already-indexed active dir.
+                if j == 0 {
+                    shallow.push(d)
+                    shallow.push(active_dirs[0])
+                }
+            }
+            cursor += k
+            fi_apply_splice(mut idx, tree, StructuralDelta { shallow_dirs: shallow })
+            let ref_idx = FindingsIndex.build(tree, bases, "", owner_cache.clone())
+            fi_fast_assert_index_eq(tree, idx, ref_idx)
+        }
+
+        // Mixed inserts + marker removals + detached subtree in a single splice!
+        let mixed_shallow: Vec<u64> = []
+        let mixed_new_dirs: Vec<u64> = []
+        // Remove markers from 10 active dirs (6 lose yarn.lock, 6 lose Cargo.toml).
+        for j in 0..6 {
+            fi_batch_remove_child_by_name(mut tree, active_dirs[j], "yarn.lock")
+            fi_batch_remove_child_by_name(mut tree, active_dirs[j + 3], "Cargo.toml")
+            mixed_shallow.push(active_dirs[j])
+            mixed_shallow.push(active_dirs[j + 3])
+        }
+        // Detach 5 active dirs completely.
+        for j in 20..25 { tree.remove(active_dirs[j]) }
+        // Add a brand new non-Cargo target dir via delta.new_dirs (exercises fi_sorted_contains).
+        let plain_parent = fi_batch_add_node(mut tree.nodes, work, "plain_new", .Dir, 0)
+        owner_cache.insert(plain_parent, true)
+        idx.owner_cache.insert(plain_parent, true)
+        let plain_tgt = fi_batch_add_node(mut tree.nodes, plain_parent, "target", .Dir, 0)
+        let inner = fi_batch_add_node(mut tree.nodes, plain_tgt, "inner_pkg", .Dir, 0)
+        owner_cache.insert(inner, true)
+        idx.owner_cache.insert(inner, true)
+        let _ = fi_batch_add_node(mut tree.nodes, inner, "package.json", .File, 512)
+        let _ = fi_batch_add_node(mut tree.nodes, inner, "bun.lock", .File, 512)
+        let _ = fi_batch_add_node(mut tree.nodes, inner, "node_modules", .Dir, 200_000)
+        mixed_new_dirs.push(plain_tgt)
+
+        fi_apply_splice(mut idx, tree, StructuralDelta {
+            shallow_dirs: mixed_shallow,
+            new_dirs: mixed_new_dirs,
+        })
+        let ref_mixed = FindingsIndex.build(tree, bases, "", owner_cache.clone())
+        fi_fast_assert_index_eq(tree, idx, ref_mixed)
+    }
+}
+
+test "FiBatch newly qualifying Cargo targets prune nested findings in small and batch regimes while keeping ASCII-adjacent siblings" {
+    provide { RealTime, Darwin, UserHome(""), std.sys.Host, std.os.Libc } {
+        let tmp = std.r#test.TempDir.with_prefix("petal-fi-batch-prune")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = project_fixture(tmp.path())?
+        defer close_fixture(root)
+        std.sys.Fs.make_dir_all("$root/work")?
+
+        let nodes: Vec<Node> = [Node { name: display_name(root), kind: .Dir, size: 0 }]
+        let work = fi_batch_add_node(mut nodes, 0, "work", .Dir, 0)
+        let owner_cache: Map<u64, bool> = Map.new()
+
+        // Create 15 parent dirs, each with:
+        // - non-Cargo `target/` containing nested JS, Rust, and Git projects
+        // - ASCII-adjacent sibling dirs around '/' (47): `target-sib` ('-'=45), `target.d` ('.'=46),
+        //   `target0` ('0'=48), `target_2` ('_'=95), each holding a valid JS + Rust + Git project!
+        let parents: Vec<u64> = []
+        for i in 0..15 {
+            let p = fi_batch_add_node(mut nodes, work, "box_${i}", .Dir, 0)
+            owner_cache.insert(p, true)
+            parents.push(p)
+
+            let tgt = fi_batch_add_node(mut nodes, p, "target", .Dir, 0)
+            let inner = fi_batch_add_node(mut nodes, tgt, "nested", .Dir, 0)
+            owner_cache.insert(inner, true)
+            let _ = fi_batch_add_node(mut nodes, inner, "package.json", .File, 512)
+            let _ = fi_batch_add_node(mut nodes, inner, "yarn.lock", .File, 512)
+            let _ = fi_batch_add_node(mut nodes, inner, "node_modules", .Dir, 5_000_000)
+            let _ = fi_batch_add_node(mut nodes, inner, "Cargo.toml", .File, 512)
+            let _ = fi_batch_add_node(mut nodes, inner, "target", .Dir, 5_000_000)
+            let g = fi_batch_add_node(mut nodes, inner, ".git", .Dir, 0)
+            let objs = fi_batch_add_node(mut nodes, g, "objects", .Dir, 0)
+            let b0 = fi_batch_add_node(mut nodes, objs, "aa", .Dir, 0)
+            let _ = fi_batch_add_node(mut nodes, b0, "obj", .File, 5_000_000)
+
+            for sib_name in ["target-sib", "target.d", "target0", "target_2"] {
+                let sib = fi_batch_add_node(mut nodes, p, sib_name, .Dir, 0)
+                owner_cache.insert(sib, true)
+                let _ = fi_batch_add_node(mut nodes, sib, "package.json", .File, 512)
+                let _ = fi_batch_add_node(mut nodes, sib, "yarn.lock", .File, 512)
+                let _ = fi_batch_add_node(mut nodes, sib, "node_modules", .Dir, 5_000_000)
+                let _ = fi_batch_add_node(mut nodes, sib, "Cargo.toml", .File, 512)
+                let _ = fi_batch_add_node(mut nodes, sib, "target", .Dir, 5_000_000)
+                let sg = fi_batch_add_node(mut nodes, sib, ".git", .Dir, 0)
+                let sobjs = fi_batch_add_node(mut nodes, sg, "objects", .Dir, 0)
+                let sb0 = fi_batch_add_node(mut nodes, sobjs, "bb", .Dir, 0)
+                let _ = fi_batch_add_node(mut nodes, sb0, "obj", .File, 5_000_000)
+            }
+        }
+
+        fi_fast_propagate(mut nodes)
+        let tree = Tree { root_path: root.clone(), nodes }
+        let bases = Bases.for_root(root)
+        let idx = FindingsIndex.build(tree, bases, "", owner_cache.clone())
+        assert idx.modules.len() == 15 * 5 && idx.targets.len() == 15 * 5 && idx.gits.len() == 15 * 5
+
+        // Step 1: Small regime (K = 1) adds Cargo.toml -> prunes box_0/target/nested/*, preserves all 4 siblings.
+        let _ = fi_batch_add_node(mut tree.nodes, parents[0], "Cargo.toml", .File, 512)
+        fi_apply_splice(mut idx, tree, StructuralDelta { shallow_dirs: [parents[0]] })
+        let ref1 = FindingsIndex.build(tree, bases, "", owner_cache.clone())
+        fi_fast_assert_index_eq(tree, idx, ref1)
+
+        // Step 2: Small regime boundary (K = 4) adds Cargo.toml to box_1..=box_4.
+        let s4: Vec<u64> = []
+        for i in 1..5 {
+            let _ = fi_batch_add_node(mut tree.nodes, parents[i], "Cargo.toml", .File, 512)
+            s4.push(parents[i])
+        }
+        fi_apply_splice(mut idx, tree, StructuralDelta { shallow_dirs: s4 })
+        let ref2 = FindingsIndex.build(tree, bases, "", owner_cache.clone())
+        fi_fast_assert_index_eq(tree, idx, ref2)
+
+        // Step 3: Batch regime (K = 10 > 4) adds Cargo.toml to box_5..=box_14.
+        let s10: Vec<u64> = []
+        for i in 5..15 {
+            let _ = fi_batch_add_node(mut tree.nodes, parents[i], "Cargo.toml", .File, 512)
+            s10.push(parents[i])
+        }
+        fi_apply_splice(mut idx, tree, StructuralDelta { shallow_dirs: s10 })
+        let ref3 = FindingsIndex.build(tree, bases, "", owner_cache.clone())
+        fi_fast_assert_index_eq(tree, idx, ref3)
+        assert idx.modules.len() == 15 * 4 && idx.targets.len() == 15 * 5 && idx.gits.len() == 15 * 4
+
+        // Step 4: Reverse via small removal (K = 4) then batch removal (K = 11 > 4) -> rediscovers all nested!
+        let r4: Vec<u64> = []
+        for i in 0..4 {
+            fi_batch_remove_child_by_name(mut tree, parents[i], "Cargo.toml")
+            r4.push(parents[i])
+        }
+        fi_apply_splice(mut idx, tree, StructuralDelta { shallow_dirs: r4 })
+        let ref4 = FindingsIndex.build(tree, bases, "", owner_cache.clone())
+        fi_fast_assert_index_eq(tree, idx, ref4)
+
+        let r11: Vec<u64> = []
+        for i in 4..15 {
+            fi_batch_remove_child_by_name(mut tree, parents[i], "Cargo.toml")
+            r11.push(parents[i])
+        }
+        fi_apply_splice(mut idx, tree, StructuralDelta { shallow_dirs: r11 })
+        let ref5 = FindingsIndex.build(tree, bases, "", owner_cache.clone())
+        fi_fast_assert_index_eq(tree, idx, ref5)
+        assert idx.modules.len() == 15 * 5 && idx.targets.len() == 15 * 5 && idx.gits.len() == 15 * 5
+    }
+}
+
+test "FiBatch single splice adding P/Cargo.toml and removing nested Q/Cargo.toml discards hidden rescan while preserving outside rescans" {
+    provide { RealTime, Darwin, UserHome(""), std.sys.Host, std.os.Libc } {
+        let tmp = std.r#test.TempDir.with_prefix("petal-fi-batch-rescan-filter")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = project_fixture(tmp.path())?
+        defer close_fixture(root)
+        std.sys.Fs.make_dir_all("$root/work")?
+
+        // Test both small-batch (N = 1) and large-batch (N = 6 > FI_SMALL_BATCH) regimes,
+        // and both [Q, P] and [P, Q] shallow_dirs orderings.
+        for count in [1u64, 6] {
+            for q_first in [true, false] {
+                let nodes: Vec<Node> = [Node { name: display_name(root), kind: .Dir, size: 0 }]
+                let work = fi_batch_add_node(mut nodes, 0, "work", .Dir, 0)
+                let owner_cache: Map<u64, bool> = Map.new()
+
+                let p_dirs: Vec<u64> = []
+                let p_tgts: Vec<u64> = []
+                let q_dirs: Vec<u64> = []
+                let q_tgts: Vec<u64> = []
+                let hidden_nms: Vec<u64> = []
+                let r_dirs: Vec<u64> = []
+                let r_tgts: Vec<u64> = []
+                let outside_nms: Vec<u64> = []
+
+                for i in 0..count {
+                    // P initially has no Cargo.toml, so P/target is non-Cargo.
+                    // Inside P/target sits Q (Cargo.toml + Q/target), and inside Q/target sits sub/node_modules.
+                    let p = fi_batch_add_node(mut nodes, work, "p_${i}", .Dir, 0)
+                    owner_cache.insert(p, true)
+                    let pt = fi_batch_add_node(mut nodes, p, "target", .Dir, 0)
+                    let q = fi_batch_add_node(mut nodes, pt, "q_${i}", .Dir, 0)
+                    owner_cache.insert(q, true)
+                    let _ = fi_batch_add_node(mut nodes, q, "Cargo.toml", .File, 512)
+                    let qt = fi_batch_add_node(mut nodes, q, "target", .Dir, 0)
+                    let sub = fi_batch_add_node(mut nodes, qt, "sub", .Dir, 0)
+                    owner_cache.insert(sub, true)
+                    let _ = fi_batch_add_node(mut nodes, sub, "package.json", .File, 512)
+                    let _ = fi_batch_add_node(mut nodes, sub, "yarn.lock", .File, 512)
+                    let hnm = fi_batch_add_node(mut nodes, sub, "node_modules", .Dir, MIN_SIZE)
+                    p_dirs.push(p)
+                    p_tgts.push(pt)
+                    q_dirs.push(q)
+                    q_tgts.push(qt)
+                    hidden_nms.push(hnm)
+
+                    // Outside project R (not under P/target) also loses R/Cargo.toml in the same splice:
+                    // its R/target/out_sub/node_modules MUST be discovered by the rescan!
+                    let r = fi_batch_add_node(mut nodes, work, "r_${i}", .Dir, 0)
+                    owner_cache.insert(r, true)
+                    let _ = fi_batch_add_node(mut nodes, r, "Cargo.toml", .File, 512)
+                    let rt = fi_batch_add_node(mut nodes, r, "target", .Dir, 0)
+                    let osub = fi_batch_add_node(mut nodes, rt, "out_sub", .Dir, 0)
+                    owner_cache.insert(osub, true)
+                    let _ = fi_batch_add_node(mut nodes, osub, "package.json", .File, 512)
+                    let _ = fi_batch_add_node(mut nodes, osub, "pnpm-lock.yaml", .File, 512)
+                    let onm = fi_batch_add_node(mut nodes, osub, "node_modules", .Dir, MIN_SIZE)
+                    r_dirs.push(r)
+                    r_tgts.push(rt)
+                    outside_nms.push(onm)
+                }
+
+                fi_fast_propagate(mut nodes)
+                let tree = Tree { root_path: root.clone(), nodes }
+                let bases = Bases.for_root(root)
+                let idx = FindingsIndex.build(tree, bases, "", owner_cache.clone())
+                // Initially Q/target and R/target are indexed, and neither hidden_nms nor outside_nms is indexed.
+                assert idx.targets.len() == count * 2
+                assert idx.modules.is_empty()
+
+                // Single splice: add P/Cargo.toml AND remove Q/Cargo.toml AND remove R/Cargo.toml!
+                let shallow: Vec<u64> = []
+                for i in 0..count {
+                    let _ = fi_batch_add_node(mut tree.nodes, p_dirs[i], "Cargo.toml", .File, 512)
+                    fi_batch_remove_child_by_name(mut tree, q_dirs[i], "Cargo.toml")
+                    fi_batch_remove_child_by_name(mut tree, r_dirs[i], "Cargo.toml")
+                    if q_first {
+                        shallow.push(q_dirs[i])
+                        shallow.push(p_dirs[i])
+                    } else {
+                        shallow.push(p_dirs[i])
+                        shallow.push(q_dirs[i])
+                    }
+                    shallow.push(r_dirs[i])
+                }
+
+                // 1. Single-splice fi_apply_splice parity.
+                let idx_direct = idx.clone()
+                let idx_trash = idx.clone()
+                fi_apply_splice(mut idx, tree, StructuralDelta { shallow_dirs: shallow })
+                let ref_idx = FindingsIndex.build(tree, bases, "", owner_cache.clone())
+                fi_fast_assert_index_eq(tree, idx, ref_idx)
+                for hnm in hidden_nms { assert !idx.modules.contains(hnm) }
+                for onm in outside_nms { assert idx.modules.contains(onm) }
+                for pt in p_tgts { assert idx.targets.contains(pt) }
+                for qt in q_tgts { assert !idx.targets.contains(qt) }
+
+                // 2. Direct fi_apply_shallow_batch where batch explicitly contains both
+                //    add_targets=[P/target] and rem_targets=[Q/target, R/target], plus scan_roots=[P/target].
+                let batch = FiShallowBatch {}
+                let direct_roots: Vec<u64> = []
+                for i in 0..count {
+                    batch.add_targets.push(p_tgts[i])
+                    batch.rem_targets.push(q_tgts[i])
+                    batch.rem_targets.push(r_tgts[i])
+                    direct_roots.push(p_tgts[i])
+                }
+                fi_apply_shallow_batch(mut idx_direct, tree, move batch, mut direct_roots)
+                for qt in q_tgts { assert !direct_roots.contains(qt) }
+                for pt in p_tgts { assert !direct_roots.contains(pt) }
+                assert direct_roots.len() == count
+                for rt in r_tgts { assert direct_roots.contains(rt) }
+
+                // 3. fi_apply_trash with stale owner_cache[P]=false on real dirs so Q queues Q/target
+                //    before P evicts owner_cache[P] and adds P/target in the same batch.
+                let mp: Set<u64> = Set.new()
+                for i in 0..count {
+                    std.sys.Fs.make_dir_all("$root/work/p_${i}")?
+                    std.sys.Fs.make_dir_all("$root/work/r_${i}")?
+                    idx_trash.owner_cache.insert(p_dirs[i], false)
+                    let _ = mp.insert(q_dirs[i])
+                    let _ = mp.insert(p_dirs[i])
+                    let _ = mp.insert(r_dirs[i])
+                }
+                fi_apply_trash(mut idx_trash, tree, mp)
+                fi_fast_assert_index_eq(tree, idx_trash, ref_idx)
+                for hnm in hidden_nms { assert !idx_trash.modules.contains(hnm) }
+                for onm in outside_nms { assert idx_trash.modules.contains(onm) }
+            }
+        }
+    }
+}
