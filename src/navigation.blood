@@ -20,6 +20,7 @@ pub struct Location {
     focus: u64, selected: u64, scroll: f32,
     page: Workspace = .Explore, scope: u64 = 0, filter: Option<Safety> = .None,
     finding: Option<u64> = .None,
+    findings_scroll: f32 = 0.0, locations_scroll: f32 = 0.0,
 }
 
 @derive(Copy)
@@ -128,7 +129,8 @@ pub fn Session.first_child(s: Session) -> u64 {
 
 pub fn Petal.location(a: Petal) -> Location {
     Location { focus: a.session.focus, selected: a.nav.selected, scroll: a.scroll, page: a.nav.page,
-        scope: a.nav.scope, filter: a.nav.filter, finding: a.nav.finding }
+        scope: a.nav.scope, filter: a.nav.filter, finding: a.nav.finding,
+        findings_scroll: a.nav.findings_scroll, locations_scroll: a.nav.locations_scroll }
 }
 
 pub fn Petal.restore(mut a: Petal, loc: Location) {
@@ -142,9 +144,11 @@ pub fn Petal.restore(mut a: Petal, loc: Location) {
     a.nav.last_click = .None
     a.nav.selected = loc.selected
     a.scroll = loc.scroll
-    a.nav.findings_scroll = 0.0
+    // Restore the user's viewport even if they scrolled away from the selected
+    // recommendation. Each virtual list clamps its own offset when drawn.
+    a.nav.findings_scroll = loc.findings_scroll
+    a.nav.locations_scroll = loc.locations_scroll
     a.sync_selection()
-    if loc.page == .Findings && loc.finding.is_some() { a.reveal_finding() }
 }
 
 pub fn Petal.history(mut a: Petal, forward: bool) {
@@ -1118,14 +1122,14 @@ pub fn Petal.sync_selection(mut a: Petal) {
     a.nav.back.retain { loc => a.session.valid(loc.focus) && a.session.valid(loc.scope) }
     for loc in mut a.nav.back {
         if !a.session.valid(loc.selected) { loc.selected = loc.focus }
-        if loc.finding is .Some(f) && !a.session.valid(f) { loc.finding = .None }
+        if loc.finding is .Some(f) && !a.session.valid(f) { loc.finding = .None; loc.locations_scroll = 0.0 }
     }
     a.nav.forward.retain { loc => a.session.valid(loc.focus) && a.session.valid(loc.scope) }
     for loc in mut a.nav.forward {
         if !a.session.valid(loc.selected) { loc.selected = loc.focus }
-        if loc.finding is .Some(f) && !a.session.valid(f) { loc.finding = .None }
+        if loc.finding is .Some(f) && !a.session.valid(f) { loc.finding = .None; loc.locations_scroll = 0.0 }
     }
-    if a.nav.finding is .Some(f) && !a.session.valid(f) { a.nav.finding = .None }
+    if a.nav.finding is .Some(f) && !a.session.valid(f) { a.nav.finding = .None; a.nav.locations_scroll = 0.0 }
     if !a.session.contains(a.nav.selected) || a.nav.selected == a.session.focus {
         a.nav.selected = a.session.first_child()
     }
