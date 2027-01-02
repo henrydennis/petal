@@ -20,9 +20,27 @@ priv fn Petal.details(a: Petal, mut v: ui.View<UiMsg>, ix: u64, w: f32) needs { 
     glyph(mut v, "type", 24.0, 73.0, 44.0, item_symbol(n), 32.0, a.item_ink(ix))
     caption(mut v, "name", 82.0, 62.0, w - 206.0, 31.0, n.name, 17.0, true, p.text, .Left)
     caption(mut v, "amount", w - 118.0, 62.0, 94.0, 31.0, format_size(n.size), 16.0, true, p.text, .Right)
-    let detail = if virtual { fit_text(mut v, "Volume accounting", font(12.0, false), w - 106.0) }
-        else { fit_path(mut v, a.shorten(s.shown_path(ix)), w - 108.0) }
-    draw_text(mut v, "path", 82.0, 94.0, w - 106.0, 23.0, detail, 12.0, false, ui_rgb(p.dim), .Left)
+    let detail = if virtual { "Volume accounting" } else { s.shown_path(ix) }
+    // Use the same font metrics as the single-line renderer. A long component
+    // can wrap across as many lines as needed, even without spaces.
+    v.stack("path-at", point_box(82.0, 94.0, w - 106.0, 50.0)) { mut v =>
+        v.scroll("full-path-$ix", ui.Box.fill()) { mut v =>
+            v.col("lines", ui.Box {}) { mut v =>
+                let start: u64 = 0
+                while start < detail.len() {
+                    let rest = detail[start..detail.len()].clone()
+                    let fitted = fit_text(mut v, rest, font(12.0, false), w - 124.0)
+                    let len = if fitted == rest { rest.len() } else {
+                        std.num.max(next_char_boundary(rest, 0), fitted.len().saturating_sub("…".len()))
+                    }
+                    v.stack("line-$start", ui.Box.fixed(w - 124.0, 16.0)) { mut v =>
+                        draw_text(mut v, "path", 0.0, 0.0, w - 124.0, 16.0, rest[0..len].clone(), 12.0, false, ui_rgb(p.dim), .Left)
+                    }
+                    start += len
+                }
+            }
+        }
+    }
     caption(mut v, "summary", 24.0, 163.0, w - 48.0, 24.0, label, 14.0, true, ink, .Left)
     let note = if virtual { "Open scan details to check permissions and APFS snapshots." }
         else if ix == 0 { "Petal keeps the scan root in place. Choose a file or folder inside it to collect." }

@@ -167,7 +167,7 @@ test "catalog scopes model stores and history without settings or tokens" {
             if f.title == "Homebrew downloads" {
                 assert f.fix == .Command("brew cleanup --prune=all") && !f.collectable()
             }
-            if f.title == "App caches" || f.title == "Trash" { total += f.size }
+            if f.title == "App caches" { total += f.size }
         }
         assert models == 4 && histories == 2
         let all: Vec<u64> = []
@@ -233,7 +233,7 @@ test "nested safe findings count only once at component boundaries" {
         location_finding(c[12], "/h/Library/Caches", 100, []),
         location_finding(c[13], "/h/Library/Caches/Homebrew", 40, []),
         location_finding(c[12], "/h/Library/CachesOld", 7, []),
-        location_finding(c[0], "/h/.Trash", 10, []),
+        location_finding(c[14], "/h/.npm", 10, []),
         location_finding(c[1], "/h/Downloads", 1000, []),
         location_finding(c[12], "/h/Downloads/big", 5, [])
     ]

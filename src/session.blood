@@ -334,7 +334,7 @@ pub fn Session.sync_findings(mut s: Session) {
     s.labels = Labels.new(s.findings)
     s.non_collectable.clear()
     for f in s.findings {
-        if f.collectable() { continue }
+        if !f.blocks_subtree() { continue }
         for ix in f.nodes { let _ = s.non_collectable.insert(ix) }
     }
 }

@@ -97,6 +97,7 @@ pub struct Explorer {
     scope: u64 = 0
     filter: Option<Safety> = .None
     finding: Option<u64> = .None
+    locations_scroll: f32 = 0.0
     findings_scroll: f32 = 0.0
     collector_scroll: f32 = 0.0
     path_scroll: f32 = 0.0
@@ -1170,6 +1171,7 @@ pub fn Petal.workspace(mut a: Petal, page: Workspace, scope: u64) {
     if page == .Findings {
         a.nav.filter = .None
         a.nav.finding = .None
+        a.nav.locations_scroll = 0.0
         a.nav.findings_scroll = 0.0
     }
 }
