@@ -2659,3 +2659,32 @@ test "trailing separators and symlinked homes protect the physical Downloads and
         }
     }
 }
+
+test "case variants of personal folders stay protected without blocking their contents" {
+    provide { RealTime, Darwin, std.sys.Host, std.os.Libc, ScanSys, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("petal-home-case")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = std.sys.Fs.resolve(tmp.path())?
+        provide { UserHome(root.clone()) } {
+            fixture_file(root, "downloads/one/keep")?
+            fixture_file(root, "LiBRary/MAIL/message")?
+            fixture_file(root, ".TRASH/old")?
+            let s = Session { root: root.clone(), resolved_root: root.clone(), tree: scan(root) }
+            s.rebuild_findings()
+            for name in ["downloads", "LiBRary/MAIL", ".TRASH"] {
+                let ix = s.tree.find("$root/$name") ?? std.u64.MAX
+                assert ix < s.tree.nodes.len() && !s.can_collect(ix)
+                s.collector = [ix]
+                assert prepare_trash_items(s).is_none()
+                s.collector.clear()
+            }
+            let child = s.tree.find("$root/downloads/one") ?? std.u64.MAX
+            let file = s.tree.find("$root/downloads/one/keep") ?? std.u64.MAX
+            assert s.can_collect(child) && s.can_collect(file)
+            s.collect(child)
+            assert s.collector == [child] && prepare_trash_items(s).is_some()
+            assert personal_container("$root/library/application support/MobileSync/BACKUP", root)
+            assert !personal_container("$root/downloads-old", root)
+        }
+    }
+}

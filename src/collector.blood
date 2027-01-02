@@ -14,10 +14,13 @@ priv fn personal_container(path: str, raw_home: str) -> bool {
     if at_or_under(home, path) { return true }
     if !at_or_under(path, home) { return false }
     let offset = if home == "/" { 0 } else { home.len() }
-    match path[offset..path.len()] {
-        "/Downloads" | "/Movies" | "/Desktop" | "/Documents" | "/Music" | "/Pictures" |
-        "/.Trash" | "/Library" | "/Library/Mail" | "/Library/Application Support" |
-        "/Library/Application Support/MobileSync" | "/Library/Application Support/MobileSync/Backup" => true
+    // A case-only rename on standard macOS volumes preserves the folder.
+    // On case-sensitive volumes protect both spellings of the whole folder.
+    if path.len() - offset > "/library/application support/mobilesync/backup".len() { return false }
+    match std.text.lower(path[offset..path.len()]) {
+        "/downloads" | "/movies" | "/desktop" | "/documents" | "/music" | "/pictures" |
+        "/.trash" | "/library" | "/library/mail" | "/library/application support" |
+        "/library/application support/mobilesync" | "/library/application support/mobilesync/backup" => true
         _ => false
     }
 }
