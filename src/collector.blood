@@ -2,7 +2,10 @@ namespace petal
 
 // Match whole containers independently of the findings size threshold.
 // Include their parents so collecting Library or a user home cannot bypass this.
-priv fn personal_container(path: str, home: str) -> bool {
+priv fn personal_container(path: str, raw_home: str) -> bool {
+    let end = raw_home.len()
+    while end > 1 && raw_home.byte(end - 1) == '/' { end -= 1 }
+    let home = raw_home[0..end]
     if home.is_empty() { return false }
     let data = "/System/Volumes/Data"
     if path.starts_with("/System/Volumes/Data/") && !home.starts_with("/System/Volumes/Data/") {
@@ -10,7 +13,8 @@ priv fn personal_container(path: str, home: str) -> bool {
     }
     if at_or_under(home, path) { return true }
     if !at_or_under(path, home) { return false }
-    match path[home.len()..path.len()] {
+    let offset = if home == "/" { 0 } else { home.len() }
+    match path[offset..path.len()] {
         "/Downloads" | "/Movies" | "/Desktop" | "/Documents" | "/Music" | "/Pictures" |
         "/.Trash" | "/Library" | "/Library/Mail" | "/Library/Application Support" |
         "/Library/Application Support/MobileSync" | "/Library/Application Support/MobileSync/Backup" => true
@@ -22,13 +26,15 @@ pub fn Session.personal_folder(s: Session, ix: u64) -> bool {
     if s.tree.nodes[ix].kind != .Dir { return false }
     let home = s.findings_index.home
     let mapped = s.findings_index.bases.home ?? home
-    if home.is_empty() && mapped.is_empty() { return false }
+    let resolved = s.findings_index.bases.resolved_home
+    if home.is_empty() && mapped.is_empty() && resolved.is_empty() { return false }
     let path = s.tree.path_of(ix)
-    if personal_container(path, mapped) || personal_container(path, home) { return true }
+    if personal_container(path, mapped) || personal_container(path, home) || personal_container(path, resolved) { return true }
     if s.resolved_root.is_empty() || s.resolved_root == s.tree.root_path { return false }
     let start = s.tree.root_path.len() + (if s.tree.root_path.ends_with("/") { 0 } else { 1 })
     if start >= path.len() { return false }
-    personal_container(std.path.join(s.resolved_root, path[start..path.len()].clone()), home)
+    let physical = std.path.join(s.resolved_root, path[start..path.len()].clone())
+    personal_container(physical, home) || personal_container(physical, resolved)
 }
 
 priv fn can_collect_root(s: Session) -> bool {
@@ -738,13 +744,14 @@ priv fn prepare_trash_items(s: Session) -> Option<Vec<TrashItem>> needs { Platfo
     }
     let cache: Map<u64, Option<str>> = Map.new()
     let home = home_path()
+    let resolved = canonical_path(home) ?? ""
     let items = Vec.with_capacity<TrashItem>(s.collector.len())
     for ix in s.collector {
         if ix == 0 || ix >= s.tree.nodes.len() || s.tree.nodes[ix].kind == .Other { return .None }
         if s.personal_folder(ix) { return .None }
         if !blocked.is_empty() && blocked_by_finding(s.tree, blocked, mut clear, ix) { return .None }
         let path = s.trash_path_cached(ix, mut cache)?
-        if personal_container(path, home) { return .None }
+        if personal_container(path, home) || personal_container(path, resolved) { return .None }
         items.push(TrashItem { ix, path })
     }
     .Some(items)

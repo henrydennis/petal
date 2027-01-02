@@ -195,7 +195,9 @@ pub fn Petal.request_collect(mut a: Petal, ix: u64) {
     if a.session.can_collect(ix) {
         a.session.collect(ix)
     } else if a.session.personal_folder(ix) {
-        a.session.notice = "Open this folder and select individual items to collect."
+        a.session.notice = if a.session.tree.nodes[ix].name == ".Trash" {
+            "Review and empty the Trash in Finder."
+        } else { "Open this folder and select individual items to collect." }
     } else if is_inside_bundle(a.session.tree, ix) {
         a.session.notice = "Couldn’t collect part of an app. Removing it would break the app. Collect the whole app instead."
     } else {

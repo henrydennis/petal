@@ -2622,3 +2622,40 @@ test "personal containers stay out of direct, grouped and prepared moves while c
         }
     }
 }
+
+test "trailing separators and symlinked homes protect the physical Downloads and Trash folders" {
+    provide { RealTime, Darwin, std.sys.Host, std.os.Libc, ScanSys, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("petal-home-alias")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let base = std.sys.Fs.resolve(tmp.path())?
+        let root = "$base/home"
+        fixture_file(root, "Downloads/keep")?
+        fixture_file(root, ".Trash/old")?
+        std.sys.Fs.symlink(root, "$base/alias")?
+        assert personal_container("$root/Downloads", "$root///")
+        for home in ["$root/", "$base/alias", "$base/alias///"] {
+            provide { UserHome(home.clone()) } {
+                let s = Session { root: root.clone(), resolved_root: root.clone(), tree: scan(root) }
+                s.rebuild_findings()
+                let downloads = s.tree.find("$root/Downloads") ?? std.u64.MAX
+                let trash = s.tree.find("$root/.Trash") ?? std.u64.MAX
+                let file = s.tree.find("$root/Downloads/keep") ?? std.u64.MAX
+                assert !s.can_collect(downloads) && s.can_collect(file)
+                s.collector = [downloads]
+                assert prepare_trash_items(s).is_none()
+                // Even a stale index must not authorize a move against the actual home.
+                s.findings_index = FindingsIndex {}
+                assert prepare_trash_items(s).is_none()
+                s.collector.clear()
+                s.rebuild_findings()
+                s.findings = [location_finding(catalog()[0], "$root/.Trash", MIN_SIZE, [trash])]
+                s.sync_findings()
+                let a = Petal { session: s }
+                a.request_collect(trash)
+                assert a.session.notice.contains("Finder") && a.session.collector.is_empty()
+                a.request_collect(downloads)
+                assert a.session.notice.contains("individual items") && a.session.collector.is_empty()
+            }
+        }
+    }
+}

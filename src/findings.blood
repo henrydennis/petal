@@ -189,6 +189,7 @@ pub fn early_findings(early: Vec<Early>) -> Vec<Finding> {
 }
 
 pub struct Bases {
+    resolved_home: str = ""
     pub home: Option<str> = .None
     pub user_temp: Option<str> = .None
     pub protected: Vec<str> = []
@@ -222,7 +223,11 @@ priv fn bases_with_home(root: str, home: str) -> Bases needs { Platform } {
     }
     let visible = visible_root(root)
     if path_in_bundle(visible) { return Bases {} }
-    let bases = Bases { home: in_scan(root, home) }
+    let resolved_home = if home.is_empty() { "" } else { canonical_path(home) ?? "" }
+    let bases = Bases { home: in_scan(root, home), resolved_home }
+    if bases.home.is_none() && !bases.resolved_home.is_empty() {
+        bases.home = in_scan(root, bases.resolved_home)
+    }
     if user_temp_dir() is .Some(path) { bases.user_temp = in_scan(root, path) }
     for path in paths {
         // A symlink leading into an app or Library still protects the whole scan.
