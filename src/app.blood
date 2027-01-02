@@ -15,7 +15,7 @@ pub enum UiMsg {
     Tip(Tooltip, f32, f32), LeaveTip,
     Layout(Layout), Page(Workspace), ToggleSidebar, Theme, Back, Forward, Panel(Panel),
     Toggle(u64), Sort(Sort), Move(Direction),
-    Review(u64, Option<Safety>, Option<u64>), Filter(Option<Safety>), FindingsScroll(f32), CollectorScroll(f32), PathScroll(f32),
+    Review(u64, Option<Safety>, Option<u64>), Filter(Option<Safety>), FindingsScroll(f32), LocationsScroll(f32, f32), CollectorScroll(f32), PathScroll(f32),
     Query(str), Choose(u64), SearchStep(bool), Shortcut(u64)
 }
 
@@ -194,6 +194,10 @@ pub fn Petal.request_collect(mut a: Petal, ix: u64) {
     if !a.results() || a.session.trashing || !a.session.tree.is_attached(ix) { return }
     if a.session.can_collect(ix) {
         a.session.collect(ix)
+    } else if a.session.personal_folder(ix) {
+        a.session.notice = if std.text.lower(a.session.tree.nodes[ix].name) == ".trash" {
+            "Review and empty the Trash in Finder."
+        } else { "Open this folder and select individual items to collect." }
     } else if is_inside_bundle(a.session.tree, ix) {
         a.session.notice = "Couldn’t collect part of an app. Removing it would break the app. Collect the whole app instead."
     } else {
@@ -278,7 +282,12 @@ pub fn Petal.action(mut a: Petal, worker: Worker, sh: ui.Window, msg: UiMsg) -> 
         }
         .Move(dir) => { if a.nav.panel == .Closed { a.move_selection(dir) } }
         .Review(scope, filter, i) => a.show_finding(scope, filter, i)
-        .Filter(filter) => { a.nav.filter = filter; a.nav.finding = .None; a.nav.findings_scroll = 0.0 }
+        .Filter(filter) => { a.nav.filter = filter; a.nav.locations_scroll = 0.0; a.nav.finding = .None; a.nav.findings_scroll = 0.0 }
+        .LocationsScroll(dy, limit) => {
+            let before = std.num.min(a.nav.locations_scroll, limit)
+            a.nav.locations_scroll = std.num.clamp(before + dy, 0.0, limit)
+            changed = before != a.nav.locations_scroll
+        }
         .FindingsScroll(dy) => {
             let before = a.nav.findings_scroll
             a.scroll_findings(dy)

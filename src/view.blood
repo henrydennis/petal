@@ -6,7 +6,7 @@ priv const TABLE_HEAD: f32 = 42.0
 priv const FOOTER: f32 = 82.0
 priv const ROW_H: f32 = 38.0
 priv const OPTIONS: f32 = 56.0
-priv const COLLECTOR_ROW: f32 = 66.0
+priv const COLLECTOR_ROW: f32 = 84.0
 priv const PATH_ROW: f32 = 44.0
 priv const FINDING_ROW: f32 = 62.0
 

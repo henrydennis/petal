@@ -2,7 +2,7 @@ namespace petal
 
 pub fn Session.collector_estimate_text(s: Session) -> str {
     if s.trashing { return "Moving items to the Trash…" }
-    if s.collector_frees is .Some(bytes) { return "${format_size(bytes)} reclaimable" }
+    if s.collector_frees is .Some(bytes) { return "Estimated savings: ${format_size(bytes)}" }
     if s.collector_preview is .Some(bytes) { return "Last estimate ${format_size(bytes)} · Updating…" }
     "Calculating reclaimable space…"
 }
@@ -19,17 +19,23 @@ priv fn Petal.collector_item(a: Petal, mut v: ui.View<UiMsg>, ix: u64, width: f3
     let p = a.ink()
     let s = a.session
     let n = s.tree.nodes[ix]
-    let path = fit_path(mut v, a.shorten(s.shown_path(ix)), width - 280.0)
+    let path = fit_path(mut v, s.shown_path(ix), width - 280.0)
+    let safety = s.labels.of_safety(s.tree, ix)
+    let (warning, color) = match safety {
+        .Some(level) => (safety_label(level), safety_ink(p, level))
+        .None => ("Unknown · Review first", p.warn)
+    }
     v.stack("item-$ix", ui.Box.fixed(width, COLLECTOR_ROW)) { mut v =>
         mark(mut v, 52.0, COLLECTOR_ROW - 1.0, width - 52.0, 1.0, p.line, 0.0)
-        hot_area(mut v, "details", 0.0, 3.0, width - 225.0, 60.0, p.base, p.panel, .Panel(.Details(ix)))
-        glyph(mut v, "glyph", 7.0, 17.0, 32.0, item_symbol(n), 23.0, 0x588bf3)
+        hot_area(mut v, "details", 0.0, 3.0, width - 225.0, COLLECTOR_ROW - 6.0, p.base, p.panel, .Panel(.Details(ix)))
+        glyph(mut v, "glyph", 7.0, 26.0, 32.0, item_symbol(n), 23.0, 0x588bf3)
         caption(mut v, "name", 53.0, 9.0, width - 280.0, 24.0, n.name, 15.0, true, p.text, .Left)
         draw_text(mut v, "path", 53.0, 33.0, width - 280.0, 22.0, path, 12.0, false, ui_rgb(p.dim), .Left)
+        caption(mut v, "safety", 53.0, 55.0, width - 280.0, 21.0, warning, 12.0, true, color, .Left)
         caption(mut v, "size", width - 225.0, 0.0, 92.0, COLLECTOR_ROW, format_size(n.size), 14.0, true, p.second, .Right)
-        icon_button(mut v, "reveal", width - 113.0, 17.0, "arrow.up.right.square", .Reveal(ix), p, p.base, p.dim, .Reveal)
-        icon_button(mut v, "copy", width - 75.0, 17.0, "doc.on.doc", .CopyPath(ix), p, p.base, p.dim, .Path)
-        icon_button(mut v, "remove", width - 37.0, 17.0, "minus.circle", if s.trashing { .Idle } else { .Remove(ix) }, p, p.base, p.dim, .Remove)
+        icon_button(mut v, "reveal", width - 113.0, 26.0, "arrow.up.right.square", .Reveal(ix), p, p.base, p.dim, .Reveal)
+        icon_button(mut v, "copy", width - 75.0, 26.0, "doc.on.doc", .CopyPath(ix), p, p.base, p.dim, .Path)
+        icon_button(mut v, "remove", width - 37.0, 26.0, "minus.circle", if s.trashing { .Idle } else { .Remove(ix) }, p, p.base, p.dim, .Remove)
     }
 }
 
@@ -54,7 +60,7 @@ pub fn Petal.collector(a: Petal, mut v: ui.View<UiMsg>) needs { TipQuery } {
     let label = if count == 0 { "Review files and folders before moving them to the Trash." } else if count == 1 { "1 item collected" }
         else { "${format_count(count)} items collected" }
     v.stack("heading", ui.Box { h: .Fixed(HEADER) }) { mut v =>
-        a.heading(mut v, "Collector", label, 132.0)
+        a.heading(mut v, "Collector", if count > 0 { "$label · Click a row for its full path" } else { label }, 132.0)
         if count > 0 { button(mut v, "clear", w - 128.0, 29.0, 100.0, 35.0, "Clear all", if s.trashing { .Idle } else { .Clear }, p, p.base) }
     }
     if count == 0 {
@@ -80,7 +86,8 @@ pub fn Petal.collector(a: Petal, mut v: ui.View<UiMsg>) needs { TipQuery } {
     let total = format_size(size)
     let shared = a.shared_bytes(.Some(size))
     let estimate = s.collector_estimate_text()
-    let note = if shared > 0 { "$total selected   ·   ${format_size(shared)} shared with other files" }
+    let note = if !s.tree.snapshots.is_empty() { "APFS snapshots may retain space after you empty the Trash." }
+        else if shared > 0 { "$total selected   ·   ${format_size(shared)} shared with other files" }
         else { "$total selected   ·   Empty the Trash in Finder to free space." }
     v.stack("footer", ui.Box { h: .Fixed(FOOTER), style: fill(mut v, p.panel, 0.0) }) { mut v =>
         mark(mut v, 0.0, 0.0, w, 1.0, p.line, 0.0)

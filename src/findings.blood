@@ -26,13 +26,13 @@ priv const PNPM_BLURB: str = "Counts only files no project links to; `pnpm store
 /// Ordered by hotspot priority. Keep app-managed data and credentials out of the Trash.
 pub fn catalog() -> Vec<Category> {
     [
-        Category { path: ".Trash", title: "Trash", blurb: "Emptying the Trash frees this space", safety: .Safe },
-        Category { path: "Downloads", title: "Downloads", blurb: "Old installers and archives tend to pile up here", safety: .Review },
+        Category { path: ".Trash", title: "Trash", blurb: "Review and empty the Trash in Finder", safety: .ManageInApp, fix: .InApp },
+        Category { path: "Downloads", title: "Downloads", blurb: "Old installers and archives tend to pile up here", safety: .Review, fix: .InApp },
         Category { path: "Library/Developer/Xcode/DerivedData", title: "Xcode build files", blurb: "Xcode rebuilds these when you next build", safety: .Safe },
         Category { path: "Library/Developer/Xcode/Archives", title: "Xcode archives", blurb: "Keep the ones you need to symbolicate crash logs", safety: .Review },
         Category { path: "Library/Developer/Xcode/iOS DeviceSupport", title: "iOS device support", blurb: "Re-downloaded when a device next connects", safety: .Safe },
         Category { path: "Library/Developer/CoreSimulator/Devices", title: "iOS simulators", blurb: "Remove old ones with `xcrun simctl delete unavailable`", safety: .Review },
-        Category { path: "Library/Application Support/MobileSync/Backup", title: "iPhone & iPad backups", blurb: "Old device backups; manage them in Finder", safety: .Review },
+        Category { path: "Library/Application Support/MobileSync/Backup", title: "iPhone & iPad backups", blurb: "Old device backups; manage them in Finder", safety: .Review, fix: .InApp },
         // Docker keeps everything in one sparse disk image, so it's counted at the space it
         // takes on disk, not its (much larger) apparent size. Deleting it wipes every image,
         // container and volume, so Docker is the place to shrink it.
@@ -66,7 +66,7 @@ pub fn catalog() -> Vec<Category> {
         Category { path: ".pnpm-store", title: "pnpm store", blurb: PNPM_BLURB, safety: .Review, fix: .Command("pnpm store prune"), shared: true },
         Category { path: ".cargo/registry", title: "Cargo registry", blurb: "Re-downloaded on the next build", safety: .Safe },
         Category { path: ".gradle/caches", title: "Gradle caches", blurb: "Re-downloaded on the next build", safety: .Safe },
-        Category { path: "Movies", title: "Movies", blurb: "Videos and editing projects", safety: .Review },
+        Category { path: "Movies", title: "Movies", blurb: "Videos and editing projects", safety: .Review, fix: .InApp },
         Category {
             base: .UserTemp,
             path: "X/com.google.Chrome.code_sign_clone",
@@ -75,7 +75,7 @@ pub fn catalog() -> Vec<Category> {
             safety: .Safe,
             fix: .Trash,
         },
-        Category { path: "Library/Mail", title: "Mail", blurb: "Messages and downloaded attachments", safety: .Review },
+        Category { path: "Library/Mail", title: "Mail", blurb: "Review messages and attachments in Mail", safety: .Review, fix: .InApp },
         // Coding agents' conversation histories. Small, mostly, but they're the user's own.
         Category { path: ".claude/projects", title: "Claude Code history", blurb: "Your conversations, kept so you can resume them; Claude Code clears old ones itself", safety: .ManageInApp, fix: .InApp },
         Category { path: ".codex/sessions", title: "Codex history", blurb: "Your Codex conversations, kept so you can resume them", safety: .ManageInApp, fix: .InApp },
@@ -98,6 +98,11 @@ pub struct Finding {
 
 pub fn Finding.collectable(f: Finding) -> bool {
     f.fix is .Trash && f.safety != .ManageInApp
+}
+
+// Review-only containers can be explored and cleaned one child at a time.
+pub fn Finding.blocks_subtree(f: Finding) -> bool {
+    !f.collectable() && !(f.fix is .InApp && f.safety == .Review)
 }
 
 pub struct Early {
@@ -184,6 +189,7 @@ pub fn early_findings(early: Vec<Early>) -> Vec<Finding> {
 }
 
 pub struct Bases {
+    resolved_home: str = ""
     pub home: Option<str> = .None
     pub user_temp: Option<str> = .None
     pub protected: Vec<str> = []
@@ -217,7 +223,11 @@ priv fn bases_with_home(root: str, home: str) -> Bases needs { Platform } {
     }
     let visible = visible_root(root)
     if path_in_bundle(visible) { return Bases {} }
-    let bases = Bases { home: in_scan(root, home) }
+    let resolved_home = if home.is_empty() { "" } else { canonical_path(home) ?? "" }
+    let bases = Bases { home: in_scan(root, home), resolved_home }
+    if bases.home.is_none() && !bases.resolved_home.is_empty() {
+        bases.home = in_scan(root, bases.resolved_home)
+    }
     if user_temp_dir() is .Some(path) { bases.user_temp = in_scan(root, path) }
     for path in paths {
         // A symlink leading into an app or Library still protects the whole scan.

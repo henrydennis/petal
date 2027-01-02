@@ -1096,3 +1096,28 @@ test "csel memoized suggestions and Petal.refresh_workspace match reference acro
     }
     assert a.finding_is_collected(1) && a.finding_is_collected(2) && a.finding_is_collected(3) && a.finding_is_collected(4)
 }
+
+test "grouped locations open details and toggle one path without collecting the rest" {
+    let a = ui_fixture()
+    a.session.findings = [Finding { title: "Group", blurb: "", size: 600, allocated: 600,
+        nodes: [2, 3], safety: .Safe, fix: .Trash }]
+    a.session.sync_findings()
+    a.show_page(.Findings)
+    a.refresh_workspace()
+    let scene = ui.Scene.open<UiMsg>(1024, a.width, a.height)
+    let shell = ui.FakeShell {}
+    let _ = scene.step(a, mut shell, ui.OutlineText {})
+    scene.input(mut a, .Down { x: 862.0, y: 257.0 })
+    scene.input(mut a, .Up { x: 862.0, y: 257.0 })
+    assert a.messages.contains(.Panel(.Details(3)))
+    scene.input(mut a, .Down { x: 1142.0, y: 257.0 })
+    scene.input(mut a, .Up { x: 1142.0, y: 257.0 })
+    assert a.messages.contains(.Collect(3)) && !a.messages.contains(.Fix(0))
+    a.request_collect(3)
+    assert a.session.collector == [3] && !a.session.finding_collected(0)
+    scene.invalidate()
+    let _ = scene.step(a, mut shell, ui.OutlineText {})
+    scene.input(mut a, .Down { x: 1142.0, y: 257.0 })
+    scene.input(mut a, .Up { x: 1142.0, y: 257.0 })
+    assert a.messages.contains(.Remove(3))
+}

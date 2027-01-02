@@ -1,5 +1,45 @@
 namespace petal
 
+// Match whole containers independently of the findings size threshold.
+// Include their parents so collecting Library or a user home cannot bypass this.
+priv fn personal_container(path: str, raw_home: str) -> bool {
+    let end = raw_home.len()
+    while end > 1 && raw_home.byte(end - 1) == '/' { end -= 1 }
+    let home = raw_home[0..end]
+    if home.is_empty() { return false }
+    let data = "/System/Volumes/Data"
+    if path.starts_with("/System/Volumes/Data/") && !home.starts_with("/System/Volumes/Data/") {
+        return personal_container(path[data.len()..path.len()], home)
+    }
+    if at_or_under(home, path) { return true }
+    if !at_or_under(path, home) { return false }
+    let offset = if home == "/" { 0 } else { home.len() }
+    // A case-only rename on standard macOS volumes preserves the folder.
+    // On case-sensitive volumes protect both spellings of the whole folder.
+    if path.len() - offset > "/library/application support/mobilesync/backup".len() { return false }
+    match std.text.lower(path[offset..path.len()]) {
+        "/downloads" | "/movies" | "/desktop" | "/documents" | "/music" | "/pictures" |
+        "/.trash" | "/library" | "/library/mail" | "/library/application support" |
+        "/library/application support/mobilesync" | "/library/application support/mobilesync/backup" => true
+        _ => false
+    }
+}
+
+pub fn Session.personal_folder(s: Session, ix: u64) -> bool {
+    if s.tree.nodes[ix].kind != .Dir { return false }
+    let home = s.findings_index.home
+    let mapped = s.findings_index.bases.home ?? home
+    let resolved = s.findings_index.bases.resolved_home
+    if home.is_empty() && mapped.is_empty() && resolved.is_empty() { return false }
+    let path = s.tree.path_of(ix)
+    if personal_container(path, mapped) || personal_container(path, home) || personal_container(path, resolved) { return true }
+    if s.resolved_root.is_empty() || s.resolved_root == s.tree.root_path { return false }
+    let start = s.tree.root_path.len() + (if s.tree.root_path.ends_with("/") { 0 } else { 1 })
+    if start >= path.len() { return false }
+    let physical = std.path.join(s.resolved_root, path[start..path.len()].clone())
+    personal_container(physical, home) || personal_container(physical, resolved)
+}
+
 priv fn can_collect_root(s: Session) -> bool {
     if s.scanning || s.trashing || s.root_in_bundle || s.tree.nodes.is_empty() { return false }
     if !s.non_collectable.is_empty() && s.non_collectable.contains(0) { return false }
@@ -15,7 +55,7 @@ priv fn can_collect_cached(s: Session, ix: u64, has_nc: bool,
                            mut ok_ancestors: Set<u64>, mut bad_ancestors: Set<u64>,
                            mut trail: Vec<u64>) -> bool {
     if ix == 0 || ix >= s.tree.nodes.len() || s.tree.nodes[ix].kind == .Other { return false }
-    if has_nc && s.non_collectable.contains(ix) { return false }
+    if s.personal_folder(ix) || (has_nc && s.non_collectable.contains(ix)) { return false }
     if !valid_trash_name(s.tree.nodes[ix].name) { return false }
     let parent = s.tree.nodes[ix].parent ?? return false
     if parent == 0 || ok_ancestors.contains(parent) { return true }
@@ -50,7 +90,7 @@ priv fn can_collect_cached(s: Session, ix: u64, has_nc: bool,
 
 pub fn Session.can_collect(s: Session, ix: u64) -> bool {
     if ix == 0 || ix >= s.tree.nodes.len() || s.tree.nodes[ix].kind == .Other { return false }
-    if !can_collect_root(s) { return false }
+    if !can_collect_root(s) || s.personal_folder(ix) { return false }
     let has_nc = !s.non_collectable.is_empty()
     // Walk ancestors once: confirm attachment, reject lossy names,
     // bundle internals, and findings managed by their own app or command.
@@ -702,15 +742,19 @@ priv fn prepare_trash_items(s: Session) -> Option<Vec<TrashItem>> needs { Platfo
     let blocked: Set<u64> = Set.new()
     let clear: Set<u64> = Set.new()
     for finding in s.findings {
-        if finding.collectable() { continue }
+        if !finding.blocks_subtree() { continue }
         for root in finding.nodes { let _ = blocked.insert(root) }
     }
     let cache: Map<u64, Option<str>> = Map.new()
+    let home = home_path()
+    let resolved = canonical_path(home) ?? ""
     let items = Vec.with_capacity<TrashItem>(s.collector.len())
     for ix in s.collector {
         if ix == 0 || ix >= s.tree.nodes.len() || s.tree.nodes[ix].kind == .Other { return .None }
+        if s.personal_folder(ix) { return .None }
         if !blocked.is_empty() && blocked_by_finding(s.tree, blocked, mut clear, ix) { return .None }
         let path = s.trash_path_cached(ix, mut cache)?
+        if personal_container(path, home) || personal_container(path, resolved) { return .None }
         items.push(TrashItem { ix, path })
     }
     .Some(items)
@@ -743,7 +787,7 @@ pub fn Session.trash_collector(mut s: Session) needs { Platform, DialogServices 
         else { "${format_count(s.collector.len())} items" }
     let amount = if s.collector_frees is .Some(n) { format_size(n) }
         else { "up to ${format_size(s.collected_size())} (still checking shared blocks)" }
-    let detail = "Emptying the Trash will free $amount. You can put items back in Finder before then."
+    let detail = "Estimated space after emptying the Trash: $amount. APFS snapshots may retain some or all of it. You can put items back in Finder before emptying the Trash."
     if confirm_action("Move $what to the Trash?", detail, "Move to Trash") {
         s.pending_trash = .Some(PendingTrash {
             revision: s.revision,

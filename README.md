@@ -5,7 +5,7 @@
 <h1 align="center">Petal</h1>
 
 <p align="center">
-  <b>Petal tells you what's safe to delete on your Mac, why, and exactly what you'll get back.</b><br>
+  <b>Petal tells you what's safe to delete on your Mac, why, and how much space you could recover.</b><br>
   A fast disk-space explorer for macOS that understands APFS clones, hard links, snapshots and purgeable space.<br>
   Free and open source, works offline, written in <a href="https://github.com/anomalyco/blood">Blood</a> with a native Metal interface.
 </p>
@@ -46,7 +46,7 @@ Petal shows them (the sizes are only examples):
 A third label, **Manage in app**, marks data an app looks after itself, such as Docker's disk image
 or your Claude Code history; Petal explains it but never offers it for the Trash.
 
-For findings you can delete, the size is what deleting them *really* frees, which on APFS isn't
+For findings you can delete, Petal estimates what deleting them could free, which on APFS isn't
 always the folder's size. Say you have a 1 GB video and a copy of it made with Finder's
 **Duplicate**. That copy is a clone: the two files share the same blocks on disk. Delete just one
 and you get almost nothing back; delete both and you get 1 GB, once. Petal works this out for those
@@ -83,8 +83,7 @@ size.
   items are never offered for the Trash. Where a tool has its own way to clean up (`git gc`, `brew
   cleanup`, `pnpm store prune`, `docker system prune`), Petal copies the command for you rather than
   deleting anything. The first ones show up within a fraction of a second.
-- **Savings you can trust.** Petal quotes what deleting your selection *really* frees, counting APFS
-  clones and hard links once ([how it works](#what-petal-tells-you)).
+- **Estimated savings.** Petal counts APFS clones and hard links once when estimating savings ([how it works](#what-petal-tells-you)).
 - **Snapshots and purgeable space.** On the startup disk Petal lists the APFS snapshots that keep
   deleted files' space in use, and can delete Time Machine's (macOS asks for your password). It also
   shows how much space is *purgeable*, meaning macOS frees it by itself when it needs room.
@@ -235,10 +234,18 @@ that folder. A grouped cleanup appears in a folder only when all its paths are i
 Select a finding to see why it matters. Depending on the item you can explore it, add it to
 the Collector, copy a suggested command or manage it in its own app.
 
-**Collector** shows paths, sizes and the estimated space you could reclaim. Long paths may be
-shortened. To check a full path, click **Copy Path** (the two sheets on the row) and paste it
-into a text editor. Remove a row or choose **Clear all** to change the selection. **Undo** is
-available briefly for those changes.
+When a finding covers multiple projects, click a location to inspect its full path and size.
+Choose **Add** or **Remove** for one location, or **Add all** to collect the group.
+Command suggestions still copy the command for the group.
+
+Petal keeps your home folder, Desktop, Documents, Downloads, Movies, Music, Pictures, Library,
+Mail and device backup folders in place. Explore a folder to choose individual items.
+Manage Mail in Mail, device backups in Finder and the Trash in Finder.
+
+**Collector** shows each item’s safety label and the estimated savings for the selection.
+Click a row to see its full path in **Item details**. Scroll within a long path to read it all.
+Remove a row or choose **Clear all** to change the selection. **Undo** is available briefly
+for those changes. APFS snapshots may retain some or all of the space after you empty the Trash.
 
 Check the paths before choosing **Move to Trash…**. The confirmation shows the item name or
 the number of items. After a move, use Finder to restore items or empty the Trash to free space.
@@ -286,8 +293,8 @@ or `findings` in the current folder now needs `./`: `petal ./scan` opens it in t
 
 **Sizes.** Every size is a whole number of bytes, and is *allocated* size (blocks on disk, like
 Finder's "on disk"). A file with several hard links is counted once. An APFS clone is counted at its
-full allocation in scan sizes, as Finder counts it. `frees_bytes` is different: it's what deleting
-all of a finding would really free, so clone data shared with files outside it, and hard-linked
+full allocation in scan sizes, as Finder counts it. `frees_bytes` is different: it estimates what deleting
+all of a finding could free, so clone data shared with files outside it, and hard-linked
 files with links outside it, free nothing and aren't counted.
 
 **Text.** Output is UTF-8. A name that isn't valid UTF-8 has its invalid bytes replaced with U+FFFD
@@ -353,11 +360,11 @@ Each finding has:
 | `title` | string | What the app shows, such as `"Xcode build files"` |
 | `explanation` | string | The app's one-line explanation |
 | `safety` | string | `"safe"` (rebuilt or downloaded again when needed), `"review"` (look first: it may hold things you want) or `"manage_in_app"` (it belongs to an app, such as Docker's disk image or your Claude Code conversations: clear it there, never delete it) |
-| `action` | string | `"trash"` (delete its folders), `"git_gc"` (run the `commands`; never delete a `.git` folder), `"command"` (run the tool's own command in `commands`, such as `brew cleanup --prune=all`, rather than deleting the folder) or `"in_app"` (manage it in its app; nothing to run). More may be added |
+| `action` | string | `"trash"` (delete its folders), `"git_gc"` (run the `commands`; never delete a `.git` folder), `"command"` (run the tool's own command in `commands`, such as `brew cleanup --prune=all`, rather than deleting the folder) or `"in_app"` (inspect individual items or manage it in its app). More may be added |
 | `collectable` | boolean | Whether the app offers its folders for the Trash: true only for `"trash"` |
 | `paths` | array of strings | Every folder involved |
 | `allocated_bytes` | integer | Allocated size of its folders (for `git_gc`, of the repositories' loose objects) |
-| `frees_bytes` | integer or null | Exactly what deleting all of `paths` would free; null unless `collectable` |
+| `frees_bytes` | integer or null | Estimated bytes freed after emptying the Trash, before snapshot retention. Null unless `collectable` |
 | `commands` | array of strings | Shell commands to run instead of deleting: `git gc` for each repository, or the one command for `"command"`; empty otherwise |
 
 ## How it works

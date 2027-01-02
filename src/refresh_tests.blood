@@ -73,7 +73,7 @@ test "watch refresh inside a selected folder updates ancestors and savings" {
         session.tree.nodes[2] = Node { name: "inner", size: MIN_SIZE, kind: .Dir, parent: .Some(1), children: [3], items: 1 }
         session.tree.nodes.push(Node { name: "archive.zip", size: MIN_SIZE, kind: .File, parent: .Some(2), items: 1 })
         session.rebuild_findings()
-        session.collect(1)
+        session.collect(2)
         session.collector_frees = .Some(MIN_SIZE)
         session.estimate_due = false
         let read = download_listing(MIN_SIZE + 4096)
