@@ -1,5 +1,15 @@
 # petal
 
+## 0.8.0
+
+### Minor Changes
+
+- 6983825: Choose individual locations within grouped cleanup suggestions. Collector keeps personal folders in place, shows safety labels and lets you inspect full paths. Savings estimates now explain how APFS snapshots can delay recovery.
+
+### Patch Changes
+
+- ddccd91: Back and Forward now restore where you were in both the Findings list and the selected recommendation’s locations.
+
 ## 0.7.2
 
 ### Patch Changes
