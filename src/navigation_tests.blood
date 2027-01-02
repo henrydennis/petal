@@ -2162,3 +2162,39 @@ test "NameSort: exact parity on 10k mixed shared-prefix and random-prefix direct
     }
     name_sort_assert_parity(rand_names, false)
 }
+
+test "Back and Forward restore independent recommendations and grouped locations scroll positions" {
+    let a = ui_fixture()
+    for group in 0..20 {
+        let nodes: Vec<u64> = []
+        for item in 0..20 {
+            let ix = a.session.tree.nodes.len()
+            a.session.tree.nodes[0].children.push(ix)
+            a.session.tree.nodes.push(Node { name: "group-$group-item-$item", kind: .Dir, size: 1, parent: .Some(0) })
+            nodes.push(ix)
+        }
+        a.session.findings.push(Finding { title: "Group $group", blurb: "", safety: .Safe,
+            size: 20, allocated: 20, nodes, fix: .Trash })
+    }
+    a.session.sync_findings()
+    a.show_finding(0, .None, .Some(0))
+    a.scroll_findings(180.0)
+    a.nav.locations_scroll = 104.0
+    let first = a.nav.finding
+    a.show_page(.Collector)
+    a.show_finding(0, .None, .Some(8))
+    assert a.nav.locations_scroll == 0.0
+    a.scroll_findings(60.0)
+    a.nav.locations_scroll = 312.0
+    let second = a.nav.finding
+    assert first != second
+    a.history(false)
+    assert a.nav.page == .Collector
+    a.history(false)
+    assert a.nav.page == .Findings && a.nav.finding == first
+    assert a.nav.findings_scroll == 180.0 && a.nav.locations_scroll == 104.0
+    a.history(true)
+    a.history(true)
+    assert a.nav.page == .Findings && a.nav.finding == second
+    assert a.nav.findings_scroll == 60.0 && a.nav.locations_scroll == 312.0
+}

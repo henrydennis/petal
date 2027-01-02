@@ -90,7 +90,8 @@ pub fn Petal.visible_findings_count(a: Petal) -> u64 {
 }
 
 pub fn Petal.scroll_findings(mut a: Petal, dy: f32) {
-    a.nav.findings_scroll = std.num.clamp(a.nav.findings_scroll + dy, 0.0, a.findings_max())
+    let limit = a.findings_max()
+    a.nav.findings_scroll = std.num.clamp(std.num.min(a.nav.findings_scroll, limit) + dy, 0.0, limit)
 }
 
 pub fn Petal.reveal_finding(mut a: Petal) {
